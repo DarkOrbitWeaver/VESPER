@@ -844,8 +844,21 @@ globalThis.VesperBrowserBody = (() => {
     return true;
   }
 
+  // Diagnostics must never override a proven receipt, or turn an uncertain
+  // finish into a cancellation merely because the user pressed Cancel.
+  function noteOutcome(caseId, attempt, stage, receipt, error, cancelled = false,
+    send = message => chrome.runtime.sendMessage(message)) {
+    if (!caseId || !attempt) return;
+    const code = receipt?.accepted === true && typeof receipt.jobId === 'string' ? 'copy-accepted'
+      : error?.code === 'uncertain-finish' ? 'copy-uncertain'
+      : cancelled ? 'copy-cancelled' : error ? 'copy-failed' : 'copy-uncertain';
+    // A failed diagnostics channel must not affect transfer ownership.
+    void Promise.resolve().then(() => send({ type: 'acquisition-outcome', caseId, attempt, stage, code,
+      job: code === 'copy-accepted' ? receipt.jobId : undefined, reason: error?.code })).catch(() => {});
+  }
+
   return Object.freeze({
-    PORT, CHUNK, WINDOW, MAX_BYTES,
+    PORT, CHUNK, WINDOW, MAX_BYTES, noteOutcome,
     localBlob, dataUrl, eligibleHttpMedia, sameOriginMedia, validMediaProof,
     generatedLink, automaticGeneratedFile, fileFacts, inspectLocalMedia,
     copyBlob, copyWorkerMedia, exportMseBuffer, streamFromWorker, relay

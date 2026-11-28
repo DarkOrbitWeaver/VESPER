@@ -6,6 +6,22 @@ namespace Vesper.Tests;
 
 public sealed class DiagnosticsTests
 {
+    [Theory]
+    [InlineData("no-reusable-source", "formats", "failure", "source-evidence")]
+    [InlineData("source-changed", "binding", "failure", "player-binding")]
+    [InlineData("site-refused", "formats", "failure", "access")]
+    [InlineData("hash-mismatch", "native-run", "failure", "integrity")]
+    [InlineData("network", "native-run", "retry", "transport")]
+    [InlineData("future-unknown-code", "native-run", "failure", "unknown")]
+    [InlineData("copy-uncertain", "browser-copy", "uncertain", null)]
+    [InlineData("copy-accepted", "browser-copy", "receipt", null)]
+    public void Acquisition_failure_classes_do_not_invent_causes(string code, string stage, string outcome, string? expected)
+    {
+        var row = new AcquisitionTimelineEvent(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), null,
+            "2026-01-01", "acquisition", "untrusted detail", code, stage, outcome);
+        Assert.Equal(expected, row.FailureClass);
+    }
+
 
     [Fact]
     public void Acquisition_events_are_indexed_by_case_and_link_native_job_events_after_restart()
@@ -30,6 +46,10 @@ public sealed class DiagnosticsTests
         Assert.Equal(caseId, row.CaseId);
         Assert.Equal(attempt, row.AttemptId);
         Assert.Equal(job, row.JobId);
+        Assert.Equal("native-accepted", row.Code);
+        Assert.Equal("native-accept", row.Stage);
+        Assert.Equal("receipt", row.Outcome);
+        Assert.Null(row.FailureClass);
         Assert.Empty(harness.Engine.ReadAcquisitionTimeline(Guid.NewGuid()));
 
         string root = Path.Combine(Path.GetTempPath(), "vesper-case-" + Guid.NewGuid().ToString("N"));
@@ -39,14 +59,14 @@ public sealed class DiagnosticsTests
             using (var store = JobStore.Open(Path.Combine(root, "vesper.db")))
             {
                 store.LogBrowserEvent(eventId, caseId, attempt, job, "acquisition", "accepted", DateTime.UtcNow);
-                store.LogEvent(job, "run-ended", "verified native outcome");
+                store.LogEvent(job, "run-ended", "verified native outcome", stage: "native-run", outcome: "completed");
                 store.LogEvent(Guid.NewGuid(), "run-ended", "unrelated");
                 store.LogBrowserEvent(Guid.NewGuid(), Guid.NewGuid(), attempt, job, "acquisition", "other case", DateTime.UtcNow);
             }
             using var reopened = JobStore.Open(Path.Combine(root, "vesper.db"));
             var timeline = reopened.ReadCaseEvents(caseId, 20);
             Assert.Equal(2, timeline.Count);
-            Assert.Contains(timeline, e => e.Kind == "run-ended" && e.JobId == job);
+            Assert.Contains(timeline, e => e.Kind == "run-ended" && e.JobId == job && e.Outcome == "completed");
             Assert.DoesNotContain(timeline, e => e.Detail == "other case" || e.Detail == "unrelated");
         }
         finally { Directory.Delete(root, true); }
@@ -133,7 +153,8 @@ public sealed class DiagnosticsTests
             string events = ReadEntry(archive, "events.txt");
             string contents = ReadEntry(archive, "contents.txt");
             string acquisition = ReadEntry(archive, "acquisition-events.json");
-            Assert.Contains("\"schemaVersion\":1", acquisition);
+            Assert.Contains("\"schemaVersion\":2", acquisition);
+            Assert.Contains("\"cases\":", acquisition);
             Assert.Contains(caseId.ToString("D"), acquisition);
             Assert.Contains("resolution-returned", acquisition);
             Assert.DoesNotContain("BUNDLE-SECRET", acquisition);

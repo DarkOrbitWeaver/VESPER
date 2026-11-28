@@ -225,6 +225,7 @@
       copying = true; copyController = new AbortController();
       const signal = copyController.signal;
       let accepted = 0;
+      const caseId = globalThis.crypto?.randomUUID?.();
       try {
         for (const item of files) {
           if (signal.aborted || panel !== host) break;
@@ -237,8 +238,9 @@
           }
           copyStatus = `Copying ${accepted + 1} of ${files.length}…`; render();
           let lastUpdate = 0;
+          const attempt = globalThis.crypto?.randomUUID?.();
           try {
-            await VesperBrowserBody.copyBlob({ url: link.url, origin: location.origin, generated: link, signal,
+            const receipt = await VesperBrowserBody.copyBlob({ url: link.url, origin: location.origin, generated: link, signal,
               onProgress(received, total) {
                 const now = Date.now();
                 if (now - lastUpdate < 300 && received !== total) return;
@@ -246,8 +248,10 @@
                 copyStatus = `Copying ${accepted + 1} of ${files.length} · ${Math.floor(received * 100 / total)}%`;
                 if (panel === host) status.textContent = copyStatus;
               } });
+            VesperBrowserBody.noteOutcome(caseId, attempt, 'generated-copy', receipt);
             settled.add(item.url); selected.delete(item.url); accepted++;
           } catch (error) {
+            VesperBrowserBody.noteOutcome(caseId, attempt, 'generated-copy', null, error, signal.aborted);
             if (error?.code === 'uncertain-finish') {
               uncertain.add(item.url); selected.delete(item.url);
               copyStatus = `${accepted} accepted · one copy unconfirmed. Check VESPER before retrying.`;
@@ -287,7 +291,8 @@
       render();
       status.textContent = 'Opening review in VESPER…';
       try {
-        const reply = await chrome.runtime.sendMessage({ type: 'smart-submit', items: files.map(candidate => ({
+        const reply = await chrome.runtime.sendMessage({ type: 'smart-submit', caseId: globalThis.crypto?.randomUUID?.(),
+          attempt: globalThis.crypto?.randomUUID?.(), items: files.map(candidate => ({
           url: candidate.url, reviewLabel: candidate.label, reviewType: candidate.type, reviewDurationSeconds: candidate.duration,
           ...(candidate.sha256 ? { sha256: candidate.sha256 } : {})
         })) });

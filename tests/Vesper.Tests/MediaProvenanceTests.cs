@@ -152,6 +152,9 @@ public sealed class MediaProvenanceTests
                     ALTER TABLE events DROP COLUMN event_id;
                     ALTER TABLE events DROP COLUMN case_id;
                     ALTER TABLE events DROP COLUMN attempt_id;
+                    ALTER TABLE events DROP COLUMN outcome_code;
+                    ALTER TABLE events DROP COLUMN outcome_stage;
+                    ALTER TABLE events DROP COLUMN outcome_type;
                     ALTER TABLE jobs DROP COLUMN delivery_elapsed_ms;
                     ALTER TABLE jobs DROP COLUMN published_file_identity;
                     ALTER TABLE jobs DROP COLUMN final_resource_identity;
@@ -181,7 +184,7 @@ public sealed class MediaProvenanceTests
             Assert.Equal(retained.PartialIdentity, roundTrip.PartialIdentity);
             Assert.Equal(retained.FinalResourceIdentity, roundTrip.FinalResourceIdentity);
             Assert.Equal(retained.PublishedFileIdentity, roundTrip.PublishedFileIdentity);
-            Assert.Equal(13, JobStore.SchemaVersion);
+            Assert.Equal(14, JobStore.SchemaVersion);
             Assert.Null(roundTrip.DeliveryElapsedMilliseconds);
         }
         finally { Directory.Delete(dir, recursive: true); }

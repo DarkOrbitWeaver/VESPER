@@ -2210,12 +2210,15 @@
     renderShell(copy.title, copy.poster, copy.duration, status, footer);
   }
 
+  const noteBrowserCopy = (caseId, attempt, stage, receipt, error, cancelled) =>
+    VesperBrowserBody.noteOutcome(caseId, attempt, stage, receipt, error, cancelled, send);
+
   async function startBrowserCopy({ player, src, title, poster, duration, formats }) {
     if (activeBrowserCopy || generatedCopy || !panelMedia || !isCurrentRequest(panelRequest)
         || player.mediaKeys || protectedVideos.has(player) || playerSource(player) !== src) return;
     const controller = new AbortController();
     const copy = { player, src, title, poster, duration, controller,
-      panelMedia: { ...panelMedia }, status: 'Preparing download…' };
+      panelMedia: { ...panelMedia, copyAttempt: globalThis.crypto?.randomUUID?.() }, status: 'Preparing download…' };
     activeBrowserCopy = copy;
     showBrowserCopy(copy, panelRequest);
     // The copy can outlive the picker. Navigation, extension retirement and Cancel stop it.
@@ -2239,14 +2242,15 @@
         if (copy.statusElement?.isConnected) copy.statusElement.textContent = copy.status;
       };
       const options = { title, signal: controller.signal, onProgress };
+      let receipt;
       if (formats.mseExportTracks) {
         const isCurrent = () => playback.get(player) === binding && matchesPickerPlayer(copy.panelMedia)
           && copy.panelMedia.documentIdentity === VesperPlayerSource.identity(pageAddress());
-        await VesperBrowserBody.exportMseBuffer({ ...options, player, tracks: formats.mseExportTracks,
+        receipt = await VesperBrowserBody.exportMseBuffer({ ...options, player, tracks: formats.mseExportTracks,
           pageUrl: copy.panelMedia.pageUrl, isCurrent });
       } else if (formats.browserBodyProof?.workerFetch) {
         const witness = playerFragmentWitness(player, binding);
-        await VesperBrowserBody.copyWorkerMedia({ ...options, player: {
+        receipt = await VesperBrowserBody.copyWorkerMedia({ ...options, player: {
           playerUrl: src, pageUrl: copy.panelMedia.pageUrl, playerPageUrl: copy.panelMedia.pageUrl,
           generation: binding.generation, mediaChangedAt: binding.changedAt, playerCanonicalUrls: witness.canonicalUrls,
           playerResourceFingerprints: witness.fingerprints, workerMediaSource: workerMediaSource(player),
@@ -2263,11 +2267,13 @@
             throw Object.assign(new Error('No verified browser file is available.'), { code: reply?.code || 'proof-unavailable' });
           mediaProof = reply.data;
         }
-        await VesperBrowserBody.copyBlob({ ...options, url: src, origin: location.origin, mediaProof });
+        receipt = await VesperBrowserBody.copyBlob({ ...options, url: src, origin: location.origin, mediaProof });
       }
+      noteBrowserCopy(copy.panelMedia.caseId, copy.panelMedia.copyAttempt, 'browser-copy', receipt);
       if (copy.request === panelRequest && isCurrentRequest(copy.request))
-        await confirmSend('Sent to VESPER', copy.request);
+        await confirmSend('Sent to VESPER', copy.request).catch(() => {});
     } catch (error) {
+      noteBrowserCopy(copy.panelMedia.caseId, copy.panelMedia.copyAttempt, 'browser-copy', null, error, copy.cancelledByUser);
       const report = !copy.cancelledByUser && reportMediaFailure('browser-copy',
         error?.code || (controller.signal.aborted ? 'source-changed' : 'copy-failed'), copy.panelMedia, {
           bytes: copy.received, total: copy.total, native: error?.name, status: error?.status,
@@ -2956,7 +2962,7 @@
     const player = lookup?.player, src = lookup?.src || (player ? playerSource(player) : '');
     const tracks = witness?.tracks?.slice(0, 4);
     const facts = {
-      ...extra, stage, caseId: lookup?.caseId, attempt: stage === 'submit' ? lookup?.submitAttempt : stage === 'source' ? lookup?.sourceAttempt : lookup?.attempt, elapsedMs: lookup?.started ? Date.now() - lookup.started : undefined,
+      ...extra, stage, caseId: lookup?.caseId, attempt: stage === 'submit' ? lookup?.submitAttempt : stage === 'source' ? lookup?.sourceAttempt : stage === 'browser-copy' ? lookup?.copyAttempt : lookup?.attempt, elapsedMs: lookup?.started ? Date.now() - lookup.started : undefined,
       source: /^blob:/i.test(src) ? 'blob' : VesperPlayerSource.http(src) ? 'http' : player?.srcObject ? 'object' : 'none',
       ready: player?.readyState, generation: lookup?.generation, playing: player && !player.paused && !player.ended,
       serviceWorker: player ? serviceWorkerPlayback(player) : undefined,
@@ -3067,7 +3073,7 @@
     const link = VesperBrowserBody.automaticGeneratedFile(proposal, location.origin);
     if (!link) return;
     const controller = new AbortController();
-    const copy = { controller };
+    const copy = { controller, caseId: globalThis.crypto?.randomUUID?.(), attempt: globalThis.crypto?.randomUUID?.() };
     generatedCopy = copy;
     generatedIntentAt = 0;
     event.preventDefault();
@@ -3077,14 +3083,16 @@
     void (async () => {
       let outcome = 'failed';
       try {
-        await VesperBrowserBody.copyBlob({ url: link.url, origin: location.origin,
+        const receipt = await VesperBrowserBody.copyBlob({ url: link.url, origin: location.origin,
           generated: link, signal: controller.signal });
+        noteBrowserCopy(copy.caseId, copy.attempt, 'generated-copy', receipt);
         outcome = 'accepted';
         notify('Browser file accepted by VESPER.');
       } catch (error) {
+        noteBrowserCopy(copy.caseId, copy.attempt, 'generated-copy', null, error);
         if (!controller.signal.aborted)
           void send({ type: 'diagnostic-failure', category: 'download', code: error?.code || 'generated-copy-failed',
-            resource: link.url, facts: { stage: 'generated-copy', native: error?.name, status: error?.status, total: link.expectedLength } });
+            resource: link.url, facts: { stage: 'generated-copy', caseId: copy.caseId, attempt: copy.attempt, native: error?.name, status: error?.status, total: link.expectedLength } });
         if (error?.code === 'uncertain-finish') {
           outcome = 'uncertain';
           notify('Browser file outcome is uncertain. Check VESPER before retrying.');
@@ -3116,7 +3124,7 @@
     const link = VesperBrowserBody.generatedLink(document.querySelectorAll('a[download],area[download]'), url, location.origin);
     if (!link) return { ok: false, message: 'The original download link is no longer available or has an ambiguous filename.' };
     const controller = new AbortController();
-    const copy = { controller };
+    const copy = { controller, caseId: globalThis.crypto?.randomUUID?.(), attempt: globalThis.crypto?.randomUUID?.() };
     generatedCopy = copy;
     let last = 0;
     showContextNotice({ message: 'Opening browser file…' });
@@ -3127,9 +3135,11 @@
         last = now;
         showContextNotice({ message: received === total ? 'Checking and accepting browser file…'
           : 'Copying browser file · ' + Math.floor(received * 100 / total) + '%' });
-      } }).then(() => {
+      } }).then(receipt => {
+      noteBrowserCopy(copy.caseId, copy.attempt, 'generated-copy', receipt);
       showContextNotice({ message: 'Browser file accepted by VESPER.' });
     }).catch(error => {
+      noteBrowserCopy(copy.caseId, copy.attempt, 'generated-copy', null, error);
       if (!signal.aborted) showContextNotice({ message: error?.code === 'uncertain-finish'
         ? 'Browser copy could not be confirmed. Check VESPER before retrying.'
         : error?.message || 'VESPER couldn’t accept this browser file. Try the original download link.' });

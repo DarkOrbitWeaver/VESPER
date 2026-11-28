@@ -184,8 +184,9 @@ public sealed class DefaultMediaResolver : IMediaResolver, IDisposable
         MediaDiscoveryResult? browserResult = null;
         if (request.ValidatedBrowser is { Candidates.Count: > 0 })
         {
-            browserResult = await GetAdapter(GenericAdapter.Descriptor, svc).ResolveAsync(request, ct).ConfigureAwait(false);
-            if (browserResult.IsSuccess) return ResultFinalizer.Finalize(browserResult, _options, svc.Now);
+            browserResult = ResultFinalizer.Finalize(await GetAdapter(GenericAdapter.Descriptor, svc).ResolveAsync(request, ct).ConfigureAwait(false), _options, svc.Now);
+            if (browserResult.IsSuccess) return browserResult;
+            if (IsTerminalDiscoveryError(browserResult.Error)) return browserResult;
         }
 
         MediaDiscoveryResult? result = null;
@@ -200,43 +201,47 @@ public sealed class DefaultMediaResolver : IMediaResolver, IDisposable
         for (int index = 0; index < matches.Length; index++)
         {
             AdapterDescriptor descriptor = matches[index];
-            var answer = await GetAdapter(descriptor, svc).ResolveAsync(request, ct).ConfigureAwait(false);
+            var answer = ResultFinalizer.Finalize(await GetAdapter(descriptor, svc).ResolveAsync(request, ct).ConfigureAwait(false), _options, svc.Now);
             bool fallback = answer.Error?.Code == MediaErrorCode.NotThisSite
                 || answer.Error is { Code: MediaErrorCode.NoDownloadableMedia, BrowserMayHelp: true }
-                || answer.Error?.Code == MediaErrorCode.UnsupportedSite;
+                || answer.Error?.Code is MediaErrorCode.UnsupportedSite or MediaErrorCode.SourceExpired;
             if (hasAlternative && index < 2 && (answer.IsSuccess || fallback))
             {
                 // A route only gets a positive outcome after its answer passes
                 // final validation. This is not a label for correct media identity.
-                bool usable = answer.IsSuccess && ResultFinalizer.Finalize(answer, _options, svc.Now).IsSuccess;
-                _routeLearner.Value.RecordRouteOutcome(request.Url.GetLeftPart(UriPartial.Authority), descriptor.Id, usable, now: svc.Now);
+                _routeLearner.Value.RecordRouteOutcome(request.Url.GetLeftPart(UriPartial.Authority), descriptor.Id, answer.IsSuccess, now: svc.Now);
             }
             if (answer.Error?.Code == MediaErrorCode.NotThisSite) continue;
-            if (answer.IsSuccess || result is null) result = answer;
+            if (answer.IsSuccess || result is null || !fallback) result = answer;
             if (!hasAlternative || index != 0 || !fallback) break;
         }
 
         if (result is null || (!result.IsSuccess && ShouldTryGeneric(result, request)))
         {
-            var generic = browserResult ?? await GetAdapter(GenericAdapter.Descriptor, svc).ResolveAsync(request, ct).ConfigureAwait(false);
+            var generic = browserResult ?? ResultFinalizer.Finalize(await GetAdapter(GenericAdapter.Descriptor, svc).ResolveAsync(request, ct).ConfigureAwait(false), _options, svc.Now);
             // Keep a specific adapter's precise error when the generic scan finds nothing either.
             if (result is null || generic.IsSuccess) result = generic;
         }
 
-        var final = ResultFinalizer.Finalize(result, _options, svc.Now);
-        if (cacheable && final.IsSuccess) _cache!.Set(cacheKey, final, svc.Now, _options.CacheTtl);
-        return final;
+        if (cacheable && result.IsSuccess) _cache!.Set(cacheKey, result, svc.Now, _options.CacheTtl);
+        return result;
     }
+
+    // Access and safety refusals are not an invitation to try another route.
+    private static bool IsTerminalDiscoveryError(MediaError? error) => error?.Code is
+        MediaErrorCode.DrmProtected or MediaErrorCode.RateLimited or MediaErrorCode.BlockedBySecurityPolicy
+        or MediaErrorCode.RegionRestricted or MediaErrorCode.AuthorizationRequired or MediaErrorCode.LoginRequired;
 
     private static bool ShouldTryGeneric(MediaDiscoveryResult failed, MediaDiscoveryRequest request)
     {
+        if (IsTerminalDiscoveryError(failed.Error)) return false;
         if (failed.Error?.Code == MediaErrorCode.SourceChanged)
             return request.ValidatedBrowser is { Candidates.Count: > 0 };
         if (request.ValidatedBrowser is { Candidates.Count: > 0 }) return true;
         if (failed.Error is { Code: MediaErrorCode.NoDownloadableMedia, BrowserMayHelp: false }) return false;
         return failed.Error?.Code is MediaErrorCode.NoDownloadableMedia
             or MediaErrorCode.UnsupportedSite
-            or MediaErrorCode.BrowserContextRequired;
+            or MediaErrorCode.BrowserContextRequired or MediaErrorCode.SourceExpired;
     }
 
     /// <summary>Follows any legitimate player iframe one level deep while filtering ad and tracker domains.</summary>

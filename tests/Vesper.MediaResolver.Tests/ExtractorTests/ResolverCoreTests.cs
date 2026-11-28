@@ -8,6 +8,46 @@ namespace Vesper.MediaResolver.Tests.ExtractorTests;
 
 public class ResolverCoreTests
 {
+    private sealed class FixedAdapter(MediaDiscoveryResult answer) : IMediaSourceAdapter
+    {
+        public bool CanHandle(Uri url) => true;
+        public Task<MediaDiscoveryResult> ResolveAsync(MediaDiscoveryRequest request, CancellationToken cancellationToken) => Task.FromResult(answer);
+    }
+
+    private static AdapterDescriptor Fixed(MediaDiscoveryResult answer) => new("fixture", "Fixture", _ => true,
+        _ => new FixedAdapter(answer), new(["media.generic-fixture.example"], ["*"], true, false, false, false, "none", [], ""));
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task UnusableSpecialistAnswer_DoesNotHideGenericVerifiedFile(bool expired)
+    {
+        const string url = "https://media.generic-fixture.example/a.mp4";
+        var h = new FakeHttpHandler().AddMedia(url, "video/mp4");
+        var item = expired ? T.Item(T.Video("expired", 720) with { ExpiresAt = DateTimeOffset.UtcNow.AddDays(-1) }) : T.Item();
+        using var resolver = new DefaultMediaResolver(T.Options(), h, [Fixed(MediaDiscoveryResult.FromItem(item))]);
+        var result = await resolver.ResolveAsync(T.Req(url), CancellationToken.None);
+        Assert.True(result.IsSuccess, result.Error?.Diagnostic);
+        Assert.Contains(result.Item!.Representations, rep => rep.Url.AbsoluteUri == url);
+        Assert.NotEmpty(h.Requests);
+    }
+
+    [Theory]
+    [InlineData(MediaErrorCode.DrmProtected)]
+    [InlineData(MediaErrorCode.RateLimited)]
+    [InlineData(MediaErrorCode.BlockedBySecurityPolicy)]
+    [InlineData(MediaErrorCode.AuthorizationRequired)]
+    public async Task TerminalSpecialistRefusal_DoesNotTriggerGenericFetch(MediaErrorCode code)
+    {
+        const string url = "https://media.generic-fixture.example/a.mp4";
+        var h = new FakeHttpHandler().AddMedia(url, "video/mp4");
+        var error = new MediaError(code, "refused", "fixture", false, true, true);
+        using var resolver = new DefaultMediaResolver(T.Options(), h, [Fixed(MediaDiscoveryResult.Failure(error))]);
+        var result = await resolver.ResolveAsync(T.Req(url), CancellationToken.None);
+        Assert.Equal(code, result.Error!.Code);
+        Assert.Empty(h.Requests);
+    }
+
     [Fact]
     public void Construction_DoesNoWork_AndOpensNoConnections()
     {

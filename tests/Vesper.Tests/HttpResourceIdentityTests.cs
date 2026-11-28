@@ -75,6 +75,7 @@ public sealed class HttpResourceIdentityTests
                 using SqliteCommand command = connection.CreateCommand();
                 command.CommandText = "DROP INDEX events_event_id; DROP INDEX events_case_id; DROP INDEX events_job_id; " +
                     "ALTER TABLE events DROP COLUMN event_id; ALTER TABLE events DROP COLUMN case_id; ALTER TABLE events DROP COLUMN attempt_id; " +
+                    "ALTER TABLE events DROP COLUMN outcome_code; ALTER TABLE events DROP COLUMN outcome_stage; ALTER TABLE events DROP COLUMN outcome_type; " +
                     "ALTER TABLE jobs DROP COLUMN delivery_elapsed_ms; " +
                     "ALTER TABLE jobs DROP COLUMN pending_conversion_identity; " +
                     "ALTER TABLE jobs DROP COLUMN publication_copy_identity; PRAGMA user_version = 9;";

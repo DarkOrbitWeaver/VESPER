@@ -303,8 +303,11 @@ public sealed partial class DownloadEngine : IDisposable
                 }, BridgeProtocol.Json);
                 Guid? FactId(string key) => entry.Facts.TryGetProperty(key, out JsonElement value)
                     && value.ValueKind == JsonValueKind.String && Guid.TryParseExact(value.GetString(), "D", out Guid id) ? id : null;
+                string? FactText(string key) => entry.Facts.TryGetProperty(key, out JsonElement value)
+                    && value.ValueKind == JsonValueKind.String ? value.GetString() : null;
                 _store.LogBrowserEvent(entry.Id, FactId("caseId"), FactId("attempt"), FactId("job"),
-                    entry.Kind, LogDetail(detail), entry.Utc.UtcDateTime);
+                    entry.Kind, LogDetail(detail), entry.Utc.UtcDateTime, entry.Code, FactText("stage"),
+                    AcquisitionTimelineEvent.BrowserOutcome(entry.Kind, entry.Code, FactText("state")));
             }
             return true;
         }
@@ -314,7 +317,10 @@ public sealed partial class DownloadEngine : IDisposable
     private void LogRunEnd(DownloadJob job, string message)
     {
         string? host = Uri.TryCreate(job.SourceUrl, UriKind.Absolute, out Uri? uri) ? uri.Host : null;
-        Log(job.Id, "run-ended", $"{job.State} {job.Reason} kind={job.Kind} host={host} saved={job.Extents.TotalBytes} total={job.TotalBytes} retry={job.RetryCount} identity={job.Identity} {message}");
+        string detail = $"{job.State} {job.Reason} kind={job.Kind} host={host} saved={job.Extents.TotalBytes} total={job.TotalBytes} retry={job.RetryCount} identity={job.Identity} {message}";
+        string? code = job.Reason is { Length: > 0 and <= 96 } reason && reason.All(c => char.IsAsciiLetterOrDigit(c) || c == '-') ? reason : null;
+        try { _store.LogEvent(job.Id, "run-ended", LogDetail(detail), code: code, stage: "native-run", outcome: AcquisitionTimelineEvent.NativeOutcome(job.State)); }
+        catch (SqliteException) { /* logging must never take a download down */ }
     }
 
     /// <summary>

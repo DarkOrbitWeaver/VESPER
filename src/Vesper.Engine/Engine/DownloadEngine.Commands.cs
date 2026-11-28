@@ -1086,10 +1086,19 @@ public static class Diagnostics
                     // Native detail can contain local filenames; its lifecycle kind,
                     // timestamp and job ID suffice to correlate with the existing log.
                     Detail = row.EventId.HasValue ? Scrub(row.Detail) : ""
+                }).ToArray();
+                // Case-level summaries deliberately exclude unowned native rows: a duplicate receipt can link
+                // several cases to the same job. The linked events remain separately inspectable in the timeline.
+                var cases = acquisition.Where(row => row.CaseId.HasValue).GroupBy(row => row.CaseId).Select(group =>
+                {
+                    var first = group.FirstOrDefault(row => row.FailureClass is not null);
+                    return new { caseId = group.Key, observations = group.Count(),
+                        firstObservedFailure = first is null ? null : new { first.Utc, first.Stage, first.Code, first.FailureClass, first.AttemptId },
+                        linkedJobs = group.Where(row => row.JobId.HasValue).Select(row => row.JobId).Distinct().ToArray() };
                 });
                 AddText(archive, "acquisition-events.json", JsonSerializer.Serialize(new
                 {
-                    schemaVersion = 1, events = acquisition
+                    schemaVersion = 2, events = acquisition, cases
                 }, BridgeProtocol.Json));
                 AddText(archive, "contents.txt", "This archive contains system details, the scrubbed event log and a bounded acquisition timeline. It excludes download files, settings, databases, cookies and authorization headers. Event details may include filenames; review before sharing.");
             }

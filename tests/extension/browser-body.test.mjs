@@ -13,6 +13,21 @@ const origin = 'https://media.test';
 const blobUrl = 'blob:https://media.test/fixture';
 const source = new Uint8Array(700_000).map((_, i) => (i * 23 + 17) % 251);
 
+test('copy outcome preserves receipt and uncertainty over cancellation without leaking error messages', async () => {
+  const messages = [], send = value => messages.push(value);
+  body.noteOutcome('case', 'attempt', 'browser-copy', { accepted: true, jobId: 'job' }, null, true, send);
+  body.noteOutcome('case', 'attempt2', 'browser-copy', null, { code: 'uncertain-finish', message: 'SECRET' }, true, send);
+  body.noteOutcome('case', 'attempt3', 'generated-copy', null, new Error('SECRET'), true, send);
+  body.noteOutcome('case', 'attempt4', 'generated-copy', null, new Error('SECRET'), false, send);
+  body.noteOutcome('case', 'attempt5', 'browser-copy', {}, null, false, send);
+  body.noteOutcome(null, 'attempt6', 'browser-copy', {}, null, false, send);
+  await Promise.resolve();
+  assert.deepEqual(messages.map(m => m.code), ['copy-accepted','copy-uncertain','copy-cancelled','copy-failed','copy-uncertain']);
+  assert.equal(messages[0].job, 'job');
+  assert.ok(messages.slice(1).every(m => m.job === undefined));
+  assert.doesNotMatch(JSON.stringify(messages), /SECRET/);
+});
+
 function events() {
   const handlers = [];
   return { addListener(fn) { handlers.push(fn); }, emit(value) { for (const fn of handlers) fn(value); } };

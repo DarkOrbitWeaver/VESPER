@@ -2373,7 +2373,7 @@ async function describe(url, durationSeconds) {
 // They get only what the in-page picker needs. Link submissions and settings stay with extension pages.
 const EXTENSION_PAGES = `chrome-extension://${chrome.runtime.id}/`;
 const CONTENT_COMMANDS = new Set(['early-download', 'smart-submit', 'media-element', 'media-options', 'media-select', 'media-source-select', 'browser-media-select', 'native-picker',
-  'diagnostic-failure',
+  'diagnostic-failure', 'acquisition-outcome',
   'batch-arm', 'batch-status', 'batch-clear', 'batch-disarm', 'batch-journal-read', 'batch-journal-write', 'batch-journal-ack', 'browser-body-status', 'browser-body-media-proof']);
 const PAGE_COMMANDS = new Set([...CONTENT_COMMANDS, 'tab-state', 'hello',
   'native-picker', 'describe', 'retry', 'submit', 'managed-downloads', 'continue-managed']);
@@ -2386,11 +2386,33 @@ function commandsFor(sender) {
   return null;
 }
 
+// Browser-copy observations are scoped to the actual sender document. They are
+// receipt observations, not proof of a correctly selected or published file.
+async function observeBrowserCopyOutcome(message, sender) {
+  const caseId = diagnosticCaseId(message.caseId), attempt = diagnosticCaseId(message.attempt);
+  const job = diagnosticCaseId(message.job);
+  if (!caseId || !attempt || !sender.tab || sender.tab.incognito
+      || !['browser-copy', 'generated-copy'].includes(message.stage)
+      || !['copy-accepted', 'copy-failed', 'copy-uncertain', 'copy-cancelled'].includes(message.code)) return { ok: false };
+  const page = VesperPlayerSource.http(sender.url);
+  if (!page) return { ok: false };
+  const generation = captureGeneration;
+  await siteRulesLoaded;
+  if (!await captureCanBegin(generation) || matchesNeverCaptureHost({ url: page.href })) return { ok: false };
+  const code = message.code === 'copy-accepted' && !job ? 'copy-uncertain' : message.code;
+  const entry = await recordAcquisitionEvent(code, page.href, undefined, {
+    caseId, attempt, stage: message.stage,
+    job: code === 'copy-accepted' ? job : undefined,
+    state: diagnosticToken(message.reason)
+  });
+  return { ok: !!entry };
+}
+
 // A single diagnostic contract for explicit picker decisions and submissions.
 async function observeMediaAcquisition(message, sender, reply) {
   const caseId = diagnosticCaseId(message.caseId);
   if (!caseId || message.prefetch === true || !sender.tab || sender.tab.incognito
-      || !['media-options', 'media-source-select', 'media-select', 'browser-media-select'].includes(message.type)) return;
+      || !['media-options', 'media-source-select', 'media-select', 'browser-media-select', 'smart-submit', 'context-submit'].includes(message.type)) return;
   const page = mediaPage(message, sender) || VesperPlayerSource.http(sender.url);
   if (!page) return;
   const generation = captureGeneration;
@@ -2401,7 +2423,7 @@ async function observeMediaAcquisition(message, sender, reply) {
   const facts = { caseId, attempt: diagnosticCaseId(message.attempt), stage: message.type,
     generation: message.generation, candidates: Array.isArray(reply?.data?.choices) ? reply.data.choices.length : undefined };
   if (!reply?.ok) {
-    await recordAcquisitionEvent(diagnosticToken(reply?.code) || 'request-failed', page.href, undefined, facts);
+    await recordAcquisitionEvent(diagnosticToken(reply?.code) || 'request-failed', page.href, undefined, { ...facts, state: 'failed' });
   } else if (resolving) {
     await recordAcquisitionEvent('resolution-returned', page.href, undefined, facts);
   } else if (message.type === 'browser-media-select') {
@@ -2424,6 +2446,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
   (async () => {
     if (message.type === 'early-download') return earlyDirectDownload(message, sender);
+    if (message.type === 'acquisition-outcome') return observeBrowserCopyOutcome(message, sender);
     if (message.type === 'diagnostic-failure') {
       const page = VesperPlayerSource.http(sender.url);
       if (!page || sender.tab?.incognito) return { ok: false };
@@ -2674,7 +2697,15 @@ async function runContextAction(info, tab) {
   // The frame that holds the link is the real initiator; an embedded frame can be another site than the tab.
   const { items, authorized } = await withSignIn([{ url, referer: info.frameUrl || info.pageUrl || tab?.url, userAgent: navigator.userAgent }],
     { frame: Number.isInteger(tab?.id) ? { tabId: tab.id, frameId: info.frameId ?? 0 } : undefined, incognito: tab?.incognito });
-  const reply = await submit(items, 'download', { authorized });
+  const observation = { type: 'context-submit', caseId: crypto.randomUUID(), attempt: crypto.randomUUID() };
+  const sender = { tab, url: info.frameUrl || info.pageUrl || tab?.url };
+  let reply;
+  try { reply = await submit(items, 'download', { authorized }); }
+  catch (error) {
+    void observeMediaAcquisition(observation, sender, { ok: false, code: 'extension-error' }).catch(() => {});
+    throw error;
+  }
+  void observeMediaAcquisition(observation, sender, reply).catch(() => {});
   await flash(tab?.id, reply, info.frameId);
 }
 

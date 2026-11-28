@@ -414,6 +414,29 @@ test('explicit media case observations distinguish resolution from submission an
   } finally { app.stopWorker(); }
 });
 
+test('browser copy receipts and failures have scoped case outcomes and never export raw error text', async () => {
+  const caseId = '7e00b2c5-84ec-4f4a-bca1-8b8b9d8f90f0';
+  const attempt = '0a2540f8-02bf-4b44-9187-2e5274749c3a';
+  const job = 'fa31a430-386a-42a5-a886-6a9773bdf087';
+  const app = load({'browser-diagnostics': {ok:true}}, {diagnosticBuild:'case-test'});
+  const sender = {tab:{id:81},url:'https://example.com/video/private?sig=SECRET'};
+  const message = {type:'acquisition-outcome',caseId,attempt,stage:'browser-copy',code:'copy-accepted',job};
+  try {
+    const observe = app.evaluate('observeBrowserCopyOutcome');
+    assert.equal((await observe(message,sender)).ok,true);
+    assert.equal((await observe({...message,job:'SECRET'},sender)).ok,true);
+    assert.equal((await observe({...message,code:'copy-failed',reason:'https://example.com/?SECRET'},sender)).ok,true);
+    assert.equal((await observe(message,{...sender,tab:{id:81,incognito:true}})).ok,false);
+    assert.equal((await observe({...message,stage:'forged-stage'},sender)).ok,false);
+    await app.evaluate('exportPendingFailures()');
+    const entries = app.sent.filter(m=>m.type==='browser-diagnostics').flatMap(m=>m.entries);
+    assert.deepEqual(entries.map(e=>e.code),['copy-accepted','copy-uncertain','copy-failed']);
+    assert.equal(entries[0].facts.job,job);
+    assert.ok(entries.slice(1).every(e=>!e.facts.job));
+    assert.doesNotMatch(JSON.stringify(entries),/SECRET|private/);
+  } finally { app.stopWorker(); }
+});
+
 test('browser failure diagnostics survive a worker restart and export once when the helper is back', async () => {
   const file = { ...activeDownload(), url: 'https://cdn.test/download/private-name.patch?token=URL-SECRET', bytesReceived: 7 };
   const first = load({}, { download: file, diagnosticBuild: '2.0.0-old' });

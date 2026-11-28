@@ -5,7 +5,58 @@ using Microsoft.Data.Sqlite;
 
 namespace Vesper.Engine;
 
-public sealed record AcquisitionTimelineEvent(Guid? EventId, Guid? CaseId, Guid? AttemptId, Guid? JobId, string Utc, string Kind, string Detail);
+public sealed record AcquisitionTimelineEvent(Guid? EventId, Guid? CaseId, Guid? AttemptId, Guid? JobId, string Utc, string Kind, string Detail,
+    string? Code = null, string? Stage = null, string? Outcome = null)
+{
+    // Unknown evidence stays unknown. These classes describe an observation, not a root-cause diagnosis.
+    public string? FailureClass => Outcome is "failure" or "retry" or "miss" ? Code switch
+    {
+        "protected" or "drm-protected" or "unsupported" or "unsupported-manifest" => "unsupported",
+        "rate-limited" or "site-refused" or "authorization-required" or "login-required" or "browser-context" or "region-restricted" => "access",
+        "source-expired" or "expired" => "expiry",
+        "source-changed" when Stage is "player" or "binding" => "player-binding",
+        "player-missing" or "butterfly-missing" => "player-binding",
+        "no-reusable-source" or "source-changed" or "proof-unavailable" => "source-evidence",
+        "no-media" or "no-choices" or "no-matching-format" => "format-discovery",
+        "ownership-uncertain" or "possible-dual-ownership" => "ownership",
+        "network" or "network-failure" or "timeout" or "browser-response" => "transport",
+        "hash-mismatch" or "invalid-media" or "identity-mismatch" => "integrity",
+        "disk-full" or "save-failed" or "storage" => "storage",
+        _ when Outcome == "miss" => "ownership",
+        _ when Stage is "submit" or "media-select" or "smart-submit" or "native-accept" => "submission",
+        _ when Stage is "browser-copy" or "generated-copy" => "browser-copy",
+        _ => "unknown"
+    } : null;
+
+    internal static string BrowserOutcome(string kind, string code, string? state) => kind switch
+    {
+        "media-failed" or "download-failed" => code is "ownership-uncertain" or "uncertain-finish" ? "uncertain"
+            : code == "cancelled" ? "cancelled" : "failure",
+        "chrome-miss" => "miss",
+        "chrome-result" => code == "complete" ? "chrome-completed" : code == "interrupted" ? "chrome-interrupted" : "observation",
+        "handoff" => code == "possible-dual-ownership" ? "uncertain" : "observation",
+        "acquisition" => code switch
+        {
+            "native-accepted" or "copy-accepted" or "accepted" or "queued" or "started" => "receipt",
+            "duplicate" => "existing-receipt",
+            "copy-cancelled" or "cancelled" => "cancelled",
+            "copy-uncertain" or "uncertain-finish" => "uncertain",
+            "copy-failed" or "rejected" => "failure",
+            _ when state == "failed" => "failure",
+            _ => "observation"
+        },
+        _ => "observation"
+    };
+
+    internal static string NativeOutcome(JobState state) => state switch
+    {
+        JobState.Completed => "completed",
+        JobState.Cancelled => "cancelled",
+        JobState.WaitingForRetry or JobState.WaitingForNetwork => "retry",
+        JobState.Failed or JobState.Suspect or JobState.NeedsLink => "failure",
+        _ => "observation"
+    };
+}
 
 public sealed class StoreTooNewException(int found, int supported)
     : Exception($"The VESPER database was created by a newer version (schema {found}; this build understands {supported}). It was left untouched.");
@@ -86,6 +137,11 @@ public sealed class JobStore : IDisposable
         CREATE UNIQUE INDEX events_event_id ON events(event_id) WHERE event_id IS NOT NULL;
         CREATE INDEX events_case_id ON events(case_id);
         CREATE INDEX events_job_id ON events(job_id);
+        """,
+        """
+        ALTER TABLE events ADD COLUMN outcome_code TEXT;
+        ALTER TABLE events ADD COLUMN outcome_stage TEXT;
+        ALTER TABLE events ADD COLUMN outcome_type TEXT;
         """
     ];
 
@@ -568,14 +624,15 @@ public sealed class JobStore : IDisposable
     }
 
     // bounded event log (privacy: callers pass redacted text)
-    public void LogEvent(Guid? jobId, string kind, string detail, DateTime? utc = null, bool once = false)
+    public void LogEvent(Guid? jobId, string kind, string detail, DateTime? utc = null, bool once = false,
+        string? code = null, string? stage = null, string? outcome = null)
     {
         lock (_gate)
         {
-            const string insert = "INSERT INTO events(job_id, utc, kind, detail) SELECT $j,$t,$k,$d";
+            const string insert = "INSERT INTO events(job_id, utc, kind, detail, outcome_code, outcome_stage, outcome_type) SELECT $j,$t,$k,$d,$oc,$os,$ot";
             const string onceOnly = " WHERE NOT EXISTS (SELECT 1 FROM events WHERE job_id=$j AND kind=$k)";
             Execute(insert + (once ? onceOnly : ""), ("$j", jobId?.ToString("D")), ("$t", Iso(utc ?? DateTime.UtcNow)),
-                ("$k", kind), ("$d", detail));
+                ("$k", kind), ("$d", detail), ("$oc", code), ("$os", stage), ("$ot", outcome));
             TrimEvents();
         }
     }
@@ -583,17 +640,17 @@ public sealed class JobStore : IDisposable
     // Preserve legacy diagnostic deduplication on upgrade. New rows keep the
     // event ID distinct from the actual native job and acquisition case.
     public void LogBrowserEvent(Guid eventId, Guid? caseId, Guid? attemptId, Guid? jobId,
-        string kind, string detail, DateTime utc)
+        string kind, string detail, DateTime utc, string? code = null, string? stage = null, string? outcome = null)
     {
         lock (_gate)
         {
             Execute("""
-                INSERT OR IGNORE INTO events(event_id, case_id, attempt_id, job_id, utc, kind, detail)
-                SELECT $e,$c,$a,$j,$t,$k,$d
+                INSERT OR IGNORE INTO events(event_id, case_id, attempt_id, job_id, utc, kind, detail, outcome_code, outcome_stage, outcome_type)
+                SELECT $e,$c,$a,$j,$t,$k,$d,$oc,$os,$ot
                 WHERE NOT EXISTS (SELECT 1 FROM events WHERE event_id IS NULL AND job_id=$e AND kind=$k);
                 """,
                 ("$e", eventId.ToString("D")), ("$c", caseId?.ToString("D")), ("$a", attemptId?.ToString("D")),
-                ("$j", jobId?.ToString("D")), ("$t", Iso(utc)), ("$k", kind), ("$d", detail));
+                ("$j", jobId?.ToString("D")), ("$t", Iso(utc)), ("$k", kind), ("$d", detail), ("$oc", code), ("$os", stage), ("$ot", outcome));
             TrimEvents();
         }
     }
@@ -611,7 +668,7 @@ public sealed class JobStore : IDisposable
         {
             using SqliteCommand command = _db.CreateCommand();
             command.CommandText = """
-                SELECT event_id, case_id, attempt_id, job_id, utc, kind, detail FROM events
+                SELECT event_id, case_id, attempt_id, job_id, utc, kind, detail, outcome_code, outcome_stage, outcome_type FROM events
                 WHERE (case_id IS NOT NULL AND ($c IS NULL OR case_id=$c))
                     OR (case_id IS NULL AND event_id IS NULL AND job_id IN
                         (SELECT job_id FROM events WHERE case_id IS NOT NULL
@@ -625,7 +682,8 @@ public sealed class JobStore : IDisposable
             while (reader.Read())
             {
                 Guid? Id(int index) => !reader.IsDBNull(index) && Guid.TryParse(reader.GetString(index), out Guid id) ? id : null;
-                rows.Add(new(Id(0), Id(1), Id(2), Id(3), reader.GetString(4), reader.GetString(5), reader.GetString(6)));
+                string? Field(int index) => reader.IsDBNull(index) ? null : reader.GetString(index);
+                rows.Add(new(Id(0), Id(1), Id(2), Id(3), reader.GetString(4), reader.GetString(5), reader.GetString(6), Field(7), Field(8), Field(9)));
             }
             rows.Reverse();
             return rows;
