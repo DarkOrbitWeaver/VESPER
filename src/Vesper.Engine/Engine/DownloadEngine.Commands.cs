@@ -1081,7 +1081,17 @@ public static class Diagnostics
                 ];
                 AddText(archive, "system.txt", string.Join(Environment.NewLine, system));
                 AddText(archive, "events.txt", string.Join(Environment.NewLine, engine.ReadLog(5200).Select(Scrub)));
-                AddText(archive, "contents.txt", "This archive contains system details and the scrubbed event log only. It excludes download files, settings, databases, cookies and authorization headers. Event details may include filenames; review before sharing.");
+                var acquisition = engine.ReadRecentAcquisitionEvents(5200).Select(row => row with
+                {
+                    // Native detail can contain local filenames; its lifecycle kind,
+                    // timestamp and job ID suffice to correlate with the existing log.
+                    Detail = row.EventId.HasValue ? Scrub(row.Detail) : ""
+                });
+                AddText(archive, "acquisition-events.json", JsonSerializer.Serialize(new
+                {
+                    schemaVersion = 1, events = acquisition
+                }, BridgeProtocol.Json));
+                AddText(archive, "contents.txt", "This archive contains system details, the scrubbed event log and a bounded acquisition timeline. It excludes download files, settings, databases, cookies and authorization headers. Event details may include filenames; review before sharing.");
             }
             File.Move(temporary, target, overwrite: true);
         }

@@ -1985,12 +1985,13 @@
     if (button?.disabled) return;
     syncPage();
     const started = Date.now(), attempt = globalThis.crypto?.randomUUID?.();
+    const newCaseId = globalThis.crypto?.randomUUID?.();
     if (!video || (!video.isConnected && activePreview?.player !== video) || !panel) {
-      void reportMediaFailure('player', 'player-missing', { player: video, started, attempt }, { refresh, quick });
+      void reportMediaFailure('player', 'player-missing', { player: video, started, attempt, caseId: newCaseId }, { refresh, quick });
       return;
     }
     if (activePreview?.watchLink && !watchPreviewCurrent(activePreview)) {
-      void reportMediaFailure('player', 'source-changed', { player: video, started, attempt }, { preview: true, refresh, quick });
+      void reportMediaFailure('player', 'source-changed', { player: video, started, attempt, caseId: newCaseId }, { preview: true, refresh, quick });
       activePreview = null;
       selectPlayer();
       return;
@@ -2030,10 +2031,12 @@
     const savedDraft = retainedPickerDraft?.targetKey === targetKey && retainedPickerDraft.player === player;
     if (retainedPickerDraft && !savedDraft) retainedPickerDraft = null;
     refresh = refresh || savedDraft;
+    const caseId = refresh && panelMedia?.targetKey === targetKey && panelMedia?.player === player
+      ? panelMedia.caseId || newCaseId : newCaseId;
     panelMedia = { documentIdentity: VesperPlayerSource.identity(pageAddress()), documentPage: pageAddress(), targetKey,
       player, pageUrl: targetPage, src, formatSrc: current ? src : '', playerKey: evidenceKey(player),
       preview: watchPreview, playerState: watchPreview ? null : pickerPlayerState(player), generation: current ? binding.generation : 0,
-      attempt, started };
+      attempt, started, caseId };
     const lookup = panelMedia;
     panel.classList.add('show');
     button.setAttribute('aria-expanded', 'true');
@@ -2072,7 +2075,7 @@
     const bestManifest = current && !VesperPlayerSource.http(src)
       ? (attachedManifest?.href || declaredManifest(identity))
       : undefined;
-    const result = await send({ type: 'media-options', refresh, pageUrl: targetPage, multiplePlayers: hasOtherPlayer(player),
+    const result = await send({ type: 'media-options', caseId, attempt, refresh, pageUrl: targetPage, multiplePlayers: hasOtherPlayer(player),
       mediaChangedAt: current ? binding.changedAt : mediaChangedAt,
       title, playerPlaying: current && !player.paused && !player.ended,
       playerHasMedia: current && (player.readyState >= 1 || player.ended || ended), playerPageUrl: targetPage,
@@ -2812,7 +2815,8 @@
     const loading = element('div', 'msg', 'Checking selected stream…');
     loading.setAttribute('role', 'status');
     renderShell(title, poster, seconds, loading);
-    const result = await send({ type: 'media-source-select', sourceChoice: source.token,
+    lookup.sourceAttempt = globalThis.crypto?.randomUUID?.();
+    const result = await send({ type: 'media-source-select', caseId: lookup.caseId, attempt: lookup.sourceAttempt, sourceChoice: source.token,
       serviceWorkerPlayback: serviceWorkerPlayback(panelMedia.player),
       pageUrl: panelMedia.pageUrl, generation: panelMedia.generation, playerKey: panelMedia.playerKey, playerUrl: panelMedia.formatSrc,
       ...(source.requiresConfirmation && !remembered ? {
@@ -2868,10 +2872,11 @@
     const worker = workerMediaSource(lookup.player);
     if (worker) inspectPlayerWitnessAttributes(lookup.player);
     const workerManifest = worker ? VesperPlayerSource.http(lookup.player?.getAttribute?.('data-vesper-player-manifest'))?.href || '' : '';
-    const reply = await send(formats.browserChoice ? { type: 'browser-media-select', browserChoice: formats.browserChoice,
+    lookup.submitAttempt = globalThis.crypto?.randomUUID?.();
+    const reply = await send(formats.browserChoice ? { type: 'browser-media-select', caseId: lookup.caseId, attempt: lookup.submitAttempt, browserChoice: formats.browserChoice,
       pageUrl: panelMedia.pageUrl, generation: panelMedia.generation, playerUrl: panelMedia.src,
       serviceWorkerPlayback: serviceWorkerPlayback(lookup.player) }
-      : { type: 'media-select', mediaSession: formats.mediaSession, formatChoice, mode, ...intent,
+      : { type: 'media-select', caseId: lookup.caseId, attempt: lookup.submitAttempt, mediaSession: formats.mediaSession, formatChoice, mode, ...intent,
         pageUrl: panelMedia.pageUrl, generation: panelMedia.generation, playerKey: panelMedia.playerKey, playerUrl: panelMedia.formatSrc,
         workerMediaSource: worker, manifestUrl: workerManifest, multiplePlayers: hasOtherPlayer(lookup.player),
         serviceWorkerPlayback: serviceWorkerPlayback(lookup.player) });
@@ -2951,7 +2956,7 @@
     const player = lookup?.player, src = lookup?.src || (player ? playerSource(player) : '');
     const tracks = witness?.tracks?.slice(0, 4);
     const facts = {
-      ...extra, stage, attempt: lookup?.attempt, elapsedMs: lookup?.started ? Date.now() - lookup.started : undefined,
+      ...extra, stage, caseId: lookup?.caseId, attempt: stage === 'submit' ? lookup?.submitAttempt : stage === 'source' ? lookup?.sourceAttempt : lookup?.attempt, elapsedMs: lookup?.started ? Date.now() - lookup.started : undefined,
       source: /^blob:/i.test(src) ? 'blob' : VesperPlayerSource.http(src) ? 'http' : player?.srcObject ? 'object' : 'none',
       ready: player?.readyState, generation: lookup?.generation, playing: player && !player.paused && !player.ended,
       serviceWorker: player ? serviceWorkerPlayback(player) : undefined,

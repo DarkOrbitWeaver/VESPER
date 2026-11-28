@@ -9,6 +9,8 @@ public sealed record VerifyResult(bool Ran, string? Sha256, bool? Matches, strin
 public sealed partial class DownloadEngine
 {
     public IReadOnlyList<string> ReadLog(int max = 1000) => _store.ReadEvents(Math.Clamp(max, 1, 5200));
+    public IReadOnlyList<AcquisitionTimelineEvent> ReadAcquisitionTimeline(Guid caseId, int max = 1000) => _store.ReadCaseEvents(caseId, max);
+    public IReadOnlyList<AcquisitionTimelineEvent> ReadRecentAcquisitionEvents(int max = 1000) => _store.ReadCaseEvents(null, max);
 
     // finalization: verify (only against a TRUSTED digest) and publish
     internal async Task<RunOutcome> FinalizeAsync(JobSession session, CancellationToken ct)

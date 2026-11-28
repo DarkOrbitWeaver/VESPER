@@ -100,6 +100,8 @@ async function logChromeMiss(item, generation, useEarlyFailure = true) {
   const received = byteCount(item.bytesReceived);
   const entry = {
     id: item.id, startTime: item.startTime, at: Date.now(), outcome: 'failed',
+    caseId: failure?.caseId || native?.caseId || crypto.randomUUID(),
+    attempt: failure?.attempt || native?.attempt, job: native?.job,
     reason: failure?.reason || (/^(blob:|data:)/i.test(original) ? 'browser-generated'
       : observed?.method === 'POST' ? 'post' : 'chrome-created'),
     original: diagnosticRoute(original), final: diagnosticRoute(final),
@@ -117,22 +119,28 @@ async function logChromeMiss(item, generation, useEarlyFailure = true) {
     if (!useEarlyFailure && !prior) return;
     if (prior) {
       entry.reason = prior.reason;
+      entry.caseId = diagnosticCaseId(prior.caseId) || entry.caseId;
+      entry.attempt = prior.attempt || entry.attempt;
+      entry.job = prior.job || entry.job;
       entry.received = Math.max(entry.received ?? 0, prior.received ?? 0);
       entry.response ??= prior.response;
     }
     await chrome.storage.session.set({ [DECISIONS_KEY]: [entry, ...older.filter(old => old.id !== entry.id)].slice(0, MAX_DECISIONS) });
+    return entry;
   });
   decisionWrites = write.catch(() => {});
-  await decisionWrites;
+  const savedEntry = await decisionWrites;
+  if (!savedEntry) return;
   if (useEarlyFailure) {
     await recordFailure('chrome-miss', entry.reason, item.referrer, original, {
-      attempt: failure?.attempt || native?.attempt, job: native?.job, native: native?.state,
+      caseId: entry.caseId, attempt: entry.attempt, job: entry.job, native: native?.state,
       browserId: item.id, chromeStarted: true, state: item.state,
       finalRoute: final, redirected: entry.redirected, query: entry.hasQuery, bytes: received, total: entry.size,
       method: observed?.method, status: observed?.status, mime: observed?.type,
       attachment: observed?.attachment, ranges: observed?.ranges, proof: observed?.strongEtag ? 'etag' : undefined
     });
   }
+  return savedEntry;
 }
 
 // RFC 9110 permits a one-second difference with trusted clocks. Use 60 seconds here.
@@ -235,7 +243,9 @@ chrome.downloads.onChanged.addListener(async change => {
       const seen = recentDownloadFact(observedDownloads, change.id);
       if (seen || ['complete', 'interrupted'].includes(change.state?.current) || change.error?.current) {
         const item = await getChromeDownload(change.id);
-        if (seen && item?.startTime === seen.startTime) await logChromeMiss(item, generation, false);
+        // The decision survives service-worker suspension; use the exact Chrome
+        // item ID and start time rather than guessing from a reused resource URL.
+        const decision = item ? await logChromeMiss(item, generation, false) : null;
         if (item && !item.incognito && (!item.byExtensionId || startedByVesper(item))
             && (['complete', 'interrupted'].includes(change.state?.current) || change.error?.current)
             && await captureCanBegin(generation)) {
@@ -243,6 +253,7 @@ chrome.downloads.onChanged.addListener(async change => {
           if (captureAllowed(generation) && !matchesNeverCaptureHost(item)
               && /^(https?:|blob:|data:)/i.test(item.url || ''))
             await recordFailure('chrome-result', item.state, item.referrer, item.url, {
+              caseId: decision?.caseId, attempt: decision?.attempt, job: decision?.job,
               browserId: item.id, bytes: byteCount(item.bytesReceived), total: byteCount(item.totalBytes),
               chromeError: item.error || change.error?.current, finalRoute: item.finalUrl, state: item.state
             });
@@ -285,9 +296,9 @@ async function earlyDirectDownload(message, sender) {
   const url = page && VesperEarlyDownload.candidate(message.url, page.href, message.downloadName, message.explicitIntent === true);
   const semanticOnly = !!url && !VesperEarlyDownload.candidate(message.url, page.href, message.downloadName);
   if (!url || !sender.tab || sender.tab.incognito || !Number.isSafeInteger(sender.tab.id)) return chromeFallback;
-  const attempt = crypto.randomUUID();
+  const attempt = crypto.randomUUID(), caseId = crypto.randomUUID();
   const started = Date.now();
-  const facts = { attempt, stage: 'click', named: typeof message.downloadName === 'string', query: url.includes('?') };
+  const facts = { caseId, attempt, stage: 'click', named: typeof message.downloadName === 'string', query: url.includes('?') };
   // Client time is diagnostic only, never authority for capture or ownership.
   const clickAt = Number.isSafeInteger(message.clickAt) && message.clickAt <= started
     && message.clickAt >= started - 15000 ? message.clickAt : started;
@@ -299,7 +310,7 @@ async function earlyDirectDownload(message, sender) {
   const fallback = reason => {
     if (browserOwns()) return chromeOwned;
     if (reason && captureAllowed()) {
-      rememberDownloadFact(earlyFailures, url, { reason, attempt });
+      rememberDownloadFact(earlyFailures, url, { reason, attempt, caseId });
       if (nativeAttempts.get(url)?.attempt === attempt) nativeAttempts.delete(url);
       void recordFailure('download-failed', reason, page.href, url, { ...facts, elapsedMs: Date.now() - started });
     }
@@ -315,18 +326,22 @@ async function earlyDirectDownload(message, sender) {
   const generation = captureGeneration;
   let transferId, accepting = false;
   const accepted = () => {
-    rememberDownloadFact(nativeAttempts, url, { attempt, job: facts.job, state: 'accepted' });
+    rememberDownloadFact(nativeAttempts, url, { caseId, attempt, job: facts.job, state: 'accepted' });
     const chrome = recentDownloadFact(chromeStarts, url);
     if (chrome?.seen >= started && captureAllowed(generation))
       void recordFailure('handoff', 'possible-dual-ownership', page.href, url, {
-        attempt, job: facts.job, native: 'accepted', browserId: chrome.id, chromeStarted: true, routeMatch: true
+        caseId, attempt, job: facts.job, native: 'accepted', browserId: chrome.id, chromeStarted: true, routeMatch: true
       });
     const timing = {
       dispatchMs: facts.dispatchMs, probeMs: facts.probeMs,
       stageMs: facts.nativeMs, acceptMs: facts.acceptMs,
       clickToAcceptMs: Math.max(0, Date.now() - clickAt)
     };
-    if (captureAllowed(generation)) void recordStartupTiming(timing);
+    if (captureAllowed(generation)) {
+      void recordStartupTiming(timing);
+      void recordAcquisitionEvent('native-accepted', page.href, url,
+        { ...facts, stage: 'native-accept', state: 'accepted', elapsedMs: Date.now() - started });
+    }
     return { ok: true, timing };
   };
   try {
@@ -437,7 +452,7 @@ async function earlyDirectDownload(message, sender) {
       const request = envelope(signedItems ? 'browser-submit' : 'browser-capture', { mode: 'download', authorized: !!signedItems, browserProof: proof, items });
       transferId = request.id;
       facts.stage = 'native-stage';
-      rememberDownloadFact(nativeAttempts, url, { attempt, state: 'pending' });
+      rememberDownloadFact(nativeAttempts, url, { caseId, attempt, state: 'pending' });
       const nativeStarted = Date.now();
       const staged = await nativeRequest(request, 10000);
       facts.nativeMs = Date.now() - nativeStarted;

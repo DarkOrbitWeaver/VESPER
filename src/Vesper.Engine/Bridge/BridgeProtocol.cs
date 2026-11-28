@@ -572,7 +572,7 @@ public static class BridgeProtocol
 
     private static readonly HashSet<string> DiagnosticFields =
     [
-        "stage", "attempt", "job", "browserId", "state", "method", "status", "mime", "bytes", "total",
+        "stage", "caseId", "attempt", "job", "browserId", "state", "method", "status", "mime", "bytes", "total",
         "proof", "attachment", "ranges", "redirected", "query", "named", "signedIn", "reuse", "native", "finalRoute",
         "chromeError", "chromeStarted", "routeMatch", "elapsedMs", "nativeMs", "dispatchMs", "probeMs", "acceptMs",
         "source", "ready", "generation", "playing", "height", "durationMs", "preview", "refresh", "quick", "serviceWorker",
@@ -593,13 +593,19 @@ public static class BridgeProtocol
             string? build = Str(entry, "build"), kind = Str(entry, "kind"), code = Str(entry, "code");
             string? page = Str(entry, "page"), resource = Str(entry, "resource");
             if (!DiagnosticToken(build) || !DiagnosticToken(code)
-                || kind is not ("chrome-miss" or "chrome-result" or "handoff" or "media-failed" or "download-failed")
+                || kind is not ("chrome-miss" or "chrome-result" or "handoff" or "media-failed" or "download-failed" or "acquisition")
                 || !DiagnosticRoute(page) || !DiagnosticRoute(resource)
                 || !entry.TryGetProperty("facts", out JsonElement facts) || facts.ValueKind != JsonValueKind.Object
                 || facts.GetRawText().Length > 2500) return false;
             foreach (JsonProperty fact in facts.EnumerateObject())
             {
                 if (!DiagnosticFields.Contains(fact.Name)) return false;
+                if (fact.Name == "caseId")
+                {
+                    if (fact.Value.ValueKind != JsonValueKind.String
+                        || !Guid.TryParseExact(fact.Value.GetString(), "D", out _)) return false;
+                    continue;
+                }
                 if (fact.Value.ValueKind is JsonValueKind.True or JsonValueKind.False) continue;
                 if (fact.Value.ValueKind == JsonValueKind.Number && fact.Value.TryGetInt64(out long number) && number >= 0) continue;
                 if (fact.Value.ValueKind != JsonValueKind.String) return false;
@@ -614,6 +620,7 @@ public static class BridgeProtocol
                 };
                 if (!valid) return false;
             }
+            if (kind == "acquisition" && !facts.TryGetProperty("caseId", out _)) return false;
             entries.Add(new BrowserDiagnostic(id, DateTimeOffset.FromUnixTimeMilliseconds(milliseconds), build!, kind, code!, page, resource, facts.Clone()));
         }
         return true;

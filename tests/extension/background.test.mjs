@@ -212,7 +212,7 @@ function load(nativeReplies = {}, { download, downloadHistory = [], signInPermis
       await new Promise(resolve => { finishDigest = resolve; });
     return webcrypto.subtle.digest(...args);
   } };
-  const context = { chrome, URL, AbortController, fetch: earlyFetch, Date: TestDate, TextEncoder, Uint8Array, crypto: { subtle, randomUUID: () => `test-uuid-${++sequence}-aaaa` }, navigator: { userAgent: 'test' }, setTimeout: testSetTimeout, clearTimeout: testClearTimeout, console };
+  const context = { chrome, URL, AbortController, fetch: earlyFetch, Date: TestDate, TextEncoder, Uint8Array, crypto: { subtle, randomUUID: () => `00000000-0000-4000-8000-${(++sequence).toString(16).padStart(12, '0')}` }, navigator: { userAgent: 'test' }, setTimeout: testSetTimeout, clearTimeout: testClearTimeout, console };
   vm.createContext(context);
   context.importScripts = (...files) => {
     for (const file of files) {
@@ -390,6 +390,30 @@ test('browser and native diagnostic field allowlists agree',()=>{
   assert.deepEqual([...client.matchAll(/'([^']+)'/g)].map(m=>m[1]).sort(),[...server.matchAll(/"([^"]+)"/g)].map(m=>m[1]).sort());
 });
 
+
+test('explicit media case observations distinguish resolution from submission and survive export', async () => {
+  const caseId = '7e00b2c5-84ec-4f4a-bca1-8b8b9d8f90f0';
+  const attempt = '0a2540f8-02bf-4b44-9187-2e5274749c3a';
+  const jobId = 'fa31a430-386a-42a5-a886-6a9773bdf087';
+  const app = load({'browser-diagnostics': {ok:true}}, {diagnosticBuild:'case-test'});
+  const sender = {tab:{id:81},url:'https://example.com/video/private?sig=SECRET'};
+  try {
+    const observe = app.evaluate('observeMediaAcquisition');
+    await observe({type:'media-options',caseId,attempt,generation:2},sender,{ok:true,data:{choices:[{}]}});
+    await observe({type:'media-options',caseId,attempt,prefetch:true},sender,{ok:true});
+    await observe({type:'media-select',caseId,attempt},sender,{ok:true,results:[{status:'started',jobId}]});
+    await observe({type:'media-select',caseId,attempt}, {...sender,tab:{id:81,incognito:true}}, {ok:true});
+    await observe({type:'media-options',caseId:'SECRET',attempt},sender,{ok:true});
+    await app.evaluate('exportPendingFailures()');
+    const entries = app.sent.filter(m=>m.type==='browser-diagnostics').flatMap(m=>m.entries);
+    assert.equal(entries.length,2);
+    assert.deepEqual(entries.map(e=>e.code),['resolution-returned','started']);
+    assert.ok(entries.every(e=>e.kind==='acquisition' && e.facts.caseId===caseId));
+    assert.equal(entries[1].facts.job,jobId);
+    assert.doesNotMatch(JSON.stringify(entries),/SECRET|private/);
+  } finally { app.stopWorker(); }
+});
+
 test('browser failure diagnostics survive a worker restart and export once when the helper is back', async () => {
   const file = { ...activeDownload(), url: 'https://cdn.test/download/private-name.patch?token=URL-SECRET', bytesReceived: 7 };
   const first = load({}, { download: file, diagnosticBuild: '2.0.0-old' });
@@ -422,6 +446,8 @@ test('browser failure diagnostics survive a worker restart and export once when 
     assert.equal(miss.kind, 'chrome-miss');
     assert.equal(miss.facts.bytes, 7);
     assert.equal(stopped.facts.chromeError, 'NETWORK_FAILED');
+    assert.ok(miss.facts.caseId);
+    assert.equal(stopped.facts.caseId, miss.facts.caseId);
     assert.equal(media.kind, 'media-failed');
     assert.equal(media.build, '2.0.0-old');
     assert.equal(typeof media.utc, 'number');
@@ -3507,6 +3533,10 @@ test('successful startup timing is local, bounded and contains no source identif
     assert.equal(last.facts.clickToAcceptMs, reply.timing.clickToAcceptMs);
     assert.deepEqual(Object.keys(last).sort(), ['build', 'facts', 'kind', 'utc']);
     assert.ok(!JSON.stringify(last).includes('example.com'));
+    const acceptance = app.localData.vesperFailureLog.find(e => e.code === 'native-accepted');
+    assert.ok(acceptance?.facts.caseId);
+    assert.equal(acceptance.facts.state, 'accepted');
+    assert.notEqual(acceptance.facts.caseId, acceptance.facts.attempt);
   } finally { app.stopWorker(); }
 });
 test('public GitHub archives use the correct codeload URL even without size or a strong validator', async () => {

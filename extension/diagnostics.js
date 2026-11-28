@@ -18,7 +18,7 @@ function diagnosticRoute(value) {
 }
 
 const failureFields = new Set([
-  'stage', 'attempt', 'job', 'browserId', 'state', 'method', 'status', 'mime', 'bytes', 'total',
+  'stage', 'caseId', 'attempt', 'job', 'browserId', 'state', 'method', 'status', 'mime', 'bytes', 'total',
   'proof', 'attachment', 'ranges', 'redirected', 'query', 'named', 'signedIn', 'reuse', 'native', 'finalRoute',
   'chromeError', 'chromeStarted', 'routeMatch', 'elapsedMs', 'nativeMs', 'dispatchMs', 'probeMs', 'acceptMs',
   'source', 'ready', 'generation', 'playing', 'height', 'durationMs', 'preview', 'refresh', 'quick', 'serviceWorker',
@@ -26,10 +26,13 @@ const failureFields = new Set([
   'witnesses', 'witnessPaths', 'objectKind', 'contentBuild', 'tracks', 'completeTracks', 'retainedBytes', 'bodyProof', 'attemptedBody', 'subtitleFailures'
 ]);
 
+const diagnosticCaseId = value => typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value) ? value.toLowerCase() : undefined;
+
 function diagnosticFacts(facts) {
   const result = {};
   for (const [key, value] of Object.entries(facts || {})) {
     if (!failureFields.has(key)) continue;
+    if (key === 'caseId') { result[key] = diagnosticCaseId(value); continue; }
     if (typeof value === 'boolean' || Number.isSafeInteger(value) && value >= 0) result[key] = value;
     else if (key === 'finalRoute') {
       result[key] = diagnosticRoute(value);
@@ -88,6 +91,12 @@ function recordFailure(kind, code, page, resource, facts = {}) {
   }).catch(() => null);
   logWrites = write;
   return write;
+}
+
+// Acceptance is not publication. These are observations, never training labels.
+function recordAcquisitionEvent(code, page, resource, facts) {
+  if (!diagnosticCaseId(facts?.caseId)) return Promise.resolve(null);
+  return recordFailure('acquisition', code, page, resource, facts);
 }
 
 function scheduleFailureExport() {

@@ -301,7 +301,10 @@ public sealed partial class DownloadEngine : IDisposable
                 {
                     entry.Id, extension = entry.Build, entry.Code, entry.Page, entry.Resource, entry.Facts
                 }, BridgeProtocol.Json);
-                _store.LogEvent(entry.Id, entry.Kind, LogDetail(detail), entry.Utc.UtcDateTime, once: true);
+                Guid? FactId(string key) => entry.Facts.TryGetProperty(key, out JsonElement value)
+                    && value.ValueKind == JsonValueKind.String && Guid.TryParseExact(value.GetString(), "D", out Guid id) ? id : null;
+                _store.LogBrowserEvent(entry.Id, FactId("caseId"), FactId("attempt"), FactId("job"),
+                    entry.Kind, LogDetail(detail), entry.Utc.UtcDateTime);
             }
             return true;
         }

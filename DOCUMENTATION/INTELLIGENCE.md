@@ -79,3 +79,11 @@ Before promoting a model, require no new safety violations, meaningful recall at
 No browser observer can guarantee universal success. Unavailable servers, DRM, one-use responses, protected content, signed-session constraints, unknown codecs, and ambiguous user intent are fundamentally different from resolvable code bugs. The engine should recognize these limitations, preserve the working browser path and report truthful outcomes.
 
 No new GPU, paid model, external API, runtime Python/Node dependency, remote inference, telemetry, or bundled yt-dlp is required for this architecture. Keep the existing native Windows app and MV3 extension.
+
+## Acquisition timeline (aaa.32 development checkpoint)
+
+The existing browser diagnostics queue now records explicit media resolution/submission observations and early HTTP acceptance, in addition to failures. Each explicit picker case has an opaque random case ID, with distinct attempt IDs for lookup, source selection and submission. Same-player refresh retains the case when the target binding remains identical. Chrome miss decisions retain an anonymous case ID across service-worker suspension and link subsequent terminal observations by exact Chrome item ID and start time. The initial early-click-to-Chrome association is best-effort, not identity proof.
+
+The existing SQLite events table has an append-only schema migration: event ID, case ID and attempt ID are indexed separately from the native job ID. Browser event retries are idempotent, including already-ingested legacy records. A case timeline includes its browser observations and native events for linked job IDs. Existing log retention remains bounded. The support archive includes schema-versioned `acquisition-events.json`; raw native detail is omitted from the structured export to limit exposure of local filenames. The existing human-readable log remains available.
+
+Resolution success, accepted submission, and verified delivery are distinct. This checkpoint does not establish a verified player/source training label, and the new observations must not be automatically promoted as one. It does not yet cover every body/retained/managed acquisition or persist the case through every native request, nor does it replace the planner, implement adapter health or complete V-01/V-06. No model promotion or live-site coverage claim.

@@ -2386,6 +2386,37 @@ function commandsFor(sender) {
   return null;
 }
 
+// A single diagnostic contract for explicit picker decisions and submissions.
+async function observeMediaAcquisition(message, sender, reply) {
+  const caseId = diagnosticCaseId(message.caseId);
+  if (!caseId || message.prefetch === true || !sender.tab || sender.tab.incognito
+      || !['media-options', 'media-source-select', 'media-select', 'browser-media-select'].includes(message.type)) return;
+  const page = mediaPage(message, sender) || VesperPlayerSource.http(sender.url);
+  if (!page) return;
+  const generation = captureGeneration;
+  await siteRulesLoaded;
+  if (!await captureCanBegin(generation) || matchesNeverCaptureHost({ url: page.href })) return;
+  const resolving = message.type === 'media-options' || message.type === 'media-source-select';
+  const results = Array.isArray(reply?.results) ? reply.results : [];
+  const facts = { caseId, attempt: diagnosticCaseId(message.attempt), stage: message.type,
+    generation: message.generation, candidates: Array.isArray(reply?.data?.choices) ? reply.data.choices.length : undefined };
+  if (!reply?.ok) {
+    await recordAcquisitionEvent(diagnosticToken(reply?.code) || 'request-failed', page.href, undefined, facts);
+  } else if (resolving) {
+    await recordAcquisitionEvent('resolution-returned', page.href, undefined, facts);
+  } else if (message.type === 'browser-media-select') {
+    await recordAcquisitionEvent('browser-submission-returned', page.href, undefined, facts);
+  } else {
+    // Record each receipt, including rejected ones. Native job logs own the
+    // final delivery outcome; an accepted receipt is not a verified file.
+    for (const result of results.slice(0, 26)) {
+      await recordAcquisitionEvent(diagnosticToken(result.status) || 'submission-returned', page.href, undefined,
+        { ...facts, job: diagnosticCaseId(result.jobId) });
+    }
+    if (!results.length) await recordAcquisitionEvent('submission-returned', page.href, undefined, facts);
+  }
+}
+
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!commandsFor(sender)?.has(message?.type)) {
     sendResponse({ ok: false, code: 'forbidden', message: 'This page can’t ask VESPER for that.' });
@@ -2525,7 +2556,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
       default: return { ok: false, code: 'unknown', message: 'Unknown message.' };
     }
-  })().then(sendResponse, (error) => sendResponse({ ok: false, code: 'extension-error', message: String(error) }));
+  })().then(reply => {
+    void observeMediaAcquisition(message, sender, reply).catch(() => {});
+    sendResponse(reply);
+  }, (error) => {
+    const reply = { ok: false, code: 'extension-error', message: String(error) };
+    void observeMediaAcquisition(message, sender, reply).catch(() => {});
+    sendResponse(reply);
+  });
   return true;   // async response
 });
 

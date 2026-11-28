@@ -146,6 +146,12 @@ public sealed class MediaProvenanceTests
                 raw.Open();
                 using var command = raw.CreateCommand();
                 command.CommandText = """
+                    DROP INDEX events_event_id;
+                    DROP INDEX events_case_id;
+                    DROP INDEX events_job_id;
+                    ALTER TABLE events DROP COLUMN event_id;
+                    ALTER TABLE events DROP COLUMN case_id;
+                    ALTER TABLE events DROP COLUMN attempt_id;
                     ALTER TABLE jobs DROP COLUMN delivery_elapsed_ms;
                     ALTER TABLE jobs DROP COLUMN published_file_identity;
                     ALTER TABLE jobs DROP COLUMN final_resource_identity;
@@ -175,7 +181,7 @@ public sealed class MediaProvenanceTests
             Assert.Equal(retained.PartialIdentity, roundTrip.PartialIdentity);
             Assert.Equal(retained.FinalResourceIdentity, roundTrip.FinalResourceIdentity);
             Assert.Equal(retained.PublishedFileIdentity, roundTrip.PublishedFileIdentity);
-            Assert.Equal(12, JobStore.SchemaVersion);
+            Assert.Equal(13, JobStore.SchemaVersion);
             Assert.Null(roundTrip.DeliveryElapsedMilliseconds);
         }
         finally { Directory.Delete(dir, recursive: true); }

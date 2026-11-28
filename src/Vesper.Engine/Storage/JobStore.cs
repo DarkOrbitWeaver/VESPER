@@ -5,6 +5,8 @@ using Microsoft.Data.Sqlite;
 
 namespace Vesper.Engine;
 
+public sealed record AcquisitionTimelineEvent(Guid? EventId, Guid? CaseId, Guid? AttemptId, Guid? JobId, string Utc, string Kind, string Detail);
+
 public sealed class StoreTooNewException(int found, int supported)
     : Exception($"The VESPER database was created by a newer version (schema {found}; this build understands {supported}). It was left untouched.");
 
@@ -76,6 +78,14 @@ public sealed class JobStore : IDisposable
         """,
         """
         ALTER TABLE jobs ADD COLUMN delivery_elapsed_ms INTEGER;
+        """,
+        """
+        ALTER TABLE events ADD COLUMN event_id TEXT;
+        ALTER TABLE events ADD COLUMN case_id TEXT;
+        ALTER TABLE events ADD COLUMN attempt_id TEXT;
+        CREATE UNIQUE INDEX events_event_id ON events(event_id) WHERE event_id IS NOT NULL;
+        CREATE INDEX events_case_id ON events(case_id);
+        CREATE INDEX events_job_id ON events(job_id);
         """
     ];
 
@@ -566,11 +576,59 @@ public sealed class JobStore : IDisposable
             const string onceOnly = " WHERE NOT EXISTS (SELECT 1 FROM events WHERE job_id=$j AND kind=$k)";
             Execute(insert + (once ? onceOnly : ""), ("$j", jobId?.ToString("D")), ("$t", Iso(utc ?? DateTime.UtcNow)),
                 ("$k", kind), ("$d", detail));
-            if (++_eventsSinceTrim >= 200)
+            TrimEvents();
+        }
+    }
+
+    // Preserve legacy diagnostic deduplication on upgrade. New rows keep the
+    // event ID distinct from the actual native job and acquisition case.
+    public void LogBrowserEvent(Guid eventId, Guid? caseId, Guid? attemptId, Guid? jobId,
+        string kind, string detail, DateTime utc)
+    {
+        lock (_gate)
+        {
+            Execute("""
+                INSERT OR IGNORE INTO events(event_id, case_id, attempt_id, job_id, utc, kind, detail)
+                SELECT $e,$c,$a,$j,$t,$k,$d
+                WHERE NOT EXISTS (SELECT 1 FROM events WHERE event_id IS NULL AND job_id=$e AND kind=$k);
+                """,
+                ("$e", eventId.ToString("D")), ("$c", caseId?.ToString("D")), ("$a", attemptId?.ToString("D")),
+                ("$j", jobId?.ToString("D")), ("$t", Iso(utc)), ("$k", kind), ("$d", detail));
+            TrimEvents();
+        }
+    }
+
+    private void TrimEvents()
+    {
+        if (++_eventsSinceTrim < 200) return;
+        _eventsSinceTrim = 0;
+        Execute("DELETE FROM events WHERE id <= (SELECT MAX(id) FROM events) - 5000;");
+    }
+
+    public IReadOnlyList<AcquisitionTimelineEvent> ReadCaseEvents(Guid? caseId, int max)
+    {
+        lock (_gate)
+        {
+            using SqliteCommand command = _db.CreateCommand();
+            command.CommandText = """
+                SELECT event_id, case_id, attempt_id, job_id, utc, kind, detail FROM events
+                WHERE (case_id IS NOT NULL AND ($c IS NULL OR case_id=$c))
+                    OR (case_id IS NULL AND event_id IS NULL AND job_id IN
+                        (SELECT job_id FROM events WHERE case_id IS NOT NULL
+                            AND ($c IS NULL OR case_id=$c) AND job_id IS NOT NULL))
+                ORDER BY utc DESC, id DESC LIMIT $n;
+                """;
+            command.Parameters.AddWithValue("$c", (object?)caseId?.ToString("D") ?? DBNull.Value);
+            command.Parameters.AddWithValue("$n", Math.Clamp(max, 1, 5200));
+            using SqliteDataReader reader = command.ExecuteReader();
+            var rows = new List<AcquisitionTimelineEvent>();
+            while (reader.Read())
             {
-                _eventsSinceTrim = 0;
-                Execute("DELETE FROM events WHERE id <= (SELECT MAX(id) FROM events) - 5000;");
+                Guid? Id(int index) => !reader.IsDBNull(index) && Guid.TryParse(reader.GetString(index), out Guid id) ? id : null;
+                rows.Add(new(Id(0), Id(1), Id(2), Id(3), reader.GetString(4), reader.GetString(5), reader.GetString(6)));
             }
+            rows.Reverse();
+            return rows;
         }
     }
 

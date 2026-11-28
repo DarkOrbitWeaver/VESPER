@@ -6,6 +6,53 @@ namespace Vesper.Tests;
 
 public sealed class DiagnosticsTests
 {
+
+    [Fact]
+    public void Acquisition_events_are_indexed_by_case_and_link_native_job_events_after_restart()
+    {
+        Guid caseId = Guid.NewGuid(), attempt = Guid.NewGuid(), job = Guid.NewGuid(), eventId = Guid.NewGuid();
+        const string template = """
+            {"v":2,"type":"browser-diagnostics","id":"diagnostics-flush","entries":[
+              {"id":"EVENT","utc":1704067200000,"build":"test","kind":"acquisition","code":"native-accepted",
+               "facts":{"caseId":"CASE","attempt":"ATTEMPT","job":"JOB","stage":"native-accept"}}]}
+            """;
+        string message = template.Replace("EVENT", eventId.ToString("D")).Replace("CASE", caseId.ToString("D"))
+            .Replace("ATTEMPT", attempt.ToString("D")).Replace("JOB", job.ToString("D"));
+        Assert.True(BridgeProtocol.TryParse(message, out var request, out string error), error);
+        Assert.False(BridgeProtocol.TryParse(message.Replace(caseId.ToString("D"), "SECRET"), out _, out _));
+        Assert.False(BridgeProtocol.TryParse(message.Replace($"\"caseId\":\"{caseId:D}\",", ""), out _, out _));
+        using var harness = new Harness();
+        Assert.True(harness.Engine.RecordBrowserDiagnostics(request.Diagnostics!));
+        Assert.True(harness.Engine.RecordBrowserDiagnostics(request.Diagnostics!));
+        harness.Restart();
+        var row = Assert.Single(harness.Engine.ReadAcquisitionTimeline(caseId));
+        Assert.Equal(eventId, row.EventId);
+        Assert.Equal(caseId, row.CaseId);
+        Assert.Equal(attempt, row.AttemptId);
+        Assert.Equal(job, row.JobId);
+        Assert.Empty(harness.Engine.ReadAcquisitionTimeline(Guid.NewGuid()));
+
+        string root = Path.Combine(Path.GetTempPath(), "vesper-case-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            using (var store = JobStore.Open(Path.Combine(root, "vesper.db")))
+            {
+                store.LogBrowserEvent(eventId, caseId, attempt, job, "acquisition", "accepted", DateTime.UtcNow);
+                store.LogEvent(job, "run-ended", "verified native outcome");
+                store.LogEvent(Guid.NewGuid(), "run-ended", "unrelated");
+                store.LogBrowserEvent(Guid.NewGuid(), Guid.NewGuid(), attempt, job, "acquisition", "other case", DateTime.UtcNow);
+            }
+            using var reopened = JobStore.Open(Path.Combine(root, "vesper.db"));
+            var timeline = reopened.ReadCaseEvents(caseId, 20);
+            Assert.Equal(2, timeline.Count);
+            Assert.Contains(timeline, e => e.Kind == "run-ended" && e.JobId == job);
+            Assert.DoesNotContain(timeline, e => e.Detail == "other case" || e.Detail == "unrelated");
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+
     [Fact]
     public void Browser_failures_keep_the_original_build_and_time_without_duplicate_rows()
     {
@@ -67,16 +114,29 @@ public sealed class DiagnosticsTests
             using var harness = new Harness();
             string profile = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
             harness.Engine.Log(null, "diagnostic", $"Request failed for https://media.example.test/file.mp4?access_token=BUNDLE-SECRET; path={profile}\\Downloads\\private.mp4");
+            Guid caseId = Guid.NewGuid();
+            const string message = """
+                {"v":2,"type":"browser-diagnostics","id":"diagnostics-flush","entries":[
+                  {"id":"29414d50-bf70-4cb8-bdfa-f9be14bb3cbf","utc":1704067200000,"build":"test",
+                   "kind":"acquisition","code":"resolution-returned","facts":{"caseId":"CASE","stage":"media-options"}}]}
+                """;
+            Assert.True(BridgeProtocol.TryParse(message.Replace("CASE", caseId.ToString("D")), out var request, out string error), error);
+            Assert.True(harness.Engine.RecordBrowserDiagnostics(request.Diagnostics!));
             string target = Path.Combine(root, "support.zip");
 
             Diagnostics.ExportBundle(harness.Engine, target, "1.0-test");
 
             using var file = File.OpenRead(target);
             using var archive = new ZipArchive(file, ZipArchiveMode.Read);
-            Assert.Equal(["contents.txt", "events.txt", "system.txt"], archive.Entries.Select(entry => entry.FullName).OrderBy(name => name));
+            Assert.Equal(["acquisition-events.json", "contents.txt", "events.txt", "system.txt"], archive.Entries.Select(entry => entry.FullName).OrderBy(name => name));
             string system = ReadEntry(archive, "system.txt");
             string events = ReadEntry(archive, "events.txt");
             string contents = ReadEntry(archive, "contents.txt");
+            string acquisition = ReadEntry(archive, "acquisition-events.json");
+            Assert.Contains("\"schemaVersion\":1", acquisition);
+            Assert.Contains(caseId.ToString("D"), acquisition);
+            Assert.Contains("resolution-returned", acquisition);
+            Assert.DoesNotContain("BUNDLE-SECRET", acquisition);
             Assert.Contains("VESPER version: 1.0-test", system);
             Assert.Contains("Exported UTC:", system);
             Assert.Contains("https://media.example.test/file.mp4?…", events);

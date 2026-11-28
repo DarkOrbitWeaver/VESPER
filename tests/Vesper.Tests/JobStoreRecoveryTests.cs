@@ -185,6 +185,12 @@ public sealed class JobStoreRecoveryTests
         using var writer = new SqliteConnection($"Data Source={path};Pooling=False");
         writer.Open();
         Execute(writer, """
+            DROP INDEX events_event_id;
+            DROP INDEX events_case_id;
+            DROP INDEX events_job_id;
+            ALTER TABLE events DROP COLUMN event_id;
+            ALTER TABLE events DROP COLUMN case_id;
+            ALTER TABLE events DROP COLUMN attempt_id;
             ALTER TABLE jobs DROP COLUMN delivery_elapsed_ms;
             ALTER TABLE jobs DROP COLUMN published_file_identity;
             ALTER TABLE jobs DROP COLUMN final_resource_identity;
