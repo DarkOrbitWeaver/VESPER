@@ -67,6 +67,7 @@ public sealed partial class DownloadEngine : IDisposable
         {
             http = new HttpTransport(options);
             _store = store;
+            if (options.EnableDevelopmentTrace) store.EnableDevelopmentTrace(options.DiagnosticBuild);
             _http = http;
             _retry = new RetryPolicy(options.Retry);
             GlobalLimiter.SetRate(options.GlobalLimitBytesPerSecond);

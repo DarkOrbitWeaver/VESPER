@@ -40,6 +40,7 @@ public sealed class EngineOptions
 {
     public required string DataDirectory { get; init; }
     public string? DiagnosticBuild { get; init; }
+    public bool EnableDevelopmentTrace { get; init; }
     public string DefaultFolder { get; set; } =
         Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
     public string? BrowserDownloadsFolder { get; init; }

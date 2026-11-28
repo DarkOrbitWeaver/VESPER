@@ -1073,7 +1073,8 @@
         if (video === player && host?.isConnected && button?.classList.contains('show')) return;
       }
       lastPlacementFailure = Date.now();
-      void reportMediaFailure('placement', 'butterfly-missing', { player, generation: playback.get(player)?.generation },
+      void reportMediaFailure('placement', 'butterfly-missing', { player, generation: playback.get(player)?.generation, caseId: globalThis.crypto?.randomUUID?.(),
+        attempt: globalThis.crypto?.randomUUID?.() },
         { state: video === player ? 'hidden' : video ? 'different-player' : 'unattached' });
     }, 900);
   }

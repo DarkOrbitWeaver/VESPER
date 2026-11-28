@@ -3539,6 +3539,21 @@ test('trusted direct intent stages and accepts before any Chrome download exists
     assert.equal(app.downloadHistory.length,0);
   }finally{app.stopWorker()}
 });
+test('development timing joins the native acquisition diagnostic queue', async () => {
+  const app = load({'browser-diagnostics': {ok:true}}, {diagnosticBuild:'2.0.0-aaa.35'});
+  const caseId = '7e00b2c5-84ec-4f4a-bca1-8b8b9d8f90f0', attempt = '0a2540f8-02bf-4b44-9187-2e5274749c3a';
+  try {
+    await app.evaluate('recordStartupTiming')({clickToAcceptMs:42,stageMs:12},{caseId,attempt});
+    await app.evaluate('exportPendingFailures()');
+    const events = app.sent.filter(m=>m.type==='browser-diagnostics').flatMap(m=>m.entries);
+    const row = events.find(e=>e.kind==='startup-timing');
+    assert.equal(row.facts.caseId,caseId);
+    assert.equal(row.facts.attempt,attempt);
+    assert.equal(row.facts.clickToAcceptMs,42);
+    assert.equal(app.localData.vesperStartupTimings,undefined);
+  } finally { app.stopWorker(); }
+});
+
 test('successful startup timing is local, bounded and contains no source identifiers', async () => {
   const localData = { vesperStartupTimings: Array.from({ length: 64 }, () => ({ kind: 'startup-timing' })) };
   const app = load({ 'browser-capture': started, 'browser-transfer': transfer('active') }, {

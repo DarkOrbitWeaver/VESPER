@@ -585,7 +585,7 @@ public static class BridgeProtocol
     [
         "stage", "caseId", "attempt", "job", "browserId", "state", "method", "status", "mime", "bytes", "total",
         "proof", "attachment", "ranges", "redirected", "query", "named", "signedIn", "reuse", "native", "finalRoute",
-        "chromeError", "chromeStarted", "routeMatch", "elapsedMs", "nativeMs", "dispatchMs", "probeMs", "acceptMs",
+        "chromeError", "chromeStarted", "routeMatch", "elapsedMs", "nativeMs", "dispatchMs", "probeMs", "acceptMs", "stageMs", "clickToAcceptMs",
         "source", "ready", "generation", "playing", "height", "durationMs", "preview", "refresh", "quick", "serviceWorker",
         "boundPlayer", "boundPost", "responses", "exactMatches", "candidates", "postLookup", "observedLookups",
         "witnesses", "witnessPaths", "objectKind", "contentBuild", "tracks", "completeTracks", "retainedBytes", "bodyProof", "attemptedBody", "subtitleFailures"
@@ -604,7 +604,7 @@ public static class BridgeProtocol
             string? build = Str(entry, "build"), kind = Str(entry, "kind"), code = Str(entry, "code");
             string? page = Str(entry, "page"), resource = Str(entry, "resource");
             if (!DiagnosticToken(build) || !DiagnosticToken(code)
-                || kind is not ("chrome-miss" or "chrome-result" or "handoff" or "media-failed" or "download-failed" or "acquisition")
+                || kind is not ("chrome-miss" or "chrome-result" or "handoff" or "media-failed" or "download-failed" or "acquisition" or "startup-timing")
                 || !DiagnosticRoute(page) || !DiagnosticRoute(resource)
                 || !entry.TryGetProperty("facts", out JsonElement facts) || facts.ValueKind != JsonValueKind.Object
                 || facts.GetRawText().Length > 2500) return false;

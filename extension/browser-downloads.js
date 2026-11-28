@@ -338,7 +338,7 @@ async function earlyDirectDownload(message, sender) {
       clickToAcceptMs: Math.max(0, Date.now() - clickAt)
     };
     if (captureAllowed(generation)) {
-      void recordStartupTiming(timing);
+      void recordStartupTiming(timing, facts);
       void recordAcquisitionEvent('native-accepted', page.href, url,
         { ...facts, stage: 'native-accept', state: 'accepted', elapsedMs: Date.now() - started });
     }

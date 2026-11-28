@@ -20,7 +20,7 @@ function diagnosticRoute(value) {
 const failureFields = new Set([
   'stage', 'caseId', 'attempt', 'job', 'browserId', 'state', 'method', 'status', 'mime', 'bytes', 'total',
   'proof', 'attachment', 'ranges', 'redirected', 'query', 'named', 'signedIn', 'reuse', 'native', 'finalRoute',
-  'chromeError', 'chromeStarted', 'routeMatch', 'elapsedMs', 'nativeMs', 'dispatchMs', 'probeMs', 'acceptMs',
+  'chromeError', 'chromeStarted', 'routeMatch', 'elapsedMs', 'nativeMs', 'dispatchMs', 'probeMs', 'acceptMs', 'stageMs', 'clickToAcceptMs',
   'source', 'ready', 'generation', 'playing', 'height', 'durationMs', 'preview', 'refresh', 'quick', 'serviceWorker',
   'boundPlayer', 'boundPost', 'responses', 'exactMatches', 'candidates', 'postLookup', 'observedLookups',
   'witnesses', 'witnessPaths', 'objectKind', 'contentBuild', 'tracks', 'completeTracks', 'retainedBytes', 'bodyProof', 'attemptedBody', 'subtitleFailures'
@@ -60,16 +60,17 @@ function armFailureRetry() {
 }
 
 // Anonymous, bounded local timings. No URLs, job IDs, credentials or native
-// export; recording is asynchronous and does not delay capture acceptance.
+// export in stable builds; development builds relay timings through the same diagnostic queue.
 const startupLogKey = 'vesperStartupTimings';
 let startupWrites = Promise.resolve();
-function recordStartupTiming(timing) {
+function recordStartupTiming(timing, correlation) {
   const build = diagnosticToken(chrome.runtime.getManifest?.()?.version_name || chrome.runtime.getManifest?.()?.version);
   if (!build || !timing) return Promise.resolve();
   const facts = {};
   for (const key of ['dispatchMs', 'probeMs', 'stageMs', 'acceptMs', 'clickToAcceptMs'])
     if (Number.isSafeInteger(timing[key]) && timing[key] >= 0 && timing[key] <= 120000) facts[key] = timing[key];
   if (facts.clickToAcceptMs === undefined) return Promise.resolve();
+  if (build.includes('-aaa.')) return recordFailure('startup-timing', 'click-to-accept', undefined, undefined, { ...facts, stage: 'native-accept', caseId: correlation?.caseId, attempt: correlation?.attempt, job: correlation?.job });
   startupWrites = startupWrites.then(async () => {
     const saved = await chrome.storage.local.get(startupLogKey);
     const previous = Array.isArray(saved[startupLogKey]) ? saved[startupLogKey] : [];

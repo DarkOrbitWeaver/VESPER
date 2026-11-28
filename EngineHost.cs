@@ -54,10 +54,12 @@ internal static class EngineHost
 
     private static EngineOptions Build(VesperPreferences p)
     {
+        string build = Vesper.Shared.BuildInfo.Version(typeof(EngineHost).Assembly);
         var options = new EngineOptions
         {
             DataDirectory = DataDirectory,
-            DiagnosticBuild = Vesper.Shared.BuildInfo.Version(typeof(EngineHost).Assembly),
+            DiagnosticBuild = build,
+            EnableDevelopmentTrace = build.Contains("-aaa.", StringComparison.Ordinal),
             BrowserDownloadsFolder = WindowsDownloadsFolder(),
             AllowPrivateNetworks = p.AllowPrivateNetworks,
             PauseOnMeteredNetwork = p.PauseOnMeteredNetwork,

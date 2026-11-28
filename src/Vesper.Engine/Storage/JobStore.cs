@@ -20,7 +20,7 @@ public sealed record AcquisitionTimelineEvent(Guid? EventId, Guid? CaseId, Guid?
         "no-media" or "no-choices" or "no-matching-format" => "format-discovery",
         "ownership-uncertain" or "possible-dual-ownership" => "ownership",
         "network" or "network-failure" or "timeout" or "browser-response" => "transport",
-        "hash-mismatch" or "invalid-media" or "identity-mismatch" => "integrity",
+        "hash-mismatch" or "invalid-media" or "identity-mismatch" or "media-validation" or "incomplete" or "recovery-integrity-missing" => "integrity",
         "disk-full" or "save-failed" or "storage" => "storage",
         _ when Outcome == "miss" => "ownership",
         _ when Stage is "submit" or "media-select" or "smart-submit" or "native-accept" => "submission",
@@ -54,7 +54,7 @@ public sealed record AcquisitionTimelineEvent(Guid? EventId, Guid? CaseId, Guid?
         JobState.Completed => "completed",
         JobState.Cancelled => "cancelled",
         JobState.WaitingForRetry or JobState.WaitingForNetwork => "retry",
-        JobState.Failed or JobState.Suspect or JobState.NeedsLink => "failure",
+        JobState.Failed or JobState.Suspect or JobState.NeedsLink or JobState.NeedsAttention => "failure",
         _ => "observation"
     };
 }
@@ -152,6 +152,36 @@ public sealed class JobStore : IDisposable
     private readonly string _path;
     private readonly object _gate = new();
     private int _eventsSinceTrim;
+    private string? _developmentTracePath;
+    private string? _developmentBuild;
+
+    public void EnableDevelopmentTrace(string? build)
+    {
+        lock (_gate)
+        {
+            _developmentBuild = build;
+            _developmentTracePath = Path.Combine(Path.GetDirectoryName(_path)!, "development-trace.jsonl");
+            TraceEvent(null, null, null, null, DateTime.UtcNow, "trace-started", "", "trace-started", "native-startup", "observation");
+        }
+    }
+
+    private void TraceEvent(Guid? eventId, Guid? caseId, Guid? attemptId, Guid? jobId, DateTime utc,
+        string kind, string detail, string? code, string? stage, string? outcome)
+    {
+        if (_developmentTracePath is not string path) return;
+        try
+        {
+            var row = new AcquisitionTimelineEvent(eventId, caseId, attemptId, jobId, Iso(utc), kind,
+                Diagnostics.Scrub(detail), code, stage, outcome);
+            File.AppendAllText(path, JsonSerializer.Serialize(new { schemaVersion = 1, build = _developmentBuild,
+                receivedUtc = DateTime.UtcNow, observation = row, trainingEligible = false }, BridgeProtocol.Json) + "\n");
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // A diagnostic disk failure must not change download ownership or integrity.
+            System.Diagnostics.Trace.WriteLine("VESPER development trace could not be written: " + ex.GetType().Name);
+        }
+    }
 
     public bool RecoveredFromCorruption { get; private set; }
     public string? CorruptBackupPath { get; private set; }
@@ -384,6 +414,18 @@ public sealed class JobStore : IDisposable
         lock (_gate)
         {
             using SqliteTransaction tx = _db.BeginTransaction();
+            bool traceTransition = false;
+            if (_developmentTracePath is not null)
+            {
+                using var prior = _db.CreateCommand();
+                prior.Transaction = tx;
+                prior.CommandText = "SELECT state,reason,retry_count FROM jobs WHERE id=$j";
+                prior.Parameters.AddWithValue("$j", job.Id.ToString("D"));
+                using var previous = prior.ExecuteReader();
+                traceTransition = !previous.Read() || previous.GetInt32(0) != (int)job.State
+                    || previous.GetString(1) != job.Reason || previous.GetInt32(2) != job.RetryCount;
+            }
+            Guid? admissionEvent = null;
             using SqliteCommand command = _db.CreateCommand();
             command.Transaction = tx;
             command.CommandText = UpsertSql;
@@ -410,14 +452,26 @@ public sealed class JobStore : IDisposable
                     """;
                 // New jobs have a unique ID. The link and job survive or roll back together.
                 byte[] hash = System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes($"vesper-admission-v1:{c:D}:{a:D}:{job.Id:D}"));
-                linked.Parameters.AddWithValue("$e", new Guid(hash.AsSpan(0, 16)).ToString("D"));
+                Guid eventId = new(hash.AsSpan(0, 16));
+                linked.Parameters.AddWithValue("$e", eventId.ToString("D"));
                 linked.Parameters.AddWithValue("$c", c.ToString("D"));
                 linked.Parameters.AddWithValue("$a", a.ToString("D"));
                 linked.Parameters.AddWithValue("$j", job.Id.ToString("D"));
                 linked.Parameters.AddWithValue("$t", Iso(DateTime.UtcNow));
-                linked.ExecuteNonQuery();
+                if (linked.ExecuteNonQuery() > 0) admissionEvent = eventId;
             }
             tx.Commit();
+            if (admissionEvent.HasValue)
+                TraceEvent(admissionEvent, caseId, attemptId, job.Id, DateTime.UtcNow, "native-acquisition", "", "job-created", "native-admission", "admitted");
+            if (traceTransition)
+            {
+                string? host = Uri.TryCreate(job.SourceUrl, UriKind.Absolute, out var uri) ? uri.Host : null;
+                string detail = JsonSerializer.Serialize(new { state = job.State.ToString(), kind = job.Kind.ToString(), host,
+                    committedBytes = job.Extents.TotalBytes, totalBytes = job.TotalBytes, retryCount = job.RetryCount,
+                    identity = job.Identity.ToString(), message = job.Message }, BridgeProtocol.Json);
+                TraceEvent(null, caseId, attemptId, job.Id, DateTime.UtcNow, "job-state", detail, job.Reason,
+                    "native-state", AcquisitionTimelineEvent.NativeOutcome(job.State));
+            }
             if (caseId.HasValue && attemptId.HasValue)
             {
                 try { TrimEvents(); }
@@ -654,8 +708,10 @@ public sealed class JobStore : IDisposable
         {
             const string insert = "INSERT INTO events(job_id, utc, kind, detail, outcome_code, outcome_stage, outcome_type) SELECT $j,$t,$k,$d,$oc,$os,$ot";
             const string onceOnly = " WHERE NOT EXISTS (SELECT 1 FROM events WHERE job_id=$j AND kind=$k)";
-            Execute(insert + (once ? onceOnly : ""), ("$j", jobId?.ToString("D")), ("$t", Iso(utc ?? DateTime.UtcNow)),
+            DateTime timestamp = utc ?? DateTime.UtcNow;
+            int changed = Execute(insert + (once ? onceOnly : ""), ("$j", jobId?.ToString("D")), ("$t", Iso(timestamp)),
                 ("$k", kind), ("$d", detail), ("$oc", code), ("$os", stage), ("$ot", outcome));
+            if (changed > 0) TraceEvent(null, null, null, jobId, timestamp, kind, detail, code, stage, outcome);
             TrimEvents();
         }
     }
@@ -667,13 +723,14 @@ public sealed class JobStore : IDisposable
     {
         lock (_gate)
         {
-            Execute("""
+            int changed = Execute("""
                 INSERT OR IGNORE INTO events(event_id, case_id, attempt_id, job_id, utc, kind, detail, outcome_code, outcome_stage, outcome_type)
                 SELECT $e,$c,$a,$j,$t,$k,$d,$oc,$os,$ot
                 WHERE NOT EXISTS (SELECT 1 FROM events WHERE event_id IS NULL AND job_id=$e AND kind=$k);
                 """,
                 ("$e", eventId.ToString("D")), ("$c", caseId?.ToString("D")), ("$a", attemptId?.ToString("D")),
                 ("$j", jobId?.ToString("D")), ("$t", Iso(utc)), ("$k", kind), ("$d", detail), ("$oc", code), ("$os", stage), ("$ot", outcome));
+            if (changed > 0) TraceEvent(eventId, caseId, attemptId, jobId, utc, kind, detail, code, stage, outcome);
             TrimEvents();
         }
     }
@@ -732,12 +789,12 @@ public sealed class JobStore : IDisposable
     // helpers
     private static string Iso(DateTime utc) => utc.ToUniversalTime().ToString("O", CultureInfo.InvariantCulture);
 
-    private void Execute(string sql, params (string, object?)[] args)
+    private int Execute(string sql, params (string, object?)[] args)
     {
         using SqliteCommand command = _db.CreateCommand();
         command.CommandText = sql;
         foreach ((string name, object? value) in args) command.Parameters.AddWithValue(name, value ?? DBNull.Value);
-        command.ExecuteNonQuery();
+        return command.ExecuteNonQuery();
     }
 
     private object? Scalar(string sql)
