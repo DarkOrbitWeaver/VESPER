@@ -29,6 +29,28 @@ public class RankingModelTests
     }
 
     [Fact]
+    public void DuplicateDiscoveryReceiptsRemainBoundedAndSurviveRestart()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "vesper-receipts-" + Guid.NewGuid().ToString("N"));
+        string path = Path.Combine(root, "health.json");
+        try
+        {
+            var now = DateTimeOffset.UtcNow;
+            var learner = new OnlineLearner(path);
+            for (int i = 0; i < 20; i++)
+                learner.RecordRouteOutcome("private.example", "adapter", false, now: now, receiptKey: "private-page?SECRET");
+            string saved = File.ReadAllText(path);
+            var reopened = new OnlineLearner(path);
+            reopened.RecordRouteOutcome("private.example", "adapter", false, now: now, receiptKey: "private-page?SECRET");
+            Assert.Equal(saved, File.ReadAllText(path));
+            Assert.DoesNotContain("SECRET", saved);
+            reopened.RecordRouteOutcome("private.example", "adapter", true, now: now, receiptKey: "private-page?SECRET");
+            Assert.NotEqual(saved, File.ReadAllText(path));
+        }
+        finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
+    }
+
+    [Fact]
     public void ObservedFailuresChangeRouteChoiceAndOlderEvidenceDecays()
     {
         var learner = new OnlineLearner();

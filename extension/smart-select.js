@@ -240,7 +240,7 @@
           let lastUpdate = 0;
           const attempt = globalThis.crypto?.randomUUID?.();
           try {
-            const receipt = await VesperBrowserBody.copyBlob({ url: link.url, origin: location.origin, generated: link, signal,
+            const receipt = await VesperBrowserBody.copyBlob({ url: link.url, origin: location.origin, generated: link, signal, correlation: { caseId, attempt },
               onProgress(received, total) {
                 const now = Date.now();
                 if (now - lastUpdate < 300 && received !== total) return;

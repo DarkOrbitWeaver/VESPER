@@ -272,7 +272,7 @@ globalThis.VesperBrowserBody = (() => {
     return EXTENSIONS[mime] === 'webm' ? 'webm' : ['mp4', 'm4a', 'mov'].includes(EXTENSIONS[mime]) ? 'mp4' : undefined;
   }
 
-  async function copyBlob({ url, origin, title, generated = null, mediaProof = null, signal, onProgress = () => {},
+  async function copyBlob({ url, origin, title, generated = null, mediaProof = null, signal, onProgress = () => {}, correlation,
     fetcher = globalThis.fetch, connect = options => chrome.runtime.connect(options),
     queryReceipt = transferId => chrome.runtime.sendMessage({ type: 'browser-body-status', transferId }) }) {
     const generatedData = Boolean(generated && dataUrl(url));
@@ -329,7 +329,7 @@ globalThis.VesperBrowserBody = (() => {
       channel = openChannel(connect, signal);
       const mime = mediaProof?.mime ?? (response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
       const mediaCheck = generated ? undefined : mediaCheckFor(mime);
-      const begin = await channel.send({ operation: 'begin', ...facts, ...(generated?.automatic ? { automatic: true } : {}), ...(mediaCheck ? { mediaCheck } : {}) });
+      const begin = await channel.send({ operation: 'begin', ...correlationFields(correlation), ...facts, ...(generated?.automatic ? { automatic: true } : {}), ...(mediaCheck ? { mediaCheck } : {}) });
       transferId = begin.transferId;
       requireNativeBegin(begin, mediaCheck);
       reader = response.body.getReader();
@@ -418,7 +418,7 @@ globalThis.VesperBrowserBody = (() => {
   // Runs in the extension worker, not the page. Only content-script ports from an
   // identified browser document are accepted. Native provenance is derived here.
   // Export already-buffered MSE SourceBuffer tracks (1 or 2 tracks) directly from MAIN world into native remuxer!
-  async function exportMseBuffer({ player, tracks, title, pageUrl, signal, onProgress = () => {},
+  async function exportMseBuffer({ player, tracks, title, pageUrl, signal, onProgress = () => {}, correlation,
     isCurrent = () => true, connect = options => chrome.runtime.connect(options),
     queryReceipt = transferId => chrome.runtime.sendMessage({ type: 'browser-body-status', transferId }) }) {
     if (!player || !Array.isArray(tracks) || tracks.length < 1 || tracks.length > 2)
@@ -469,6 +469,7 @@ globalThis.VesperBrowserBody = (() => {
       const mediaCheck = tracks.length === 1 && !isWebm ? 'mp4' : undefined;
       const begin = await channel.send({
         operation: 'begin',
+        ...correlationFields(correlation),
         fileName,
         automatic: false,
         pageUrl,
@@ -555,7 +556,7 @@ globalThis.VesperBrowserBody = (() => {
   }
 
   async function streamFromWorker({ proof, title, origin, nativeHost, connectNative, makeId,
-    transferId, signal, onProgress, onFinalizing = () => {}, fetcher = globalThis.fetch }) {
+    transferId, signal, onProgress, onFinalizing = () => {}, fetcher = globalThis.fetch, correlation }) {
     if (signal.aborted) throw new Error('Browser copy cancelled.');
     const { url, etag, mime, length, minimumLength, credentials } = proof;
     const headers = etag ? { 'If-Match': etag } : undefined;
@@ -595,7 +596,7 @@ globalThis.VesperBrowserBody = (() => {
       if (signal.aborted) return reject(new Error('Browser copy cancelled.'));
       const id = makeId();
       pending.set(id, { resolve, reject });
-      try { native.postMessage({ v: PROTOCOL, id, type: 'browser-body', transferId, operation, session: true, ...payload }); }
+      try { native.postMessage({ v: PROTOCOL, id, type: 'browser-body', transferId, operation, session: true, ...(operation === 'append' ? {} : correlationFields(correlation)), ...payload }); }
       catch (error) { close(); }
     });
     signal.addEventListener('abort', close, { once: true });
@@ -683,7 +684,7 @@ globalThis.VesperBrowserBody = (() => {
     }
   }
 
-  async function copyWorkerMedia({ player, title, signal, onProgress, connect = options => chrome.runtime.connect(options),
+  async function copyWorkerMedia({ player, title, signal, onProgress, correlation, connect = options => chrome.runtime.connect(options),
     queryReceipt = transferId => chrome.runtime.sendMessage({ type: 'browser-body-status', transferId }) }) {
     const key = JSON.stringify(['worker', player.pageUrl, player.playerKey, player.playerUrl, player.generation, player.mediaChangedAt]);
     const prior = pendingReceipts.get(key);
@@ -698,7 +699,7 @@ globalThis.VesperBrowserBody = (() => {
     const channel = openChannel(connect, signal, onProgress, (transferId, length) => {
       if (typeof transferId === 'string' && Number.isSafeInteger(length) && length > 0) receipt = { transferId, length };
     });
-    try { return await channel.send({ operation: 'worker', player, title }); }
+    try { return await channel.send({ operation: 'worker', player, title, ...correlationFields(correlation) }); }
     catch (error) {
       if (!receipt || error?.code === 'invalid-media') throw error;
       pendingReceipts.set(key, receipt);
@@ -721,7 +722,7 @@ globalThis.VesperBrowserBody = (() => {
 
     const transferId = makeId();
     const calls = [];
-    let workerController;
+    let workerController, correlation = {};
     let native = null, phase = 'new', sequence = 0, forwarded = 0, expectedLength = null, closed = false;
     const close = () => {
       if (closed) return;
@@ -736,7 +737,7 @@ globalThis.VesperBrowserBody = (() => {
     };
     const forward = (call, data) => {
       calls.push(call);
-      try { native.postMessage({ v: PROTOCOL, id: call.id, type: 'browser-body', transferId, operation: call.operation, session: true, ...data }); }
+      try { native.postMessage({ v: PROTOCOL, id: call.id, type: 'browser-body', transferId, operation: call.operation, session: true, ...(call.operation === 'append' ? {} : correlation), ...data }); }
       catch { refuse('The native VESPER helper could not receive the stream.'); }
     };
     const onNativeReply = reply => {
@@ -772,13 +773,14 @@ globalThis.VesperBrowserBody = (() => {
       sequence = message.sequence;
       const operation = message.operation;
       if (operation === 'worker' && phase === 'new' && stream) {
+        correlation = correlationFields(message);
         phase = 'streaming';
         workerController = new AbortController();
         try {
-          await rememberReceipt(transferId, sender);
+          await rememberReceipt(transferId, sender, correlation);
           if (closed) return;
           const data = await stream(message, sender, {
-            transferId, signal: workerController.signal,
+            transferId, signal: workerController.signal, correlation,
             onProgress(received, total) {
               if (!closed) port.postMessage({ sequence, progress: true, received, total });
             },
@@ -798,9 +800,10 @@ globalThis.VesperBrowserBody = (() => {
             || typeof message.fileName !== 'string' || !message.fileName || message.fileName.length > 255
             || /[\\/:\u0000-\u001f]/.test(message.fileName))
           return refuse('Invalid browser file metadata.');
+        correlation = correlationFields(message);
         phase = 'opening';
         if (!(await canBegin(sender, message.automatic === true)) || closed) return refuse('VESPER is not accepting browser copies.');
-        await rememberReceipt(transferId, sender);
+        await rememberReceipt(transferId, sender, correlation);
         if (closed) return;
         expectedLength = hasLen ? message.length : null;
         try {
@@ -842,6 +845,12 @@ globalThis.VesperBrowserBody = (() => {
     port.onDisconnect.addListener(close);
     port.onMessage.addListener(message => void onPageMessage(message).catch(() => refuse('Browser copy failed.')));
     return true;
+  }
+
+  function correlationFields(value) {
+    const guid = text => typeof text === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(text);
+    const attemptId = value?.attemptId ?? value?.attempt;
+    return guid(value?.caseId) && guid(attemptId) ? { caseId: value.caseId, attemptId } : {};
   }
 
   // Diagnostics must never override a proven receipt, or turn an uncertain

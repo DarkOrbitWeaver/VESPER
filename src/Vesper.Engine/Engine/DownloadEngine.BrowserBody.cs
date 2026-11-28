@@ -28,7 +28,7 @@ public sealed partial class DownloadEngine
     private BrowserBodyReceiver? _browserBodies;
     private const string BrowserBodySubmission = "browser-body:";
 
-    public async Task<BridgeResponse> ReceiveBrowserBodyAsync(string requestId, BrowserBodyRequest request, CancellationToken ct)
+    public async Task<BridgeResponse> ReceiveBrowserBodyAsync(string requestId, BrowserBodyRequest request, CancellationToken ct, Guid? caseId = null, Guid? attemptId = null)
     {
         using var operation = EnterOperation(ct);
         ct = operation.Token;
@@ -77,7 +77,7 @@ public sealed partial class DownloadEngine
                 break;
             case "finish":
                 reply = await receiver.FinishAsync(request.TransferId,
-                    (body, digest, token) => Task.FromResult(AcceptBrowserBody(request.TransferId, body, digest)), ct).ConfigureAwait(false);
+                    (body, digest, token) => Task.FromResult(AcceptBrowserBody(request.TransferId, body, digest, caseId, attemptId)), ct).ConfigureAwait(false);
                 break;
             case "abort":
                 await receiver.AbortAsync(request.TransferId, ct).ConfigureAwait(false);
@@ -111,7 +111,7 @@ public sealed partial class DownloadEngine
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException) { return null; }
     }
 
-    private AddResult AcceptBrowserBody(string transferId, BrowserBodyReceiver.Transfer body, string digest)
+    private AddResult AcceptBrowserBody(string transferId, BrowserBodyReceiver.Transfer body, string digest, Guid? caseId, Guid? attemptId)
     {
         if (!TryNormalizeSha256(digest, out string expected))
             return new(AddStatus.Invalid, Guid.Empty, "Invalid browser copy integrity proof.");
@@ -204,7 +204,7 @@ public sealed partial class DownloadEngine
             if (_jobs.Count != 0 && _jobs.Values.Min(x => x.QueueOrder) == long.MinValue)
                 RebaseQueueOrdersLocked();
             job.QueueOrder = _jobs.Count == 0 ? 0 : _jobs.Values.Min(x => x.QueueOrder) - 1;
-            try { SaveLocked(job, submission); }
+            try { SaveLocked(job, submission, caseId, attemptId); }
             catch
             {
                 body.Claimed = true;

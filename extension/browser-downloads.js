@@ -168,8 +168,8 @@ async function sourceIdentity(url) {
 
 const getChromeDownload = async id => (await chrome.downloads.search({ id }))[0];
 const readBrowserRecords = async () => (await chrome.storage.local.get('browserDownloads')).browserDownloads || {};
-const transferCommand = (transferId, operation, timeout) =>
-  nativeRequest(envelope('browser-transfer', { transferId, operation }), timeout);
+const transferCommand = (transferId, operation, timeout, correlation) =>
+  nativeRequest(envelope('browser-transfer', { transferId, operation, ...acquisitionCorrelation(correlation) }), timeout);
 
 async function armBrowserRecovery() {
   if (!(await chrome.alarms.get(RECOVERY_ALARM)))
@@ -187,7 +187,7 @@ function recoverChromeDownloads() {
           || !['attempted', 'parking', 'parked', 'releasing'].includes(record.stage)) continue;
       // The previous version could park downloads. Stop its native copy before releasing a zero-byte pause.
       const recovery = (async () => {
-        const stopped = await transferCommand(record.transferId, 'abandon', 5000);
+        const stopped = await transferCommand(record.transferId, 'abandon', 5000, record);
         if (!stopped?.ok || !['failed', 'complete'].includes(stopped.data?.state)) return false;
         if (stopped.data.state === 'failed' && record.resumeChrome === true) {
           const item = await getChromeDownload(id);
@@ -228,10 +228,10 @@ chrome.downloads.onCreated.addListener(async item => {
   }
   try {
     if (!await captureCanBegin(generation)) return;
-    await logChromeMiss(item, generation);
+    const decision = await logChromeMiss(item, generation);
     if (item?.state === 'in_progress' && !item.byExtensionId && !item.incognito)
       rememberDownloadFact(observedDownloads, item.id, { startTime: item.startTime });
-    await enrollAutomaticChromeDownload(item, generation);
+    await enrollAutomaticChromeDownload(item, generation, decision);
     void refreshManagedDownloads();
   } catch {}
 });
@@ -449,7 +449,7 @@ async function earlyDirectDownload(message, sender) {
         ...(referer ? { referer } : {}), userAgent: navigator.userAgent }];
       // A server-specified attachment filename wins over the HTML download name.
       if (explicitName && !/;\s*filename\*?\s*=/i.test(disposition)) items[0].fileName = explicitName;
-      const request = envelope(signedItems ? 'browser-submit' : 'browser-capture', { mode: 'download', authorized: !!signedItems, browserProof: proof, items });
+      const request = envelope(signedItems ? 'browser-submit' : 'browser-capture', { mode: 'download', authorized: !!signedItems, browserProof: proof, items, ...acquisitionCorrelation(facts) });
       transferId = request.id;
       facts.stage = 'native-stage';
       rememberDownloadFact(nativeAttempts, url, { caseId, attempt, state: 'pending' });
@@ -461,7 +461,7 @@ async function earlyDirectDownload(message, sender) {
       if (browserOwns()) {
         // No native acceptance has been sent. Leave Chrome's original entry alone,
         // and tell the content script not to replay the suppressed default click.
-        await transferCommand(transferId, 'abandon', 3000).catch(() => {});
+        await transferCommand(transferId, 'abandon', 3000, facts).catch(() => {});
         return chromeOwned;
       }
       const route = VesperPlanner.ownershipRoute({approved:captureAllowed(generation),
@@ -469,27 +469,27 @@ async function earlyDirectDownload(message, sender) {
         chromeExists:browserOwns()});
       if (route.route !== 'native-http') {
         // No accept has been dispatched, so a late staged job cannot publish.
-        await transferCommand(transferId, 'abandon', 3000).catch(() => {});
+        await transferCommand(transferId, 'abandon', 3000, facts).catch(() => {});
         return fallback(staged.code === 'site-capture-disabled' ? undefined : 'native-declined');
       }
       accepting = true;
       facts.stage = 'native-accept';
       const acceptStarted = Date.now();
-      const result = await transferCommand(transferId, 'accept', 5000);
+      const result = await transferCommand(transferId, 'accept', 5000, facts);
       facts.acceptMs = Math.max(0, Date.now() - acceptStarted);
       if (result.ok && ['active', 'complete'].includes(result.data?.state))
         return accepted();
     } catch { /* ambiguous acceptance must be reconciled below */ }
     if (!transferId) return fallback('probe-failed');
     if (!accepting) {
-      await transferCommand(transferId, 'abandon', 3000).catch(() => {});
+      await transferCommand(transferId, 'abandon', 3000, facts).catch(() => {});
       return fallback('native-unavailable');
     }
     // A lost acceptance can still own the file. Query it before deciding whether Chrome may start.
     try {
-      const status = await transferCommand(transferId, 'status', 5000);
+      const status = await transferCommand(transferId, 'status', 5000, facts);
       if (status.ok && ['active', 'complete'].includes(status.data?.state)) return accepted();
-      const stopped = await transferCommand(transferId, 'abandon', 5000);
+      const stopped = await transferCommand(transferId, 'abandon', 5000, facts);
       if (stopped.ok && stopped.data?.state === 'complete') return accepted();
       if (stopped.ok && stopped.data?.state === 'failed') return fallback('native-accept-failed');
     } catch {}

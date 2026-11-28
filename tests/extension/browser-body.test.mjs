@@ -86,6 +86,17 @@ function copy(b, options = {}) {
     fetcher: async () => response(), ...options });
 }
 
+test('case identity follows native begin and finish but not body chunks', async () => {
+  const b = bridge(), caseId = 'a16e7630-9b8e-4412-a38a-a8608fbb1c9b', attemptId = 'e768ce71-81aa-4962-a511-50baf62c5bfe';
+  await copy(b,{correlation:{caseId,attempt:attemptId}});
+  assert.equal(b.messages[0].caseId,caseId);
+  assert.equal(b.messages.at(-1).attemptId,attemptId);
+  assert.ok(b.messages.filter(m=>m.operation==='append').every(m=>m.caseId===undefined && m.attemptId===undefined));
+  const malformed = bridge();
+  await copy(malformed,{correlation:{caseId,attempt:'SECRET'}});
+  assert.ok(malformed.messages.every(m=>m.caseId===undefined && m.attemptId===undefined));
+});
+
 test('same-origin finite blob streams byte-exact chunks through both sides of the relay', async () => {
   const b = bridge();
   const progress = [];

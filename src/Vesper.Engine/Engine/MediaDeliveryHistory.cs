@@ -52,6 +52,11 @@ internal sealed class MediaDeliveryHistory
             ? Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
                 System.Text.Encoding.UTF8.GetBytes(originKey + "\n" + provider + "\n" + mediaId)))
             : null;
+        // Repeated copies of one exact page or resource are not independent trials.
+        if (assetKey is null && Uri.TryCreate(job.OriginalPageUrl ?? job.SourceUrl, UriKind.Absolute, out var resource)
+            && resource.Scheme is "https" or "http" && resource.UserInfo.Length == 0)
+            assetKey = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(
+                provider + "\n" + resource.GetComponents(UriComponents.HttpRequestUrl, UriFormat.UriEscaped))));
         long bytes = 0;
         double speed = 0;
         if (complete && job.DeliveryElapsedMilliseconds is >= 250 and <= 604800000

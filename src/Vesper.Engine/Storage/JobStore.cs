@@ -39,6 +39,7 @@ public sealed record AcquisitionTimelineEvent(Guid? EventId, Guid? CaseId, Guid?
         {
             "native-accepted" or "copy-accepted" or "accepted" or "queued" or "started" => "receipt",
             "duplicate" => "existing-receipt",
+            "managed-chrome-completed" => "chrome-completed",
             "copy-cancelled" or "cancelled" => "cancelled",
             "copy-uncertain" or "uncertain-finish" => "uncertain",
             "copy-failed" or "rejected" => "failure",
@@ -378,7 +379,7 @@ public sealed class JobStore : IDisposable
         $"ON CONFLICT(id) DO UPDATE SET {string.Join(',', Columns.Skip(1).Select(c => $"{c}=excluded.{c}"))};";
 
     /// <summary>Durably writes the job and optional browser submission ID together.</summary>
-    public void Save(DownloadJob job, string? submissionId = null)
+    public void Save(DownloadJob job, string? submissionId = null, Guid? caseId = null, Guid? attemptId = null)
     {
         lock (_gate)
         {
@@ -399,7 +400,29 @@ public sealed class JobStore : IDisposable
                 submitted.Parameters.AddWithValue("$t", Iso(DateTime.UtcNow));
                 submitted.ExecuteNonQuery();
             }
+            if (caseId is Guid c && attemptId is Guid a && c != Guid.Empty && a != Guid.Empty)
+            {
+                using SqliteCommand linked = _db.CreateCommand();
+                linked.Transaction = tx;
+                linked.CommandText = """
+                    INSERT OR IGNORE INTO events(event_id,case_id,attempt_id,job_id,utc,kind,detail,outcome_code,outcome_stage,outcome_type)
+                    VALUES($e,$c,$a,$j,$t,'native-acquisition','','job-created','native-admission','admitted');
+                    """;
+                // New jobs have a unique ID. The link and job survive or roll back together.
+                byte[] hash = System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes($"vesper-admission-v1:{c:D}:{a:D}:{job.Id:D}"));
+                linked.Parameters.AddWithValue("$e", new Guid(hash.AsSpan(0, 16)).ToString("D"));
+                linked.Parameters.AddWithValue("$c", c.ToString("D"));
+                linked.Parameters.AddWithValue("$a", a.ToString("D"));
+                linked.Parameters.AddWithValue("$j", job.Id.ToString("D"));
+                linked.Parameters.AddWithValue("$t", Iso(DateTime.UtcNow));
+                linked.ExecuteNonQuery();
+            }
             tx.Commit();
+            if (caseId.HasValue && attemptId.HasValue)
+            {
+                try { TrimEvents(); }
+                catch (SqliteException) { /* admission is already committed */ }
+            }
         }
     }
 

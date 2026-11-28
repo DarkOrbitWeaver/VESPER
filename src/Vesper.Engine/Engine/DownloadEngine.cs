@@ -314,6 +314,57 @@ public sealed partial class DownloadEngine : IDisposable
         catch (SqliteException) { return false; }
     }
 
+    // Native receipts are recorded before returning to the browser, so loss of a
+    // native message cannot erase the case-to-job link. IDs are advisory only;
+    // no diagnostic field participates in authority, deduplication or byte identity.
+    public void RecordBridgeAcquisition(BridgeRequest request, BridgeResponse? reply = null)
+    {
+        if (request.CaseId is not Guid caseId || request.AttemptId is not Guid attemptId) return;
+        string? operation = request.BrowserBody?.Operation ?? request.Operation;
+        if (request.Type == "browser-body" && operation == "append" || request.Type == "browser-managed" && operation == "watch") return;
+        string stage = request.Type + (operation is null ? "" : "-" + operation);
+        void Write(string code, string outcome, Guid? job = null)
+        {
+            // At most one row per request/phase/receipt. Stable across native retries.
+            byte[] hash = System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(
+                $"vesper-native-acquisition-v1\n{caseId:D}\n{attemptId:D}\n{request.Id}\n{stage}\n{code}\n{outcome}\n{job:D}"));
+            var eventId = new Guid(hash.AsSpan(0, 16));
+            _store.LogBrowserEvent(eventId, caseId, attemptId, job, "native-acquisition", "", DateTime.UtcNow, code, stage, outcome);
+        }
+        try
+        {
+            if (reply is null) { Write("request-received", "observation"); return; }
+            if (reply.Results is { Count: > 0 } results)
+            {
+                foreach (BridgeResult result in results)
+                {
+                    Guid? job = Guid.TryParseExact(result.JobId, "D", out Guid id) ? id : null;
+                    string outcome = result.Status is "rejected" or "failed" or "invalid" or "destination" ? "failure"
+                        : request.Type is "browser-submit" or "browser-capture" && request.BrowserProof is not null
+                            ? result.TransferReady == true ? "staged" : "observation"
+                        : result.Status is "duplicate" or "already-submitted" ? "existing-receipt"
+                        : job.HasValue && result.Status is "started" or "queued" or "accepted" ? "receipt" : "observation";
+                    Write(result.Status, outcome, job);
+                }
+            }
+            else if (reply.Ok && request.Type is "browser-body" or "browser-transfer" && reply.Data is not null)
+            {
+                JsonElement data = JsonSerializer.SerializeToElement(reply.Data, BridgeProtocol.Json);
+                Guid? job = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("jobId", out var value)
+                    && value.ValueKind == JsonValueKind.String && Guid.TryParseExact(value.GetString(), "D", out Guid id) ? id : null;
+                bool accepted = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("accepted", out var flag) && flag.ValueKind == JsonValueKind.True;
+                Write(reply.Code, accepted && job.HasValue ? "receipt" : "observation", job);
+            }
+            else
+            {
+                string outcome = reply.Ok ? "observation" : reply.Code == "cancelled" ? "cancelled"
+                    : reply.Code is "request-interrupted" or "request-error" or "app-unavailable" ? "uncertain" : "failure";
+                Write(reply.Code, outcome);
+            }
+        }
+        catch (SqliteException) { /* diagnostics must not change acquisition results */ }
+    }
+
     private void LogRunEnd(DownloadJob job, string message)
     {
         string? host = Uri.TryCreate(job.SourceUrl, UriKind.Absolute, out Uri? uri) ? uri.Host : null;
@@ -379,10 +430,10 @@ public sealed partial class DownloadEngine : IDisposable
         }
     }
 
-    private void SaveLocked(DownloadJob job, string? submissionId = null)
+    private void SaveLocked(DownloadJob job, string? submissionId = null, Guid? caseId = null, Guid? attemptId = null)
     {
         if (_crashed) throw new FailpointCrash("(after crash) save");
-        try { _store.Save(job, submissionId); }
+        try { _store.Save(job, submissionId, caseId, attemptId); }
         catch (SqliteException ex) { throw new LocalStorageException("The download database could not be written: " + ex.Message, ex); }
     }
 

@@ -183,6 +183,25 @@ test('protected, ambiguous and unauthorized situations never produce an acquisit
   assert.equal(passive.status, 'observe'); assert.notEqual(P.ROUTES[passive.next?.route]?.role, 'acquire');
 });
 
+test('uncertain and accepted native receipts cannot authorize a new acquisition', () => {
+  const run = P.createRun({intent:explicit,sources:[verified('direct')],capabilities:{chromeHandoff:true}});
+  const step = run.next();
+  run.report({route:step.next.route,key:step.next.source,outcome:'uncertain'});
+  assert.equal(run.next().status,'reconcile');
+  assert.throws(()=>run.report({route:'chrome-handoff',outcome:'succeeded'}),/Reconcile/);
+  run.report({route:step.next.route,key:step.next.source,outcome:'succeeded'});
+  assert.equal(run.next().status,'done');
+  assert.equal(P.ownershipRoute({approved:true,nativeReplayVerified:true,acceptanceUncertain:true}).route,null);
+});
+
+test('adapter health distinguishes structural misses from access and policy', () => {
+  for (const code of ['site-refused','network','sign-in','source-expired','rate-limited','protected'])
+    assert.equal(P.lookupDisposition({ok:false,code}).health,null);
+  assert.equal(P.lookupDisposition({ok:false,code:'source-changed'}).health,'structural-miss');
+  assert.equal(P.lookupDisposition({ok:false,code:'blocked'}).stop,true);
+  assert.equal(P.lookupDisposition({ok:true,data:{choices:[{}]}}).health,'usable');
+});
+
 test('Chrome keeps a download it is already receiving', () => {
   const step = P.plan({ intent: explicit, sources: [verified('direct')], capabilities: { chromeDownload: { exists: true, receivingBytes: true } } });
   assert.equal(step.next.route, 'chrome-keep'); assert.equal(step.reason, 'chrome-owns-bytes');

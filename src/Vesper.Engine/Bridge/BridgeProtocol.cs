@@ -21,7 +21,7 @@ public sealed record BridgeRequest(string Id, string Type, string Mode, string? 
     IReadOnlyList<string>? SubtitleLanguages = null, bool IncludeAutoSubtitles = false,
     bool EmbedSubtitles = false, BrowserCompletedFile? CompletedFile = null, BrowserBodyRequest? BrowserBody = null,
     IReadOnlyList<string>? PlaybackFingerprints = null, IReadOnlyList<BridgeHostCredential>? HostCredentials = null,
-    IReadOnlyList<BrowserDiagnostic>? Diagnostics = null);
+    IReadOnlyList<BrowserDiagnostic>? Diagnostics = null, Guid? CaseId = null, Guid? AttemptId = null);
 
 public sealed record BrowserDiagnostic(Guid Id, DateTimeOffset Utc, string Build, string Kind, string Code,
     string? Page, string? Resource, JsonElement Facts);
@@ -80,9 +80,20 @@ public static class BridgeProtocol
                 or "browser-submit" or "browser-capture" or "browser-transfer" or "browser-activity" or "browser-managed" or "browser-body" or "browser-diagnostics"))
             { error = "Unknown request type."; return false; }
 
+            Guid? caseId = null, attemptId = null;
+            if (root.TryGetProperty("caseId", out var caseValue) || root.TryGetProperty("attemptId", out _))
+            {
+                if (type is "hello" or "capture-preflight" or "browser-diagnostics" || caseValue.ValueKind != JsonValueKind.String
+                    || !Guid.TryParseExact(caseValue.GetString(), "D", out Guid c) || c == Guid.Empty
+                    || !root.TryGetProperty("attemptId", out var attemptValue) || attemptValue.ValueKind != JsonValueKind.String
+                    || !Guid.TryParseExact(attemptValue.GetString(), "D", out Guid a) || a == Guid.Empty)
+                { error = "Invalid acquisition correlation."; return false; }
+                caseId = c; attemptId = a;
+            }
+
             if (type == "media-selection-status")
             {
-                request = new BridgeRequest(id, type, "ask", null, []);
+                request = new BridgeRequest(id, type, "ask", null, [], CaseId: caseId, AttemptId: attemptId);
                 return true;
             }
 
@@ -333,7 +344,7 @@ public static class BridgeProtocol
             request = new BridgeRequest(id, type, mode, probeUrl, items, hints, pageTitle,
                 confirmTransfer, mediaSession, formatChoice, browserProof, transferId, operation, activity, clip, mediaAuth,
                 audioTrack, subtitleLanguages, autoSubtitles, embedSubtitles, completedFile, browserBody, playbackFingerprints,
-                hostCredentials.Count > 0 ? hostCredentials : null);
+                hostCredentials.Count > 0 ? hostCredentials : null, CaseId: caseId, AttemptId: attemptId);
             return true;
         }
         catch (Exception ex) when (ex is JsonException or InvalidOperationException or FormatException)

@@ -153,6 +153,20 @@ public sealed class MediaDeliveryHistoryTests
     }
 
     [Fact]
+    public void RepeatedUnknownProgramCopiesDoNotManufactureIndependentRouteEvidence()
+    {
+        var history = new MediaDeliveryHistory();
+        for (int i = 0; i < 20; i++)
+            foreach (var (kind, success) in new[] { (JobKind.Http, true), (JobKind.Hls, false) })
+            {
+                var job = Job("generic", kind, success);
+                job.OriginalPageUrl = "https://media.example/watch?program=same";
+                history.Observe(job);
+            }
+        Assert.Null(history.Preferred("generic", Both, Now, pageUrl: "https://media.example/watch"));
+    }
+
+    [Fact]
     public void RepeatedProgramCopiesDoNotManufactureIndependentRouteEvidence()
     {
         var history = new MediaDeliveryHistory();

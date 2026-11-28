@@ -6,6 +6,53 @@ namespace Vesper.Tests;
 
 public sealed class DiagnosticsTests
 {
+    [Fact]
+    public void New_job_is_linked_to_case_before_any_bridge_reply()
+    {
+        using var harness = new Harness();
+        Guid c = Guid.NewGuid(), a = Guid.NewGuid();
+        var result = harness.Engine.Add(new AddRequest("https://example.com/asset.bin",
+            StartNow: false, InitiallyPaused: true, RequestId: "atomic-case-test", CaseId: c, AttemptId: a));
+        Assert.True(result.Ok);
+        harness.Restart();
+        var row = Assert.Single(harness.Engine.ReadAcquisitionTimeline(c), e => e.Code == "job-created");
+        Assert.Equal(result.JobId, row.JobId);
+        Assert.Equal(a, row.AttemptId);
+        Assert.Equal("admitted", row.Outcome);
+        Assert.Equal(AddStatus.AlreadySubmitted, harness.Engine.Add(new AddRequest("https://example.com/asset.bin",
+            StartNow: false, InitiallyPaused: true, RequestId: "atomic-case-test", CaseId: c, AttemptId: a)).Status);
+        Assert.Single(harness.Engine.ReadAcquisitionTimeline(c), e => e.Code == "job-created");
+    }
+
+    [Fact]
+    public void Native_receipts_survive_lost_browser_reply_and_deduplicate_replays()
+    {
+        Guid caseId = Guid.NewGuid(), attemptId = Guid.NewGuid(), job = Guid.NewGuid();
+        string json = """
+            {"v":2,"type":"media-selection-status","id":"native-receipt-1","caseId":"CASE","attemptId":"ATTEMPT"}
+            """.Replace("CASE", caseId.ToString("D")).Replace("ATTEMPT", attemptId.ToString("D"));
+        Assert.True(BridgeProtocol.TryParse(json, out var request, out string error), error);
+        Assert.Equal(caseId, request.CaseId);
+        Assert.Equal(attemptId, request.AttemptId);
+        Assert.False(BridgeProtocol.TryParse(json.Replace(attemptId.ToString("D"), "SECRET"), out _, out _));
+        Assert.False(BridgeProtocol.TryParse(json.Replace($",\"caseId\":\"{caseId:D}\"", ""), out _, out _));
+        using var harness = new Harness();
+        var receipt = BridgeResponse.Success(request.Id, results: [new BridgeResult("https://private.example/?SECRET", "started", job.ToString("D"), "private")]);
+        harness.Engine.RecordBridgeAcquisition(request);
+        harness.Engine.RecordBridgeAcquisition(request, receipt);
+        harness.Restart();
+        harness.Engine.RecordBridgeAcquisition(request);
+        harness.Engine.RecordBridgeAcquisition(request, receipt);
+        var rows = harness.Engine.ReadAcquisitionTimeline(caseId);
+        Assert.Equal(2, rows.Count);
+        var accepted = Assert.Single(rows, row => row.Outcome == "receipt");
+        Assert.Equal(job, accepted.JobId);
+        Assert.Equal(attemptId, accepted.AttemptId);
+        Assert.All(rows, row => Assert.DoesNotContain("SECRET", row.Detail));
+        harness.Engine.RecordBridgeAcquisition(request with { AttemptId = Guid.NewGuid() }, receipt);
+        Assert.Equal(3, harness.Engine.ReadAcquisitionTimeline(caseId).Count);
+    }
+
     [Theory]
     [InlineData("no-reusable-source", "formats", "failure", "source-evidence")]
     [InlineData("source-changed", "binding", "failure", "player-binding")]

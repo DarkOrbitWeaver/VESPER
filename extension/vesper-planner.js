@@ -23,7 +23,18 @@ globalThis.VesperPlanner = (() => {
     'chrome-keep': { role: 'fallback', cost: 0 },
     'chrome-handoff': { role: 'fallback', cost: 4 }
   });
-  const TERMINAL = new Set(['succeeded', 'unsupported', 'refused']);
+  const TERMINAL = new Set(['succeeded', 'unsupported', 'refused', 'accepted', 'uncertain', 'cancelled', 'blocked']);
+
+  function lookupDisposition(reply) {
+    const code = reply?.code;
+    if (reply?.ok) return { outcome: 'succeeded', stop: false, health: reply.data?.choices?.length ? 'usable' : null };
+    if (['protected', 'blocked', 'rate-limited', 'desktop-version-mismatch'].includes(code))
+      return { outcome: 'blocked', stop: true, health: null };
+    if (['no-media', 'no-reusable-source', 'source-changed', 'unsupported', 'no-choices'].includes(code))
+      return { outcome: 'failed', stop: false, health: 'structural-miss' };
+    if (code === 'source-expired') return { outcome: 'expired', stop: false, health: null };
+    return { outcome: 'failed', stop: false, health: null };
+  }
 
   function sourceRoute(source) {
     if (source.kind === 'hls') return 'native-hls';
@@ -36,10 +47,11 @@ globalThis.VesperPlanner = (() => {
   // Ownership for a user-initiated browser download. An explicit VESPER action or an actual Chrome
   // download is the authority; a model score never is. Chrome keeps bytes it already owns.
   function ownershipRoute({ approved, nativeReplayVerified, originalBytesProven, browserReadAllowed,
-    isOneUse, isPost, isBlob, isDrm, chromeExists, chromeHasBytes } = {}) {
+    isOneUse, isPost, isBlob, isDrm, chromeExists, chromeHasBytes, acceptanceUncertain } = {}) {
     if (isDrm) return { tier: 'unsupported', route: null, reason: 'Protected media' };
     if (!approved) return { tier: 'chrome', route: 'chrome-keep', reason: 'No download authority' };
     if (chromeExists || chromeHasBytes) return { tier: 'chrome', route: 'chrome-keep', reason: 'Chrome already owns the download' };
+    if (acceptanceUncertain) return { tier: 'uncertain', route: null, reason: 'Native ownership is not reconciled' };
     if (originalBytesProven) return { tier: 'original-stream', route: 'browser-body', reason: 'Original stream ownership proven' };
     if (!isOneUse && !isPost && !isBlob && nativeReplayVerified)
       return { tier: 'native', route: 'native-http', reason: 'Independent GET verified replayable' };
@@ -76,6 +88,9 @@ globalThis.VesperPlanner = (() => {
       reason, missing: extra.missing || [], alternatives: extra.alternatives || [], attempts: attempts.length });
 
     if (sources.some(source => source.drm === true)) return result('unsupported', null, 'protected-content');
+    if (attempts.some(item => item.outcome === 'uncertain' || item.outcome === 'accepted'))
+      return result('reconcile', null, 'native-receipt-unresolved', { missing: ['native-receipt'] });
+    if (attempts.some(item => item.outcome === 'blocked')) return result('stopped', null, 'policy-refusal');
     const terminal = attempts.find(item => TERMINAL.has(item.outcome) && ROUTES[item.route]?.role !== 'evidence');
     if (terminal?.outcome === 'succeeded') return result('done', null, 'acquired');
     if (terminal) return result(terminal.outcome === 'unsupported' ? 'unsupported' : 'stopped', null, 'server-' + terminal.outcome);
@@ -155,9 +170,17 @@ globalThis.VesperPlanner = (() => {
         return step;
       },
       report({ route, key = '', outcome, sources }) {
-        if (!ROUTES[route] || !['succeeded', 'failed', 'refused', 'expired', 'unsupported'].includes(outcome)) throw new Error('Invalid plan outcome');
-        if (state.attempts.length >= MAX_ATTEMPTS) throw new Error('Attempt budget exhausted');
-        state.attempts = [...state.attempts, { route, key, outcome }].slice(-MAX_ATTEMPTS * 2);
+        if (!ROUTES[route] || !['succeeded', 'failed', 'refused', 'expired', 'unsupported', 'accepted', 'uncertain', 'cancelled', 'blocked'].includes(outcome)) throw new Error('Invalid plan outcome');
+        const unresolved = state.attempts.findIndex(item => item.route === route && (item.key || '') === key
+          && ['accepted', 'uncertain'].includes(item.outcome));
+        if (unresolved >= 0) {
+          // A receipt query settles the same attempt; it is not a new acquisition.
+          state.attempts = state.attempts.map((item, index) => index === unresolved ? { route, key, outcome } : item);
+        } else {
+          if (state.attempts.some(item => ['accepted', 'uncertain'].includes(item.outcome))) throw new Error('Reconcile native receipt first');
+          if (state.attempts.length >= MAX_ATTEMPTS) throw new Error('Attempt budget exhausted');
+          state.attempts = [...state.attempts, { route, key, outcome }].slice(-MAX_ATTEMPTS * 2);
+        }
         if (Array.isArray(sources)) state.sources = sources.slice(0, MAX_SOURCES);
       },
       revise(changes) { Object.assign(state, changes, { attempts: state.attempts }); },
@@ -204,5 +227,5 @@ globalThis.VesperPlanner = (() => {
       snapshot: () => ({ active: active.size, sites: siteUntil.size, tabs: tabAt.size, refusals: refusals.size }) });
   }
 
-  return Object.freeze({ ROUTES, MAX_ATTEMPTS, plan, createRun, ownershipRoute, sourceRoute, createPrefetchGovernor });
+  return Object.freeze({ ROUTES, MAX_ATTEMPTS, plan, createRun, ownershipRoute, sourceRoute, lookupDisposition, createPrefetchGovernor });
 })();

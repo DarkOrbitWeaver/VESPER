@@ -789,7 +789,7 @@ test('a slow social page verdict is read before any CDN lookup', async () => {
   }
 });
 
-test('a page lookup that keeps being refused stops delaying what the player traffic can answer', async () => {
+test('ambiguous traffic choices do not teach that an adapter is broken', async () => {
   const verified = { ok: true, data: { choices: [{ index: 0, label: '720p', container: 'MP4' }], durationSeconds: 30 } };
   const app = load({ 'media-options': { ok: false, code: 'no-media', message: 'Nothing found.' }, 'media-source-options': verified });
   const play = singleVideoPlayer(app, 'https://www.tiktok.com/@example/video/1234567');
@@ -800,24 +800,24 @@ test('a page lookup that keeps being refused stops delaying what the player traf
     assert.ok(asked.includes('media-source-options'));
   }
   const third = await play(6);
-  assert.equal(third.asked.includes('media-options'), false, 'two refusals: the page lookup no longer comes first');
+  assert.equal(third.asked.includes('media-options'), true, 'ambiguous traffic is not independent proof that the adapter failed');
   assert.ok(third.asked.includes('media-source-options'));
   assert.equal(third.reply.ok, true);
-  assert.doesNotMatch(JSON.stringify(app.localData.vesperExperience), /tiktok|example/);
+  assert.doesNotMatch(JSON.stringify(app.localData.vesperExperience || {}), /tiktok|example/);
 });
 
 test('the refused page lookup is still asked when the player traffic gives nothing, and success restores its place', async () => {
   const resolved = { ok: true, data: { choices: [{ index: 0, label: 'Best quality' }] } };
   const app = load({ 'media-options': resolved, 'media-source-options': { ok: false, code: 'no-media', message: 'Not media.' } });
   for (let count = 0; count < 2; count++)
-    await app.evaluate(`VesperExperience.note('www.tiktok.com', 'page-lookup', 'refused')`);
+    await app.evaluate(`VesperExperience.note('www.tiktok.com', 'page-lookup-v3', 'refused')`);
   const play = singleVideoPlayer(app, 'https://www.tiktok.com/@example/video/1234567');
 
   const first = await play(4);
   assert.equal(first.asked[0], 'media-source-options');
   assert.equal(first.asked.at(-1), 'media-options');
   assert.equal(first.reply.data.choices[0].label, 'Best quality');
-  assert.equal(await app.evaluate(`VesperExperience.promising('www.tiktok.com', 'page-lookup')`), true);
+  assert.equal(await app.evaluate(`VesperExperience.promising('www.tiktok.com', 'page-lookup-v3')`), true);
 
   const second = await play(5);
   assert.deepEqual(second.asked, ['media-options']);
@@ -828,7 +828,7 @@ test('learned traffic-first route cannot bypass a protected or blocked source', 
     const app = load({'media-options': {ok:true,data:{choices:[{index:0,label:'Best'}]}},
       'media-source-options':{ok:false,code}});
     try {
-      for(let i=0;i<2;i++) await app.evaluate(`VesperExperience.note('www.tiktok.com','page-lookup','refused')`);
+      for(let i=0;i<2;i++) await app.evaluate(`VesperExperience.note('www.tiktok.com','page-lookup-v3','refused')`);
       const {reply,asked}=await singleVideoPlayer(app,'https://www.tiktok.com/@example/video/1234567')(4);
       assert.equal(reply.code,code);
       assert.ok(!asked.includes('media-options'));

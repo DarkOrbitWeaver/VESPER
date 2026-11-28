@@ -2241,7 +2241,8 @@
           : 'Downloading · ' + Math.floor(received * 100 / total) + '%';
         if (copy.statusElement?.isConnected) copy.statusElement.textContent = copy.status;
       };
-      const options = { title, signal: controller.signal, onProgress };
+      const options = { title, signal: controller.signal, onProgress,
+        correlation: { caseId: copy.panelMedia.caseId, attempt: copy.panelMedia.copyAttempt } };
       let receipt;
       if (formats.mseExportTracks) {
         const isCurrent = () => playback.get(player) === binding && matchesPickerPlayer(copy.panelMedia)
@@ -3084,7 +3085,7 @@
       let outcome = 'failed';
       try {
         const receipt = await VesperBrowserBody.copyBlob({ url: link.url, origin: location.origin,
-          generated: link, signal: controller.signal });
+          generated: link, signal: controller.signal, correlation: copy });
         noteBrowserCopy(copy.caseId, copy.attempt, 'generated-copy', receipt);
         outcome = 'accepted';
         notify('Browser file accepted by VESPER.');
@@ -3128,7 +3129,7 @@
     generatedCopy = copy;
     let last = 0;
     showContextNotice({ message: 'Opening browser file…' });
-    void VesperBrowserBody.copyBlob({ url: link.url, origin: location.origin, generated: link, signal: controller.signal,
+    void VesperBrowserBody.copyBlob({ url: link.url, origin: location.origin, generated: link, signal: controller.signal, correlation: copy,
       onProgress(received, total) {
         const now = Date.now();
         if (received !== total && now - last < 1000) return;

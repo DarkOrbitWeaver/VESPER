@@ -38,6 +38,29 @@ internal sealed partial class BrowserBridgeHandler(Form1 owner, DownloadEngine e
 
     public async Task<BridgeResponse> HandleAsync(BridgeRequest request, CancellationToken ct)
     {
+        if (request.CaseId is null || request.AttemptId is null) return await HandleCoreAsync(request, ct);
+        engine.RecordBridgeAcquisition(request);
+        try
+        {
+            BridgeResponse reply = await HandleCoreAsync(request, ct);
+            engine.RecordBridgeAcquisition(request, reply);
+            return reply;
+        }
+        catch (OperationCanceledException)
+        {
+            // Cancellation of the connection is not proof that the job was cancelled.
+            engine.RecordBridgeAcquisition(request, BridgeResponse.Fail(request.Id, "request-interrupted", ""));
+            throw;
+        }
+        catch
+        {
+            engine.RecordBridgeAcquisition(request, BridgeResponse.Fail(request.Id, "request-error", ""));
+            throw;
+        }
+    }
+
+    private async Task<BridgeResponse> HandleCoreAsync(BridgeRequest request, CancellationToken ct)
+    {
         switch (request.Type)
         {
             case "hello":
@@ -84,7 +107,7 @@ internal sealed partial class BrowserBridgeHandler(Form1 owner, DownloadEngine e
                 if (request.BrowserBody is { Operation: "begin", Automatic: true, Origin: { } origin }
                     && SiteRule.ForPage(SiteRule.Normalize(preferences().SiteRules), origin) is { NeverCapture: true })
                     return BridgeResponse.Fail(request.Id, "site-capture-disabled", "");
-                return await engine.ReceiveBrowserBodyAsync(request.Id, request.BrowserBody!, ct);
+                return await engine.ReceiveBrowserBodyAsync(request.Id, request.BrowserBody!, ct, request.CaseId, request.AttemptId);
 
             case "browser-transfer":
                 return await BrowserTransferAsync(request, ct);
@@ -191,7 +214,7 @@ internal sealed partial class BrowserBridgeHandler(Form1 owner, DownloadEngine e
             {
                 var job = jobs[index];
                 if (job.IsSubtitle && !primaryAccepted) continue;
-                var result = QueueMedia(job, queue, $"{request.Id}:{index}");
+                var result = QueueMedia(job, queue, $"{request.Id}:{index}", request.CaseId, request.AttemptId);
                 results.Add(result);
                 if (!job.IsSubtitle) primaryAccepted = result.JobId is not null;
             }
@@ -263,7 +286,7 @@ internal sealed partial class BrowserBridgeHandler(Form1 owner, DownloadEngine e
 
             var addRequest = new AddRequest(item.Url, folder, item.FileName, startNow, item.Referer, item.UserAgent,
                 RequestId: $"{request.Id}:{i}", ExpectedSha256: ConfirmedChecksum(item, i, trustedChecksums),
-                Kind: item.Kind == "hls" ? JobKind.Hls : JobKind.Http, Secrets: secrets, BrowserProof: request.BrowserProof);
+                Kind: item.Kind == "hls" ? JobKind.Hls : JobKind.Http, Secrets: secrets, BrowserProof: request.BrowserProof, CaseId: request.CaseId, AttemptId: request.AttemptId);
 
             // A download waiting for a new link continues from this one instead of a second copy being started.
             if (request.ConfirmTransfer && await engine.OfferFreshLinkAsync(addRequest, ct) is { } waiting)

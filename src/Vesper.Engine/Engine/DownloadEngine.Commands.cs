@@ -39,7 +39,7 @@ public sealed record AddRequest(
     string? MediaMetadataJson = null,
     bool InitiallyPaused = false,
     IReadOnlyDictionary<string, string>? HostCookies = null,
-    string? OriginHeader = null);
+    string? OriginHeader = null, Guid? CaseId = null, Guid? AttemptId = null);
 
 public sealed record AddResult(AddStatus Status, Guid JobId, string Message, bool StartDeferred = false)
 {
@@ -304,7 +304,7 @@ public sealed partial class DownloadEngine
                     ? request.MediaPlanJson : null,
                 TotalBytes = request.PieceMapJson is not null && PieceMap.TryParse(request.PieceMapJson, out PieceMap map, out _) ? map.TotalLength : null
             };
-            SaveLocked(job, request.RequestId); // Durably commit before exposing the job in memory.
+            SaveLocked(job, request.RequestId, request.CaseId, request.AttemptId); // Durably commit before exposing the job in memory.
             _jobs[id] = job;
             AddDuplicateCandidateLocked(job);
             if (request.Kind == JobKind.Merge)

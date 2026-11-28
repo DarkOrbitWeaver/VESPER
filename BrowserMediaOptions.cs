@@ -431,13 +431,13 @@ internal sealed partial class BrowserBridgeHandler
         if (jobs.Any(choice => MediaSelectionBlocked(choice, siteRules)))
             return AcceptedMediaSelection(request.Id) is { Ok: true } receipt ? receipt
                 : BridgeResponse.Fail(request.Id, "site-capture-disabled", "This site is set to keep downloads in Chrome.");
-        BridgeResult primary = QueueMedia(jobs[0], queue, request.Id + ":0");
+        BridgeResult primary = QueueMedia(jobs[0], queue, request.Id + ":0", request.CaseId, request.AttemptId);
         if (primary.JobId is null)
             return BridgeResponse.Fail(request.Id, "rejected", primary.Message) with { Results = [primary] };
 
         var results = new List<BridgeResult> { primary };
         for (int index = 1; index < jobs.Count; index++)
-            results.Add(QueueMedia(jobs[index], queue, $"{request.Id}:{index}"));
+            results.Add(QueueMedia(jobs[index], queue, $"{request.Id}:{index}", request.CaseId, request.AttemptId));
         return BridgeResponse.Success(request.Id, message: job.SubtitleNotice ?? "", results: results);
     }
 
@@ -461,7 +461,7 @@ internal sealed partial class BrowserBridgeHandler
         catch (System.Text.Json.JsonException) { return true; }
     }
 
-    internal BridgeResult QueueMedia(MediaDownloadChoice job, bool queue, string requestId)
+    internal BridgeResult QueueMedia(MediaDownloadChoice job, bool queue, string requestId, Guid? caseId = null, Guid? attemptId = null)
     {
         string? destination = SiteRule.ForPage(preferences().SiteRules, job.OriginalPageUrl)?.Folder;
         AddResult added = engine.Add(new AddRequest(job.Url, DestinationFolder: destination, StartNow: !queue,
@@ -471,7 +471,7 @@ internal sealed partial class BrowserBridgeHandler
             MediaThumbnailUrl: job.ThumbnailUrl, MediaExpiresAt: job.ExpiresAt,
             MediaPlanJson: job.MediaPlanJson, MediaFormatId: job.FormatId, Output: job.Output,
             MediaMetadataJson: job.MediaMetadataJson, Secrets: job.Secrets,
-            HostCookies: job.HostCookies, OriginHeader: job.OriginHeader));
+            HostCookies: job.HostCookies, OriginHeader: job.OriginHeader, CaseId: caseId, AttemptId: attemptId));
         string status = added.Status switch
         {
             AddStatus.Added => queue || added.StartDeferred ? "queued" : "started",

@@ -58,14 +58,14 @@ function bodyScope(sender) {
   if (sender?.tab?.incognito || sender?.id !== chrome.runtime.id) return null;
   return VesperIntelligence.safeScope({tabId: sender?.tab?.id, frameId: sender?.frameId ?? 0, documentId: sender?.documentId});
 }
-async function rememberBodyReceipt(transferId, sender) {
+async function rememberBodyReceipt(transferId, sender, correlation) {
   const scope = bodyScope(sender);
   if (!scope) throw new Error('Invalid browser copy scope');
   const write = bodyReceiptWrites.catch(() => {}).then(async () => {
     const stored = (await chrome.storage.session.get(BODY_RECEIPTS))[BODY_RECEIPTS];
     const now = Date.now();
     const entries = (Array.isArray(stored) ? stored : []).filter(entry => entry.expires > now);
-    entries.push({transferId, scope, expires: now + 2 * 60 * 60_000});
+    entries.push({transferId, scope, ...acquisitionCorrelation(correlation), expires: now + 2 * 60 * 60_000});
     await chrome.storage.session.set({[BODY_RECEIPTS]: entries.slice(-64)});
   });
   bodyReceiptWrites = write;
@@ -78,10 +78,11 @@ async function bodyReceiptStatus(message, sender) {
     return {ok:false,code:'missing'};
   await bodyReceiptWrites.catch(() => {});
   const stored = (await chrome.storage.session.get(BODY_RECEIPTS))[BODY_RECEIPTS];
-  if (!Array.isArray(stored) || !stored.some(entry => entry.transferId === id
-      && entry.scope === scope && entry.expires > Date.now()))
+  const entry = Array.isArray(stored) && stored.find(entry => entry.transferId === id
+      && entry.scope === scope && entry.expires > Date.now());
+  if (!entry)
     return {ok:false,code:'missing'};
-  return nativeRequest(envelope('browser-body', {operation:'status',transferId:id,origin:new URL(sender.url).origin + '/'}), 8000);
+  return nativeRequest(envelope('browser-body', {operation:'status',transferId:id,origin:new URL(sender.url).origin + '/',...acquisitionCorrelation(entry)}), 8000);
 }
 
 // A native port exists only during an explicit browser-body copy. No new
@@ -248,8 +249,8 @@ function changePending(change) {
   return write;
 }
 
-async function submit(items, mode, { authorized = false, review = false } = {}) {
-  const request = envelope(review ? 'batch-review' : 'submit', { mode: mode || 'ask', items, authorized });
+async function submit(items, mode, { authorized = false, review = false, correlation } = {}) {
+  const request = envelope(review ? 'batch-review' : 'submit', { mode: mode || 'ask', items, authorized, ...acquisitionCorrelation(correlation) });
   await changePending(pending => {
     pending[request.id] = { request: { ...request, authorized: false, items: items.map(stripSecrets) },
       at: Date.now(), requiresSignIn: authorized };
@@ -279,7 +280,9 @@ async function retryPending(id) {
     return { ok: false, code: 'gone', message: 'Chrome kept this download. Check Chrome for the file.' };
   }
   if (entry.requiresSignIn) return { ok: false, code: 'sign-in-context', message: 'Return to the original page to retry this download.' };
-  return sendSubmission(entry.request);
+  // Preserve the idempotent native request ID; only the retry attempt changes.
+  const correlation = acquisitionCorrelation(entry.request);
+  return sendSubmission({ ...entry.request, ...(correlation.caseId ? { attemptId: crypto.randomUUID() } : {}) });
 }
 
 async function updateBadge(pending) {
@@ -1972,7 +1975,10 @@ async function playerOptions(message, sender) {
     // Only anonymous, exact-input requests share a flight. Signed-in clicks retain their own authorization.
     const pageKey = lookupKey + '|' + JSON.stringify([pageInput.candidates, pageInput.pageTitle]);
     const pageLookup = async () => {
-      const lookup = () => nativeRequest(envelope('media-options', pageInput), 60000);
+      // Anonymous shared discovery can belong to multiple explicit cases; do not
+      // assign a shared native lookup to whichever waiter happened to start it.
+      const lookup = () => nativeRequest(envelope('media-options', { ...pageInput,
+        ...(!prefetch && !sender.tab?.incognito && (auth.authorized || message.refresh === true) ? acquisitionCorrelation(message) : {}) }), 60000);
       const checkedPage = async result => {
         const reply = forCurrentPlayer(result);
         pageOutcome = mediaLookupTrace(reply);
@@ -1996,7 +2002,7 @@ async function playerOptions(message, sender) {
     };
     // Both routes can answer for this player. Where the page lookup keeps being refused, the player's own
     // traffic is asked first and the page lookup becomes the fallback, instead of failing slowly on every click.
-    const lookupStrategy = auth.authorized ? 'page-lookup-signed' : 'page-lookup';
+    const lookupStrategy = auth.authorized ? 'page-lookup-signed-v3' : 'page-lookup-v3';
     if (prefetch) return pageLookup();
     const bothRoutes = !!singleVideo && possibleSources.length > 0;
     const trafficStrategy = 'observed-lookup-v2';
@@ -2016,12 +2022,13 @@ async function playerOptions(message, sender) {
       possibleSources, changedAt, adapterPromising }) : null;
     const witnessedPlayback = possibleSources.some(candidate => exactResources.has(candidate.url) || candidate.sliceEvidence?.length);
     const trafficFirst = serialLookups && witnessedPlayback || lookupRun?.next().next?.route === 'verify-observed';
+    let pageHealth = null;
     const learnLookup = reply => {
-      lookupRun?.report({ route: 'adapter-lookup', outcome: reply.ok ? 'succeeded' : 'failed' });
-      const outcome = reply.ok && reply.data?.choices?.length ? 'verified'
-        : LOOKUP_REFUSALS.includes(reply.code) ? 'refused' : null;
-      return bothRoutes && outcome && experienceCase
-        ? VesperExperience.note(page.hostname, lookupStrategy, outcome, Date.now(), experienceCase).catch(() => {}) : undefined;
+      const disposition = VesperPlanner.lookupDisposition(reply);
+      lookupRun?.report({ route: 'adapter-lookup', outcome: disposition.outcome });
+      pageHealth = disposition.health;
+      return bothRoutes && pageHealth === 'usable' && experienceCase
+        ? VesperExperience.note(page.hostname, lookupStrategy, 'verified', Date.now(), experienceCase).catch(() => {}) : undefined;
     };
     let trafficWork;
     const startTraffic = () => {
@@ -2063,6 +2070,10 @@ async function playerOptions(message, sender) {
       try { reply = await pageLookup(); }
       finally { if (hedge !== null) clearTimeout(hedge); }
       await learnLookup(reply);
+      // Page-only access/rate refusals on non-social sites do not invalidate a distinct,
+      // already observed resource. Its own native verification remains mandatory.
+      if (VesperPlanner.lookupDisposition(reply).stop && (serialLookups
+          || !['blocked', 'rate-limited'].includes(reply.code))) return reply;
       if (possibleSources.length === 0) {
         if (reply.ok) return reply;
         // An exact observed player resource can be checked without the page
@@ -2122,8 +2133,11 @@ async function playerOptions(message, sender) {
       const usable = distinctVerifiedDeliveries(association.nodes.filter(node => node.compatible).map(node => node.entry),
         auth.authorized === true);
       if (association.selected && !association.selected.source.sliceEvidence && usable.includes(association.selected)) {
-        if (bothRoutes && experienceCase)
+        if (bothRoutes && experienceCase) {
           await VesperExperience.note(page.hostname, trafficStrategy, 'verified', Date.now(), experienceCase).catch(() => {});
+          if (pageHealth === 'structural-miss')
+            await VesperExperience.note(page.hostname, lookupStrategy, 'refused', Date.now(), experienceCase).catch(() => {});
+        }
         return checkedSourceReply(association.selected.reply, association.selected.source, auth);
       }
       // Timing found these, so the user confirms which one is this player, even when only one
@@ -2487,7 +2501,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         if (!safe.length) return { ok: false, code: 'invalid', message: 'No reusable file addresses were selected.' };
         // Untrusted content can propose links, never skip the native confirmation or choose a disk path.
         const signed = await withSignIn(safe, { frame: { tabId: sender.tab.id, frameId: sender.frameId ?? 0 }, userGesture: true, incognito: sender.tab.incognito });
-        return submit(signed.items, 'ask', { authorized: signed.authorized, review: true });
+        return submit(signed.items, 'ask', { authorized: signed.authorized, review: true,
+          correlation: sender.tab?.incognito ? null : message });
       }
       case 'media-element': {
         // Renew the bounded media response observer for a tab with a video.
@@ -2545,11 +2560,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         if (!extensionPage && (!await matchesFormatEvidence(session.evidence, message, sender)
             || formatSessions.get(mediaSession) !== session || session.expires <= Date.now())) {
           // A stale guard cannot authorize a new job. Query only the existing receipt.
-          const receipt = await nativeRequest(envelope('media-selection-status', { id }), 5000);
+          const receipt = await nativeRequest(envelope('media-selection-status', { id,
+            ...(!sender.tab?.incognito ? acquisitionCorrelation(message) : {}) }), 5000);
           return receipt?.ok ? receipt : expiredFormats();
         }
         return nativeRequest(envelope('media-select', {
           id,
+          ...(!sender.tab?.incognito ? acquisitionCorrelation(message) : {}),
           mediaSession, formatChoice, mode, range, audioTrack, subtitles, includeAutoSubtitles, embedSubtitles
         }), 25000);
       }
@@ -2567,6 +2584,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         // Media authorization follows the same approved, page-scoped path as media options.
         return nativeRequest(envelope('media-picker', {
           ...await mediaAuthorization(pageUrl, sender, { userGesture: !!trustedContentPage }),
+          ...(!sender.tab?.incognito ? acquisitionCorrelation(message) : {}),
           url: pageUrl, pageTitle: message.title || state.title || '',
           candidates: []
         }));
@@ -2575,7 +2593,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       case 'retry': return retryPending(message.id);
       case 'submit': {
         const { items, authorized } = await withSignIn(message.items.map((i) => ({ referer: message.pageUrl, userAgent: navigator.userAgent, ...i })));
-        return submit(items, message.mode || 'download', { authorized });
+        return submit(items, message.mode || 'download', { authorized, correlation: sender.tab?.incognito ? null
+          : { caseId: crypto.randomUUID(), attemptId: crypto.randomUUID() } });
       }
       default: return { ok: false, code: 'unknown', message: 'Unknown message.' };
     }
@@ -2700,7 +2719,7 @@ async function runContextAction(info, tab) {
   const observation = { type: 'context-submit', caseId: crypto.randomUUID(), attempt: crypto.randomUUID() };
   const sender = { tab, url: info.frameUrl || info.pageUrl || tab?.url };
   let reply;
-  try { reply = await submit(items, 'download', { authorized }); }
+  try { reply = await submit(items, 'download', { authorized, correlation: tab?.incognito ? null : observation }); }
   catch (error) {
     void observeMediaAcquisition(observation, sender, { ok: false, code: 'extension-error' }).catch(() => {});
     throw error;

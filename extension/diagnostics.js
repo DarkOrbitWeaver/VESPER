@@ -28,6 +28,11 @@ const failureFields = new Set([
 
 const diagnosticCaseId = value => typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value) ? value.toLowerCase() : undefined;
 
+function acquisitionCorrelation(value) {
+  const caseId = diagnosticCaseId(value?.caseId), attemptId = diagnosticCaseId(value?.attemptId ?? value?.attempt);
+  return caseId && attemptId ? { caseId, attemptId } : {};
+}
+
 function diagnosticFacts(facts) {
   const result = {};
   for (const [key, value] of Object.entries(facts || {})) {

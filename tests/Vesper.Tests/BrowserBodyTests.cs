@@ -28,6 +28,24 @@ public sealed class BrowserBodyTests
     }
 
     [Fact]
+    public async Task BrowserBodyAdmissionLinksCaseBeforeReplyIsRecorded()
+    {
+        using var h = new Harness();
+        byte[] bytes = [1, 2, 3, 4, 5];
+        Guid c = Guid.NewGuid(), a = Guid.NewGuid();
+        Assert.True((await Send(h, Begin(bytes.Length, "body.bin"))).Ok);
+        Assert.True((await Send(h, Append(0, bytes))).Ok);
+        Guid job = AcceptedId(await h.Engine.ReceiveBrowserBodyAsync("atomic-body-001", Finish(), default, c, a));
+        await h.WaitForStateAsync(job, JobState.Completed);
+        h.Restart();
+        var row = Assert.Single(h.Engine.ReadAcquisitionTimeline(c), e => e.Code == "job-created");
+        Assert.Equal(job, row.JobId);
+        Assert.Equal(a, row.AttemptId);
+        Assert.Equal(job, AcceptedId(await h.Engine.ReceiveBrowserBodyAsync("atomic-body-001", Finish(), default, c, a)));
+        Assert.Single(h.Engine.ReadAcquisitionTimeline(c), e => e.Code == "job-created");
+    }
+
+    [Fact]
     public void ProtocolRejectsPathsCredentialsOversizedAndMalformedChunks()
     {
         const string begin = """

@@ -28,6 +28,7 @@ public sealed class OnlineLearner
     {
         public string Salt { get; set; } = Guid.NewGuid().ToString("N");
         public Dictionary<string, ArmPosterior> Arms { get; set; } = new(StringComparer.Ordinal);
+        public Dictionary<string, long> Receipts { get; set; } = new(StringComparer.Ordinal);
         public Dictionary<string, double> SourceWeightDeltas { get; set; } = new(StringComparer.Ordinal);
     }
 
@@ -41,12 +42,21 @@ public sealed class OnlineLearner
         LoadFromDisk();
     }
 
-    public void RecordRouteOutcome(string domainOrProvider, string route, bool succeeded, double bytesPerSecond = 0, DateTimeOffset? now = null)
+    public void RecordRouteOutcome(string domainOrProvider, string route, bool succeeded, double bytesPerSecond = 0, DateTimeOffset? now = null, string? receiptKey = null)
     {
         long ts = (now ?? DateTimeOffset.UtcNow).ToUnixTimeMilliseconds();
         lock (_gate)
         {
             string key = HashKey(domainOrProvider, route);
+            if (receiptKey is { Length: > 0 and <= 8192 })
+            {
+                string receipt = HashKey(key, "receipt:" + (succeeded ? "positive:" : "negative:") + receiptKey);
+                const long day = 24 * 60 * 60 * 1000;
+                if (_state.Receipts.TryGetValue(receipt, out long previous) && previous >= ts - day) return;
+                _state.Receipts[receipt] = ts;
+                foreach (string stale in _state.Receipts.Where(pair => pair.Value < ts - day).Select(pair => pair.Key).ToArray()) _state.Receipts.Remove(stale);
+                foreach (string oldest in _state.Receipts.OrderBy(pair => pair.Value).Take(Math.Max(0, _state.Receipts.Count - 1024)).Select(pair => pair.Key).ToArray()) _state.Receipts.Remove(oldest);
+            }
             ArmPosterior decayed = GetDecayedLocked(key, ts);
             double alpha = decayed.Alpha + (succeeded ? 1.0 : 0.0);
             double beta = decayed.Beta + (succeeded ? 0.0 : 1.0);
@@ -185,6 +195,9 @@ public sealed class OnlineLearner
                 && arm.UpdatedUnixMs >= 0 && arm.UpdatedUnixMs <= DateTimeOffset.MaxValue.ToUnixTimeMilliseconds())
                 .OrderByDescending(pair => pair.Value.UpdatedUnixMs).Take(MaxArms)
                 .ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal);
+            loaded.Receipts = (loaded.Receipts ?? new()).Where(pair => pair.Key.Length == 24 && pair.Key.All(Uri.IsHexDigit)
+                && pair.Value >= 0 && pair.Value <= DateTimeOffset.MaxValue.ToUnixTimeMilliseconds())
+                .OrderByDescending(pair => pair.Value).Take(1024).ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal);
             loaded.SourceWeightDeltas = loaded.SourceWeightDeltas.Where(pair =>
                 FeatureSchema.SourceAssociation.Features.Contains(pair.Key)
                 && double.IsFinite(pair.Value) && Math.Abs(pair.Value) <= 4)

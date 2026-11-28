@@ -76,10 +76,13 @@ function managedProgress(item, profile) {
   };
 }
 
-async function rememberManaged(item, generation) {
+async function rememberManaged(item, generation, correlation) {
   await updateManagedItems(items => {
     if (generation !== undefined && !captureAllowed(generation)) return items;
-    return [...items.filter(row => row.id !== item.id), { id: item.id, startTime: item.startTime }].slice(-MAX_MANAGED_DOWNLOADS);
+    const prior = items.find(row => row.id === item.id && sameDownload(row, item));
+    const identity = acquisitionCorrelation(prior);
+    return [...items.filter(row => row.id !== item.id), { id: item.id, startTime: item.startTime,
+      ...(identity.caseId ? identity : acquisitionCorrelation(correlation)) }].slice(-MAX_MANAGED_DOWNLOADS);
   });
 }
 
@@ -116,13 +119,15 @@ async function continueManagedDownload(id, startTime) {
     if (!managedCandidate(item) || item.state !== 'in_progress' || item.startTime !== startTime)
       return { ok: false, message: 'Chrome has already finished or stopped this download.' };
     const profile = await managedProfileId();
+    const prior = await logChromeMiss(item, captureGeneration, false).catch(() => null);
+    const correlation = { caseId: diagnosticCaseId(prior?.caseId) || crypto.randomUUID(), attemptId: crypto.randomUUID() };
     const reply = await nativeRequest(envelope('browser-managed', {
-      operation: 'connect', profile, files: [managedProgress(item, profile)]
+      operation: 'connect', profile, files: [managedProgress(item, profile)], ...acquisitionCorrelation(correlation)
     }), 15000);
     if (!reply?.ok) return reply;
     if (reply.data?.blocked?.includes(managedId(item, profile)))
       return { ok: false, message: 'This site is set to keep downloads in Chrome.' };
-    await rememberManaged(item);
+    await rememberManaged(item, undefined, correlation);
     void refreshManagedDownloads();
     return { ok: true, message: 'Chrome is still downloading this file. You can follow it in VESPER.' };
   } finally {
@@ -161,7 +166,13 @@ async function refreshManaged() {
     if (nativeOwnsManagedItem(item, records) || !managedCandidate(item)) continue;
     if (item.state === 'in_progress') {
       if (files.length < 32) files.push(managedProgress(item, profile));
-    } else if (item.state === 'complete') forget.push(entry);
+    } else if (item.state === 'complete') {
+      const correlation = acquisitionCorrelation(entry);
+      if (correlation.caseId && await captureCanBegin() && !matchesNeverCaptureHost(item))
+        await recordAcquisitionEvent('managed-chrome-completed', item.referrer, item.url, {
+          caseId: correlation.caseId, attempt: correlation.attemptId, stage: 'chrome-managed', browserId: item.id, state: item.state });
+      forget.push(entry);
+    }
   }
   await forgetManaged(forget);
   if (!files.length && !managedPort) return;
@@ -201,9 +212,12 @@ async function refreshManaged() {
   managedPort.postMessage(envelope('browser-managed', { operation: 'watch', profile, files }));
 }
 
-async function enrollAutomaticChromeDownload(item, generation) {
+async function enrollAutomaticChromeDownload(item, generation, decision) {
   if (!managesChromeDownloads() || item?.state !== 'in_progress' || !managedCandidate(item)
       || !await captureCanBegin(generation)) return;
   await siteRulesLoaded;
-  if (!matchesNeverCaptureHost(item)) await rememberManaged(item, generation);
+  if (!matchesNeverCaptureHost(item)) await rememberManaged(item, generation, {
+    caseId: diagnosticCaseId(decision?.caseId) || crypto.randomUUID(),
+    attemptId: diagnosticCaseId(decision?.attempt) || crypto.randomUUID()
+  });
 }

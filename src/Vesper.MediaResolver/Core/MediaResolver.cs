@@ -190,11 +190,15 @@ public sealed class DefaultMediaResolver : IMediaResolver, IDisposable
         }
 
         MediaDiscoveryResult? result = null;
+        string? winner = null;
+        var structuralMisses = new HashSet<string>(StringComparer.Ordinal);
+        string healthScope = request.Url.GetLeftPart(UriPartial.Authority) + "|discovery-v2";
+        string receiptKey = request.Url.GetComponents(UriComponents.HttpRequestUrl, UriFormat.UriEscaped);
         var matches = _descriptors.Where(descriptor => descriptor.Matches(request.Url)).ToArray();
         bool hasAlternative = matches.Length >= 2 && matches[0].Id == "declarative-pack";
         if (hasAlternative)
         {
-            string? preferred = _routeLearner.Value.SelectBestRoute(request.Url.GetLeftPart(UriPartial.Authority),
+            string? preferred = _routeLearner.Value.SelectBestRoute(healthScope,
                 [matches[1].Id, matches[0].Id], svc.Now);
             if (preferred == matches[1].Id) (matches[0], matches[1]) = (matches[1], matches[0]);
         }
@@ -205,12 +209,9 @@ public sealed class DefaultMediaResolver : IMediaResolver, IDisposable
             bool fallback = answer.Error?.Code == MediaErrorCode.NotThisSite
                 || answer.Error is { Code: MediaErrorCode.NoDownloadableMedia, BrowserMayHelp: true }
                 || answer.Error?.Code is MediaErrorCode.UnsupportedSite or MediaErrorCode.SourceExpired;
-            if (hasAlternative && index < 2 && (answer.IsSuccess || fallback))
-            {
-                // A route only gets a positive outcome after its answer passes
-                // final validation. This is not a label for correct media identity.
-                _routeLearner.Value.RecordRouteOutcome(request.Url.GetLeftPart(UriPartial.Authority), descriptor.Id, answer.IsSuccess, now: svc.Now);
-            }
+            if (answer.IsSuccess) winner = descriptor.Id;
+            else if (answer.Error?.Code is MediaErrorCode.NoDownloadableMedia or MediaErrorCode.SourceChanged or MediaErrorCode.UnsupportedSite)
+                structuralMisses.Add(descriptor.Id);
             if (answer.Error?.Code == MediaErrorCode.NotThisSite) continue;
             if (answer.IsSuccess || result is null || !fallback) result = answer;
             if (!hasAlternative || index != 0 || !fallback) break;
@@ -221,8 +222,16 @@ public sealed class DefaultMediaResolver : IMediaResolver, IDisposable
             var generic = browserResult ?? ResultFinalizer.Finalize(await GetAdapter(GenericAdapter.Descriptor, svc).ResolveAsync(request, ct).ConfigureAwait(false), _options, svc.Now);
             // Keep a specific adapter's precise error when the generic scan finds nothing either.
             if (result is null || generic.IsSuccess) result = generic;
+            if (generic.IsSuccess) winner = GenericAdapter.Descriptor.Id;
         }
 
+        // Health measures usable discovery, not player identity. Count structural misses only when another route works.
+        if (winner is not null && result.IsSuccess && result.Item?.Representations.Count > 0)
+        {
+            _routeLearner.Value.RecordRouteOutcome(healthScope, winner, true, now: svc.Now, receiptKey: receiptKey);
+            foreach (string missed in structuralMisses.Where(route => route != winner))
+                _routeLearner.Value.RecordRouteOutcome(healthScope, missed, false, now: svc.Now, receiptKey: receiptKey);
+        }
         if (cacheable && result.IsSuccess) _cache!.Set(cacheKey, result, svc.Now, _options.CacheTtl);
         return result;
     }
