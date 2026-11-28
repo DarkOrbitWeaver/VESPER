@@ -1100,7 +1100,10 @@ public static class Diagnostics
                 {
                     schemaVersion = 2, events = acquisition, cases
                 }, BridgeProtocol.Json));
-                AddText(archive, "contents.txt", "This archive contains system details, the scrubbed event log and a bounded acquisition timeline. It excludes download files, settings, databases, cookies and authorization headers. Event details may include filenames; review before sharing.");
+                bool developmentTrace = engine.Options.EnableDevelopmentTrace && AddDevelopmentTrace(archive,
+                    Path.Combine(engine.Options.DataDirectory, "development-trace.jsonl"));
+                AddText(archive, "contents.txt", "This archive contains system details, the scrubbed event log and a bounded acquisition timeline. It excludes download files, settings, databases, cookies and authorization headers. Event details may include filenames; review before sharing."
+                    + (developmentTrace ? " The development trace contains flushed diagnostic observations; review before sharing." : ""));
             }
             File.Move(temporary, target, overwrite: true);
         }
@@ -1111,6 +1114,29 @@ public static class Diagnostics
             catch (UnauthorizedAccessException) { }
             throw;
         }
+    }
+
+    private static bool AddDevelopmentTrace(ZipArchive archive, string path)
+    {
+        if (!File.Exists(path)) return false;
+        FileStream source;
+        try { source = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete); }
+        catch (IOException) { return false; }
+        catch (UnauthorizedAccessException) { return false; }
+        using (source)
+        using (var reader = new StreamReader(source, Encoding.UTF8))
+        using (var target = archive.CreateEntry("development-trace.jsonl", CompressionLevel.Fastest).Open())
+        using (var writer = new StreamWriter(target, new UTF8Encoding(false)))
+        {
+            // A concurrent append may leave a partial final record. Include only complete JSON observations.
+            while (reader.ReadLine() is { } line)
+            {
+                try { using var record = JsonDocument.Parse(line); }
+                catch (JsonException) { continue; }
+                writer.WriteLine(line);
+            }
+        }
+        return true;
     }
 
     private static void AddText(ZipArchive archive, string name, string value)

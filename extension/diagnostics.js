@@ -22,6 +22,7 @@ const failureFields = new Set([
   'proof', 'attachment', 'ranges', 'redirected', 'query', 'named', 'signedIn', 'reuse', 'native', 'finalRoute',
   'chromeError', 'chromeStarted', 'routeMatch', 'elapsedMs', 'nativeMs', 'dispatchMs', 'probeMs', 'acceptMs', 'stageMs', 'clickToAcceptMs',
   'source', 'ready', 'generation', 'playing', 'height', 'durationMs', 'preview', 'refresh', 'quick', 'serviceWorker',
+  'route', 'reason', 'worker', 'multiplePlayers', 'sourceKind', 'scoped', 'eligible', 'rejected', 'ranked', 'verified', 'compatible', 'selected', 'expired', 'conflict', 'expectedDurationMs', 'actualDurationMs', 'expectedHeight', 'actualHeight', 'fingerprints', 'paths', 'groups', 'direct', 'witnessed', 'index', 'budget', 'hasAudio', 'hasVideo', 'cacheHit', 'prefetch', 'policy', 'dropped',
   'boundPlayer', 'boundPost', 'responses', 'exactMatches', 'candidates', 'postLookup', 'observedLookups',
   'witnesses', 'witnessPaths', 'objectKind', 'contentBuild', 'tracks', 'completeTracks', 'retainedBytes', 'bodyProof', 'attemptedBody', 'subtitleFailures'
 ]);
@@ -79,6 +80,22 @@ function recordStartupTiming(timing, correlation) {
   return startupWrites;
 }
 
+function developmentDiagnosticsEnabled() {
+  const manifest = chrome.runtime.getManifest?.();
+  return String(manifest?.version_name || manifest?.version || '').includes('-aaa.');
+}
+
+function developmentStep(message, sender, page, stage, code, facts = {}, resource) {
+  if (!developmentDiagnosticsEnabled() || message.prefetch === true || sender.tab?.incognito
+      || !diagnosticCaseId(message.caseId) || !captureAllowed(captureGeneration)
+      || matchesNeverCaptureHost({ url:page.href, referrer:sender.url })) return;
+  // No URLs beyond the existing route sanitizer, no credentials or payloads.
+  void recordFailure('development-step', code, page.href, resource, {
+    caseId: diagnosticCaseId(message.caseId), attempt: diagnosticCaseId(message.attempt),
+    generation: message.generation, stage, ...facts
+  });
+}
+
 function recordFailure(kind, code, page, resource, facts = {}) {
   const manifest = chrome.runtime.getManifest?.();
   const build = diagnosticToken(manifest?.version_name || manifest?.version);
@@ -90,7 +107,20 @@ function recordFailure(kind, code, page, resource, facts = {}) {
   const write = logWrites.then(async () => {
     const saved = await chrome.storage.local.get(failureLogKey);
     const previous = Array.isArray(saved[failureLogKey]) ? saved[failureLogKey] : [];
-    await chrome.storage.local.set({ [failureLogKey]: [...previous.slice(-191), entry] });
+    if (!developmentDiagnosticsEnabled()) {
+      await chrome.storage.local.set({ [failureLogKey]: [...previous.slice(-191), entry] });
+      if (logSending) logAddedWhileSending = true;
+      scheduleFailureExport();
+      return entry;
+    }
+    const capacity = 2048;
+    // Prefer unacknowledged evidence over already exported entries.
+    const pending = previous.filter(item => !item.exported);
+    const keep = pending.length >= capacity - 1 ? pending.slice(-(capacity - 1))
+      : [...previous.filter(item => item.exported).slice(-(capacity - 1 - pending.length)), ...pending];
+    const lost = Math.max(0, pending.length - (capacity - 1));
+    if (lost && developmentDiagnosticsEnabled()) entry.facts.dropped = lost;
+    await chrome.storage.local.set({ [failureLogKey]: [...keep.slice(-(capacity - 1)), entry] });
     if (logSending) logAddedWhileSending = true;
     scheduleFailureExport();
     return entry;

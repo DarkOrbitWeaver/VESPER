@@ -25,11 +25,16 @@ public class ResolverCoreTests
         const string url = "https://media.generic-fixture.example/a.mp4";
         var h = new FakeHttpHandler().AddMedia(url, "video/mp4");
         var item = expired ? T.Item(T.Video("expired", 720) with { ExpiresAt = DateTimeOffset.UtcNow.AddDays(-1) }) : T.Item();
-        using var resolver = new DefaultMediaResolver(T.Options(), h, [Fixed(MediaDiscoveryResult.FromItem(item))]);
+        var observations = new List<DiscoveryDecision>();
+        using var resolver = new DefaultMediaResolver(new ResolverOptions { CacheTtl = TimeSpan.Zero,
+            DevelopmentDecision = observations.Add }, h, [Fixed(MediaDiscoveryResult.FromItem(item))]);
         var result = await resolver.ResolveAsync(T.Req(url), CancellationToken.None);
         Assert.True(result.IsSuccess, result.Error?.Diagnostic);
         Assert.Contains(result.Item!.Representations, rep => rep.Url.AbsoluteUri == url);
         Assert.NotEmpty(h.Requests);
+        Assert.Contains(observations, step => step.Phase == "route-finalized" && step.Route == "fixture" && step.After == 0);
+        Assert.Contains(observations, step => step.Phase == "route-finalized" && step.Route == "generic-fallback" && step.After > 0);
+        Assert.Contains(observations, step => step.Phase == "lookup-finished" && step.NetworkRequests > 0);
     }
 
     [Theory]

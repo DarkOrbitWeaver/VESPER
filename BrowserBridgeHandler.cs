@@ -13,6 +13,14 @@ internal sealed partial class BrowserBridgeHandler(Form1 owner, DownloadEngine e
     // Network settings are fixed for the engine lifetime. Share the resolver's
     // bounded HTTP pool and metadata cache across concurrent picker requests.
     private readonly object _resolverGate = new();
+    private readonly AsyncLocal<BridgeRequest?>? _developmentRequest = engine?.Options.EnableDevelopmentTrace == true ? new() : null;
+    private void RecordResolverDecision(DiscoveryDecision decision)
+    {
+        BridgeRequest? request = _developmentRequest?.Value;
+        engine.RecordDevelopmentStep("resolver", decision.Phase, "observation",
+            new { decision, requestId = Guid.TryParse(request?.Id, out var id) ? id : (Guid?)null },
+            request?.CaseId, request?.AttemptId);
+    }
     private DefaultMediaResolver? _sharedResolver;
     private bool _resolverClosed;
     private DefaultMediaResolver SharedResolver
@@ -22,7 +30,8 @@ internal sealed partial class BrowserBridgeHandler(Form1 owner, DownloadEngine e
             lock (_resolverGate)
             {
                 ObjectDisposedException.ThrowIf(_resolverClosed, this);
-                return _sharedResolver ??= new DefaultMediaResolver(EngineHost.MediaNetwork(options: engine.Options, persistRouteHistory: true));
+                return _sharedResolver ??= new DefaultMediaResolver(EngineHost.MediaNetwork(options: engine.Options, persistRouteHistory: true,
+                    developmentDecision: _developmentRequest is null ? null : RecordResolverDecision));
             }
         }
     }
@@ -37,6 +46,15 @@ internal sealed partial class BrowserBridgeHandler(Form1 owner, DownloadEngine e
     }
 
     public async Task<BridgeResponse> HandleAsync(BridgeRequest request, CancellationToken ct)
+    {
+        if (_developmentRequest is null) return await HandleRecordedAsync(request, ct);
+        BridgeRequest? previous = _developmentRequest.Value;
+        _developmentRequest.Value = request;
+        try { return await HandleRecordedAsync(request, ct); }
+        finally { _developmentRequest.Value = previous; }
+    }
+
+    private async Task<BridgeResponse> HandleRecordedAsync(BridgeRequest request, CancellationToken ct)
     {
         if (request.CaseId is null || request.AttemptId is null) return await HandleCoreAsync(request, ct);
         engine.RecordBridgeAcquisition(request);

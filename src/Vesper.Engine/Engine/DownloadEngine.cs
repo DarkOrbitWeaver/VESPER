@@ -65,7 +65,8 @@ public sealed partial class DownloadEngine : IDisposable
         HttpTransport? http = null;
         try
         {
-            http = new HttpTransport(options);
+            http = new HttpTransport(options, options.EnableDevelopmentTrace
+                ? (jobId, code, outcome, facts) => RecordDevelopmentStep("http", code, outcome, facts, jobId: jobId) : null);
             _store = store;
             if (options.EnableDevelopmentTrace) store.EnableDevelopmentTrace(options.DiagnosticBuild);
             _http = http;
@@ -289,6 +290,16 @@ public sealed partial class DownloadEngine : IDisposable
         catch (SqliteException) { /* logging must never take a download down */ }
     }
 
+    // This path never inserts verbose development steps into the operational database.
+    public void RecordDevelopmentStep<T>(string stage, string code, string outcome, T facts,
+        Guid? caseId = null, Guid? attemptId = null, Guid? jobId = null)
+    {
+        if (!Options.EnableDevelopmentTrace) return;
+        try { _store.TraceDevelopmentStep(caseId, attemptId, jobId, stage, code, outcome,
+            JsonSerializer.Serialize(facts, BridgeProtocol.Json)); }
+        catch (Exception) { /* optional instrumentation cannot affect acquisition */ }
+    }
+
     private string LogDetail(string detail) =>
         Diagnostics.Scrub(Options.DiagnosticBuild is { Length: > 0 } build ? $"build={build} {detail}" : detail);
 
@@ -298,6 +309,8 @@ public sealed partial class DownloadEngine : IDisposable
         {
             foreach (BrowserDiagnostic entry in entries)
             {
+                // A mismatched development extension must not activate verbose logging in a stable desktop.
+                if (entry.Kind == "development-step" && !Options.EnableDevelopmentTrace) continue;
                 string detail = JsonSerializer.Serialize(new
                 {
                     entry.Id, extension = entry.Build, entry.Code, entry.Page, entry.Resource, entry.Facts
@@ -532,6 +545,7 @@ public sealed partial class DownloadEngine : IDisposable
         bool timingEligible = session.CommittedAtStart == 0 && session.Job.RetryCount == 0
             && string.IsNullOrEmpty(session.Job.PreviousUrls) && session.Limiter.BytesPerSecond == 0
             && GlobalLimiter.BytesPerSecond == 0;
+        if (Options.EnableDevelopmentTrace) _http.SetDevelopmentJob(session.Job.Id);
         try
         {
             outcome = await new JobRunner(this, session, _http).RunAsync().ConfigureAwait(false);
@@ -547,6 +561,7 @@ public sealed partial class DownloadEngine : IDisposable
         {
             outcome = RunOutcome.NeedsAttention("unexpected", "Unexpected error: " + ex.Message);
         }
+        finally { if (Options.EnableDevelopmentTrace) _http.SetDevelopmentJob(null); }
         TimeSpan? elapsed = timingEligible && session.Limiter.Revision == localRevision
             && GlobalLimiter.Revision == globalRevision ? System.Diagnostics.Stopwatch.GetElapsedTime(started) : null;
         OnRunFinished(session, outcome, elapsed);

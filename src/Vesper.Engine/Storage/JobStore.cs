@@ -152,15 +152,15 @@ public sealed class JobStore : IDisposable
     private readonly string _path;
     private readonly object _gate = new();
     private int _eventsSinceTrim;
-    private string? _developmentTracePath;
-    private string? _developmentBuild;
+    private DevelopmentTraceWriter? _developmentTrace;
+    private string? _developmentTracePath => _developmentTrace?.Path;
 
     public void EnableDevelopmentTrace(string? build)
     {
         lock (_gate)
         {
-            _developmentBuild = build;
-            _developmentTracePath = Path.Combine(Path.GetDirectoryName(_path)!, "development-trace.jsonl");
+            if (_developmentTrace is not null) return;
+            _developmentTrace = new DevelopmentTraceWriter(Path.Combine(Path.GetDirectoryName(_path)!, "development-trace.jsonl"), build);
             TraceEvent(null, null, null, null, DateTime.UtcNow, "trace-started", "", "trace-started", "native-startup", "observation");
         }
     }
@@ -168,19 +168,13 @@ public sealed class JobStore : IDisposable
     private void TraceEvent(Guid? eventId, Guid? caseId, Guid? attemptId, Guid? jobId, DateTime utc,
         string kind, string detail, string? code, string? stage, string? outcome)
     {
-        if (_developmentTracePath is not string path) return;
-        try
-        {
-            var row = new AcquisitionTimelineEvent(eventId, caseId, attemptId, jobId, Iso(utc), kind,
-                Diagnostics.Scrub(detail), code, stage, outcome);
-            File.AppendAllText(path, JsonSerializer.Serialize(new { schemaVersion = 1, build = _developmentBuild,
-                receivedUtc = DateTime.UtcNow, observation = row, trainingEligible = false }, BridgeProtocol.Json) + "\n");
-        }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-        {
-            // A diagnostic disk failure must not change download ownership or integrity.
-            System.Diagnostics.Trace.WriteLine("VESPER development trace could not be written: " + ex.GetType().Name);
-        }
+        _developmentTrace?.Enqueue(new AcquisitionTimelineEvent(eventId, caseId, attemptId, jobId, Iso(utc),
+            kind, detail, code, stage, outcome));
+    }
+
+    internal void TraceDevelopmentStep(Guid? caseId, Guid? attemptId, Guid? jobId, string stage, string code, string outcome, string detail)
+    {
+        TraceEvent(null, caseId, attemptId, jobId, DateTime.UtcNow, "development-step", detail, code, stage, outcome);
     }
 
     public bool RecoveredFromCorruption { get; private set; }
@@ -806,6 +800,13 @@ public sealed class JobStore : IDisposable
 
     public void Dispose()
     {
-        lock (_gate) _db.Dispose();
+        DevelopmentTraceWriter? trace;
+        lock (_gate)
+        {
+            trace = _developmentTrace;
+            _developmentTrace = null;
+            _db.Dispose();
+        }
+        trace?.Dispose();
     }
 }

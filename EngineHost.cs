@@ -29,7 +29,7 @@ internal static class EngineHost
     }
 
     // Proxy changes take effect on restart for both discovery and the transfer engine.
-    internal static ResolverOptions MediaNetwork(int maxConcurrent = 4, EngineOptions? options = null, bool persistRouteHistory = false)
+    internal static ResolverOptions MediaNetwork(int maxConcurrent = 4, EngineOptions? options = null, bool persistRouteHistory = false, Action<DiscoveryDecision>? developmentDecision = null)
     {
         options ??= Volatile.Read(ref _activeNetwork);
         Uri? proxy = options?.Proxy == ProxyMode.Custom && Uri.TryCreate(options.ProxyAddress, UriKind.Absolute, out Uri? address)
@@ -40,6 +40,7 @@ internal static class EngineHost
             UseSystemProxy = options?.Proxy == ProxyMode.System,
             ProxyAddress = proxy,
             MaxConcurrentRequests = maxConcurrent,
+            DevelopmentDecision = options?.EnableDevelopmentTrace == true ? developmentDecision : null,
             RulePackDirectory = Path.Combine(DataDirectory, "rules"),
             RouteHistoryPath = persistRouteHistory && options is not null
                 ? Path.Combine(options.DataDirectory, "intelligence", "route-history.json") : null,

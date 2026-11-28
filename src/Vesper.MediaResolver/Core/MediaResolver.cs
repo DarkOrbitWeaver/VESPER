@@ -80,8 +80,10 @@ public sealed class DefaultMediaResolver : IMediaResolver, IDisposable
         request = new MediaDiscoveryRequest { Url = request.Url, Browser = request.Browser, Options = request.Options, Progress = request.Progress };
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         deadline.CancelAfter(_options.DiscoveryTimeout);
-        var trace = new DiscoveryTrace { Parent = DiscoveryTrace.Current.Value };
-        DiscoveryTrace.Current.Value = trace;
+        var parentTrace = DiscoveryTrace.Current.Value;
+        var trace = _options.Measurement is not null || _options.DevelopmentDecision is not null || parentTrace is not null
+            ? new DiscoveryTrace { Parent = parentTrace } : null;
+        if (trace is not null) DiscoveryTrace.Current.Value = trace;
         MediaDiscoveryResult result;
         try
         {
@@ -91,10 +93,43 @@ public sealed class DefaultMediaResolver : IMediaResolver, IDisposable
             else if (result.Collection is { } collection)
                 request.Publish(new DiscoveryProgress(collection.Title, collection.Entries.FirstOrDefault()?.Thumbnail));
         }
-        finally { DiscoveryTrace.Current.Value = trace.Parent; }
-        try { _options.Measurement?.Invoke(trace.Finish(result)); }
+        finally { if (trace is not null) DiscoveryTrace.Current.Value = parentTrace; }
+        try
+        {
+            if (trace is not null)
+            {
+                var measurement = trace.Finish(result);
+                _options.Measurement?.Invoke(measurement);
+                EmitDecision("lookup-finished", "resolver", result.Error?.Code.ToString() ?? result.Status.ToString(),
+                    after: measurement.RepresentationCount, elapsedMs: (long)measurement.Elapsed.TotalMilliseconds,
+                    networkRequests: measurement.NetworkRequests);
+            }
+        }
         catch (Exception) { /* Diagnostics are optional and must not affect downloading. */ }
         return result;
+    }
+
+    private void EmitDecision(string phase, string route, string code, int before = 0, int after = 0,
+        bool? fallback = null, long? elapsedMs = null, int? networkRequests = null)
+    {
+        if (_options.DevelopmentDecision is not { } observe) return;
+        try { observe(new(phase, route, code, before, after, fallback, elapsedMs, networkRequests)); }
+        catch (Exception) { /* diagnostics cannot affect discovery */ }
+    }
+
+    private async Task<MediaDiscoveryResult> ResolveRouteAsync(AdapterDescriptor descriptor, ResolverServices svc,
+        MediaDiscoveryRequest request, CancellationToken ct, string route)
+    {
+        if (_options.DevelopmentDecision is null)
+            return ResultFinalizer.Finalize(await GetAdapter(descriptor, svc).ResolveAsync(request, ct).ConfigureAwait(false), _options, svc.Now);
+        long started = System.Diagnostics.Stopwatch.GetTimestamp();
+        EmitDecision("route-started", route, descriptor.Id);
+        var raw = await GetAdapter(descriptor, svc).ResolveAsync(request, ct).ConfigureAwait(false);
+        var finalized = ResultFinalizer.Finalize(raw, _options, svc.Now);
+        EmitDecision("route-finalized", route, finalized.Error?.Code.ToString() ?? finalized.Status.ToString(),
+            raw.Item?.Representations.Count ?? 0, finalized.Item?.Representations.Count ?? 0,
+            elapsedMs: (long)System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds);
+        return finalized;
     }
 
     private async Task<MediaDiscoveryResult> ResolveGuardedAsync(MediaDiscoveryRequest request,
@@ -136,7 +171,12 @@ public sealed class DefaultMediaResolver : IMediaResolver, IDisposable
         UrlValidator.EnsureAllowed(request.Url, _options);
 
         if (request.Browser is { } message)
+        {
             request.ValidatedBrowser = BrowserMessageValidator.Validate(message, svc.Now, _options);
+            if (_options.DevelopmentDecision is not null)
+                EmitDecision("browser-candidates-validated", "browser-evidence", "checked",
+                    message.Candidates.Count, request.ValidatedBrowser?.Candidates.Count ?? 0);
+        }
 
         if (request.Options.ExactBrowserAssetGroup)
         {
@@ -168,8 +208,7 @@ public sealed class DefaultMediaResolver : IMediaResolver, IDisposable
             if (request.Browser is not { Candidates.Count: 1 } || request.ValidatedBrowser is not { Candidates.Count: 1 })
                 return MediaDiscoveryResult.Failure(MediaErrors.Invalid("Checking a media source requires exactly one valid candidate."));
             // A failed check must never offer a different video from the page or its adapter.
-            var checkedSource = await GetAdapter(GenericAdapter.Descriptor, svc).ResolveAsync(request, ct).ConfigureAwait(false);
-            return ResultFinalizer.Finalize(checkedSource, _options, svc.Now);
+            return await ResolveRouteAsync(GenericAdapter.Descriptor, svc, request, ct, "exact-source").ConfigureAwait(false);
         }
 
         string cacheKey = $"{request.Url.AbsoluteUri}|{request.Options.CollectionIntent}|{request.Options.PageToken}|{request.Options.IncludeSubtitles}|{request.Options.MaxCollectionItems}|{request.Options.ResolveEmbeds}|{request.Options.EmbedDepth}";
@@ -177,6 +216,7 @@ public sealed class DefaultMediaResolver : IMediaResolver, IDisposable
         if (cacheable && _cache!.TryGet(cacheKey, svc.Now, out var hit))
         {
             if (DiscoveryTrace.Current.Value is { } trace) trace.CacheHit = true;
+            if (_options.DevelopmentDecision is not null) EmitDecision("cache-hit", "resolver", "ok", after: hit.Item?.Representations.Count ?? 0);
             return hit;
         }
 
@@ -184,7 +224,7 @@ public sealed class DefaultMediaResolver : IMediaResolver, IDisposable
         MediaDiscoveryResult? browserResult = null;
         if (request.ValidatedBrowser is { Candidates.Count: > 0 })
         {
-            browserResult = ResultFinalizer.Finalize(await GetAdapter(GenericAdapter.Descriptor, svc).ResolveAsync(request, ct).ConfigureAwait(false), _options, svc.Now);
+            browserResult = await ResolveRouteAsync(GenericAdapter.Descriptor, svc, request, ct, "observed-browser").ConfigureAwait(false);
             if (browserResult.IsSuccess) return browserResult;
             if (IsTerminalDiscoveryError(browserResult.Error)) return browserResult;
         }
@@ -205,10 +245,12 @@ public sealed class DefaultMediaResolver : IMediaResolver, IDisposable
         for (int index = 0; index < matches.Length; index++)
         {
             AdapterDescriptor descriptor = matches[index];
-            var answer = ResultFinalizer.Finalize(await GetAdapter(descriptor, svc).ResolveAsync(request, ct).ConfigureAwait(false), _options, svc.Now);
+            var answer = await ResolveRouteAsync(descriptor, svc, request, ct, descriptor.Id).ConfigureAwait(false);
             bool fallback = answer.Error?.Code == MediaErrorCode.NotThisSite
                 || answer.Error is { Code: MediaErrorCode.NoDownloadableMedia, BrowserMayHelp: true }
                 || answer.Error?.Code is MediaErrorCode.UnsupportedSite or MediaErrorCode.SourceExpired;
+            if (_options.DevelopmentDecision is not null)
+                EmitDecision("route-disposition", descriptor.Id, answer.Error?.Code.ToString() ?? "ok", fallback: fallback);
             if (answer.IsSuccess) winner = descriptor.Id;
             else if (answer.Error?.Code is MediaErrorCode.NoDownloadableMedia or MediaErrorCode.SourceChanged or MediaErrorCode.UnsupportedSite)
                 structuralMisses.Add(descriptor.Id);
@@ -219,7 +261,7 @@ public sealed class DefaultMediaResolver : IMediaResolver, IDisposable
 
         if (result is null || (!result.IsSuccess && ShouldTryGeneric(result, request)))
         {
-            var generic = browserResult ?? ResultFinalizer.Finalize(await GetAdapter(GenericAdapter.Descriptor, svc).ResolveAsync(request, ct).ConfigureAwait(false), _options, svc.Now);
+            var generic = browserResult ?? await ResolveRouteAsync(GenericAdapter.Descriptor, svc, request, ct, "generic-fallback").ConfigureAwait(false);
             // Keep a specific adapter's precise error when the generic scan finds nothing either.
             if (result is null || generic.IsSuccess) result = generic;
             if (generic.IsSuccess) winner = GenericAdapter.Descriptor.Id;

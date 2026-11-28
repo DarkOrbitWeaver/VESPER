@@ -88,12 +88,22 @@ internal sealed class HlsTransfer(DownloadEngine engine, JobSession session, Htt
             if (usable.Count == 0)
                 return RunOutcome.NeedsAttention("separate-audio", "Every quality keeps audio separate; VESPER does not include a verified muxer for this combination.");
             var best = usable.OrderByDescending(entry => entry.Variant.Bandwidth).First();
+            if (engine.Options.EnableDevelopmentTrace)
+                engine.RecordDevelopmentStep("hls-master", "variant-selected", "observation",
+                    new { variants = listed.Count, usable = usable.Count, bandwidth = best.Variant.Bandwidth,
+                        best.ValidAddress, separateAudio = best.Variant.NeedsSeparateAudio }, jobId: Job.Id);
             if (!best.ValidAddress)
                 return RunOutcome.NeedsAttention("unsupported", "The selected HLS quality has an invalid playlist address.");
             (text, baseUri) = await FetchTextAsync(best.Variant.Uri, ct).ConfigureAwait(false);
         }
         playlistUrl = baseUri.AbsoluteUri;
         HlsMedia media = HlsParser.ParseMedia(text, baseUri, allowTimelineChanges: true);
+        if (engine.Options.EnableDevelopmentTrace)
+            engine.RecordDevelopmentStep("hls-playlist", "playlist-parsed", "observation",
+                new { segments = media.Segments.Count, media.IsVod, media.MediaSequence, media.TargetDuration,
+                    fragmented = media.Segments.FirstOrDefault()?.Map is not null,
+                    encrypted = media.Segments.Any(s => s.Key is not null), unsupported = media.UnsupportedReasonCode,
+                    requireAudio = Job.MediaProvider is not null }, jobId: Job.Id);
         if (media.Unsupported is { } reason) return RunOutcome.NeedsAttention(media.UnsupportedReasonCode, reason);
         if (clipRange is not null && !media.IsVod)
             return RunOutcome.NeedsAttention("clip-live", "Time-range extraction is available for completed HLS playlists, not live recordings.");
@@ -221,6 +231,10 @@ internal sealed class HlsTransfer(DownloadEngine engine, JobSession session, Htt
                 {
                     data = await DecryptAsync(data, key, segment.Sequence, keys, ct).ConfigureAwait(false);
                 }
+                if (engine.Options.EnableDevelopmentTrace)
+                    engine.RecordDevelopmentStep("hls-segment", "segment-fetched", "observation",
+                        new { index = i, sequence = segment.Sequence, bytes = data.Length, offset = mediaOffset,
+                            fragmented, encrypted = segment.Key is not null }, jobId: Job.Id);
                 if (fragmented) mp4!.ValidateFragment(data.Span);
                 else
                 {
@@ -264,11 +278,20 @@ internal sealed class HlsTransfer(DownloadEngine engine, JobSession session, Htt
                 }
                 prefetched.Clear();
             }
+            if (engine.Options.EnableDevelopmentTrace)
+                engine.RecordDevelopmentStep("hls-validation", "finish-validation", "observation",
+                    new { requireAudio = Job.MediaProvider is not null, requireVideo = false,
+                        audio = mp4?.HasAudio, video = mp4?.HasVideo, bytes = offset, segments = segments.Count }, jobId: Job.Id);
             mp4?.Finish(requireAudio: Job.MediaProvider is not null, requireVideo: false);
             transport?.Finish(requireAudio: Job.MediaProvider is not null);
         }
         catch (MediaContainerException ex)
-        { return RunOutcome.NeedsAttention("invalid-container", ex.Message + " No output was published; saved data was kept."); }
+        {
+            if (engine.Options.EnableDevelopmentTrace)
+                engine.RecordDevelopmentStep("hls-validation", "invalid-container", "failure",
+                    new { message = ex.Message, bytes = offset, requireAudio = Job.MediaProvider is not null }, jobId: Job.Id);
+            return RunOutcome.NeedsAttention("invalid-container", ex.Message + " No output was published; saved data was kept.");
+        }
         finally { foreach (byte[] key in keys.Values) CryptographicOperations.ZeroMemory(key); }
         await session.CheckpointAsync(force: true, ct).ConfigureAwait(false);
         engine.UpdateJob(Job, j => { j.TotalBytes = offset; j.Message = ""; });

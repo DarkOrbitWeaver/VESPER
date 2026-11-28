@@ -8,6 +8,9 @@ public sealed record DiscoveryMeasurement(TimeSpan Elapsed, TimeSpan? FirstMetad
     TimeSpan? FirstRepresentation, int NetworkRequests, int RepresentationCount, bool CacheHit,
     DiscoveryStatus Status, MediaErrorCode? ErrorCode);
 
+public sealed record DiscoveryDecision(string Phase, string Route, string Code, int Before = 0, int After = 0,
+    bool? Fallback = null, long? ElapsedMs = null, int? NetworkRequests = null);
+
 internal sealed class DiscoveryTrace
 {
     internal static readonly AsyncLocal<DiscoveryTrace?> Current = new();

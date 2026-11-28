@@ -303,12 +303,17 @@ async function earlyDirectDownload(message, sender) {
   const clickAt = Number.isSafeInteger(message.clickAt) && message.clickAt <= started
     && message.clickAt >= started - 15000 ? message.clickAt : started;
   facts.dispatchMs = started - clickAt;
+  const trace = developmentDiagnosticsEnabled()
+    ? (code, extra = {}) => developmentStep(facts, sender, page, 'interception', code,
+      { ...facts, ...extra }, url) : null;
+  trace?.('click-received');
   let finalUrl;
   const browserOwns = () => [url, finalUrl].some(address =>
     (recentDownloadFact(chromeStarts, address)?.seen ?? 0) >= started);
   const chromeOwned = {ok:true,browserOwned:true};
   const fallback = reason => {
-    if (browserOwns()) return chromeOwned;
+    if (browserOwns()) { trace?.('chrome-already-owns'); return chromeOwned; }
+    trace?.('interception-fallback', { reason:reason || 'policy-or-generation' });
     if (reason && captureAllowed()) {
       rememberDownloadFact(earlyFailures, url, { reason, attempt, caseId });
       if (nativeAttempts.get(url)?.attempt === attempt) nativeAttempts.delete(url);
@@ -422,6 +427,7 @@ async function earlyDirectDownload(message, sender) {
         proof: useGitHubArchive ? 'github-archive' : strongEtag ? 'etag'
           : lastModified ? 'last-modified' : useAttachmentLength ? 'attachment-length' : 'none'
       });
+      trace?.('probe-evaluated');
       if (archiveTarget && (final?.href !== archiveTarget.href || !attachment
           || !['application/zip', 'application/x-zip-compressed', 'application/gzip', 'application/x-gzip'].includes(mime)))
         return fallback('archive-response');
@@ -454,10 +460,12 @@ async function earlyDirectDownload(message, sender) {
       facts.stage = 'native-stage';
       rememberDownloadFact(nativeAttempts, url, { caseId, attempt, state: 'pending' });
       const nativeStarted = Date.now();
+      trace?.('native-stage-requested');
       const staged = await nativeRequest(request, 10000);
       facts.nativeMs = Date.now() - nativeStarted;
       facts.job = staged.results?.[0]?.jobId;
       facts.native = staged.results?.[0]?.transferReason || staged.code;
+      trace?.('native-stage-returned', { eligible:staged.ok && staged.results?.[0]?.transferReady===true });
       if (browserOwns()) {
         // No native acceptance has been sent. Leave Chrome's original entry alone,
         // and tell the content script not to replay the suppressed default click.
@@ -467,6 +475,7 @@ async function earlyDirectDownload(message, sender) {
       const route = VesperPlanner.ownershipRoute({approved:captureAllowed(generation),
         nativeReplayVerified:staged.ok && staged.results?.[0]?.transferReady === true,
         chromeExists:browserOwns()});
+      trace?.('ownership-route', { route:route.route });
       if (route.route !== 'native-http') {
         // No accept has been dispatched, so a late staged job cannot publish.
         await transferCommand(transferId, 'abandon', 3000, facts).catch(() => {});
@@ -477,6 +486,7 @@ async function earlyDirectDownload(message, sender) {
       const acceptStarted = Date.now();
       const result = await transferCommand(transferId, 'accept', 5000, facts);
       facts.acceptMs = Math.max(0, Date.now() - acceptStarted);
+      trace?.('native-accept-returned', { native:result.code, state:result.data?.state });
       if (result.ok && ['active', 'complete'].includes(result.data?.state))
         return accepted();
     } catch { /* ambiguous acceptance must be reconciled below */ }
@@ -488,6 +498,7 @@ async function earlyDirectDownload(message, sender) {
     // A lost acceptance can still own the file. Query it before deciding whether Chrome may start.
     try {
       const status = await transferCommand(transferId, 'status', 5000, facts);
+      trace?.('ownership-reconciled', { native:status.code, state:status.data?.state });
       if (status.ok && ['active', 'complete'].includes(status.data?.state)) return accepted();
       const stopped = await transferCommand(transferId, 'abandon', 5000, facts);
       if (stopped.ok && stopped.data?.state === 'complete') return accepted();

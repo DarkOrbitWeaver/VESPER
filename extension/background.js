@@ -804,16 +804,27 @@ function exactSourceRequest(source, auth, pageUrl, title, playbackFingerprints) 
 }
 
 async function verifyObservedSource(source, { auth, pageUrl, title, playbackFingerprints, tab, verificationScope,
-  deadline = Date.now() + VERIFY_DEADLINE_MS }) {
+  deadline = Date.now() + VERIFY_DEADLINE_MS, trace }) {
   const request = exactSourceRequest(source, auth, pageUrl, title, playbackFingerprints);
-  const verify = async () => explainMediaProtocol(await nativeRequest(request, Math.max(1000, deadline - Date.now())));
+  const verify = async () => {
+    trace?.('candidate-verification-started', { sourceKind:source.kind, bytes:source.bytes, groups:source.group?.length || 0,
+      signedIn:auth.authorized === true }, source.url);
+    const reply = explainMediaProtocol(await nativeRequest(request, Math.max(1000, deadline - Date.now())));
+    if (trace) {
+      const facts = VesperMediaEvidence.mediaFacts(reply);
+      trace('candidate-verification-returned', { sourceKind:source.kind, native:mediaLookupTrace(reply),
+        candidates:reply?.data?.choices?.length || 0, actualDurationMs:Math.round((facts.durationSeconds || 0)*1000),
+        actualHeight:facts.height, hasAudio:facts.hasAudio, hasVideo:facts.hasVideo },source.url);
+    }
+    return reply;
+  };
   if (!verificationScope) return verify();
   const observed = (source.group || [source]).map(item => [item.validator, item.bytes, item.conflictingValidator]);
   const key = `${verificationScope}|verified-source|${JSON.stringify([request.type, request.candidates, request.playbackFingerprints, observed, title])}`;
   const cached = cachedMediaOptions(key);
-  if (cached) return cached;
+  if (cached) { trace?.('candidate-cache-hit', { sourceKind:source.kind }, source.url); return cached; }
   const inFlight = formatLookups.get(key);
-  if (inFlight) return inFlight;
+  if (inFlight) { trace?.('candidate-shared-lookup', { sourceKind:source.kind }, source.url); return inFlight; }
   const generation = captureGeneration;
   const work = verify();
   formatLookups.set(key, work);
@@ -1580,19 +1591,26 @@ function lookupPlan({ scope, message, source, possibleSources, changedAt, adapte
 
 // Keep the entire plausible set, not just the selected URL. New or changed
 // competing responses invalidate an unconfirmed worker choice.
-function workerObservedCandidates(sources, documentId, frame, changedAt, now, player) {
+function workerObservedCandidates(sources, documentId, frame, changedAt, now, player, trace) {
   const plausible = sources.filter(item => item.documentId === documentId
     && (item.frameId ?? 0) === frame && Number.isFinite(item.seen)
     && item.seen >= now - sourceLifetime(item) && item.seen <= now + 1000
     && item.seen >= changedAt - 2000 && item.seen >= now - 30000);
-  if (!plausible.length || plausible.length > 3) return null;
+  trace?.('worker-candidate-scope', { responses: sources.length, scoped: plausible.length });
+  if (!plausible.length || plausible.length > 3) {
+    trace?.('worker-candidates-refused', { reason: plausible.length ? 'too-many-candidates' : 'no-current-responses', candidates: plausible.length });
+    return null;
+  }
   const eligible = plausible.every(item => {
     const url = VesperPlayerSource.http(item.url);
-    return url?.protocol === 'https:' && !url.search && !isPartialMediaUrl(url)
+    const accepted = url?.protocol === 'https:' && !url.search && !isPartialMediaUrl(url)
       && !item.conflictingValidator && (['hls', 'dash'].includes(item.kind)
         || item.kind === 'direct' && isWholeDirectSource(item)
           && Number.isSafeInteger(item.bytes) && item.bytes >= 1024
           && (player.kind === 'audio' ? item.mime?.startsWith('audio/') : item.mime?.startsWith('video/')));
+    trace?.('worker-candidate-checked', { sourceKind: item.kind, mime: item.mime, bytes: item.bytes,
+      query: !!url?.search, conflict: !!item.conflictingValidator, eligible: !!accepted }, item.url);
+    return accepted;
   });
   return eligible ? plausible : null;
 }
@@ -1619,6 +1637,10 @@ function independentMediaMatch(player, reply) {
 }
 
 async function independentObjectOptions(message, sender, page, player) {
+  const trace = developmentDiagnosticsEnabled() && !sender.tab?.incognito && message.prefetch !== true
+    ? (code, facts, resource) => developmentStep(message, sender, page, 'independent-object', code, facts, resource) : null;
+  trace?.('object-route-entered', { worker: message.workerMediaSource === true, multiplePlayers: message.multiplePlayers === true,
+    expectedDurationMs: Math.round((player.durationSeconds || 0) * 1000), generation: message.generation });
   if (sender.tab?.incognito || !sender.documentId || !Number.isSafeInteger(sender.tab?.id)
       || !/^player-\d{1,12}$/.test(message.playerKey || '') || !Number.isSafeInteger(message.generation)
       || message.generation < 1 || !player.durationSeconds || player.live === true || !playerActiveForWatch(message)
@@ -1655,15 +1677,21 @@ async function independentObjectOptions(message, sender, page, player) {
     const slices=observedSliceCandidates(scoped.filter(item=>!worker || exact.size || recent(item)),exact);
     for(const item of slices) if(!candidates.some(other=>other.url===item.url)) candidates.push(item);
   }
+  trace?.('object-candidates-filtered', { responses: state.sources.length, scoped: scoped.length, candidates: candidates.length,
+    exactMatches: exact.size, paths: paths.size, worker });
   if(!candidates.length) return null;
   const identity=VesperPlayerSource.identity(page.href);
   const ranked=groupObservedAssets(rankObservedSources(candidates,changedAt,new Set(),fragments,exact),identity);
-  if(worker && !exact.size && !paths.size && ranked.length>5) return null;
+  if(worker && !exact.size && !paths.size && ranked.length>5) {
+    trace?.('object-route-refused', { reason:'ambiguous-worker-candidates', ranked:ranked.length });
+    return null;
+  }
   const options=ranked.filter(item=>!(item.group||[item]).some(member=>matchesNeverCaptureHost({url:member.url,referrer:sender.url}))).slice(0,VERIFY_LIMIT);
   const auth=await mediaAuthorization(page.href,sender,{userGesture:true,candidateUrls:options.flatMap(item=>(item.group||[item]).map(member=>member.url))});
   const checked=await verifyObservedSerial(options,{auth,pageUrl:page.href,title:message.title,tab,
-    deadline:Date.now()+VERIFY_DEADLINE_MS},VERIFY_LIMIT);
+    deadline:Date.now()+VERIFY_DEADLINE_MS, trace},VERIFY_LIMIT);
   const usable=distinctVerifiedDeliveries(checked.filter(result=>independentMediaMatch(player,result.reply)),auth.authorized===true);
+  trace?.('object-verification-finished', { verified:checked.length, compatible:usable.length });
   if(!usable.length) return bestRefusal(checked) || null;
   const context={identity,tab,frame,documentId:sender.documentId,generation:message.generation,playerKey:message.playerKey,
     playerUrl:message.playerUrl || '',playerFacts:player,title:message.title,signed:auth.authorized===true,independentObject:true,independentWorker:worker && !exact.size && !paths.size};
@@ -1685,10 +1713,23 @@ async function playerOptions(message, sender) {
   let candidateCount = 0, postBound = false;
   let pageOutcome = null, observedOutcomes = [];
   const player = binding ? VesperMediaEvidence.playerFacts(message.playerFacts) : {};
+  const trace = developmentDiagnosticsEnabled() && !sender.tab?.incognito && message.prefetch !== true
+    ? (code, facts, resource) => developmentStep(message, sender, page, 'media-discovery', code, facts, resource) : null;
+  trace?.('player-input', { boundPlayer:binding, boundPost:!!identity && !/^https?:/.test(identity),
+    generation:message.generation, worker:message.workerMediaSource === true, serviceWorker:message.serviceWorkerPlayback === true,
+    multiplePlayers:message.multiplePlayers === true, playing:message.playerPlaying === true,
+    expectedHeight:player.height, expectedDurationMs:Math.round((player.durationSeconds || 0)*1000),
+    fingerprints:message.playerResourceFingerprints?.length || 0, paths:message.playerFragmentUrls?.length || 0 }, message.playerUrl);
   const mismatchedUrls = new Set();
   function forCurrentPlayer(reply, url) {
     reply = explainMediaProtocol(reply);
     if (!reply?.ok || !reply.data?.choices?.length || VesperMediaEvidence.matchesPlayback(player, VesperMediaEvidence.mediaFacts(reply))) return reply;
+    if (trace) {
+      const actual = VesperMediaEvidence.mediaFacts(reply);
+      trace('playback-mismatch', { expectedDurationMs:Math.round((player.durationSeconds || 0)*1000),
+        actualDurationMs:Math.round((actual.durationSeconds || 0)*1000), expectedHeight:player.height,
+        actualHeight:actual.height, hasAudio:actual.hasAudio, hasVideo:actual.hasVideo },url);
+    }
     if (url) mismatchedUrls.add(url);
     return { ok: false, code: 'source-changed', message: 'The available format does not match this playback.' };
   }
@@ -1709,12 +1750,21 @@ async function playerOptions(message, sender) {
     const match = /^(youtube|tiktok|instagram):([\w-]+)$/.exec(identity || '');
     const post = match && (match[1] !== 'instagram'
       || ['reel','reels'].includes(VesperPlayerSource.instagramPost(page.pathname.split('/').filter(Boolean))?.kind));
+    trace?.('service-worker-route', { boundPost:!!post, boundPlayer:binding, worker:message.workerMediaSource === true, direct:!!source });
     if (!source && post && sender.documentId && message.generation > 0
         && playerActiveForWatch(message) && player.durationSeconds && player.live !== true) {
       const auth = await mediaAuthorization(page.href, sender, {userGesture:true});
       const reply = explainMediaProtocol(await nativeRequest(envelope('media-options', {
-        ...auth, url:page.href, pageTitle:message.title
+        ...auth, url:page.href, pageTitle:message.title,
+        ...(!sender.tab?.incognito ? acquisitionCorrelation(message) : {})
       }), 60000));
+      if (trace) {
+        const actual = VesperMediaEvidence.mediaFacts(reply);
+        trace('independent-post-returned', { native:mediaLookupTrace(reply), routeMatch:reply?.data?.provider===match[1]
+          && (match[1]==='instagram'?reply.data.verifiedPostId:reply.data.mediaId)===match[2],
+          actualDurationMs:Math.round((actual.durationSeconds||0)*1000), actualHeight:actual.height,
+          candidates:reply?.data?.choices?.length||0 });
+      }
       if (reply?.ok && reply.data?.choices?.length && reply.data.provider === match[1]
           && (match[1] === 'instagram' ? reply.data.verifiedPostId : reply.data.mediaId) === match[2]
           && VesperMediaEvidence.mediaFacts(reply).durationSeconds
@@ -1729,6 +1779,7 @@ async function playerOptions(message, sender) {
       const alternative=await independentObjectOptions(message,sender,page,player);
       if(alternative) return alternative;
     }
+    trace?.('service-worker-route-exhausted', { reason:'no-independent-source', boundPost:!!post });
     return { ok:false, code:'no-reusable-source', message:'The browser service worker may transform the playback bytes. Only an independently identified post or a complete retained playback copy can be verified.',
       data:{mediaFailure:{boundPlayer:binding,boundPost:!!post,postLookup:'service-worker'}} };
   }
@@ -1766,13 +1817,20 @@ async function playerOptions(message, sender) {
   const cached = !auth.authorized && cachedMediaOptions(lookupKey);
   if (cached) {
     const guard = formatReplyEvidence.get(cached);
-    if (!guard || await matchesFormatEvidence(guard, message, sender)) return forCurrentPlayer(cached);
+    if (!guard || await matchesFormatEvidence(guard, message, sender)) {
+      trace?.('format-cache-hit', { cacheHit:true });
+      return forCurrentPlayer(cached);
+    }
+    trace?.('format-cache-rejected', { reason:'evidence-changed' });
     mediaPrefetchCache.delete(lookupKey);
   }
   // Page lookups and exact-source checks can share work. The picker must still
   // run its own selection path because prefetch can return only a status.
   const pendingKey = [lookupKey, prefetch ? 'prefetch' : 'picker', auth.authorized ? 'signed' : ''].join('|');
-  if (mediaLookups.has(pendingKey)) return forCurrentPlayer(await mediaLookups.get(pendingKey));
+  if (mediaLookups.has(pendingKey)) {
+    trace?.('format-shared-lookup', {});
+    return forCurrentPlayer(await mediaLookups.get(pendingKey));
+  }
   const task = (async () => {
     const state = await tabState(tab);
     const now = Date.now();
@@ -1783,6 +1841,8 @@ async function playerOptions(message, sender) {
       && source.seen >= now - sourceLifetime(source) && source.seen <= now + 1000;
     const observed = url => state.sources.find(s => currentEvidence(s) && s.seen >= directCutoff && s.url === url.href);
     const matching = source ? observed(source) : null;
+    trace?.('current-resource-checked', { responses:state.sources.length, direct:!!matching,
+      conflict:!!matching?.conflictingValidator, expired:!!source && (VesperEvidenceGraph.expiresAt(source.href) ?? Infinity)<=now });
     if (matching?.conflictingValidator || (source && (VesperEvidenceGraph.expiresAt(source.href) ?? Infinity) <= now))
       return prefetch ? { ok:true, data:{prefetchSkipped:true} }
         : { ok:false, code:'source-changed', message:'The current playback resource changed. Refresh the video before trying again.' };
@@ -1877,6 +1937,9 @@ async function playerOptions(message, sender) {
     const observedRange = matching && isRangedMediaCandidate(matching) && !isWholeDirectSource(matching);
     if (observedRange) possibleSources.unshift(matching);
     candidateCount = possibleSources.length;
+    trace?.('observed-candidate-summary', { responses:state.sources.length, scoped:scoped.length,
+      candidates:candidateCount, exactMatches:exactResources.size, paths:playerPaths.length, boundPost:postBound,
+      direct:!!matching, sourceKind:matching?.kind });
     if (prefetch && possibleSources.length === 1) {
       const observed = possibleSources[0];
       const witnessed = observedRange ? playerActiveOrLoaded && !mutedLoop
@@ -1922,7 +1985,7 @@ async function playerOptions(message, sender) {
         choices = [{ url: manifest.href, kind: VesperPlayerSource.kind(manifest.href), workerDeclaration: true }];
       } else {
         if (message.multiplePlayers === true || !player.durationSeconds || player.live === true) return null;
-        const eligible = workerObservedCandidates(state.sources, sender.documentId, frame, changedAt, now, player);
+        const eligible = workerObservedCandidates(state.sources, sender.documentId, frame, changedAt, now, player, trace);
         if (!eligible) return null;
         workerEvidence = workerCandidateSnapshot(eligible);
         choices = eligible.map(item => ({ ...item, workerObserved: true }));
@@ -1982,6 +2045,7 @@ async function playerOptions(message, sender) {
       const checkedPage = async result => {
         const reply = forCurrentPlayer(result);
         pageOutcome = mediaLookupTrace(reply);
+        trace?.('page-lookup-returned', { native:pageOutcome, candidates:reply?.data?.choices?.length || 0 });
         return withFormatEvidence(reply, { kind: 'page', signed: auth.authorized === true,
           expiresAt: source ? VesperEvidenceGraph.expiresAt(source.href) : null,
           ...(matching ? { currentResource: await evidenceDigest(evidenceSignature(matching)) } : {}) });
@@ -2022,6 +2086,8 @@ async function playerOptions(message, sender) {
       possibleSources, changedAt, adapterPromising }) : null;
     const witnessedPlayback = possibleSources.some(candidate => exactResources.has(candidate.url) || candidate.sliceEvidence?.length);
     const trafficFirst = serialLookups && witnessedPlayback || lookupRun?.next().next?.route === 'verify-observed';
+    trace?.('route-planned', { route:trafficFirst?'verify-observed':'adapter-lookup', candidates:possibleSources.length,
+      witnessed:witnessedPlayback, signedIn:auth.authorized===true, reuse:adapterPromising });
     let pageHealth = null;
     const learnLookup = reply => {
       const disposition = VesperPlanner.lookupDisposition(reply);
@@ -2047,7 +2113,7 @@ async function playerOptions(message, sender) {
           const ranked = groupObservedAssets(rankObservedSources(possibleSources, changedAt, resourceWitness, rankingFragments, exactResources, source?.href || '')
             .slice(0, VERIFY_LIMIT + 4), identity);
           const options = { auth, pageUrl: page.href, title: pickerTitle, playbackFingerprints: [...fingerprints], tab, verificationScope,
-            deadline: Date.now() + VERIFY_DEADLINE_MS };
+            deadline: Date.now() + VERIFY_DEADLINE_MS, trace };
           const checked = [];
           if (serialLookups) {
             // Respect refusals and a single shared verification budget, even
@@ -2128,7 +2194,11 @@ async function playerOptions(message, sender) {
         generation: Number.isSafeInteger(message.generation) && message.generation > 0 ? message.generation : 1,
         worker: message.workerMediaSource === true
       });
-      for (const node of association.nodes) if (!node.compatible) mismatchedUrls.add(node.entry.source.url);
+      for (const node of association.nodes) {
+        if (!node.compatible) mismatchedUrls.add(node.entry.source.url);
+        trace?.('source-association', { compatible:node.compatible, direct:!!node.direct, witnessed:!!node.witnessed,
+          selected:association.selected===node.entry, sourceKind:node.entry.source.kind },node.entry.source.url);
+      }
       const ordered = association.nodes.map(node => node.entry);
       const usable = distinctVerifiedDeliveries(association.nodes.filter(node => node.compatible).map(node => node.entry),
         auth.authorized === true);
@@ -2190,6 +2260,8 @@ async function playerOptions(message, sender) {
     if (!prefetch && (reply.data?.browserChoice || !reply.ok && MEDIA_BODY_REFUSALS.includes(reply.code))) {
       const useSignIn = await useBrowserSignIn();
       const proof = await observedBrowserBodyProof(await tabState(tab), message, sender, useSignIn);
+      trace?.('browser-body-checked', { bodyProof:!!proof, conflict:!!proof && mismatchedUrls.has(proof.url),
+        signedIn:useSignIn === true, bytes:proof?.length });
       if (proof && !mismatchedUrls.has(proof.url) && (proof.credentials !== 'include' || useSignIn)) {
         return { ok: true, code: 'ok', data: { ...reply.data, browserBodyAvailable: true,
           browserBodyProof: proof,

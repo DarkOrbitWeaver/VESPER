@@ -355,7 +355,8 @@ internal sealed class FragmentedMp4
     internal void Finish(bool requireAudio, bool requireVideo)
     {
         if ((requireAudio && !HasAudio) || (requireVideo && !HasVideo)
-            || _tracks.Values.Any(t => t.Samples == 0)) throw Bad("The output is missing a required audio/video track or contains no samples for a declared track.");
+            || _tracks.Values.Any(t => t.Samples == 0))
+            throw Bad($"The output is missing a required audio/video track or contains no samples for a declared track. Required audio={requireAudio}, video={requireVideo}; observed audio={HasAudio}, video={HasVideo}; tracks={string.Join(",", _tracks.Values.Select(t => $"{t.Id}:{(t.Handler == "soun" ? "audio" : t.Handler == "vide" ? "video" : "other")}:{t.Samples} samples"))}.");
         if (_captureSamples)
             foreach (var track in _tracks.Values)
                 Mp4Demuxer.ResolveOpenEndedFragmentEdit(track.Media);

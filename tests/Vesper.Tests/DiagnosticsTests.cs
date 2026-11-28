@@ -34,12 +34,16 @@ public sealed class DiagnosticsTests
             store.Save(job);
             store.LogEvent(job.Id, "run-ended", "native failure", code: "media-validation", stage: "native-run",
                 outcome: AcquisitionTimelineEvent.NativeOutcome(job.State));
+            store.Dispose(); // drains the development writer before inspecting the file
             string text = File.ReadAllText(path);
             Assert.DoesNotContain("PRIVATE-TOKEN", text);
             Assert.DoesNotContain("PRIVATE-COOKIE", text);
             Assert.DoesNotContain("production-event", text);
             var rows = File.ReadLines(path).Select(line => JsonSerializer.Deserialize<JsonElement>(line)).ToArray();
             Assert.All(rows, row => Assert.False(row.GetProperty("trainingEligible").GetBoolean()));
+            Assert.All(rows, row => Assert.Equal(2, row.GetProperty("schemaVersion").GetInt32()));
+            Assert.Single(rows.Select(row => row.GetProperty("sessionId").GetGuid()).Distinct());
+            Assert.Equal(Enumerable.Range(1, rows.Length).Select(i => (long)i), rows.Select(row => row.GetProperty("sequence").GetInt64()));
             var observations = rows.Select(row => row.GetProperty("observation")).ToArray();
             Assert.Single(observations, row => row.GetProperty("kind").GetString() == "media-failed");
             Assert.Single(observations, row => row.GetProperty("kind").GetString() == "job-state"
