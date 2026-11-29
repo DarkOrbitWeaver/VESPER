@@ -251,6 +251,7 @@ test('opening the popup shows the installed extension version without checking t
     assert.equal(pause.disabled, false);
     assert.equal(pause.checked, false);
     assert.equal(getElementById('motion').value, 'animate');
+    assert.equal(getElementById('downloadAction').value, 'download');
     assert.equal(getElementById('signin').checked, true);
     const allow = getElementById('signin-permission');
     assert.equal(allow.hidden, false);

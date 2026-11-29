@@ -58,5 +58,11 @@ globalThis.VesperBrowserPreferences = (() => {
     });
   }
 
-  return { migrate, readPause, watchPause };
+  function downloadAction(value) { return value === 'queue' ? 'queue' : 'download'; }
+  async function readDownloadAction() {
+    const saved = await chrome.storage.sync.get({ downloadAction: 'download' }).catch(() => ({}));
+    return downloadAction(saved.downloadAction);
+  }
+
+  return { migrate, readPause, watchPause, downloadAction, readDownloadAction };
 })();

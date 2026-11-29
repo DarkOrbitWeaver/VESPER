@@ -50,9 +50,11 @@ pause.onchange = async () => {
 async function init() {
   const manifest = chrome.runtime.getManifest();
   $('version').textContent = `Extension ${manifest.version_name || manifest.version}`;
-  const prefs = await chrome.storage.sync.get({ theme: 'system', motion: 'animate', useSignIn: true });
+  const prefs = await chrome.storage.sync.get({ theme: 'system', motion: 'animate', downloadAction: 'download', useSignIn: true });
   $('theme').value = prefs.theme;
   $('motion').value = prefs.motion === 'still' ? 'still' : 'animate';
+  prefs.downloadAction = VesperBrowserPreferences.downloadAction(prefs.downloadAction);
+  $('downloadAction').value = prefs.downloadAction;
 
   async function readHiddenHosts() {
     const { vesperHiddenButterflyHosts: hosts } = await chrome.storage.local.get('vesperHiddenButterflyHosts');
@@ -77,7 +79,7 @@ async function init() {
   }
   showSiteButterfly();
 
-  for (const key of ['theme', 'motion']) {
+  for (const key of ['theme', 'motion', 'downloadAction']) {
     const control = $(key);
     control.onchange = async () => {
       control.disabled = true;

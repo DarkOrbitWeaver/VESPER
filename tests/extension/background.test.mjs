@@ -2917,6 +2917,18 @@ test('right-clicking an ordinary video still downloads it directly', async () =>
   assert.equal(app.sent[0].items[0].url, 'https://cdn.example/clip.mp4');
 });
 
+test('download action queues context submissions and verified early captures', async () => {
+  const app = load({ submit: { ok: true }, 'browser-submit': started, 'browser-transfer': transfer('active') },
+    { prefs: { downloadAction: 'queue' }, earlyFetch: async url => earlyHeaders(url) });
+  try {
+    const tab = { id: 9, url: 'https://cdn.example/page' };
+    await app.onContextClicked({ menuItemId: 'vesper-download', mediaType: 'video', srcUrl: 'https://cdn.example/clip.mp4', pageUrl: tab.url }, tab);
+    assert.equal(app.sent.find(r => r.type === 'submit').mode, 'queue');
+    assert.equal((await app.message({type:'early-download',url:earlyUrl},earlySender)).ok,true);
+    assert.equal(app.sent.find(isBrowserSubmission).mode,'queue');
+  } finally { app.stopWorker(); }
+});
+
 test('right-clicking a blob video in a frame uses that frame for discovery and sign-in', async () => {
   const frameUrl = 'https://player.example/embed';
   const app = load({ 'media-picker': { ok: true } }, {

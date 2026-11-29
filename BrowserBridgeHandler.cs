@@ -406,7 +406,7 @@ internal sealed partial class BrowserBridgeHandler(Form1 owner, DownloadEngine e
             Inspect(current);
             // Queued downloads can wait indefinitely. Keep Chrome running if VESPER
             // cannot confirm receipt before this request returns.
-            if (!startNow)
+            if (!startNow && !staged)
                 return ready.Task.IsCompletedSuccessfully && ready.Task.Result ? (true, null) : (false, reason ?? "queued");
             try { return await ready.Task.WaitAsync(TimeSpan.FromSeconds(8), ct) ? (true, null) : (false, reason ?? "unavailable"); }
             catch (TimeoutException)

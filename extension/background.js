@@ -250,7 +250,7 @@ function changePending(change) {
 }
 
 async function submit(items, mode, { authorized = false, review = false, correlation } = {}) {
-  const request = envelope(review ? 'batch-review' : 'submit', { mode: mode || 'ask', items, authorized, ...acquisitionCorrelation(correlation) });
+  const request = envelope(review ? 'batch-review' : 'submit', { mode: mode || await VesperBrowserPreferences.readDownloadAction(), items, authorized, ...acquisitionCorrelation(correlation) });
   await changePending(pending => {
     pending[request.id] = { request: { ...request, authorized: false, items: items.map(stripSecrets) },
       at: Date.now(), requiresSignIn: authorized };
@@ -2743,7 +2743,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       case 'retry': return retryPending(message.id);
       case 'submit': {
         const { items, authorized } = await withSignIn(message.items.map((i) => ({ referer: message.pageUrl, userAgent: navigator.userAgent, ...i })));
-        return submit(items, message.mode || 'download', { authorized, correlation: sender.tab?.incognito ? null
+        return submit(items, ['queue', 'download'].includes(message.mode) ? message.mode : undefined, { authorized, correlation: sender.tab?.incognito ? null
           : { caseId: crypto.randomUUID(), attemptId: crypto.randomUUID() } });
       }
       default: return { ok: false, code: 'unknown', message: 'Unknown message.' };
@@ -2869,7 +2869,7 @@ async function runContextAction(info, tab) {
   const observation = { type: 'context-submit', caseId: crypto.randomUUID(), attempt: crypto.randomUUID() };
   const sender = { tab, url: info.frameUrl || info.pageUrl || tab?.url };
   let reply;
-  try { reply = await submit(items, 'download', { authorized, correlation: tab?.incognito ? null : observation }); }
+  try { reply = await submit(items, undefined, { authorized, correlation: tab?.incognito ? null : observation }); }
   catch (error) {
     void observeMediaAcquisition(observation, sender, { ok: false, code: 'extension-error' }).catch(() => {});
     throw error;

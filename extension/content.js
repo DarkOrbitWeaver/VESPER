@@ -2237,7 +2237,7 @@
     if (quick && choice && !formats.sourceChoices?.length && !formats.selectionNeedsChoice
         && !formats.audioNeedsChoice && !formats.subtitlesNeedChoice) {
       return deliver(formats.title || title, formats.thumbnail || poster, pickerDuration,
-        formats, choice.index, 'download', request, restored.intent);
+        formats, choice.index, formats.browserBody || formats.browserChoice ? 'download' : await VesperBrowserPreferences.readDownloadAction(), request, restored.intent);
     }
     renderChoices(formats.title || title, formats.thumbnail || poster, pickerDuration,
       formats, false, restored.useOriginal, restored.useM4a);

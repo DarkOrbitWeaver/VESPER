@@ -1878,7 +1878,6 @@ public partial class Form1 : Form
         Add("Pause", VesperIcon.Pause, s => _engine?.Pause(s.Id));
         Add("Resume", VesperIcon.Play, s => _engine?.Resume(s.Id));
         Add("Stop and keep", VesperIcon.Check, s => { _engine?.StopAndKeepLive(s.Id); });
-        Add("Cancel download", VesperIcon.Close, s => { if (_actions is { } actions) _ = actions.CancelAsync(s); });
         Add("Start now", VesperIcon.Play, s => _engine?.StartNow(s.Id));
         Add("Replace link…", VesperIcon.Link, s => _actions?.ReplaceLink(s));
         Add("Resume anyway…", VesperIcon.Play, s => _actions?.ApproveUnverified(s));
@@ -1907,6 +1906,7 @@ public partial class Form1 : Form
         Add("Copy source URL", VesperIcon.Clipboard, s => _actions?.CopyUrl(s));
         Add("Rename entry…", VesperIcon.Pencil, s => _actions?.Rename(s));
         _rowMenu.Items.Add(new ToolStripSeparator());
+        Add("Cancel download", VesperIcon.Close, s => { if (_actions is { } actions) _ = actions.CancelAsync(s); });
         Add("Remove from list…", VesperIcon.RemoveList, s => _actions?.Remove([s]));
         Add("Delete downloaded file…", VesperIcon.Trash, s => _actions?.DeleteFile(s));
         BuildRateOptions();

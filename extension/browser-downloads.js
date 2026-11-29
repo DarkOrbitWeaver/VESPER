@@ -455,7 +455,10 @@ async function earlyDirectDownload(message, sender) {
         ...(referer ? { referer } : {}), userAgent: navigator.userAgent }];
       // A server-specified attachment filename wins over the HTML download name.
       if (explicitName && !/;\s*filename\*?\s*=/i.test(disposition)) items[0].fileName = explicitName;
-      const request = envelope(signedItems ? 'browser-submit' : 'browser-capture', { mode: 'download', authorized: !!signedItems, browserProof: proof, items, ...acquisitionCorrelation(facts) });
+      const mode = await VesperBrowserPreferences.readDownloadAction();
+      if (!captureAllowed(generation)) return fallback();
+      if (browserOwns()) return chromeOwned;
+      const request = envelope(signedItems ? 'browser-submit' : 'browser-capture', { mode, authorized: !!signedItems, browserProof: proof, items, ...acquisitionCorrelation(facts) });
       transferId = request.id;
       facts.stage = 'native-stage';
       rememberDownloadFact(nativeAttempts, url, { caseId, attempt, state: 'pending' });
