@@ -34,7 +34,9 @@ public class ManifestPlaybackEvidenceTests
             Hash("https://cdn.example.com/movie/init.mp4"),
             Hash("https://keys.example.com/key")
         };
+        Assert.True(ManifestPlaybackEvidence.IsWholeSegmentCatalogue(result.Representations));
         Assert.Equal(1, ManifestPlaybackEvidence.CountMatches(result.Representations, witnesses));
+        Assert.Equal(witnesses[1], Assert.Single(ManifestPlaybackEvidence.MatchingWitnesses(result.Representations, witnesses)));
     }
 
     [Fact]
@@ -48,6 +50,7 @@ public class ManifestPlaybackEvidenceTests
         Assert.Equal(0, ManifestPlaybackEvidence.CountMatches(result.Representations.Where(r => r.Url == master.Variants[0].Url), [digest]));
         Assert.Equal(1, ManifestPlaybackEvidence.CountMatches(result.Representations.Where(r => r.Url == chosen), [digest]));
         Assert.All(result.Representations, r => Assert.Null(r.Segments));
+        Assert.False(ManifestPlaybackEvidence.IsWholeSegmentCatalogue(result.Representations));
     }
 
     [Fact]
@@ -61,6 +64,7 @@ public class ManifestPlaybackEvidenceTests
                 Segments = [new(url, 4, new ByteRange(0, 100)), new(url, 4, new ByteRange(100, 100))]
             }
         };
+        Assert.False(ManifestPlaybackEvidence.IsWholeSegmentCatalogue([rep])); // same URL is not the selected byte extent
         Assert.Equal(1, ManifestPlaybackEvidence.CountMatches([rep,rep], [Hash(url.AbsoluteUri)]));
         Assert.Equal(0, ManifestPlaybackEvidence.CountMatches([rep], [Hash(rep.Segments.InitializationUrl!.AbsoluteUri)]));
         Assert.Equal(0, ManifestPlaybackEvidence.CountMatches([rep with {Protocol = StreamProtocol.Http}], [Hash(url.AbsoluteUri)]));

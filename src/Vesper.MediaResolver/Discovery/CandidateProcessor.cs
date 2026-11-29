@@ -38,7 +38,7 @@ internal sealed class CandidateProcessor
     }
 
     public async Task<CandidateOutcome> ProcessAsync(IEnumerable<MediaCandidate> candidates, MediaRequestContext ctx, CancellationToken ct,
-        bool exactAssetGroup = false)
+        bool exactAssetGroup = false, double? expectedPlaybackDuration = null)
     {
         var ordered = candidates.DistinctBy(c => c.Url.AbsoluteUri, StringComparer.Ordinal)
             .Take(_o.MaxCandidatesPerPage).ToArray();
@@ -56,7 +56,7 @@ internal sealed class CandidateProcessor
             {
                 if (ordered[i].Kind is CandidateKind.Hls or CandidateKind.Dash) return;
                 direct[i] = await ProbeDirectAsync(ordered[i], ctx, exactAssetGroup,
-                    headerSlots.Contains(i), headerDeadline.Token, token).ConfigureAwait(false);
+                    headerSlots.Contains(i), headerDeadline.Token, token, expectedPlaybackDuration).ConfigureAwait(false);
             }).ConfigureAwait(false);
 
         var outcome = new CandidateOutcome();
@@ -104,7 +104,7 @@ internal sealed class CandidateProcessor
         bool Mp4LayoutUnverified = false, string? CompleteDigest = null);
 
     private async Task<DirectProbe> ProbeDirectAsync(MediaCandidate c, MediaRequestContext ctx,
-        bool exactAssetGroup, bool headerSlot, CancellationToken headerToken, CancellationToken ct)
+        bool exactAssetGroup, bool headerSlot, CancellationToken headerToken, CancellationToken ct, double? expectedPlaybackDuration)
     {
         try
         {
@@ -163,6 +163,17 @@ internal sealed class CandidateProcessor
             }
             if (rangedWitness && probe.StrongETag is null)
             {
+                // If the prefix already contains a definite video duration, a
+                // different program need not consume a whole-object proof.
+                // Missing/tail-only metadata and audio siblings remain eligible.
+                if (expectedPlaybackDuration is double expected && double.IsFinite(expected)
+                    && expected > 0 && start is not null
+                    && Mp4HeaderFacts.Read(start, probe.ContentLength) is { HasVideo: true, DurationSeconds: double actual }
+                    && actual > 0 && Math.Abs(actual - expected) > Math.Max(2, expected * 0.08))
+                {
+                    TraceRange("playback-duration-mismatch");
+                    return new(null, null, MediaErrors.NoMedia("The media duration differs from the current playback.", false));
+                }
                 SecureHttpClient.WholeProof? complete = null;
                 if (start is not null && !headerToken.IsCancellationRequested)
                 {

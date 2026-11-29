@@ -2250,7 +2250,7 @@ public sealed class MediaMergeTests
     public void Browser_group_range_hints_keep_each_members_own_extent_and_validator()
     {
         const string json = """
-            {"v":2,"id":"observed-group-001","type":"media-group-options","url":"https://www.instagram.com/reel/example/",
+            {"v":2,"id":"observed-group-001","type":"media-group-options","url":"https://www.instagram.com/reel/example/","expectedPlaybackDuration":29.8,
              "candidates":[{"url":"https://video.fbcdn.net/v.mp4","kind":"direct","mimeType":"video/mp4","observedLength":99,"observedETag":"\"v\""},
               {"url":"https://video.fbcdn.net/a.mp4","kind":"direct","mimeType":"video/mp4","observedMinimumLength":20}]}
             """;
@@ -2259,6 +2259,9 @@ public sealed class MediaMergeTests
         Assert.Equal(99, request.Candidates[0].ObservedLength);
         Assert.Equal("\"v\"", request.Candidates[0].ObservedETag);
         Assert.Equal(20, request.Candidates[1].ObservedMinimumLength);
+        Assert.Equal(29.8, request.ExpectedPlaybackDuration);
+        Assert.False(BridgeProtocol.TryParse(json.Replace("29.8", "0"), out _, out _));
+        Assert.False(BridgeProtocol.TryParse(json.Replace("29.8", "86401"), out _, out _));
         Assert.False(BridgeProtocol.TryParse(json.Replace("\"observedMinimumLength\":20", "\"observedMinimumLength\":0"), out _, out _));
     }
 

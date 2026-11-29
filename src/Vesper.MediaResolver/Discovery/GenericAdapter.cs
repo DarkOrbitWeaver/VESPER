@@ -110,7 +110,8 @@ internal sealed class GenericAdapter : IMediaSourceAdapter
         HashSet<MediaCandidate> observed = includeBrowserCandidates && browser is not null ? new(browser.Candidates) : [];
         IReadOnlyList<MediaCandidate> ordered = request.Options.ExactBrowserAssetGroup ? candidates
             : SourcePrioritizer.Order(candidates, candidate => Describe(candidate, observed.Contains(candidate)));
-        var outcome = await _svc.Candidates.ProcessAsync(ordered, ctx, ct, request.Options.ExactBrowserAssetGroup).ConfigureAwait(false);
+        var outcome = await _svc.Candidates.ProcessAsync(ordered, ctx, ct, request.Options.ExactBrowserAssetGroup,
+            request.Options.ExpectedPlaybackDuration).ConfigureAwait(false);
         if (request.Options.ExactBrowserAssetGroup
             && outcome.Problems.FirstOrDefault(problem => problem.Code == MediaErrorCode.InvalidInput) is { } invalid)
             return MediaDiscoveryResult.Failure(invalid);

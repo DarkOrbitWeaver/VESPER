@@ -769,7 +769,10 @@
       const canonicalUrls = [...new Set(valid.map(item => VesperPlayerSource.http(item.canonicalUrl || item.url)?.href).filter(Boolean))];
       const fingerprints = [...new Set(valid.map(item => item.fingerprint).filter(v => typeof v === 'string' && /^[a-f0-9]{64}$/.test(v)))];
       const tracks = Array.isArray(data.tracks) ? data.tracks.slice(0, 4) : [];
-      return { paths, canonicalUrls, fingerprints, tracks };
+      const cutoff = Math.max(now - 120_000, binding.changedAt - 2000);
+      const recent = [...new Set(valid.filter(item=>item.seen>=cutoff).map(item=>item.fingerprint)
+        .filter(value=>typeof value==='string' && /^[a-f0-9]{64}$/.test(value)))].slice(0,12);
+      return { paths, canonicalUrls, fingerprints, recent, tracks };
     } catch { return { paths: [], canonicalUrls: [], fingerprints: [], tracks: [] }; }
   }
   function watchMediaResources() {
@@ -2148,7 +2151,7 @@
       fragmentUrls: current ? recentFragments(binding.changedAt) : undefined,
       playerFragmentUrls: playerWitness?.paths,
       playerCanonicalUrls: playerWitness?.canonicalUrls,
-      playerResourceFingerprints: playerWitness?.fingerprints,
+      playerResourceFingerprints: playerWitness?.fingerprints, recentAppendFingerprints: playerWitness?.recent,
       manifestUrl: bestManifest, manifestOnPlayer: Boolean(bestManifest && attachedManifest),
       workerMediaSource: current && workerMediaSource(player), serviceWorkerPlayback: current && serviceWorkerPlayback(player) });
     if (!isCurrentRequest(request)) {
@@ -2877,6 +2880,15 @@
       ...(alternateList.childElementCount ? [other] : []));
   }
 
+  function freshParentEvidence(player) {
+    const fingerprints = !player.mediaKeys && !protectedVideos.has(player)
+      ? playerFragmentWitness(player, playback.get(player)).recent || [] : [];
+    return {playerResourceFingerprints:fingerprints, playerFacts:{kind:VesperPlayerSource.playbackKind(player),
+      durationSeconds:Number.isFinite(player.duration)&&player.duration>0?player.duration:undefined,
+      height:Number.isFinite(player.videoHeight)&&player.videoHeight>0?player.videoHeight:undefined,
+      live:player.duration===Infinity||undefined}};
+  }
+
   async function inspectSource(source, title, poster, seconds, playerLive, remembered = false) {
     if (!panelMedia || !isCurrentRequest(panelRequest)) return;
     const request = panelRequest;
@@ -2889,6 +2901,7 @@
     const result = await send({ type: 'media-source-select', caseId: lookup.caseId, attempt: lookup.sourceAttempt, sourceChoice: source.token,
       serviceWorkerPlayback: serviceWorkerPlayback(panelMedia.player),
       pageUrl: panelMedia.pageUrl, generation: panelMedia.generation, playerKey: panelMedia.playerKey, playerUrl: panelMedia.formatSrc,
+      ...(source.requiresPlaybackWitness ? freshParentEvidence(player) : {}),
       ...(source.requiresConfirmation && !remembered ? {
         workerMediaSource: workerMediaSource(player), manifestUrl: lookup.workerManifest,
         multiplePlayers: hasOtherPlayer(player)
@@ -2908,6 +2921,7 @@
       if (!fingerprint || previous?.fingerprint !== fingerprint) retainedPickerDraft = null;
       if (fingerprint && !source.requiresConfirmation) chosenSources.set(player, { targetKey, fingerprint });
       else chosenSources.delete(player);
+      formats.requiresPlaybackWitness = source.requiresPlaybackWitness;
       formats.fromSourceChoice = true;
       formats.playerLive = playerLive || formats.isLive === true;
       const restored = restorePickerDraft(formats, targetKey, player);
@@ -2948,6 +2962,7 @@
       serviceWorkerPlayback: serviceWorkerPlayback(lookup.player) }
       : { type: 'media-select', caseId: lookup.caseId, attempt: lookup.submitAttempt, mediaSession: formats.mediaSession, formatChoice, mode, ...intent,
         pageUrl: panelMedia.pageUrl, generation: panelMedia.generation, playerKey: panelMedia.playerKey, playerUrl: panelMedia.formatSrc,
+        ...(formats.requiresPlaybackWitness ? freshParentEvidence(lookup.player) : {}),
         workerMediaSource: worker, manifestUrl: workerManifest, multiplePlayers: hasOtherPlayer(lookup.player),
         serviceWorkerPlayback: serviceWorkerPlayback(lookup.player) });
     if (!isCurrentRequest(request)) {
@@ -3269,6 +3284,15 @@
   }
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (sender?.id !== chrome.runtime.id) return false;
+    if (message?.type === 'vesper-probe-current') {
+      const same = panelMedia && message.attempt && panelMedia.attempt === message.attempt
+        && panelMedia.playerKey === message.playerKey && panelMedia.generation === message.generation
+        && isCurrentRequest(panelRequest) && !document.hidden && serviceWorkerPlayback(panelMedia.player)
+        && !workerMediaSource(panelMedia.player);
+      const fresh = same ? freshParentEvidence(panelMedia.player).playerResourceFingerprints : [];
+      sendResponse({ok:Array.isArray(message.witnesses)&&message.witnesses.slice(0,12).some(value=>fresh.includes(value))});
+      return false;
+    }
     if (message?.type === 'vesper-context-notice' && alive()) {
       showContextNotice(message.reply);
       sendResponse({ ok: true });

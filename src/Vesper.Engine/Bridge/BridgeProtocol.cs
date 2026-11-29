@@ -21,7 +21,8 @@ public sealed record BridgeRequest(string Id, string Type, string Mode, string? 
     IReadOnlyList<string>? SubtitleLanguages = null, bool IncludeAutoSubtitles = false,
     bool EmbedSubtitles = false, BrowserCompletedFile? CompletedFile = null, BrowserBodyRequest? BrowserBody = null,
     IReadOnlyList<string>? PlaybackFingerprints = null, IReadOnlyList<BridgeHostCredential>? HostCredentials = null,
-    IReadOnlyList<BrowserDiagnostic>? Diagnostics = null, Guid? CaseId = null, Guid? AttemptId = null);
+    IReadOnlyList<BrowserDiagnostic>? Diagnostics = null, Guid? CaseId = null, Guid? AttemptId = null,
+    double? ExpectedPlaybackDuration = null);
 
 public sealed record BrowserDiagnostic(Guid Id, DateTimeOffset Utc, string Build, string Kind, string Code,
     string? Page, string? Resource, JsonElement Facts);
@@ -126,6 +127,15 @@ public static class BridgeProtocol
             BrowserActivity? activity = null;
             string? transferId = null, operation = null;
             bool mediaLookup = type is "media-picker" or "media-options" or "media-source-options" or "media-range-options" or "media-group-options";
+            double? expectedPlaybackDuration = null;
+            if (root.TryGetProperty("expectedPlaybackDuration", out var expected))
+            {
+                if (type is not ("media-range-options" or "media-group-options")
+                    || expected.ValueKind != JsonValueKind.Number || !expected.TryGetDouble(out double seconds)
+                    || !double.IsFinite(seconds) || seconds <= 0 || seconds > 86400)
+                { error = "Invalid playback duration hint."; return false; }
+                expectedPlaybackDuration = seconds;
+            }
             List<string>? playbackFingerprints = null;
             if (root.TryGetProperty("playbackFingerprints", out var playback))
             {
@@ -344,7 +354,8 @@ public static class BridgeProtocol
             request = new BridgeRequest(id, type, mode, probeUrl, items, hints, pageTitle,
                 confirmTransfer, mediaSession, formatChoice, browserProof, transferId, operation, activity, clip, mediaAuth,
                 audioTrack, subtitleLanguages, autoSubtitles, embedSubtitles, completedFile, browserBody, playbackFingerprints,
-                hostCredentials.Count > 0 ? hostCredentials : null, CaseId: caseId, AttemptId: attemptId);
+                hostCredentials.Count > 0 ? hostCredentials : null, CaseId: caseId, AttemptId: attemptId,
+                ExpectedPlaybackDuration: expectedPlaybackDuration);
             return true;
         }
         catch (Exception ex) when (ex is JsonException or InvalidOperationException or FormatException)

@@ -482,11 +482,20 @@ async function pinnedObjectEvidence(selection) {
     independentWorker:selection.independentWorker === true};
 }
 
+function recentParents(sources, documentId, frame, changedAt, now) {
+  return sources.filter(item=>item.documentId===documentId&&(item.frameId??0)===frame
+    && ['hls','dash'].includes(item.kind)&&item.seen>=Math.max(now-120000,changedAt-15000)
+    && item.seen<=now+1000&&(VesperEvidenceGraph.expiresAt(item.url)??Infinity)>now);
+}
+const parentSetDigest = sources => evidenceDigest(JSON.stringify(sources.map(item=>
+  [evidenceSignature(item),item.conflictingValidator===true]).sort()));
+
 async function formatEvidence(selection, selectedEvidence) {
   if (selection.workerDeclaration) return { kind: 'worker-declaration', digest: await evidenceDigest(selection.url) };
   if (selection.workerObserved) return { kind: 'worker-observed', digest: await evidenceDigest(selection.workerEvidence),
     changedAt: selection.workerChangedAt, player: selection.workerPlayerFacts };
-  return { kind: 'observed', ...(selection.independentObject ? {independentObject:true, independentDirect:selection.independentDirect === true, independentControlled:selection.independentControlled !== false, independentSinglePlayer:selection.independentSinglePlayer === true, independentWorker:selection.independentWorker === true} : {}), members: await Promise.all(selectedEvidence.map(async item => ({
+  return { kind: 'observed', ...(selection.parentWitnesses ? {parentWitnesses:selection.parentWitnesses,parentFacts:selection.playerFacts,
+      parentSet:selection.parentSet,parentChangedAt:selection.parentChangedAt} : {}), ...(selection.independentObject ? {independentObject:true, independentDirect:selection.independentDirect === true, independentControlled:selection.independentControlled !== false, independentSinglePlayer:selection.independentSinglePlayer === true, independentWorker:selection.independentWorker === true} : {}), members: await Promise.all(selectedEvidence.map(async item => ({
     digest: await evidenceDigest(evidenceSignature(item)), seen: item.seen
   }))) };
 }
@@ -499,6 +508,14 @@ async function matchesFormatEvidence(guard, message, sender) {
       || (!!VesperPlayerSource.http(message.playerUrl) !== (guard.independentDirect === true))
       || guard.independentSinglePlayer && message.multiplePlayers !== false
       || guard.independentWorker && (message.workerMediaSource !== true || message.multiplePlayers !== false))) return false;
+  if (guard.parentWitnesses) {
+    const current = playbackWitnesses(message.playerResourceFingerprints);
+    const facts = VesperMediaEvidence.playerFacts(message.playerFacts);
+    if (!facts.durationSeconds || facts.live === true || !facts.kind || facts.kind !== guard.parentFacts?.kind
+        || !VesperMediaEvidence.matchesPlayback(facts,guard.parentFacts) || message.workerMediaSource===true
+        || !Array.isArray(guard.parentWitnesses)||guard.parentWitnesses.length>12
+        || !guard.parentWitnesses.some(digest=>current.includes(digest))) return false;
+  }
   if (guard.signed && (sender.tab?.incognito || !await signInEnabled())) return false;
   if (sender.tab?.incognito && guard.kind.startsWith('worker-')) return false;
   if (!await refreshNeverCaptureHosts() || matchesNeverCaptureHost({url:mediaPage(message, sender)?.href,referrer:sender.url})) return false;
@@ -525,6 +542,10 @@ async function matchesFormatEvidence(guard, message, sender) {
   }
   const now = Date.now(), frame = sender.frameId ?? 0;
   const state = await tabState(sender.tab.id);
+  if (guard.parentWitnesses) {
+    const parents=recentParents(state.sources,sender.documentId,frame,guard.parentChangedAt,now);
+    if(!parents.length||parents.length>2||await parentSetDigest(parents)!==guard.parentSet) return false;
+  }
   if (guard.kind === 'worker-observed') {
     if (message.workerMediaSource !== true || message.manifestUrl || message.multiplePlayers !== false) return false;
     const sources = workerObservedCandidates(state.sources, sender.documentId, frame, guard.changedAt, now, guard.player);
@@ -686,6 +707,7 @@ const MEDIA_PREFETCH_TTL = 120_000;
 const MEDIA_PREFETCH_LIMIT = 12;
 // Early format lookups: per-tab and per-site cooldowns, two concurrent lookups, Retry-After and refusal backoff.
 const prefetchGovernor = VesperPlanner.createPrefetchGovernor();
+const parentGovernor = VesperPlanner.createPrefetchGovernor();
 const formatLookups = new Map();
 let sourceExpiryScheduled = false;
 let sourceStorageReady = null;
@@ -700,6 +722,7 @@ function forgetTab(tabId) {
 
 function clearMediaPrefetch(tabId) {
   prefetchGovernor.forgetTab(tabId);
+  parentGovernor.forgetTab(tabId);
   for (const [key, entry] of mediaPrefetchCache)
     if (entry.tab === tabId) mediaPrefetchCache.delete(key);
   for (const key of mediaLookups.keys())
@@ -827,7 +850,7 @@ function xAssetKey(source) {
 
 // A delivery asset ID is a grouping proposal, never the selected post's identity.
 // Use only in the independently confirmed route, not automatic source association.
-function metaAssetKey(source) {
+function metaAssetFacts(source) {
   const url = VesperPlayerSource.http(source.url);
   if (!url || url.protocol !== 'https:' || url.port || url.username || url.password
       || !/(?:^|\.)(?:cdninstagram\.com|fbcdn\.net)$/i.test(url.hostname)) return null;
@@ -845,8 +868,24 @@ function metaAssetKey(source) {
     const id = keys[0][1] || keys[0][2];
     if (typeof data.xpv_asset_id === 'string' ? data.xpv_asset_id !== id
         : typeof data.xpv_asset_id !== 'number' || data.xpv_asset_id !== Number(id)) return null;
-    return 'meta:' + id;
+    const duration = Object.hasOwn(data,'duration_s') && (raw.match(/"duration_s"\s*:/g)||[]).length === 1
+      && Number.isFinite(data.duration_s) && data.duration_s > 0 && data.duration_s <= 86400
+      ? data.duration_s : null;
+    return {key:'meta:' + id, duration};
   } catch { return null; }
+}
+
+const metaAssetKey = source => metaAssetFacts(source)?.key || null;
+
+// Cheap metadata guides the order of probes only. A missing or wrong hint
+// never excludes a source or changes the proof required for selection.
+function durationPriority(source, playerDuration) {
+  if (!Number.isFinite(playerDuration) || playerDuration <= 0) return 0;
+  const durations = (source.group || [source]).map(item => metaAssetFacts(item)?.duration).filter(Number.isFinite);
+  if (!durations.length) return 0;
+  const tolerance = Math.max(2, playerDuration * 0.08);
+  return durations.every(duration => Math.abs(duration-playerDuration) <= tolerance) ? 1
+    : durations.every(duration => Math.abs(duration-playerDuration) > tolerance) ? -1 : 0;
 }
 
 function groupObservedAssets(sources, identity, independentMeta = false) {
@@ -869,13 +908,15 @@ function groupObservedAssets(sources, identity, independentMeta = false) {
   return result.map(source => source.group?.length === 1 ? source.group[0] : source);
 }
 
-function exactSourceRequest(source, auth, pageUrl, title, playbackFingerprints) {
+function exactSourceRequest(source, auth, pageUrl, title, playbackFingerprints, expectedPlaybackDuration) {
   const group = source.group || [source];
   const rangedItem = item => isRangedMediaCandidate(item) && !isWholeDirectSource(item);
   const ranged = group.length === 1 && rangedItem(group[0]);
   return envelope(ranged ? 'media-range-options' : group.length > 1 ? 'media-group-options' : 'media-source-options', {
     ...auth, url: pageUrl, pageTitle: title,
     ...(playbackFingerprints?.length ? { playbackFingerprints } : {}),
+    ...((ranged || group.length > 1) && Number.isFinite(expectedPlaybackDuration)
+      && expectedPlaybackDuration > 0 && expectedPlaybackDuration <= 86400 ? {expectedPlaybackDuration} : {}),
     candidates: group.map(item => ({ url: item.url, kind: item.kind, mimeType: item.mime || undefined,
       ...(rangedItem(item) ? { observedLength: item.bytes ?? undefined, observedMinimumLength: item.minimumLength,
         observedETag: item.validator } : {}) }))
@@ -883,8 +924,8 @@ function exactSourceRequest(source, auth, pageUrl, title, playbackFingerprints) 
 }
 
 async function verifyObservedSource(source, { auth, pageUrl, title, playbackFingerprints, tab, verificationScope,
-  deadline = Date.now() + VERIFY_DEADLINE_MS, trace }) {
-  const request = exactSourceRequest(source, auth, pageUrl, title, playbackFingerprints);
+  deadline = Date.now() + VERIFY_DEADLINE_MS, trace, expectedPlaybackDuration }) {
+  const request = exactSourceRequest(source, auth, pageUrl, title, playbackFingerprints, expectedPlaybackDuration);
   const verify = async () => {
     trace?.('candidate-verification-started', { sourceKind:source.kind, bytes:source.bytes, groups:source.group?.length || 0,
       signedIn:auth.authorized === true }, source.url);
@@ -899,7 +940,7 @@ async function verifyObservedSource(source, { auth, pageUrl, title, playbackFing
   };
   if (!verificationScope) return verify();
   const observed = (source.group || [source]).map(item => [item.validator, item.bytes, item.conflictingValidator]);
-  const key = `${verificationScope}|verified-source|${JSON.stringify([request.type, request.candidates, request.playbackFingerprints, observed, title])}`;
+  const key = `${verificationScope}|verified-source|${JSON.stringify([request.type, request.candidates, request.playbackFingerprints, request.expectedPlaybackDuration, observed, title])}`;
   const cached = cachedMediaOptions(key);
   if (cached) { trace?.('candidate-cache-hit', { sourceKind:source.kind }, source.url); return cached; }
   const inFlight = formatLookups.get(key);
@@ -918,6 +959,7 @@ async function verifyObservedSerial(sources, options, budget) {
   const queue = sources.slice(), checked = [];
   while (queue.length && budget-- > 0 && Date.now() < options.deadline) {
     const candidate = queue.shift();
+    if(options.stillCurrent&&!await options.stillCurrent(candidate)){checked.push({source:candidate,reply:expiredFormats()});break;}
     const reply = await verifyObservedSource(candidate, options);
     if (SOCIAL_LOOKUP_STOPS.has(reply?.code) && !(options.allowIndependentAlternatives && reply.code === 'browser-context')) {
       checked.push({ source: candidate, reply });
@@ -1237,7 +1279,7 @@ function byteSliceFamily(value) {
 }
 
 // Reconstructs canonical full-stream URLs from even a SINGLE byte-sliced request (?bytestart=, ?range=, or 206).
-function observedSliceCandidates(sources, witnessed) {
+function observedSliceCandidates(sources, witnessed, playerDuration) {
   const groups = new Map();
   for (const source of sources) {
     if (!(source.rangeResource || source.querySlice)
@@ -1277,7 +1319,8 @@ function observedSliceCandidates(sources, witnessed) {
     };
     if (isRangedMediaCandidate(candidate)) candidates.push(candidate);
   }
-  return candidates.slice(0, 6);
+  return candidates.map((source,index)=>({source,index,priority:durationPriority(source,playerDuration)}))
+    .sort((a,b)=>b.priority-a.priority || a.index-b.index).slice(0,6).map(row=>row.source);
 }
 
 function isWholeDirectSource(source) {
@@ -1411,7 +1454,7 @@ function rememberSourceSelections(sources, context) {
       seen: source.seen, validator: source.validator, bytes: source.bytes, minimumLength: source.minimumLength,
       rangeResource: source.rangeResource, querySlice: source.querySlice, rangeStart: source.rangeStart, rangeEnd: source.rangeEnd,
       wholeRepresentation: source.wholeRepresentation, group: source.group,
-      sliceEvidence: source.sliceEvidence, experienceCase: source.experienceCase,
+      sliceEvidence: source.sliceEvidence, experienceCase: source.experienceCase, parentWitnesses:source.parentWitnesses,
       workerDeclaration: source.workerDeclaration === true, workerObserved: source.workerObserved === true,
       expires: now + 60_000, verified: context.signed ? undefined : source.verified,
       objectProof: context.independentObject && Array.isArray(source.verified?.data?.wholeObjectResources)
@@ -1428,6 +1471,7 @@ function rememberSourceSelections(sources, context) {
       ? verifiedSourceLabel({ ...source, token }, source.verified)
       : sourceLabel({ ...source, token });
     if (context.independentObject) {
+      if(source.parentWitnesses)label.requiresPlaybackWitness=true;
       delete label.fingerprint;
       label.requiresConfirmation = label.independentConfirmation = true;
       label.displayDetail = [label.displayDetail, 'Unconfirmed player match'].filter(Boolean).join(' · ');
@@ -1641,9 +1685,12 @@ async function observedBrowserBodyProof(state, message, sender, useSignIn) {
   };
 }
 
+function playbackWitnesses(values) {
+  return [...new Set((Array.isArray(values)?values:[]).slice(0,12)
+    .filter(value=>typeof value==='string'&&/^[a-f0-9]{64}$/.test(value)))].sort();
+}
 async function matchPlaybackFingerprints(sources, fingerprints) {
-  const expected = new Set((Array.isArray(fingerprints) ? fingerprints : []).slice(0, 12)
-    .filter(value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)));
+  const expected = new Set(playbackWitnesses(fingerprints));
   if (!expected.size) return new Set();
   const matches = await Promise.all(sources.slice(0, MAX_SOURCES).map(async source => {
     try { return expected.has(await sourceIdentity(source.url)) ? source.url : null; }
@@ -1756,6 +1803,55 @@ function independentMediaMatch(player, reply) {
     && VesperMediaEvidence.matchesPlayback(player, facts);
 }
 
+// Search only observed parent manifests. Native parsing must enumerate every
+// segment of each competing single-rendition catalogue and establish a unique
+// edge back to a recent append witness. Never authorize an opaque worker.
+async function recoverObservedParent(message,sender,page,player,state,trace) {
+  if(message.serviceWorkerPlayback!==true || message.workerMediaSource===true
+      || VesperPlayerSource.http(message.playerUrl) || !player.kind || !diagnosticCaseId(message.attempt)) return null;
+  const witnesses=playbackWitnesses(message.recentAppendFingerprints);
+  if(!witnesses.length)return null;
+  const tab=sender.tab.id,frame=sender.frameId??0,changedAt=message.mediaChangedAt;
+  const parents=recentParents(state.sources,sender.documentId,frame,changedAt,Date.now());
+  if(!parents.length||parents.length>2||parents.some(item=>item.conflictingValidator
+    || matchesNeverCaptureHost({url:item.url,referrer:sender.url})))return null;
+  const parentSet=await parentSetDigest(parents);
+  const stillCurrent=async candidate=>{
+    if(!await refreshNeverCaptureHosts()||matchesNeverCaptureHost({url:candidate.url,referrer:sender.url}))return false;
+    let timer;
+    try{
+      const reply=await Promise.race([chrome.tabs.sendMessage(tab,{type:'vesper-probe-current',attempt:message.attempt,
+        generation:message.generation,playerKey:message.playerKey,witnesses},{documentId:sender.documentId,frameId:frame}),
+        new Promise(resolve=>{timer=setTimeout(()=>resolve(null),750)})]);
+      return reply?.ok===true;
+    }catch{return false;}finally{clearTimeout(timer);}
+  };
+  const admission=parentGovernor.admit({tab,site:page.hostname});
+  if(!admission.allow)return {ok:false,code:'rate-limited',data:{retryAt:new Date(Date.now()+(admission.retryAfterMs||5000)).toISOString()}};
+  let checked,stop;
+  try{
+    checked=await verifyObservedSerial(parents,{auth:{},pageUrl:page.href,title:message.title,tab,
+      deadline:Date.now()+VERIFY_DEADLINE_MS,trace,stillCurrent,playbackFingerprints:witnesses,
+      verificationScope:message.refresh!==true?await formatScope(message,sender):null},2);
+    stop=checked.find(row=>SOCIAL_LOOKUP_STOPS.has(row.reply?.code)||row.reply?.code==='expired-selection')?.reply;
+  }finally{parentGovernor.settle({ticket:admission.ticket,code:stop?.code??(checked?.every(row=>row.reply?.ok)?'ok':undefined),
+    retryAt:Date.parse(stop?.data?.retryAt||'')});}
+  if(stop)return stop;
+  if(checked.length!==parents.length||checked.some(({reply})=>!reply?.ok||reply.data?.playbackCatalogueComplete!==true))return bestRefusal(checked)||null;
+  const matched=checked.filter(({reply})=>reply.data.playbackMatches>0);
+  if(matched.length!==1)return null;
+  const {source,reply}=matched[0], proof=reply.data.playbackWitnesses, choice=reply.data.choices?.[0];
+  if(!independentMediaMatch(player,reply)||reply.data.isLive!==false||!(player.kind==='audio'?choice?.hasAudio===true:choice?.hasVideo===true)
+      ||!Array.isArray(proof)||!proof.length||proof.length!==reply.data.playbackMatches||!proof.every(digest=>witnesses.includes(digest)))return null;
+  if(await parentSetDigest(recentParents((await tabState(tab)).sources,sender.documentId,frame,changedAt,Date.now()))!==parentSet
+      || !await stillCurrent(source))return expiredFormats();
+  return {ok:true,data:{title:message.title,sourceChoices:rememberSourceSelections([{...source,verified:reply,parentWitnesses:proof}],{
+    identity:VesperPlayerSource.identity(page.href),tab,frame,documentId:sender.documentId,generation:message.generation,playerKey:message.playerKey,
+    playerUrl:message.playerUrl||'',playerFacts:player,title:message.title,signed:false,independentObject:true,independentDirect:false,
+    independentControlled:true,independentSinglePlayer:false,independentWorker:false,parentSet,parentChangedAt:changedAt
+  })}};
+}
+
 async function independentObjectOptions(message, sender, page, player) {
   const trace = developmentDiagnosticsEnabled() && !sender.tab?.incognito && message.prefetch !== true
     ? (code, facts, resource) => developmentStep(message, sender, page, 'independent-object', code, facts, resource) : null;
@@ -1808,12 +1904,12 @@ async function independentObjectOptions(message, sender, page, player) {
   if(sliceWitnesses.size || weak){
     // Byte-sliced CDN responses may be the only network evidence in a feed.
     // The canonical object is independently probed and remains a confirmation choice.
-    const slices=observedSliceCandidates(weak ? scoped.filter(recent) : scoped,sliceWitnesses);
+    const slices=observedSliceCandidates(weak ? scoped.filter(recent) : scoped,sliceWitnesses,weak ? player.durationSeconds : undefined);
     for(const item of slices) if(!candidates.some(other=>other.url===item.url)) candidates.push(item);
   }
   trace?.('object-candidates-filtered', { responses: state.sources.length, scoped: scoped.length, candidates: candidates.length,
     exactMatches: exact.size, paths: paths.size, directMatches: direct ? sliceWitnesses.size : 0, worker });
-  if(!candidates.length) return null;
+  if(!candidates.length) return recoverObservedParent(message,sender,page,player,state,trace);
   const identity=VesperPlayerSource.identity(page.href);
   let ranked=groupObservedAssets(rankObservedSources(candidates,changedAt,new Set(),fragments,exact),identity,message.multiplePlayers === false);
   // Transfer learning at the transport-shape level: only weak candidates may
@@ -1829,14 +1925,15 @@ async function independentObjectOptions(message, sender, page, player) {
       const {verified,refused} = history.get(shape(item)) || {};
       return (verified || 0) + (refused || 0) >= 2 ? (verified-refused)/(verified+refused+2) : 0;
     };
-    ranked = ranked.map((item,index)=>({item,index,preference:preference(item)}))
-      .sort((a,b)=>b.preference-a.preference || a.index-b.index).map(row=>row.item);
+    ranked = ranked.map((item,index)=>({item,index,priority:durationPriority(item,player.durationSeconds),preference:preference(item)}))
+      .sort((a,b)=>b.priority-a.priority || b.preference-a.preference || a.index-b.index).map(row=>row.item);
   }
   trace?.('independent-probe-budget', { ranked:ranked.length, budget:VERIFY_LIMIT, eligible:Math.min(ranked.length,VERIFY_LIMIT) });
   const options=ranked.filter(item=>!(item.group||[item]).some(member=>matchesNeverCaptureHost({url:member.url,referrer:sender.url}))).slice(0,VERIFY_LIMIT);
   const auth=await mediaAuthorization(page.href,sender,{userGesture:true,candidateUrls:options.flatMap(item=>(item.group||[item]).map(member=>member.url))});
   const checked=await verifyObservedSerial(options,{auth,pageUrl:page.href,title:message.title,tab,
     deadline:Date.now()+VERIFY_DEADLINE_MS, trace, allowIndependentAlternatives:true,
+    expectedPlaybackDuration:weak ? player.durationSeconds : undefined,
     verificationScope: !auth.authorized && message.refresh !== true ? await formatScope(message,sender) : null},VERIFY_LIMIT);
   const usable=distinctVerifiedDeliveries(checked.filter(result=>independentMediaMatch(player,result.reply)),auth.authorized===true);
   trace?.('object-verification-finished', { verified:checked.length, compatible:usable.length });
@@ -2564,11 +2661,13 @@ async function selectMediaSource(message, sender) {
   }
   const guard = pinned || await formatEvidence(selection, selectedEvidence);
   if (!await matchesFormatEvidence(guard, message, sender)) return refuse('guard-changed');
-  const auth = await mediaAuthorization(page.href, sender, { userGesture: true,
+  const auth = selection.parentWitnesses ? {} : await mediaAuthorization(page.href, sender, { userGesture: true,
     candidateUrls: (selection.group || [selection]).map(source => source.url) });
   // Signed choices get a fresh check so changing sign-in permissions cannot reuse the earlier session.
   const expiry = Date.parse(selection.verified?.data?.formatsExpireAt || '');
-  const reply = !selection.signed && !auth.authorized && selection.verified?.ok && (!Number.isFinite(expiry) || expiry > now)
+  const reusable = !selection.signed && !auth.authorized && selection.verified?.ok && (!Number.isFinite(expiry) || expiry > now);
+  if(selection.parentWitnesses&&!reusable)return refuse('parent-proof-expired');
+  const reply = reusable
     ? selection.verified
     : explainMediaProtocol(await nativeRequest(exactSourceRequest(selection, auth, page.href, selection.title), 60000));
   if (reply?.ok && reply.data?.choices?.length

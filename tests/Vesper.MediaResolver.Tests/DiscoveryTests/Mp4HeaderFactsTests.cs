@@ -284,10 +284,37 @@ public sealed class Mp4HeaderFactsTests
         }
     }
 
+    [Theory]
+    [InlineData(15, true, 2)]
+    [InlineData(61, false, 1)]
+    public async Task Wrong_playback_duration_avoids_expensive_whole_object_proof(double duration, bool success, int requests)
+    {
+        const string url = "https://cdn.example.com/opaque";
+        const string page = "https://video.example.com/watch";
+        byte[] file = Join(Box("ftyp", Ascii("isom")), Box("moov", Mvhd(1000, 15000),
+            Track("vide", "avc1", 1280, 720), Track("soun", "mp4a", 0, 0)), Box("mdat", new byte[9 * 1024 * 1024]));
+        using var handler = new RangeFixture(file, "no-tag");
+        using var resolver = new DefaultMediaResolver(handler: handler);
+        var result = await resolver.ResolveAsync(new MediaDiscoveryRequest
+        {
+            Url = new Uri(page), Options = new DiscoveryOptions { ExactBrowserSource = true, ExpectedPlaybackDuration = duration },
+            Browser = new BrowserDiscoveryMessage
+            {
+                Schema = BrowserDiscoveryMessage.CurrentSchema, PageUrl = page,
+                Candidates = [new BrowserMediaCandidate { Url = url, Kind = "direct", MimeType = "video/mp4", ObservedLength = file.Length }]
+            }
+        }, CancellationToken.None);
+        Assert.Equal(success, result.IsSuccess);
+        Assert.Equal(requests, handler.Requests);
+    }
+
     private sealed class RangeFixture(byte[] primary, string mode, byte[]? audio = null) : HttpMessageHandler
     {
+        private int _requests;
+        public int Requests => Volatile.Read(ref _requests);
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
+            Interlocked.Increment(ref _requests);
             byte[] bytes = audio is not null && request.RequestUri?.AbsolutePath == "/audio.mp4" ? audio : primary;
             var range = request.Headers.Range?.Ranges.Single();
             int start = (int)(range?.From ?? 0);

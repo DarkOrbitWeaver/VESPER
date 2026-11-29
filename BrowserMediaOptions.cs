@@ -91,7 +91,8 @@ internal sealed partial class BrowserBridgeHandler
             {
                 CollectionIntent = CollectionIntent.ItemOnly,
                 ExactBrowserSource = request.Type is "media-source-options" or "media-range-options",
-                ExactBrowserAssetGroup = request.Type == "media-group-options"
+                ExactBrowserAssetGroup = request.Type == "media-group-options",
+                ExpectedPlaybackDuration = request.ExpectedPlaybackDuration
             }
         }, discovery.Token);
         if (resolved.Collection is { } collection)
@@ -108,7 +109,8 @@ internal sealed partial class BrowserBridgeHandler
         if (resolved.Item is not { } item)
         {
             var error = resolved.Error;
-            object data = new { retryAt = error?.RetryAt, status = error?.HttpStatus, resolver = error?.Code.ToString() };
+            object data = new { retryAt = error?.RetryAt, status = error?.HttpStatus, resolver = error?.Code.ToString(),
+                fragmentInsteadOfFile = error?.IsFragmentInsteadOfFile == true };
             if (request.Type is "media-source-options" or "media-range-options" or "media-group-options" && error?.Code == MediaErrorCode.NoDownloadableMedia)
                 return BridgeResponse.Fail(request.Id, "source-unavailable", "VESPER couldn't verify this source. Go back to try another source.") with { Data = data };
             string code = MapResolverError(error?.Code);
@@ -361,10 +363,13 @@ internal sealed partial class BrowserBridgeHandler
                     System.Text.Encoding.UTF8.GetBytes(rep.Url.AbsoluteUri))),
                 bytes = rep.FileSize!.Value
             }).Distinct().ToArray() : null;
-        int playbackMatches = ManifestPlaybackEvidence.CountMatches(playable.Representations, playbackFingerprints, ct);
+        var playbackWitnesses = ManifestPlaybackEvidence.MatchingWitnesses(playable.Representations, playbackFingerprints, ct);
+        bool playbackCatalogueComplete = playbackFingerprints is { Count: > 0 and <= ManifestPlaybackEvidence.MaxWitnesses }
+            && item.Representations.Count == 1 && ManifestPlaybackEvidence.IsWholeSegmentCatalogue(playable.Representations);
         return BridgeResponse.Success(requestId, data: new
         {
-            playbackMatches, wholeObjectResources,
+            playbackMatches = playbackWitnesses.Count, playbackCatalogueComplete,
+            playbackWitnesses = playbackCatalogueComplete ? playbackWitnesses : [], wholeObjectResources,
             mediaSession = session.ToString("N"), formatsExpireAt = formatsExpire, deliveryFingerprint, deliveryRecipeFingerprints, deliveryTrackFingerprint, item.Title, item.Provider, item.MediaId, item.VerifiedPostId, duration = item.Duration?.TotalSeconds,
             isLive = item.IsLive,
             thumbnail = item.Thumbnail is { Scheme: "https" } thumb ? thumb.AbsoluteUri : null,

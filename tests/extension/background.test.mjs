@@ -10,7 +10,7 @@ const isBrowserSubmission = message => ['browser-capture', 'browser-submit'].inc
 function load(nativeReplies = {}, { download, downloadHistory = [], signInPermission = false, prefs = {}, activity = false, sessionData = {},
   failDownloadSearch = false, failDownloadCancel = false, failDownloadResume = false, deferDownloadCancel = false,
   localData = {}, syncData = { ...prefs }, cookies = [{ name: 'session', value: 'test-value', path: '/' }],
-  preflightReady = false, preflightDelay = 0, playerPicker = false, helperProofs, earlyFetch, diagnosticBuild } = {}) {
+  preflightReady = false, preflightDelay = 0, playerPicker = false, currentProbe, helperProofs, earlyFetch, diagnosticBuild } = {}) {
   const listeners = [];
   const event = { addListener: (fn) => listeners.push(fn) };
   const storage = (data = {}) => {
@@ -115,6 +115,7 @@ function load(nativeReplies = {}, { download, downloadHistory = [], signInPermis
       onUpdated: event, onRemoved: event, query: async () => [],
       sendMessage: async (tabId, message, options) => {
         tabMessages.push({ tabId, message, options });
+        if (message.type === 'vesper-probe-current' && currentProbe) return {ok:currentProbe(message,options)};
         if (message.type === 'vesper-open-picker') return playerPicker ? { ok: true } : { ok: false, code: 'no-player' };
         throw new Error('No receiver');
       }
@@ -1898,6 +1899,121 @@ test('native digest-pinned source survives observation eviction but not contradi
       assert.equal(app.sent.filter(r=>r.type==='media-select').length,allowed?1:0,mode);
     }finally{app.stopWorker();}
   }
+});
+
+// Distinct CDNs, identical playback metadata, no shared path and multiple
+// players. The catalogue and expected parent are assigned before any lookup.
+function parentFixture(replies, currentProbe = () => true) {
+  const page='https://new-player.example/feed';
+  const sender={url:page,tab:{id:221},frameId:0,documentId:'parent-document'};
+  const scope={pageUrl:page,playerPageUrl:page,playerUrl:'blob:'+page+'/object',playerKey:'player-3',
+    generation:4,mediaChangedAt:Date.now(),playerHasMedia:true,serviceWorkerPlayback:true,multiplePlayers:true,
+    playerFacts:{kind:'video',durationSeconds:61,height:720}, playerResourceFingerprints:['1'.repeat(64),'2'.repeat(64)]};
+  scope.attempt='abcd1234-0000-0000-0000-123456789012';
+  scope.recentAppendFingerprints=scope.playerResourceFingerprints;
+  const app=load(replies,{currentProbe});
+  const add = (url,kind='hls',overrides={}) => app.onMedia({url,tabId:221,frameId:0,documentId:sender.documentId,
+    method:'GET',statusCode:200,type:'xmlhttprequest',timeStamp:scope.mediaChangedAt,responseHeaders:responseHeaders({
+      'Content-Type':kind==='dash'?'application/dash+xml':'application/vnd.apple.mpegurl'}),...overrides});
+  return {app,scope,sender,add};
+}
+
+function parentReply(matches=['1'.repeat(64)]) {
+  const reply=checkedSource(61);
+  Object.assign(reply.data,{playbackMatches:matches.length,playbackWitnesses:matches,playbackCatalogueComplete:true,isLive:false});
+  reply.data.choices[0].hasVideo=true;
+  return reply;
+}
+
+test('investigate an observed parent across CDNs, compare both catalogues within two probes, and recheck the specific witness at submission',async()=>{
+  const {app,scope,sender,add}=parentFixture({'media-source-options':req=>parentReply(req.candidates[0].kind==='dash'?['1'.repeat(64)]:[]),'media-select':{ok:true}});
+  try {
+    await add('https://lists.example/path/main.m3u8');
+    await add('https://elsewhere.example/q/catalog.mpd','dash');
+    await add('https://elsewhere.example/stale.mpd','dash',{documentId:'prior-document'});
+    const options=await app.message({...scope,type:'media-options'},sender);
+    assert.equal(options.ok,true);
+    assert.equal(options.data.choices,undefined);
+    const [choice]=options.data.sourceChoices;
+    assert.equal(options.data.sourceChoices.length,1);
+    assert.equal(choice.requiresConfirmation,true);
+    assert.equal(choice.requiresPlaybackWitness,true);
+    assert.equal(choice.fingerprint,undefined);
+    assert.equal(app.sent.length,2);
+    assert.deepEqual(new Set(app.sent.map(req=>req.candidates[0].kind)),new Set(['hls','dash']));
+    for(const req of app.sent){
+      assert.equal(req.type,'media-source-options');
+      assert.deepEqual([...req.playbackFingerprints],scope.playerResourceFingerprints);
+      assert.equal(req.authorized,undefined);
+      assert.doesNotMatch(req.candidates[0].url,/stale/);
+    }
+    const selection=await app.message({...scope,type:'media-source-select',sourceChoice:choice.token},sender);
+    assert.equal(selection.ok,true);
+    const submit={...scope,type:'media-select',mediaSession:selection.data.mediaSession,formatChoice:0,mode:'download'};
+    const other='2'.repeat(64);
+    assert.equal((await app.message({...submit,playerResourceFingerprints:[other]},sender)).ok,false,'same count, different fragment');
+    assert.equal((await app.message({...submit,generation:5},sender)).ok,false);
+    assert.equal((await app.message({...submit,workerMediaSource:true},sender)).ok,false);
+    assert.ok(app.sent.slice(2).every(req=>req.type==='media-selection-status'), 'only receipt reconciliation is allowed');
+    assert.equal((await app.message({...submit,playerResourceFingerprints:['1'.repeat(64)]},sender)).ok,true);
+  } finally {app.stopWorker();}
+});
+
+for(const fault of ['count-only','incomplete','unchecked','wrong-digest','no-track','wrong-duration','live','shared','aged','scope','worker','prefetch','refusal']) {
+  test(`unproven parent stays unconfirmed or unavailable: ${fault}`,async()=>{
+    const {app,scope,sender,add}=parentFixture({'media-source-options':()=>{
+      const r=parentReply();
+      if(fault==='count-only') delete r.data.playbackWitnesses;
+      if(fault==='incomplete') r.data.playbackCatalogueComplete=false;
+      if(fault==='wrong-digest') r.data.playbackWitnesses=['0'.repeat(64)];
+      if(fault==='no-track') delete r.data.choices[0].hasVideo;
+      if(fault==='wrong-duration') r.data.duration=170;
+      if(fault==='live') r.data.isLive=true;
+      return fault==='refusal'?{ok:false,code:'rate-limited'}:r;
+    }});
+    try {
+      for(let i=0;i<(fault==='unchecked'?3:2);i++) await add('https://third-cdn.example/'+i+'.m3u8','hls',fault==='scope'?{frameId:1}:{});
+      const r=await app.message({...scope,type:'media-options',recentAppendFingerprints:fault==='aged'?[]:scope.recentAppendFingerprints,workerMediaSource:fault==='worker',prefetch:fault==='prefetch'},sender);
+      assert.equal(r.data?.choices,undefined);
+      assert.equal(r.data?.sourceChoices,undefined);
+      assert.equal(app.sent.length,['unchecked','aged','worker','scope','prefetch'].includes(fault)?0:fault==='refusal'?1:2);
+      if(fault==='refusal') {
+        assert.equal(r.code,'rate-limited');
+        assert.equal((await app.message({...scope,type:'media-options',refresh:true},sender)).code,'rate-limited');
+        assert.equal(app.sent.length,1);
+      }
+    } finally {app.stopWorker();}
+  });
+}
+
+test('Meta duration hints prioritize the active reel before the slice and probe caps', async () => {
+  const page='https://www.instagram.com/reel/FixtureCode/';
+  const sender={url:page,tab:{id:199},frameId:0,documentId:'duration-order'};
+  const now=Date.now();
+  const scope={pageUrl:page,playerPageUrl:page,playerUrl:'blob:https://www.instagram.com/player',
+    playerKey:'player-1',generation:1,mediaChangedAt:now,playerHasMedia:true,multiplePlayers:false,
+    serviceWorkerPlayback:true,playerFacts:{durationSeconds:61,height:720,kind:'video'}};
+  const urls=[];
+  const app=load({'media-options':{ok:false,code:'browser-context'},'media-range-options':request=>
+    checkedSource(request.candidates[0].url===urls[8]?61:12),'media-select':{ok:true}});
+  try {
+    for(let i=0;i<9;i++){
+      const efg=Buffer.from(JSON.stringify({xpv_asset_id:String(123450+i),duration_s:i===8?61:12})).toString('base64url');
+      const url='https://video.fbcdn.net/item-'+i+'.mp4?efg='+efg;
+      urls.push(url);
+      await app.onMedia({url:url+'&bytestart=0&byteend=199999',tabId:199,frameId:0,documentId:sender.documentId,
+        method:'GET',statusCode:200,type:'xmlhttprequest',timeStamp:now+i,
+        responseHeaders:responseHeaders({'Content-Type':'video/mp4','Content-Length':'200000'})});
+    }
+    const result=await app.message({type:'media-options',...scope},sender);
+    const probes=app.sent.filter(m=>m.type==='media-range-options');
+    assert.equal(probes[0].candidates[0].url,urls[8]);
+    assert.ok(probes.every(probe=>probe.expectedPlaybackDuration===61));
+    assert.ok(probes.length<=5);
+    assert.equal(result.ok,true);
+    assert.equal(result.data.sourceChoices.length,1);
+    assert.equal(result.data.sourceChoices[0].independentConfirmation,true);
+  }finally{app.stopWorker();}
 });
 
 test('Meta range groups preserve every member witness and require independent confirmation', async () => {
