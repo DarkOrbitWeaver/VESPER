@@ -92,7 +92,7 @@ internal sealed class CandidateProcessor
                 if (result.Problem is not null) outcome.Problems.Add(result.Problem);
                 else if (!result.Manifest && result.Probe is { } probe)
                 {
-                    outcome.Representations.Add(BuildDirect(ordered[i], probe, ctx, directIndex++, result.Facts, result.Mp4LayoutUnverified));
+                    outcome.Representations.Add(BuildDirect(ordered[i], probe, ctx, directIndex++, result.Facts, result.Mp4LayoutUnverified, result.CompleteDigest));
                     if (result.Facts?.DurationSeconds is { } seconds) outcome.Duration ??= TimeSpan.FromSeconds(seconds);
                 }
             }
@@ -101,7 +101,7 @@ internal sealed class CandidateProcessor
     }
 
     private sealed record DirectProbe(ProbeResult? Probe, DirectMediaFacts? Facts, MediaError? Problem, bool Manifest = false,
-        bool Mp4LayoutUnverified = false);
+        bool Mp4LayoutUnverified = false, string? CompleteDigest = null);
 
     private async Task<DirectProbe> ProbeDirectAsync(MediaCandidate c, MediaRequestContext ctx,
         bool exactAssetGroup, bool headerSlot, CancellationToken headerToken, CancellationToken ct)
@@ -144,6 +144,7 @@ internal sealed class CandidateProcessor
             }
             if (!probe.IsSuccess)
                 return new(null, null, MediaErrors.FromHttpStatus(probe.StatusCode, c.Url));
+            string? completeDigest = null;
             if (rangedWitness)
             {
                 string? mismatch = probe.StatusCode != 206 ? "range-not-honored"
@@ -152,13 +153,29 @@ internal sealed class CandidateProcessor
                     : probe.ContentLength is not (> 0 and <= MediaCandidate.MaxObservedLength) ? "extent-unavailable"
                     : c.ObservedLength is long exact && probe.ContentLength != exact ? "extent-changed"
                     : c.ObservedMinimumLength is long minimum && probe.ContentLength < minimum ? "extent-too-short"
-                    : probe.StrongETag is null ? "validator-unavailable"
                     : c.ObservedETag is not null && probe.StrongETag != c.ObservedETag ? "validator-changed" : null;
                 if (mismatch is not null)
                 {
                     TraceRange(mismatch);
                     return new(null, null, MediaErrors.NoMedia("The observed range no longer identifies the same complete file.", false));
                 }
+            }
+            if (rangedWitness && probe.StrongETag is null)
+            {
+                byte[]? complete = null;
+                if (start is not null && !headerToken.IsCancellationRequested)
+                {
+                    try { complete = await _http.ReadCompleteForProofAsync(c.Url, ctx, probe, start, headerToken).ConfigureAwait(false); }
+                    catch (OperationCanceledException) when (!ct.IsCancellationRequested) { }
+                }
+                if (complete is null)
+                {
+                    TraceRange("whole-proof-unavailable");
+                    return new(null, null, MediaErrors.NoMedia("The unvalidated range could not be proven as one complete response.", false));
+                }
+                start = complete;
+                completeDigest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(complete));
+                TraceRange("whole-proof-verified");
             }
             if (exactAssetGroup && BrowserAssetIdentity.AssetKey(c.Url) != BrowserAssetIdentity.AssetKey(probe.FinalUrl))
                 return new(null, null, MediaErrors.Invalid("A source redirected to a different media asset."));
@@ -202,7 +219,7 @@ internal sealed class CandidateProcessor
                     : facts.DurationSeconds is not > 0 ? "duration-unavailable" : "track-or-codec-mismatch");
                 return new(null, null, MediaErrors.NoMedia("The ranged source could not be verified as a complete media file.", false));
             }
-            return new(probe, facts, null, Mp4LayoutUnverified: layoutUnverified);
+            return new(probe, facts, null, Mp4LayoutUnverified: layoutUnverified, CompleteDigest: completeDigest);
         }
         catch (MediaResolverException ex) { return new(null, null, ex.Error); }
     }
@@ -302,7 +319,7 @@ internal sealed class CandidateProcessor
         return UrlUtil.Extension(p.FinalUrl) ?? UrlUtil.Extension(c.Url) ?? (string.IsNullOrEmpty(fromName) ? null : fromName);
     }
 
-    private static MediaRepresentation BuildDirect(MediaCandidate c, ProbeResult p, MediaRequestContext ctx, int index, DirectMediaFacts? facts, bool layoutUnverified)
+    private static MediaRepresentation BuildDirect(MediaCandidate c, ProbeResult p, MediaRequestContext ctx, int index, DirectMediaFacts? facts, bool layoutUnverified, string? completeDigest)
     {
         string ctype = p.ContentType?.ToLowerInvariant() ?? "";
         string? ext = ExtensionOf(p, c);
@@ -314,7 +331,7 @@ internal sealed class CandidateProcessor
             || (!ctype.StartsWith("video/") && ext is not null && MediaCandidate.AudioExtensions.Contains(ext))
             || (!ctype.StartsWith("video/") && c.MimeType?.StartsWith("audio/") == true);
 
-        string? resourceHash = null, contentIdentity = null;
+        string? resourceHash = null, contentIdentity = completeDigest is null ? null : "sha256-v1:" + completeDigest;
         if (facts is not null && p.StrongETag is { } tag && p.ContentLength is > 0)
         {
             resourceHash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(

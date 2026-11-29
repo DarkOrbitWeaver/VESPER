@@ -56,6 +56,7 @@ internal sealed class FaultServer : IAsyncDisposable
     /// <summary>Additional range-capable payloads by path (merge-job tests register synthetic media here).</summary>
     public ConcurrentDictionary<string, byte[]> Extra { get; } = new();
     public ConcurrentDictionary<string, string> ExtraContentTypes { get; } = new();
+    public ConcurrentDictionary<string, bool> ExtraWithoutValidator { get; } = new();
     public ConcurrentDictionary<string, (string Cookie, byte[] Data)> AuthenticatedFiles { get; } = new();
 
     public sealed record ObservedHeaders(string? Cookie, string? Authorization, string? Referer);
@@ -121,7 +122,8 @@ internal sealed class FaultServer : IAsyncDisposable
         }
         if (Extra.TryGetValue(path, out byte[]? extra))
         {
-            await Serve(ctx, extra, "\"x\"", Modified, contentType: ExtraContentTypes.GetValueOrDefault(path));
+            bool unvalidated = ExtraWithoutValidator.GetValueOrDefault(path);
+            await Serve(ctx, extra, unvalidated ? null : "\"x\"", unvalidated ? null : Modified, contentType: ExtraContentTypes.GetValueOrDefault(path));
             return;
         }
 

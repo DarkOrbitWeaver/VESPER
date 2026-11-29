@@ -311,6 +311,13 @@ internal sealed class MergeTransfer(DownloadEngine engine, JobSession session, H
                     for (int i = 0; i < plan.Tracks.Count; i++)
                     {
                         var region = new RegionStream(source, plan.OffsetOf(i), plan.Tracks[i].Size);
+                        if (plan.Tracks[i].Identity is { } identity && identity.StartsWith("sha256-v1:", StringComparison.Ordinal))
+                        {
+                            string actual = Convert.ToHexString(await SHA256.HashDataAsync(region, ct).ConfigureAwait(false));
+                            if (!actual.Equals(identity[10..], StringComparison.OrdinalIgnoreCase))
+                                return Stop("The media bytes differ from the verified whole response. Restart as a separate copy.");
+                            region.Position = 0;
+                        }
                         List<DemuxedTrack> demuxed = MediaMerger.Demux(region, region.Length, ct,
                             browserCapture: Job.NonResumable && plan.Provider == "browser");
                         if (plan.Tracks[i].Role == "muxed")

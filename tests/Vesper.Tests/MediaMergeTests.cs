@@ -2183,6 +2183,69 @@ public sealed class MediaMergeTests
             AssertSamePayloads(track, input, finalTracks.Single(t => t.Kind == track.Kind), output);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Validatorless_browser_range_requires_exact_whole_digest_at_publication(bool changed)
+    {
+        await using var server = new FaultServer();
+        const string path = "/media/complete.mp4";
+        byte[] file = Fixture("video-only.mp4");
+        server.Extra[path] = file;
+        server.ExtraContentTypes[path] = "video/mp4";
+        server.ExtraWithoutValidator[path] = true;
+        await server.StartAsync();
+        const string page = "http://media.example.test/player";
+        const string url = "http://media.example.test" + path;
+        using var resolver = new DefaultMediaResolver(new ResolverOptions
+        {
+            AllowPrivateNetworks = true, ProxyAddress = new Uri(server.BaseUrl)
+        });
+        var result = await resolver.ResolveAsync(new MediaDiscoveryRequest
+        {
+            Url = new Uri(page), Options = new DiscoveryOptions { ExactBrowserSource = true },
+            Browser = new BrowserDiscoveryMessage
+            {
+                PageUrl = page, Schema = BrowserDiscoveryMessage.CurrentSchema,
+                Candidates = [new BrowserMediaCandidate { Url = url, Kind = "direct", MimeType = "video/mp4",
+                    ObservedMinimumLength = file.Length / 2 }]
+            }
+        }, CancellationToken.None);
+        Assert.True(result.Item is not null, result.Error?.Diagnostic);
+        string identity = "sha256-v1:" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(file));
+        Assert.Equal(identity, Assert.Single(result.Item!.Representations).ContentIdentity);
+        var prepared = MediaTransferBridge.Prepare(result.Item, FormatPreferences.BestQuality);
+        Assert.True(prepared.Choice is not null, prepared.Error);
+        var choice = prepared.Choice!;
+        Assert.True(MediaMergePlan.TryParse(choice.MediaPlanJson, false, out var plan, out var error), error);
+        Assert.Equal(identity, Assert.Single(plan.Tracks).Identity);
+        if (changed)
+        {
+            byte[] replacement = file.ToArray();
+            replacement[^1] ^= 1;
+            server.Extra[path] = replacement;
+        }
+        using var h = new Harness(proxyAddress: server.BaseUrl);
+        var added = h.Engine.Add(new AddRequest(choice.Url, FileName: choice.FileName,
+            Kind: choice.Kind, MediaPlanJson: choice.MediaPlanJson));
+        Assert.True(added.Ok, added.Message);
+        var done = await h.WaitAsync(added.JobId, job => job.State is
+            JobState.Completed or JobState.NeedsAttention or JobState.Failed or JobState.NeedsLink);
+        if (changed)
+        {
+            Assert.Equal(JobState.NeedsAttention, done.State);
+            Assert.Equal("merge-integrity", done.Reason);
+            Assert.Null(done.FinalPath);
+            return;
+        }
+        Assert.True(done.State == JobState.Completed, $"{done.State}: {done.Message}");
+        using var input = new MemoryStream(file);
+        using var output = File.OpenRead(done.FinalPath!);
+        var source = Assert.Single(MediaMerger.Demux(input, input.Length, default));
+        var final = Assert.Single(MediaMerger.Demux(output, output.Length, default));
+        AssertSamePayloads(source, input, final, output);
+    }
+
     [Fact]
     public void Browser_group_range_hints_keep_each_members_own_extent_and_validator()
     {

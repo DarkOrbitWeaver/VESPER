@@ -496,7 +496,8 @@ public sealed class BrowserBridgeTests
         bool generatedReference = Environment.GetEnvironmentVariable("VESPER_QA_GENERATED_REFERENCE") == "1";
         string? generatedPath = generatedReference ? Path.Combine(root, "generated-source.zip") : null;
         bool socialReference = Environment.GetEnvironmentVariable("VESPER_QA_SOCIAL_REFERENCE") == "1";
-        string url = socialReference ? "https://www.tiktok.com/@nasa/video/7665075736742530317"
+        bool metaReference = Environment.GetEnvironmentVariable("VESPER_QA_META_REFERENCE") == "1";
+        string url = metaReference ? "https://www.instagram.com/reels/DgEoaD8hkpt/" : socialReference ? "https://www.tiktok.com/@nasa/video/7665075736742530317"
             : "https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.webm";
         try
         {
@@ -551,6 +552,44 @@ public sealed class BrowserBridgeTests
                     Assert.Equal(expected, await File.ReadAllBytesAsync(snapshot.FinalPath!, ct));
                     Assert.Equal("generated-native.zip", Path.GetFileName(snapshot.FinalPath));
                     Console.WriteLine($"Generated ZIP: {expected.Length} exact bytes published by VESPER.");
+                }
+                else if (metaReference)
+                {
+                    // Live identity remains an explicit source confirmation, not
+                    // a claim that equal duration proves the same content.
+                    var row = Assert.Single(result.RootElement.GetProperty("rows").EnumerateArray());
+                    var player = Assert.Single(row.GetProperty("players").EnumerateArray(), p => !p.GetProperty("paused").GetBoolean());
+                    double duration = player.GetProperty("duration").GetDouble();
+                    using var inspect = new Process();
+                    inspect.StartInfo = new ProcessStartInfo("ffprobe")
+                    {
+                        UseShellExecute = false, CreateNoWindow = true,
+                        RedirectStandardOutput = true, RedirectStandardError = true
+                    };
+                    foreach (string arg in new[] { "-v", "error", "-show_entries", "stream=codec_type,codec_name,width,height:format=duration,size", "-of", "json", snapshot.FinalPath! })
+                        inspect.StartInfo.ArgumentList.Add(arg);
+                    Assert.True(inspect.Start());
+                    Task<string> probeOut = inspect.StandardOutput.ReadToEndAsync(ct);
+                    Task<string> probeErr = inspect.StandardError.ReadToEndAsync(ct);
+                    try { await inspect.WaitForExitAsync(ct); }
+                    finally { if (!inspect.HasExited) inspect.Kill(entireProcessTree: true); }
+                    Assert.True(inspect.ExitCode == 0, await probeErr);
+                    using var facts = JsonDocument.Parse(await probeOut);
+                    var tracks = facts.RootElement.GetProperty("streams").EnumerateArray().ToArray();
+                    Assert.Contains(tracks, t => t.GetProperty("codec_type").GetString() == "audio");
+                    Assert.Contains(tracks, t => t.GetProperty("codec_type").GetString() == "video");
+                    double actual = double.Parse(facts.RootElement.GetProperty("format").GetProperty("duration").GetString()!, System.Globalization.CultureInfo.InvariantCulture);
+                    Assert.InRange(actual, duration - 1, duration + 1);
+                    using var decode = new Process();
+                    decode.StartInfo = new ProcessStartInfo("ffmpeg") { UseShellExecute = false, CreateNoWindow = true, RedirectStandardError = true };
+                    foreach (string arg in new[] { "-v", "error", "-xerror", "-i", snapshot.FinalPath!, "-map", "0:v", "-map", "0:a", "-f", "null", "-" })
+                        decode.StartInfo.ArgumentList.Add(arg);
+                    Assert.True(decode.Start());
+                    Task<string> decodeErr = decode.StandardError.ReadToEndAsync(ct);
+                    try { await decode.WaitForExitAsync(ct); }
+                    finally { if (!decode.HasExited) decode.Kill(entireProcessTree: true); }
+                    Assert.True(decode.ExitCode == 0, await decodeErr);
+                    Console.WriteLine($"Meta reference: browser {duration:F3}s; independently decoded {facts.RootElement.GetRawText()}");
                 }
                 else if (socialReference)
                 {
@@ -616,7 +655,7 @@ public sealed class BrowserBridgeTests
                     Assert.Single(engine.Snapshots());
                     Assert.Single(Directory.GetFiles(downloads));
                 }
-                Console.WriteLine("Real Chrome, QA relay, actual native helper, desktop handler and engine: exact bytes verified.");
+                Console.WriteLine(metaReference ? "Real Chrome, QA relay, actual native helper and engine: playable audio/video and duration verified; post identity not independently proven." : "Real Chrome, QA relay, actual native helper, desktop handler and engine: exact bytes verified.");
             }
             finally { bridge.CloseResolver(); }
         }
@@ -624,7 +663,9 @@ public sealed class BrowserBridgeTests
         {
             string trace = Path.Combine(root, "data", "development-trace.jsonl");
             if (Environment.GetEnvironmentVariable("VESPER_QA_TRACE") == "1" && File.Exists(trace))
-                foreach (string line in File.ReadLines(trace).Where(line => line.Contains("range-verification", StringComparison.Ordinal)))
+                foreach (string line in File.ReadLines(trace).Where(line => line.Contains("range-verification", StringComparison.Ordinal)
+                    || line.Contains("player-input", StringComparison.Ordinal) || line.Contains("candidate-verification-returned", StringComparison.Ordinal)
+                    || line.Contains("object-verification-finished", StringComparison.Ordinal) || line.Contains("object-route-entered", StringComparison.Ordinal)))
                     Console.WriteLine(line);
             Directory.Delete(root, recursive: true);
         }

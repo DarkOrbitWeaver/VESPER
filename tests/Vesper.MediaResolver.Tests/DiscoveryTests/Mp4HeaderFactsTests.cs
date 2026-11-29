@@ -172,11 +172,16 @@ public sealed class Mp4HeaderFactsTests
     [InlineData("binary-tail", true)]
     [InlineData("binary-html", false)]
     [InlineData("binary-type-changed", false)]
+    [InlineData("no-tag", true)]
+    [InlineData("no-tag-tail", true)]
+    [InlineData("no-tag-conflict", false)]
+    [InlineData("no-tag-changed", false)]
+    [InlineData("no-tag-over-budget", false)]
     public async Task Observed_partial_response_requires_the_same_complete_muxed_representation(string mode, bool success)
     {
         const string url = "https://cdn.example.com/opaque";
         const string page = "https://video.example.com/watch";
-        bool tail = mode.StartsWith("tail-", StringComparison.Ordinal) || mode == "binary-tail";
+        bool tail = mode.StartsWith("tail-", StringComparison.Ordinal) || mode == "binary-tail" || mode is "no-tag-tail" or "no-tag-changed";
         bool binary = mode.StartsWith("binary-", StringComparison.Ordinal);
         byte[] moov = Box("moov", Mvhd(1000, mode == "init-only" ? 0u : 15_000u),
             Track("vide", mode == "tail-muxed" ? "hvc1" : "avc1", 1280, 720),
@@ -185,6 +190,7 @@ public sealed class Mp4HeaderFactsTests
         byte[] file = tail ? Join(Box("ftyp", Ascii("isom")), Box("mdat", new byte[300_000]), moov)
             : Join(Box("ftyp", Ascii("isom")), moov, Box("mdat", new byte[64]));
         if (mode == "binary-html") file = System.Text.Encoding.UTF8.GetBytes("<html>Not media</html>");
+        if (mode == "no-tag-over-budget") file = Join(file, Box("free", new byte[8 * 1024 * 1024]));
         bool slice = mode.StartsWith("slice-", StringComparison.Ordinal);
         using var resolver = new DefaultMediaResolver(handler: new RangeFixture(file, mode));
         var result = await resolver.ResolveAsync(new MediaDiscoveryRequest
@@ -196,14 +202,19 @@ public sealed class Mp4HeaderFactsTests
                 Candidates = [new BrowserMediaCandidate { Url = url, Kind = "direct", MimeType = binary ? "application/octet-stream" : "video/mp4",
                     ObservedLength = slice ? null : file.Length + (mode == "wrong-size" ? 1 : 0),
                     ObservedMinimumLength = slice ? file.Length + (mode == "slice-outside-extent" ? 1 : -1) : null,
-                    ObservedETag = "\"original\"" }]
+                    ObservedETag = mode.StartsWith("no-tag", StringComparison.Ordinal) && mode != "no-tag-conflict" ? null : "\"original\"" }]
             }
         }, CancellationToken.None);
         Assert.Equal(success, result.IsSuccess);
         if (!success) return;
         var rep = Assert.Single(result.Item!.Representations);
         Assert.True(rep.BrowserRangeVerified);
-        Assert.Equal("\"original\"", rep.ResourceETag);
+        if (mode.StartsWith("no-tag", StringComparison.Ordinal))
+        {
+            Assert.Null(rep.ResourceETag);
+            Assert.Equal("sha256-v1:" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(file)), rep.ContentIdentity);
+        }
+        else Assert.Equal("\"original\"", rep.ResourceETag);
         Assert.Equal(file.Length, rep.FileSize);
         Assert.True(rep.HasVideo);
         Assert.Equal(mode != "tail-silent", rep.HasAudio);
@@ -287,7 +298,16 @@ public sealed class Mp4HeaderFactsTests
             };
             result.Content.Headers.ContentType = new MediaTypeHeaderValue(mode.StartsWith("binary-", StringComparison.Ordinal) && mode != "binary-type-changed" ? "application/octet-stream" : "video/mp4");
             if (partial) result.Content.Headers.ContentRange = new ContentRangeHeaderValue(start, end, bytes.Length);
-            result.Headers.ETag = new EntityTagHeaderValue(mode == "wrong-tag" || mode == "tail-changed" && start > 0 ? "\"changed\"" : "\"original\"");
+            if (!mode.StartsWith("no-tag", StringComparison.Ordinal))
+                result.Headers.ETag = new EntityTagHeaderValue(mode == "wrong-tag" || mode == "tail-changed" && start > 0 ? "\"changed\"" : "\"original\"");
+            if (mode == "no-tag-changed" && range?.To == bytes.Length - 1)
+            {
+                byte[] changed = bytes.ToArray();
+                changed[12] ^= 1;
+                result.Content = new ByteArrayContent(changed);
+                result.Content.Headers.ContentType = new MediaTypeHeaderValue("video/mp4");
+                result.Content.Headers.ContentRange = new ContentRangeHeaderValue(start, end, bytes.Length);
+            }
             return Task.FromResult(result);
         }
     }

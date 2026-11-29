@@ -178,6 +178,9 @@ public sealed record MediaMergePlan
                     || (t.Identity?.Length ?? 0) > 512 || (t.Codec?.Length ?? 0) > 64 || (t.Language?.Length ?? 0) > 35
                     || t.Url is not { Length: > 0 and <= 16384 } || !UrlPolicy.TryParse(t.Url, out var uri, out _)) return false;
                 UrlPolicy.EnsureAllowed(uri, allowPrivate);
+                if (t.Identity?.StartsWith("sha256-v1:", StringComparison.Ordinal) == true
+                    && (t.Source is not null || t.ResourceETag is not null || t.ResourceUrlSha256 is not null
+                        || t.Identity.Length != 74 || !t.Identity[10..].All(Uri.IsHexDigit))) return false;
                 if ((t.ResourceETag is null) != (t.ResourceUrlSha256 is null)) return false;
                 if (t.ResourceETag is { } resourceTag)
                 {

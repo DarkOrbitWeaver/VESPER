@@ -315,6 +315,41 @@ public sealed class SecureHttpClient : IDisposable
         return (await ProbeAsync(url, ctx, ct).ConfigureAwait(false), null);
     }
 
+    // A missing validator is not permission to combine independent responses.
+    // Accept one complete, identity-encoded response and compare its prefix to
+    // the original observation. The caller binds its full digest to publication.
+    internal async Task<byte[]?> ReadCompleteForProofAsync(Uri url, MediaRequestContext? ctx, ProbeResult probe,
+        byte[] prefix, CancellationToken ct)
+    {
+        const int maxProofBytes = 8 * 1024 * 1024;
+        if (probe.ContentLength is not (> 0 and <= maxProofBytes) || prefix.Length == 0) return null;
+        int length = (int)probe.ContentLength.Value;
+        using var response = await SendAsync(HttpMethod.Get, url, ctx, ct,
+            req => req.Headers.Range = new RangeHeaderValue(0, length - 1)).ConfigureAwait(false);
+        var headers = response.Content.Headers;
+        bool wholeRange = response.StatusCode == HttpStatusCode.PartialContent
+            && headers.ContentRange is { From: 0, To: long last, Length: long total } range
+            && range.Unit.Equals("bytes", StringComparison.OrdinalIgnoreCase) && last == length - 1 && total == length;
+        bool wholeBody = response.StatusCode == HttpStatusCode.OK && !headers.Contains("Content-Range")
+            && headers.ContentLength == length;
+        if ((!wholeRange && !wholeBody) || (response.RequestMessage?.RequestUri ?? url) != probe.FinalUrl
+            || headers.ContentLength is long declared && declared != length
+            || !string.Equals(headers.ContentType?.MediaType, probe.ContentType, StringComparison.OrdinalIgnoreCase)
+            || headers.ContentEncoding.Any(value => !value.Equals("identity", StringComparison.OrdinalIgnoreCase))) return null;
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(_o.RequestTimeout);
+        try
+        {
+            await using var body = await response.Content.ReadAsStreamAsync(timeout.Token).ConfigureAwait(false);
+            byte[] data = new byte[length];
+            await body.ReadExactlyAsync(data, timeout.Token).ConfigureAwait(false);
+            if (!data.AsSpan().StartsWith(prefix) || await body.ReadAsync(new byte[1], timeout.Token).ConfigureAwait(false) != 0) return null;
+            return data;
+        }
+        catch (Exception ex) when (ex is IOException or HttpRequestException
+            || ex is OperationCanceledException && !ct.IsCancellationRequested) { return null; }
+    }
+
     internal async Task<byte[]?> ReadStartAsync(Uri url, MediaRequestContext? ctx, ProbeResult probe, int maxBytes,
         CancellationToken ct)
         => await ReadBoundedRangeAsync(url, ctx, probe, 0, maxBytes, ct).ConfigureAwait(false);

@@ -424,8 +424,9 @@ internal static class MediaTransferBridge
         {
             string? rangedContainer = ranged.HasVideo ? MergeCapability.MuxedContainer(ranged, prefs.Container)
                 : MergeCapability.AudioContainer(ranged);
-            if (ranged.ResourceETag is null || ranged.ResourceUrlSha256 is null || ranged.ContentIdentity is null
-                || rangedContainer is null)
+            if (rangedContainer is null || ranged.ContentIdentity is null
+                || !ranged.ContentIdentity.StartsWith("sha256-v1:", StringComparison.Ordinal)
+                    && (ranged.ResourceETag is null || ranged.ResourceUrlSha256 is null))
                 return (null, "The observed file has no verified native delivery plan.");
             return BuildMerge(item, selection, plan, [ranged], rangedContainer, clipStartSeconds, clipEndSeconds,
                 prefs.EmbedSubtitles, unsupportedSubtitleCount);
