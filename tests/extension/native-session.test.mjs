@@ -50,6 +50,28 @@ test('one handshake, out-of-order replies correctly correlated, no one-shot requ
     assert.equal(b.oneShots,0);
   } finally {b.stop();}
 });
+test('a helper exit during handshake does not permanently downgrade or replay a request',async()=>{
+  const b=setup({holdHandshake:true});
+  try{
+    const first=b.session.request('host',message('first'),1000);
+    await b.tick();
+    b.ports[0].disconnect();
+    assert.equal((await first).code,'host-error');
+    assert.equal(b.session.snapshot().multiplexed,null);
+    assert.equal(b.requests.length,0);
+    assert.equal(b.oneShots,0);
+    const second=b.session.request('host',message('second'),1000);
+    await b.tick();
+    assert.equal(b.ports.length,2);
+    b.ports[1].handshake();
+    await b.tick();
+    assert.deepEqual(b.requests.map(x=>x.message.id),['second']);
+    b.ports[1].reply({id:'second',ok:true});
+    assert.equal((await second).ok,true);
+    assert.equal(b.session.snapshot().multiplexed,true);
+  }finally{b.stop();}
+});
+
 test('unsupported handshake falls back once without reconnect recursion',async()=>{
   const b=setup({legacy:true});
   try{

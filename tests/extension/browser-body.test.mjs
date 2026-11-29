@@ -13,6 +13,16 @@ const origin = 'https://media.test';
 const blobUrl = 'blob:https://media.test/fixture';
 const source = new Uint8Array(700_000).map((_, i) => (i * 23 + 17) % 251);
 
+test('a renewed browser proof must describe the same selected delivery and credentials', () => {
+  const proof={url:'https://media.test/video.mp4',etag:'"v1"',length:100000,mime:'video/mp4',credentials:'include',workerFetch:true};
+  assert.equal(body.sameMediaProof(proof,{...proof}),true);
+  assert.equal(body.sameMediaProof(proof,{...proof,minimumLength:null}),true);
+  for(const change of [{url:proof.url+'?new=1'},{etag:'"v2"'},{length:99999},{minimumLength:20000},
+    {mime:'audio/mp4'},{credentials:'omit'},{corsOrigin:origin},{workerFetch:false}])
+    assert.equal(body.sameMediaProof(proof,{...proof,...change}),false);
+  assert.equal(body.sameMediaProof(null,proof),false);
+});
+
 test('copy outcome preserves receipt and uncertainty over cancellation without leaking error messages', async () => {
   const messages = [], send = value => messages.push(value);
   body.noteOutcome('case', 'attempt', 'browser-copy', { accepted: true, jobId: 'job' }, null, true, send);

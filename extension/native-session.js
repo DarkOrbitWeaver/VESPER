@@ -97,11 +97,15 @@ globalThis.VesperNativeSession = (() => {
         decide({ ok: false, code: 'host-error', message: 'The VESPER connection closed.' });
         try { connection?.disconnect(); } catch { /* Already closed. */ }
       };
-      const timer = setTimeout(unsupported, HANDSHAKE_MS);
+      // A slow or crashed helper does not establish protocol incompatibility.
+      const failHandshake = (code, message) => {
+        decide({ok:false,code,message});
+        try { connection?.disconnect(); } catch {}
+      };
+      const timer = setTimeout(() => failHandshake('timeout', 'The VESPER helper did not complete its handshake.'), HANDSHAKE_MS);
       cancelOpening = cancel;
       try { connection = chrome.runtime.connectNative(host); }
       catch (error) {
-        multiplexed = false;
         decide({ ok: false, code: 'host-error', message: String(error) });
         return;
       }
@@ -113,7 +117,8 @@ globalThis.VesperNativeSession = (() => {
             port = connection;
             decide({ ok: true });
             scheduleIdle();
-          } else unsupported();
+          } else if (reply?.id === handshakeId && (reply.code === 'invalid' || reply.code === 'unsupported' || reply.ok === true && reply.data?.mux !== true)) unsupported();
+          else failHandshake('host-error', 'Invalid response from the VESPER helper.');
           return;
         }
         if (port !== connection || typeof reply?.id !== 'string') return;
@@ -124,7 +129,7 @@ globalThis.VesperNativeSession = (() => {
         const missing = MISSING.test(error?.message || '');
         if (!decided) {
           if (missing) decide({ ok: false, code: 'host-missing', message: error.message });
-          else unsupported();
+          else decide({ok:false,code:'host-error',message:'The VESPER helper exited during its handshake.'});
           return;
         }
         if (port !== connection) return;
@@ -135,7 +140,7 @@ globalThis.VesperNativeSession = (() => {
           message: 'The VESPER connection closed before it answered.' });
       });
       try { connection.postMessage({ v: 2, id: handshakeId, type: 'session-open' }); }
-      catch { unsupported(); }
+      catch { failHandshake('host-error', 'The VESPER helper could not receive its handshake.'); }
     }).then(result => {
       if (!result.ok && opening === attempt) opening = null;
       return result;

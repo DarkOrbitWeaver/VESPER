@@ -1887,6 +1887,31 @@ test('controlled player follows a completed browser redirect to the actual CDN a
   }
 });
 
+test('controlled login-required page can recover only fresh exact authorized media', async () => {
+  const page='https://www.tiktok.com/@fixture/video/7431234567890123456';
+  const url='https://cdn.test/current.mp4';
+  for(const mode of ['exact','neighbor','stale','foreign','disabled','refused','protected','rate-limit']){
+    const now=Date.now(),sender={url:page,tab:{id:198},frameId:0,documentId:'controlled-login'};
+    const scope={pageUrl:page,playerPageUrl:page,playerUrl:url,playerKey:'player-1',generation:1,
+      mediaChangedAt:now,playerHasMedia:true,multiplePlayers:false,serviceWorkerPlayback:true,
+      playerFacts:{durationSeconds:61,height:720,kind:'video'}};
+    const code=mode==='refused'?'site-refused':mode==='protected'?'protected':mode==='rate-limit'?'rate-limited':'sign-in';
+    const app=load({'media-options':{ok:false,code},'media-source-options':checkedSource(61)},
+      {signInPermission:true,prefs:{useSignIn:mode!=='disabled'}});
+    try {
+      await app.onMedia({url:mode==='neighbor'?url+'?other=1':url,tabId:198,frameId:0,
+        documentId:mode==='foreign'?'old-document':sender.documentId,method:'GET',statusCode:200,
+        type:'media',timeStamp:mode==='stale'?now-30000:now,
+        responseHeaders:responseHeaders({'Content-Type':'video/mp4','Content-Length':'1900000','ETag':'"media"'})});
+      const result=await app.message({type:'media-options',...scope},sender);
+      assert.equal(result.ok,mode==='exact',mode+': '+JSON.stringify(result));
+      const probes=app.sent.filter(m=>m.type==='media-source-options');
+      assert.deepEqual(probes.map(m=>m.candidates[0].url),mode==='exact'?[url]:[],mode);
+      if(mode==='exact')assert.equal(result.data.sourceChoices[0].independentConfirmation,true);
+    }finally{app.stopWorker();}
+  }
+});
+
 test('controlled direct playback may resolve the exact post without replaying the player URL', async () => {
   const id='1234567890123456789',page='https://www.tiktok.com/@fixture/video/'+id;
   const sender={url:page,tab:{id:198},frameId:0,documentId:'controlled-direct'};

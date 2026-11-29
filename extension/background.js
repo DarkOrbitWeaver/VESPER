@@ -96,6 +96,8 @@ chrome.runtime.onConnect?.addListener(port => {
     async stream(message, sender, options) {
       const reply = await browserBodyMediaProof(message.player, sender, { worker: true });
       if (!reply.ok || !reply.data.workerFetch) throw new Error(reply.message || 'No verified browser file is available.');
+      if (!VesperBrowserBody.sameMediaProof(message.proof, reply.data))
+        throw Object.assign(new Error('The selected browser file changed. Refresh the formats.'), {code:'source-changed'});
       if (reply.data.credentials === 'include' && !await signInEnabled())
         throw new Error('Browser sign-in was disabled; refresh the formats.');
       return VesperBrowserBody.streamFromWorker({
@@ -1720,10 +1722,12 @@ async function observedBrowserBodyProof(state, message, sender, useSignIn) {
       || VesperPlayerSource.identity(message.playerPageUrl) !== VesperPlayerSource.identity(page.href)
       || !Number.isInteger(message.generation) || message.generation < 1) return null;
   const now = Date.now();
-  const changedAt = Number.isFinite(message.mediaChangedAt) ? message.mediaChangedAt : 0;
+  const changedAt = message.mediaChangedAt;
+  if (!Number.isFinite(changedAt) || changedAt <= 0 || changedAt > now + 1000) return null;
   const scoped = (state.sources || []).filter(s =>
     s.documentId === sender.documentId && (s.frameId ?? 0) === (sender.frameId ?? 0)
-    && s.seen >= now - sourceLifetime(s) && s.seen <= now + 1000
+    && !s.conflictingValidator && (VesperEvidenceGraph.expiresAt(s.url) ?? Infinity) > now
+    && s.seen >= Math.max(now - sourceLifetime(s), changedAt - 15000) && s.seen <= now + 1000
   );
   const playerUrl = VesperPlayerSource.http(message.playerUrl);
   const canonical = new Set((Array.isArray(message.playerCanonicalUrls) ? message.playerCanonicalUrls : [])
@@ -1796,7 +1800,7 @@ async function browserBodyMediaProof(message, sender, { worker = false } = {}) {
   const latest = await tabState(sender.tab.id);
   const current = worker ? await observedBrowserBodyProof(latest, message, sender, currentSignIn)
     : frameBrowserBodyProof(latest, message, sender, currentSignIn);
-  if (!current || JSON.stringify(current) !== JSON.stringify(proof)
+  if (!VesperBrowserBody.sameMediaProof(proof, current)
       || matchesNeverCaptureHost({url:proof.url,referrer:sender.url}))
     return {ok:false,code:'source-changed',message:'The verified browser file changed. Refresh the formats.'};
   return { ok:true, data:proof };
@@ -1931,7 +1935,7 @@ async function recoverObservedParent(message,sender,page,player,state,trace) {
   })}};
 }
 
-async function independentObjectOptions(message, sender, page, player, missedPost = null) {
+async function independentObjectOptions(message, sender, page, player, missedPost = null, requireExact = false) {
   const trace = developmentDiagnosticsEnabled() && !sender.tab?.incognito && message.prefetch !== true
     ? (code, facts, resource) => developmentStep(message, sender, page, 'independent-object', code, facts, resource) : null;
   const direct = message.serviceWorkerPlayback === true && message.multiplePlayers === false && VesperPlayerSource.http(message.playerUrl);
@@ -1971,28 +1975,32 @@ async function independentObjectOptions(message, sender, page, player, missedPos
   };
   // Unmatched append paths are not evidence against fresh scoped observations.
   // Never substitute another source when a current observation actually matches.
-  const weak = !direct && message.multiplePlayers === false && !exact.size && !scoped.some(bound);
+  const weak = !requireExact && !direct && message.multiplePlayers === false && !exact.size && !scoped.some(bound);
   const directFamily = direct && byteSliceFamily(direct.href);
   const redirect = direct && currentMediaRedirect(message,sender);
   const redirectedFamily = redirect && byteSliceFamily(redirect.target);
   const directMatch = item => item.url === direct.href || !!directFamily && byteSliceFamily(item.url) === directFamily;
   const redirectMatch = item => !!redirect && (item.url===redirect.target || !!redirectedFamily&&byteSliceFamily(item.url)===redirectedFamily);
   const matchesDirect = item => directMatch(item) || redirectMatch(item);
-  const candidates = scoped.filter(item=>eligible(item) && (direct ? matchesDirect(item) : bound(item) || weak && recent(item)));
+  // A login-only recovery must be based on a fresh exact player association,
+  // never nearby network traffic or duration similarity.
+  const matches = item => requireExact ? recent(item) && (direct ? matchesDirect(item) : exact.has(item.url))
+    : direct ? matchesDirect(item) : bound(item) || weak && recent(item);
+  const candidates = scoped.filter(item=>eligible(item) && matches(item));
   if (trace) for (const item of scoped) trace('object-candidate-checked', {
     sourceKind:item.kind, mime:item.mime, bytes:item.bytes, eligible:eligible(item),
     conflict:!!item.conflictingValidator, reason:item.querySlice ? 'query-slice' : item.rangeResource ? 'range' : item.wholeRepresentation ? 'whole' : 'other'
   },item.url);
-  const sliceWitnesses = new Set(scoped.filter(direct ? matchesDirect : bound).map(item=>item.url));
+  const sliceWitnesses = new Set(scoped.filter(requireExact ? matches : direct ? matchesDirect : bound).map(item=>item.url));
   if(sliceWitnesses.size || weak){
     // Byte-sliced CDN responses may be the only network evidence in a feed.
     // The canonical object is independently probed and remains a confirmation choice.
-    const slices=observedSliceCandidates(weak ? scoped.filter(recent) : scoped,sliceWitnesses,weak ? player.durationSeconds : undefined);
+    const slices=observedSliceCandidates(requireExact ? scoped.filter(matches) : weak ? scoped.filter(recent) : scoped,sliceWitnesses,weak ? player.durationSeconds : undefined);
     for(const item of slices) if(!candidates.some(other=>other.url===item.url)) candidates.push(item);
   }
   trace?.('object-candidates-filtered', { responses: state.sources.length, scoped: scoped.length, candidates: candidates.length,
     exactMatches: exact.size, paths: paths.size, directMatches: direct ? sliceWitnesses.size : 0, worker });
-  if(!candidates.length) return recoverObservedParent(message,sender,page,player,state,trace);
+  if(!candidates.length) return requireExact ? null : recoverObservedParent(message,sender,page,player,state,trace);
   if (redirect) {
     const digest=await evidenceDigest(redirect.target);
     for (let i=0;i<candidates.length;i++)
@@ -2020,6 +2028,7 @@ async function independentObjectOptions(message, sender, page, player, missedPos
   trace?.('independent-probe-budget', { ranked:ranked.length, budget:VERIFY_LIMIT, eligible:Math.min(ranked.length,VERIFY_LIMIT) });
   const options=ranked.filter(item=>!(item.group||[item]).some(member=>matchesNeverCaptureHost({url:member.url,referrer:sender.url}))).slice(0,VERIFY_LIMIT);
   const auth=await mediaAuthorization(page.href,sender,{userGesture:true,candidateUrls:options.flatMap(item=>(item.group||[item]).map(member=>member.url))});
+  if(requireExact && !auth.authorized) return null;
   const checked=await verifyObservedSerial(options,{auth,pageUrl:page.href,title:message.title,tab,
     deadline:Date.now()+VERIFY_DEADLINE_MS, trace, allowIndependentAlternatives:true,
     expectedPlaybackDuration:weak ? player.durationSeconds : undefined,
@@ -2113,7 +2122,12 @@ async function playerOptions(message, sender) {
     const postStrategy = canPost && canObserve && !await signInEnabled()
       ? 'controlled-post-v1:'+(source?'direct':'object') : null;
     const promising = !postStrategy || await VesperExperience.promising(page.hostname,postStrategy).catch(()=>true);
-    let missedPost=null;
+    let missedPost=null, observedAttempted=false;
+    const observed = async (requireExact=false) => {
+      if(observedAttempted) return null;
+      observedAttempted=true;
+      return independentObjectOptions(message,sender,page,player,missedPost,requireExact);
+    };
     const discovery = await VesperPlanner.discover({
       intent:{explicit:true,scoped:true,wants:'media'}, capabilities:{adapter:canPost,observedDiscovery:canObserve},
       experience:{adapterPromising:!witnessed&&promising}
@@ -2143,9 +2157,14 @@ async function playerOptions(message, sender) {
       if(postStrategy&&!auth.authorized&&(reply?.ok||VesperPlanner.lookupDisposition(reply).health==='structural-miss'))
         missedPost=postStrategy;
       if (reply?.ok) return {ok:false, code:'source-changed', message:'The independently resolved post could not be matched to this playback.'};
+      // LoginRequired is distinct from a resource refusal, geographic block,
+      // challenge, or protection verdict. Only a current authenticated browser
+      // and independently observed exact media resource can answer it.
+      if (reply?.code === 'sign-in' && auth.authorized && canObserve && !observedAttempted)
+        return await observed(true) || reply;
       return reply;
       },
-      'verify-observed': () => independentObjectOptions(message,sender,page,player,missedPost)
+      'verify-observed': () => observed()
     }, (route,code,reason)=>trace?.('discovery-route-result',{route,native:code,reason}));
     if (discovery) return discovery;
     trace?.('service-worker-route-exhausted', { reason:'no-independent-source', boundPost:!!post });

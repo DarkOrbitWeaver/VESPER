@@ -93,6 +93,14 @@ globalThis.VesperBrowserBody = (() => {
       && Number.isSafeInteger(proof.length) && proof.length > 0 && proof.length <= MAX_BYTES;
   }
 
+  // A picker approves one observed representation. Re-probing may renew its
+  // evidence, but cannot silently replace the approved delivery or credentials.
+  function sameMediaProof(expected, current) {
+    return !!expected && !!current && typeof expected.url === 'string'
+      && ['url','etag','length','minimumLength','mime','credentials','corsOrigin','workerFetch']
+        .every(key => (expected[key] ?? null) === (current[key] ?? null));
+  }
+
   function makeMediaFileName(title, extension) {
     const stem = String(title || 'Video').replace(/[<>:"/\\|?*\u0000-\u001f]/g, ' ')
       .replace(/\s+/g, ' ').replace(/[. ]+$/g, '').trim().slice(0, 140) || 'Video';
@@ -199,7 +207,10 @@ globalThis.VesperBrowserBody = (() => {
     };
     const onAbort = () => fail('Browser copy cancelled.');
     signal?.addEventListener('abort', onAbort, { once: true });
-    port.onDisconnect.addListener(() => fail('VESPER browser copy connection closed.'));
+    port.onDisconnect.addListener(() => {
+      void globalThis.chrome?.runtime?.lastError;
+      fail('VESPER browser copy connection closed.');
+    });
     port.onMessage.addListener(reply => {
       const call = pending[0];
       if (!call || reply?.sequence !== call.sequence) {
@@ -594,7 +605,8 @@ globalThis.VesperBrowserBody = (() => {
     let native, reader, sent = 0, finishing = false;
     const pending = new Map();
     const close = () => {
-      for (const call of pending.values()) call.reject(new Error('The native VESPER connection closed.'));
+      for (const call of pending.values()) call.reject(Object.assign(new Error('The native VESPER connection closed.'),
+        {code:signal.aborted?'cancelled':'host-error'}));
       pending.clear();
       try { native?.disconnect(); } catch {}
     };
@@ -608,7 +620,11 @@ globalThis.VesperBrowserBody = (() => {
     signal.addEventListener('abort', close, { once: true });
     try {
       native = connectNative(nativeHost);
-      native.onDisconnect.addListener(close);
+      native.onDisconnect.addListener(() => {
+        // Read lastError while Chrome exposes it, even after an intentional close.
+        void globalThis.chrome?.runtime?.lastError;
+        close();
+      });
       native.onMessage.addListener(reply => {
         const call = pending.get(reply?.id);
         if (!call) return close();
@@ -690,7 +706,7 @@ globalThis.VesperBrowserBody = (() => {
     }
   }
 
-  async function copyWorkerMedia({ player, title, signal, onProgress, correlation, connect = options => chrome.runtime.connect(options),
+  async function copyWorkerMedia({ player, proof, title, signal, onProgress, correlation, connect = options => chrome.runtime.connect(options),
     queryReceipt = transferId => chrome.runtime.sendMessage({ type: 'browser-body-status', transferId }) }) {
     const key = JSON.stringify(['worker', player.pageUrl, player.playerKey, player.playerUrl, player.generation, player.mediaChangedAt]);
     const prior = pendingReceipts.get(key);
@@ -705,7 +721,7 @@ globalThis.VesperBrowserBody = (() => {
     const channel = openChannel(connect, signal, onProgress, (transferId, length) => {
       if (typeof transferId === 'string' && Number.isSafeInteger(length) && length > 0) receipt = { transferId, length };
     });
-    try { return await channel.send({ operation: 'worker', player, title, ...correlationFields(correlation) }); }
+    try { return await channel.send({ operation: 'worker', player, proof, title, ...correlationFields(correlation) }); }
     catch (error) {
       if (!receipt || error?.code === 'invalid-media') throw error;
       pendingReceipts.set(key, receipt);
@@ -737,8 +753,8 @@ globalThis.VesperBrowserBody = (() => {
       try { native?.disconnect(); } catch {}
       try { port.disconnect(); } catch {}
     };
-    const refuse = message => {
-      try { port.postMessage({ sequence: calls[0]?.sequence ?? sequence, ok: false, message }); } catch {}
+    const refuse = (message, code) => {
+      try { port.postMessage({ sequence: calls[0]?.sequence ?? sequence, ok: false, message, ...(code ? {code} : {}) }); } catch {}
       close();
     };
     const forward = (call, data) => {
@@ -817,9 +833,12 @@ globalThis.VesperBrowserBody = (() => {
         expectedLength = hasLen ? message.length : null;
         try {
           native = connectNative(nativeHost);
-          native.onDisconnect.addListener(() => { if (phase !== 'finished') refuse('The native VESPER connection closed.'); });
+          native.onDisconnect.addListener(() => {
+            void globalThis.chrome?.runtime?.lastError;
+            if (!closed && phase !== 'finished') refuse('The native VESPER connection closed.', 'host-error');
+          });
           native.onMessage.addListener(onNativeReply);
-        } catch { return refuse('The native VESPER helper is unavailable.'); }
+        } catch { return refuse('The native VESPER helper is unavailable.', 'host-error'); }
         forward({ id: makeId(), sequence, operation }, {
           origin: origin + '/',
           fileName: message.fileName,
@@ -852,7 +871,7 @@ globalThis.VesperBrowserBody = (() => {
         forward({ id: makeId(), sequence, operation }, {});
       } else return refuse('Invalid browser copy sequence.');
     };
-    port.onDisconnect.addListener(close);
+    port.onDisconnect.addListener(() => { void globalThis.chrome?.runtime?.lastError; close(); });
     port.onMessage.addListener(message => void onPageMessage(message).catch(() => refuse('Browser copy failed.')));
     return true;
   }
@@ -878,7 +897,7 @@ globalThis.VesperBrowserBody = (() => {
 
   return Object.freeze({
     PORT, CHUNK, WINDOW, MAX_BYTES, noteOutcome,
-    localBlob, dataUrl, eligibleHttpMedia, sameOriginMedia, validMediaProof,
+    localBlob, dataUrl, eligibleHttpMedia, sameOriginMedia, validMediaProof, sameMediaProof,
     generatedLink, automaticGeneratedFile, fileFacts, inspectLocalMedia,
     copyBlob, copyWorkerMedia, exportMseBuffer, streamFromWorker, relay
   });

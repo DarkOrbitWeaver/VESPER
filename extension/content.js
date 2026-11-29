@@ -2315,8 +2315,8 @@
           pageUrl: copy.panelMedia.pageUrl, isCurrent });
       } else if (formats.browserBodyProof?.workerFetch) {
         const witness = playerFragmentWitness(player, binding);
-        receipt = await VesperBrowserBody.copyWorkerMedia({ ...options, player: {
-          playerUrl: src, pageUrl: copy.panelMedia.pageUrl, playerPageUrl: copy.panelMedia.pageUrl,
+        receipt = await VesperBrowserBody.copyWorkerMedia({ ...options, proof: formats.browserBodyProof, player: {
+          playerKey: copy.panelMedia.playerKey, playerUrl: src, pageUrl: copy.panelMedia.pageUrl, playerPageUrl: copy.panelMedia.pageUrl,
           generation: binding.generation, mediaChangedAt: binding.changedAt, playerCanonicalUrls: witness.canonicalUrls,
           playerResourceFingerprints: witness.fingerprints, workerMediaSource: workerMediaSource(player),
           serviceWorkerPlayback: serviceWorkerPlayback(player)
@@ -2328,7 +2328,8 @@
             pageUrl: copy.panelMedia.pageUrl, playerPageUrl: copy.panelMedia.pageUrl,
             generation: binding.generation, mediaChangedAt: binding.changedAt, playerCrossOrigin: player.crossOrigin,
             workerMediaSource: workerMediaSource(player), serviceWorkerPlayback: serviceWorkerPlayback(player) });
-          if (!reply?.ok || reply.data.workerFetch || playback.get(player) !== binding || controller.signal.aborted)
+          if (!reply?.ok || reply.data.workerFetch || !VesperBrowserBody.sameMediaProof(formats.browserBodyProof, reply.data)
+              || playback.get(player) !== binding || !matchesPickerPlayer(copy.panelMedia) || controller.signal.aborted)
             throw Object.assign(new Error('No verified browser file is available.'), { code: reply?.code || 'proof-unavailable' });
           mediaProof = reply.data;
         }
