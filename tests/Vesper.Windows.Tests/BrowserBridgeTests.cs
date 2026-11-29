@@ -554,11 +554,11 @@ public sealed class BrowserBridgeTests
                     Assert.Equal("generated-native.zip", Path.GetFileName(snapshot.FinalPath));
                     Console.WriteLine($"Generated ZIP: {expected.Length} exact bytes published by VESPER.");
                 }
-                else if (metaReference)
+                else if (metaReference || socialReference && Environment.GetEnvironmentVariable("VESPER_QA_SOCIAL_FRAMES") == "1")
                 {
                     // Live identity remains an explicit source confirmation, not
                     // a claim that equal duration proves the same content.
-                    var row = Assert.Single(result.RootElement.GetProperty("rows").EnumerateArray());
+                    var row = Assert.Single(result.RootElement.GetProperty("rows").EnumerateArray(), r => r.GetProperty("name").GetString() == "reference");
                     var player = Assert.Single(row.GetProperty("players").EnumerateArray(), p => !p.GetProperty("paused").GetBoolean());
                     double duration = player.GetProperty("duration").GetDouble();
                     using var inspect = new Process();
@@ -590,7 +590,7 @@ public sealed class BrowserBridgeTests
                     try { await decode.WaitForExitAsync(ct); }
                     finally { if (!decode.HasExited) decode.Kill(entireProcessTree: true); }
                     Assert.True(decode.ExitCode == 0, await decodeErr);
-                    if (Environment.GetEnvironmentVariable("VESPER_QA_META_FRAMES") == "1")
+                    if (Environment.GetEnvironmentVariable("VESPER_QA_META_FRAMES") == "1" || Environment.GetEnvironmentVariable("VESPER_QA_SOCIAL_FRAMES") == "1")
                     {
                         var proof = row.GetProperty("frameProof");
                         Assert.True(proof.TryGetProperty("frames", out var frames), proof.GetRawText());
@@ -633,7 +633,7 @@ public sealed class BrowserBridgeTests
                             Assert.InRange(best, 0, 15);
                         }
                     }
-                    Console.WriteLine($"Meta reference: browser {duration:F3}s; independently decoded {facts.RootElement.GetRawText()}");
+                    Console.WriteLine($"Playback reference: browser {duration:F3}s; independently decoded {facts.RootElement.GetRawText()}");
                 }
                 else if (socialReference)
                 {

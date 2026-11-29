@@ -34,7 +34,22 @@ internal sealed class TikTokAdapter : AdapterBase
     public override Task<MediaDiscoveryResult> ResolveAsync(MediaDiscoveryRequest request, CancellationToken ct) =>
         ResolvePageAsync(request, request.Url, ct);
 
-    private async Task<MediaDiscoveryResult> ResolvePageAsync(MediaDiscoveryRequest request, Uri pageUrl, CancellationToken ct)
+    // The resolver calls this only after the original response's exact-program
+    // structural search has failed. Never navigate a login or different post.
+    internal static Uri? AlternatePublicLayout(MediaDiscoveryRequest request)
+    {
+        if (request.PageResponse is not { IsText: true } page
+            || VideoId(request.Url) is not { } id || VideoId(page.FinalUrl) != id
+            || !request.Url.Host.Equals("www.tiktok.com", StringComparison.OrdinalIgnoreCase)
+            || !page.FinalUrl.Host.Equals("www.tiktok.com", StringComparison.OrdinalIgnoreCase)
+            || page.Content.Contains("captcha", StringComparison.OrdinalIgnoreCase)) return null;
+        return new Uri("https://www.tiktok.com/embed/v2/" + id);
+    }
+
+    internal Task<MediaDiscoveryResult> ResolveAlternateAsync(MediaDiscoveryRequest request, Uri pageUrl, CancellationToken ct) =>
+        ResolvePageAsync(request, pageUrl, ct, allowAlternate: false);
+
+    private async Task<MediaDiscoveryResult> ResolvePageAsync(MediaDiscoveryRequest request, Uri pageUrl, CancellationToken ct, bool allowAlternate = true)
     {
         var page = await GetPageAsync(pageUrl, request.AuthContext, ct).ConfigureAwait(false);
         request.PageResponse = page;
@@ -54,9 +69,11 @@ internal sealed class TikTokAdapter : AdapterBase
             if (found.Status != 0)
                 return Fail(MediaErrors.Unavailable($"TikTok statusCode {found.Status}: {found.Message}"));
             if (item is null)
-                return Fail(page.Content.Contains("captcha", StringComparison.OrdinalIgnoreCase)
-                    ? MediaErrors.BrowserContext("TikTok returned a verification page. Complete verification in your browser; VESPER does not bypass it.")
-                    : MediaErrors.SourceChanged($"TikTok player state was not found{(found.Layout is null ? "" : $" in {found.Layout}")}. Refresh the page or update VESPER."));
+            {
+                if (page.Content.Contains("captcha", StringComparison.OrdinalIgnoreCase))
+                    return Fail(MediaErrors.BrowserContext("TikTok returned a verification page. Complete verification in your browser; VESPER does not bypass it."));
+                return Fail(MediaErrors.SourceChanged($"TikTok player state was not found{(found.Layout is null ? "" : $" in {found.Layout}")}. Refresh the page or update VESPER."));
+            }
             var s = item;
             if (s.P("imagePost") is not null)
                 return Fail(MediaErrors.NoMedia("This TikTok post is a photo slideshow, not a video", browserMayHelp: false));
@@ -202,13 +219,13 @@ internal sealed class TikTokAdapter : AdapterBase
                 // The embed may be cached with expired signed URLs. Retry once
                 // through the public canonical post named by its verified item.
                 // Do not retry refusals, protection, or rate limits.
-                if (embedId is not null && problems.Count > 0
+                if (allowAlternate && embedId is not null && problems.Count > 0
                     && problems.All(problem => problem.Code == MediaErrorCode.SourceExpired)
                     && author is { Length: > 0 and <= 64 }
                     && author.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '.'))
                 {
                     var canonical = new Uri(pageUrl.GetLeftPart(UriPartial.Authority) + "/@" + author + "/video/" + embedId);
-                    return await ResolvePageAsync(request, canonical, ct).ConfigureAwait(false);
+                    return await ResolvePageAsync(request, canonical, ct, allowAlternate: false).ConfigureAwait(false);
                 }
                 return Fail(problems.FirstOrDefault(problem => problem.Code is not (MediaErrorCode.VideoUnavailable or MediaErrorCode.NoDownloadableMedia))
                     ?? problems.FirstOrDefault()
@@ -241,6 +258,8 @@ internal sealed class TikTokAdapter : AdapterBase
                 scripts.TryAdd(id, tag.Body ?? string.Empty);
         }
 
+        JsonElement? mismatched = null;
+        string? mismatchedLayout = null;
         foreach (var (layout, id) in new[]
         {
             ("universal", "__UNIVERSAL_DATA_FOR_REHYDRATION__"),
@@ -258,10 +277,17 @@ internal sealed class TikTokAdapter : AdapterBase
             // the recognized public state document, and require the requested ID and video.
             if (videoId is not null && FindExactVideo(document.RootElement, videoId) is { } exact)
                 return (document, exact, 0, null, layout + "-exact-item");
-            if (found.Item is not null) return (document, found.Item, 0, found.Message, layout);
+            // A neighboring post in one state document is not a verdict on
+            // another recognized layout. Retain only the first mismatched item
+            // to preserve the existing typed wrong-item failure if all miss.
+            if (found.Item is { } wrong && mismatched is null)
+            {
+                mismatched = wrong.Clone();
+                mismatchedLayout = layout;
+            }
             document.Dispose();
         }
-        return (null, null, 0, null, null);
+        return (null, mismatched, 0, null, mismatchedLayout);
     }
 
     private static JsonElement? FindExactVideo(JsonElement root, string id)

@@ -1044,6 +1044,38 @@ public class SiteAdapterTests
     }
 
     [Fact]
+    public async Task TikTok_AStaleFirstLayoutDoesNotHideAnExactLaterLayout()
+    {
+        string stale = Fixture.Load("tiktok_page.html").Replace("7234567890123456789", "7234567890123456780");
+        string exact = """
+            <script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{"statusCode":0,"itemInfo":{"itemStruct":{"id":"7234567890123456789","desc":"exact post","author":{"uniqueId":"fixtureuser"},"video":{"duration":15,"height":1024,"width":576,"playAddr":"https://v16.tiktokcdn-fixture.example/play.mp4"}}}}}}</script>
+            """;
+        var handler = AddTikTokMedia(new FakeHttpHandler().Add(TikTokUrl, stale.Replace("</body>", exact + "</body>"), "text/html"));
+        var result = await Resolve(handler, TikTokUrl);
+        Assert.True(result.IsSuccess);
+        Assert.Equal("7234567890123456789", result.Item!.MediaId);
+        Assert.Equal(0, handler.Count("/embed/v2/"));
+    }
+
+    [Theory]
+    [InlineData("missing", true)]
+    [InlineData("challenge", false)]
+    [InlineData("wrong-embed", false)]
+    public async Task TikTok_RecoversMissingPublicLayoutOnceWithoutBypassingChallenge(string mode, bool success)
+    {
+        const string embed = "https://www.tiktok.com/embed/v2/7234567890123456789";
+        string fresh = Fixture.Load("tiktok_page.html");
+        var handler = AddTikTokMedia(new FakeHttpHandler()
+            .Add(TikTokUrl, mode == "challenge" ? "<html>captcha</html>" : "<html>Unrecognized public layout</html>", "text/html")
+            .Add(embed, mode == "wrong-embed" ? fresh.Replace("7234567890123456789", "7234567890123456780") : fresh, "text/html"));
+        var result = await Resolve(handler, TikTokUrl);
+        Assert.Equal(success, result.IsSuccess);
+        Assert.Equal(mode == "challenge" ? 0 : 1, handler.Count("/embed/v2/"));
+        Assert.Equal(1, handler.Count("/@fixtureuser/video/"));
+        if (success) Assert.Equal("7234567890123456789", result.Item!.MediaId);
+    }
+
+    [Fact]
     public async Task TikTok_RejectsUnverifiedSliceThatContradictsDeclaredExtent()
     {
         string page = Fixture.Load("tiktok_page.html").Replace("\"DataSize\":\"1700\"", "\"DataSize\":\"1700000\"");

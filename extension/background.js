@@ -475,7 +475,7 @@ async function pinnedObjectEvidence(selection) {
     members.push({digest, bytes:resource.bytes, mime:item.mime, validator:item.validator ?? null});
   }
   if (!members.length || members.length > 5) return null;
-  return {kind:'pinned-observed', members, expiresAt:proof.expiresAt,
+  return {kind:'pinned-observed', members, expiresAt:proof.expiresAt, redirectDigest:selection.redirectDigest,
     independentObject:true, independentDirect:selection.independentDirect === true,
     independentControlled:selection.independentControlled !== false,
     independentSinglePlayer:selection.independentSinglePlayer === true,
@@ -494,7 +494,7 @@ async function formatEvidence(selection, selectedEvidence) {
   if (selection.workerDeclaration) return { kind: 'worker-declaration', digest: await evidenceDigest(selection.url) };
   if (selection.workerObserved) return { kind: 'worker-observed', digest: await evidenceDigest(selection.workerEvidence),
     changedAt: selection.workerChangedAt, player: selection.workerPlayerFacts };
-  return { kind: 'observed', ...(selection.parentWitnesses ? {parentWitnesses:selection.parentWitnesses,parentFacts:selection.playerFacts,
+  return { kind: 'observed', redirectDigest:selection.redirectDigest, ...(selection.parentWitnesses ? {parentWitnesses:selection.parentWitnesses,parentFacts:selection.playerFacts,
       parentSet:selection.parentSet,parentChangedAt:selection.parentChangedAt} : {}), ...(selection.independentObject ? {independentObject:true, independentDirect:selection.independentDirect === true, independentControlled:selection.independentControlled !== false, independentSinglePlayer:selection.independentSinglePlayer === true, independentWorker:selection.independentWorker === true} : {}), members: await Promise.all(selectedEvidence.map(async item => ({
     digest: await evidenceDigest(evidenceSignature(item)), seen: item.seen
   }))) };
@@ -508,6 +508,7 @@ async function matchesFormatEvidence(guard, message, sender) {
       || (!!VesperPlayerSource.http(message.playerUrl) !== (guard.independentDirect === true))
       || guard.independentSinglePlayer && message.multiplePlayers !== false
       || guard.independentWorker && (message.workerMediaSource !== true || message.multiplePlayers !== false))) return false;
+
   if (guard.parentWitnesses) {
     const current = playbackWitnesses(message.playerResourceFingerprints);
     const facts = VesperMediaEvidence.playerFacts(message.playerFacts);
@@ -519,6 +520,10 @@ async function matchesFormatEvidence(guard, message, sender) {
   if (guard.signed && (sender.tab?.incognito || !await signInEnabled())) return false;
   if (sender.tab?.incognito && guard.kind.startsWith('worker-')) return false;
   if (!await refreshNeverCaptureHosts() || matchesNeverCaptureHost({url:mediaPage(message, sender)?.href,referrer:sender.url})) return false;
+  if (guard.redirectDigest) {
+    const redirect=currentMediaRedirect(message,sender);
+    if (!redirect || await evidenceDigest(redirect.target)!==guard.redirectDigest) return false;
+  }
   if (guard.kind === 'independent-post')
     return message.serviceWorkerPlayback === true
       && (guard.directPost === true ? !!VesperPlayerSource.http(message.playerUrl) && message.multiplePlayers === false : !VesperPlayerSource.http(message.playerUrl))
@@ -709,6 +714,8 @@ const MEDIA_PREFETCH_LIMIT = 12;
 const prefetchGovernor = VesperPlanner.createPrefetchGovernor();
 const parentGovernor = VesperPlanner.createPrefetchGovernor();
 const formatLookups = new Map();
+// Short-lived browser-observed redirect chains. Never replay an intermediate URL.
+const mediaRedirectRequests = new Map(), mediaRedirectBindings = new Map();
 let sourceExpiryScheduled = false;
 let sourceStorageReady = null;
 let sourceBudgetWrites = Promise.resolve();
@@ -718,6 +725,8 @@ function forgetTab(tabId) {
   tabFlushTimers.delete(tabId);
   tabStates.delete(tabId);
   tabStateWrites.delete(tabId);
+  for (const map of [mediaRedirectRequests, mediaRedirectBindings])
+    for (const [key,row] of map) if (row.tab === tabId) map.delete(key);
 }
 
 function clearMediaPrefetch(tabId) {
@@ -1455,6 +1464,7 @@ function rememberSourceSelections(sources, context) {
       rangeResource: source.rangeResource, querySlice: source.querySlice, rangeStart: source.rangeStart, rangeEnd: source.rangeEnd,
       wholeRepresentation: source.wholeRepresentation, group: source.group,
       sliceEvidence: source.sliceEvidence, experienceCase: source.experienceCase, parentWitnesses:source.parentWitnesses,
+      redirectDigest:source.redirectDigest || source.group?.find(item=>item.redirectDigest)?.redirectDigest, missedPost:source.missedPost,
       workerDeclaration: source.workerDeclaration === true, workerObserved: source.workerObserved === true,
       expires: now + 60_000, verified: context.signed ? undefined : source.verified,
       objectProof: context.independentObject && Array.isArray(source.verified?.data?.wholeObjectResources)
@@ -1479,6 +1489,74 @@ function rememberSourceSelections(sources, context) {
     return label;
   });
 }
+
+// Redirect association is a candidate hint, not proof of playback bytes.
+// Only actual GET redirect events and their final successful media response
+// may create a binding. It stays in memory and is scoped to one document.
+function mediaRedirectScope(details) {
+  return !details.incognito && Number.isSafeInteger(details.tabId) && details.tabId >= 0
+    && typeof details.documentId === 'string' && details.documentId
+    && typeof details.requestId === 'string' && details.method === 'GET';
+}
+function redirectBindingKey(tab, document, frame, url) {
+  return JSON.stringify([tab,document,frame??0,url]);
+}
+function rememberMediaRedirect(map,key,row,ttl) {
+  for (const [id,entry] of map) if (entry.seen < row.seen-ttl) map.delete(id);
+  map.delete(key);
+  while (map.size >= 128) map.delete(map.keys().next().value);
+  map.set(key,row);
+}
+function observeMediaRedirect(details) {
+  if (!mediaRedirectScope(details) || capturePaused === true
+      || !Number.isFinite(details.timeStamp) || ![301,302,303,307,308].includes(details.statusCode)) return;
+  const from=VesperPlayerSource.http(details.url), to=VesperPlayerSource.http(details.redirectUrl);
+  if (!from || !to || from.protocol!=='https:' || to.protocol!=='https:' || from.href===to.href) return;
+  const prior=mediaRedirectRequests.get(details.requestId);
+  const same=prior && prior.tab===details.tabId && prior.document===details.documentId
+    && prior.frame===(details.frameId??0) && prior.target===from.href && details.timeStamp>=prior.seen
+    && details.timeStamp-prior.seen<=30000;
+  // Revoke a previous binding as soon as a new chain starts.
+  const origin=same?prior.origin:from.href, hops=same?prior.hops+1:1;
+  const key=redirectBindingKey(details.tabId,details.documentId,details.frameId,origin);
+  const current=mediaRedirectBindings.get(key);
+  // A slower, older request must not replace a newer chain for a reused URL.
+  if(current && (same && current.requestId!==details.requestId || current.seen>details.timeStamp)){
+    mediaRedirectRequests.delete(details.requestId);return;
+  }
+  mediaRedirectBindings.delete(key);
+  if (hops>5) { mediaRedirectRequests.delete(details.requestId); return; }
+  const chain={tab:details.tabId,document:details.documentId,frame:details.frameId??0,origin,
+    target:to.href,seen:details.timeStamp,hops,requestId:details.requestId,complete:false};
+  rememberMediaRedirect(mediaRedirectRequests,details.requestId,chain,30000);
+  rememberMediaRedirect(mediaRedirectBindings,key,chain,120000);
+}
+function finishMediaRedirect(details) {
+  if (!mediaRedirectScope(details)) return;
+  const chain=mediaRedirectRequests.get(details.requestId);
+  if (!chain) return;
+  mediaRedirectRequests.delete(details.requestId);
+  if (chain.tab!==details.tabId || chain.document!==details.documentId || chain.frame!==(details.frameId??0)
+      || chain.target!==VesperPlayerSource.http(details.url)?.href || !Number.isFinite(details.timeStamp)
+      || details.timeStamp<chain.seen || details.timeStamp-chain.seen>30000) return;
+  const key=redirectBindingKey(chain.tab,chain.document,chain.frame,chain.origin);
+  const active=mediaRedirectBindings.get(key);
+  if(active?.requestId!==details.requestId || active.target!==chain.target)return;
+  rememberMediaRedirect(mediaRedirectBindings,key,{...chain,seen:details.timeStamp,complete:true},120000);
+}
+function currentMediaRedirect(message,sender) {
+  const original=VesperPlayerSource.http(message.playerUrl);
+  if (!original || !sender.documentId) return null;
+  const row=mediaRedirectBindings.get(redirectBindingKey(sender.tab?.id,sender.documentId,sender.frameId,original.href));
+  const now=Date.now();
+  return row?.complete===true && row.seen>=Math.max(now-120000,Number.isFinite(message.mediaChangedAt)?message.mediaChangedAt-15000:0) && row.seen<=now+1000
+    && !matchesNeverCaptureHost({url:original.href,referrer:sender.url})
+    && !matchesNeverCaptureHost({url:row.target,referrer:sender.url}) ? row : null;
+}
+chrome.webRequest.onBeforeRedirect.addListener(observeMediaRedirect,
+  {urls:['http://*/*','https://*/*'],types:['media']});
+chrome.webRequest.onBeforeRedirect.addListener(observeMediaRedirect,
+  {urls:['*://*.tiktok.com/video/*','*://*.tiktokcdn.com/*','*://*.tiktokcdn-us.com/*','*://*.tiktokv.com/*'],types:['xmlhttprequest','other']});
 
 // Narrow listeners: only media requests, plus playlist-looking URLs. The worker sleeps otherwise.
 const observeMediaResponse = (details) => {
@@ -1517,6 +1595,7 @@ const observeMediaResponse = (details) => {
   const querySlice = !!slice && (contentLength === null || contentLength === slice.end - slice.start + 1);
   const binaryRange = binary && !!(validRange || querySlice);
   if (!isPlaylist && !(details.type === 'media' || DIRECT.test(details.url) || /^(?:audio|video)\//i.test(type) || binaryRange)) return;
+  finishMediaRedirect(details);
   return addSource(details.tabId, {
     url: details.url,
     kind: VesperPlayerSource.kind(details.url, type), mime, bytes, validator,
@@ -1852,7 +1931,7 @@ async function recoverObservedParent(message,sender,page,player,state,trace) {
   })}};
 }
 
-async function independentObjectOptions(message, sender, page, player) {
+async function independentObjectOptions(message, sender, page, player, missedPost = null) {
   const trace = developmentDiagnosticsEnabled() && !sender.tab?.incognito && message.prefetch !== true
     ? (code, facts, resource) => developmentStep(message, sender, page, 'independent-object', code, facts, resource) : null;
   const direct = message.serviceWorkerPlayback === true && message.multiplePlayers === false && VesperPlayerSource.http(message.playerUrl);
@@ -1894,7 +1973,11 @@ async function independentObjectOptions(message, sender, page, player) {
   // Never substitute another source when a current observation actually matches.
   const weak = !direct && message.multiplePlayers === false && !exact.size && !scoped.some(bound);
   const directFamily = direct && byteSliceFamily(direct.href);
-  const matchesDirect = item => item.url === direct.href || !!directFamily && byteSliceFamily(item.url) === directFamily;
+  const redirect = direct && currentMediaRedirect(message,sender);
+  const redirectedFamily = redirect && byteSliceFamily(redirect.target);
+  const directMatch = item => item.url === direct.href || !!directFamily && byteSliceFamily(item.url) === directFamily;
+  const redirectMatch = item => !!redirect && (item.url===redirect.target || !!redirectedFamily&&byteSliceFamily(item.url)===redirectedFamily);
+  const matchesDirect = item => directMatch(item) || redirectMatch(item);
   const candidates = scoped.filter(item=>eligible(item) && (direct ? matchesDirect(item) : bound(item) || weak && recent(item)));
   if (trace) for (const item of scoped) trace('object-candidate-checked', {
     sourceKind:item.kind, mime:item.mime, bytes:item.bytes, eligible:eligible(item),
@@ -1910,6 +1993,12 @@ async function independentObjectOptions(message, sender, page, player) {
   trace?.('object-candidates-filtered', { responses: state.sources.length, scoped: scoped.length, candidates: candidates.length,
     exactMatches: exact.size, paths: paths.size, directMatches: direct ? sliceWitnesses.size : 0, worker });
   if(!candidates.length) return recoverObservedParent(message,sender,page,player,state,trace);
+  if (redirect) {
+    const digest=await evidenceDigest(redirect.target);
+    for (let i=0;i<candidates.length;i++)
+      if (!directMatch(candidates[i]) && redirectMatch(candidates[i]))
+        candidates[i]={...candidates[i],redirectDigest:digest};
+  }
   const identity=VesperPlayerSource.identity(page.href);
   let ranked=groupObservedAssets(rankObservedSources(candidates,changedAt,new Set(),fragments,exact),identity,message.multiplePlayers === false);
   // Transfer learning at the transport-shape level: only weak candidates may
@@ -1941,7 +2030,7 @@ async function independentObjectOptions(message, sender, page, player) {
   // These are successful format probes, not correct-player or delivery labels.
   // Count each shape once per scope; access/expiry/timeout never teach failure.
   const receipt = await formatScope(message,sender);
-  if (receipt) {
+  if (receipt && !auth.authorized && !await signInEnabled()) {
     const successful = new Set(usable.map(result=>shape(result.source)));
     const missed = new Set(checked.filter(result=>['no-media','unsupported','no-choices'].includes(result.reply?.code))
       .map(result=>shape(result.source)).filter(key=>!successful.has(key)));
@@ -1950,7 +2039,8 @@ async function independentObjectOptions(message, sender, page, player) {
   }
   const context={identity,tab,frame,documentId:sender.documentId,generation:message.generation,playerKey:message.playerKey,
     playerUrl:message.playerUrl || '',playerFacts:player,title:message.title,signed:auth.authorized===true,independentObject:true,independentDirect:!!direct,independentControlled:message.serviceWorkerPlayback===true,independentSinglePlayer:weak||!!direct,independentWorker:worker && weak};
-  return {ok:true,data:{title:message.title,sourceChoices:rememberSourceSelections(usable.map(result=>({...result.source,verified:result.reply})),context)}};
+  return {ok:true,data:{title:message.title,sourceChoices:rememberSourceSelections(usable.map(result=>({...result.source,verified:result.reply,
+    missedPost:!auth.authorized && (direct || (result.source.group || [result.source]).every(item=>exact.has(item.url))) ? missedPost : null})),context)}};
 }
 
 async function playerOptions(message, sender) {
@@ -2018,9 +2108,15 @@ async function playerOptions(message, sender) {
       && playerActiveForWatch(message) && !!player.durationSeconds && player.live !== true;
     const canObserve = !sender.tab?.incognito && (source ? message.multiplePlayers === false : message.workerMediaSource === true || /^blob:/i.test(message.playerUrl || ''));
     const witnessed = !!message.playerResourceFingerprints?.length || !!message.playerFragmentUrls?.length;
+    // Only anonymous, distinct post observations inform persistent route
+    // health. A transient failure or an unconfirmed choice teaches nothing.
+    const postStrategy = canPost && canObserve && !await signInEnabled()
+      ? 'controlled-post-v1:'+(source?'direct':'object') : null;
+    const promising = !postStrategy || await VesperExperience.promising(page.hostname,postStrategy).catch(()=>true);
+    let missedPost=null;
     const discovery = await VesperPlanner.discover({
       intent:{explicit:true,scoped:true,wants:'media'}, capabilities:{adapter:canPost,observedDiscovery:canObserve},
-      experience:{adapterPromising:!witnessed}
+      experience:{adapterPromising:!witnessed&&promising}
     }, {
       'adapter-lookup': async () => {
       const auth = await mediaAuthorization(page.href, sender, {userGesture:true});
@@ -2040,11 +2136,16 @@ async function playerOptions(message, sender) {
       if (reply?.ok && reply.data?.choices?.length && postMatches
           && VesperMediaEvidence.mediaFacts(reply).durationSeconds
           && VesperMediaEvidence.mediaFacts(reply).live !== true && VesperMediaEvidence.matchesPlayback(player, VesperMediaEvidence.mediaFacts(reply)))
+      {
+        if(postStrategy&&!auth.authorized)await VesperExperience.note(page.hostname,postStrategy,'verified',Date.now(),identity).catch(()=>{});
         return withFormatEvidence(reply, {kind:'independent-post', identity, directPost:!!source, signed:auth.authorized === true});
+      }
+      if(postStrategy&&!auth.authorized&&(reply?.ok||VesperPlanner.lookupDisposition(reply).health==='structural-miss'))
+        missedPost=postStrategy;
       if (reply?.ok) return {ok:false, code:'source-changed', message:'The independently resolved post could not be matched to this playback.'};
       return reply;
       },
-      'verify-observed': () => independentObjectOptions(message,sender,page,player)
+      'verify-observed': () => independentObjectOptions(message,sender,page,player,missedPost)
     }, (route,code,reason)=>trace?.('discovery-route-result',{route,native:code,reason}));
     if (discovery) return discovery;
     trace?.('service-worker-route-exhausted', { reason:'no-independent-source', boundPost:!!post });
@@ -2678,9 +2779,13 @@ async function selectMediaSource(message, sender) {
       || !Array.isArray(reply.data?.wholeObjectResources))) return refuse('proof-changed');
   const finalGuard = { ...guard, signed: auth.authorized === true };
   if (!await matchesFormatEvidence(finalGuard, message, sender)) return refuse('final-guard-changed');
-  if (selection.experienceCase && reply?.ok && reply.data?.choices?.length)
-    await VesperExperience.note(page.hostname, 'observed-lookup-v2', 'verified', Date.now(), selection.experienceCase).catch(() => {});
-  return bindFormatSession(reply, message, sender, finalGuard);
+  const bound=await bindFormatSession(reply,message,sender,finalGuard);
+  if(bound?.ok&&bound.data?.choices?.length){
+    if(selection.experienceCase)await VesperExperience.note(page.hostname,'observed-lookup-v2','verified',Date.now(),selection.experienceCase).catch(()=>{});
+    if(selection.missedPost&&!auth.authorized&&!await signInEnabled())
+      await VesperExperience.note(page.hostname,selection.missedPost,'refused',Date.now(),selection.identity).catch(()=>{});
+  }
+  return bound;
 }
 
 async function confirmOrStartBrowserChoice(choice) {

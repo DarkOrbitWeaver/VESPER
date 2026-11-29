@@ -118,12 +118,19 @@ public sealed class DefaultMediaResolver : IMediaResolver, IDisposable
     }
 
     private async Task<MediaDiscoveryResult> ResolveRouteAsync(AdapterDescriptor descriptor, ResolverServices svc,
-        MediaDiscoveryRequest request, CancellationToken ct, string route, string? requiredProgram = null)
+        MediaDiscoveryRequest request, CancellationToken ct, string route, string? requiredProgram = null, Uri? alternatePage = null)
     {
         var adapter = GetAdapter(descriptor, svc);
         async Task<MediaDiscoveryResult> ResolveAdapterAsync()
         {
-            try { return await adapter.ResolveAsync(request, ct).ConfigureAwait(false); }
+            try
+            {
+                return alternatePage is not null && adapter is TikTokAdapter tiktok
+                    ? await tiktok.ResolveAlternateAsync(request, alternatePage, ct).ConfigureAwait(false)
+                    : await adapter.ResolveAsync(request, ct).ConfigureAwait(false);
+            }
+            catch (MediaResolverException ex) when (alternatePage is not null)
+            { return MediaDiscoveryResult.Failure(ex.Error); }
             catch (Exception ex) when (adapter is not GenericAdapter && request.PageResponse is { IsText: true }
                 && ex is (JsonException or XmlException or FormatException or InvalidOperationException))
             {
@@ -295,6 +302,19 @@ public sealed class DefaultMediaResolver : IMediaResolver, IDisposable
             // Keep a specific adapter's precise error when the generic scan finds nothing either.
             if (result is null || generic.IsSuccess || IsTerminalDiscoveryError(generic.Error)) result = generic;
             if (generic.IsSuccess) winner = GenericAdapter.Descriptor.Id;
+            else if (result.Error?.Code == MediaErrorCode.SourceChanged
+                && generic.Error?.Code is (MediaErrorCode.NoDownloadableMedia or MediaErrorCode.SourceChanged or MediaErrorCode.UnsupportedSite)
+                && structuralMisses.Contains(TikTokAdapter.Descriptor.Id)
+                && TikTokAdapter.AlternatePublicLayout(request) is { } alternatePage)
+            {
+                // Only after cheap, exact discovery of the already fetched
+                // document failed. One alternate public layout; no recursion.
+                var alternate = await ResolveRouteAsync(TikTokAdapter.Descriptor, svc, request, ct,
+                    "tiktok-public-embed", alternatePage: alternatePage).ConfigureAwait(false);
+                if (alternate.IsSuccess) { result = alternate; winner = "tiktok-public-embed"; }
+                else if (IsTerminalDiscoveryError(alternate.Error) || alternate.Error?.Code == MediaErrorCode.BrowserContextRequired)
+                    result = alternate;
+            }
         }
 
         // Health measures usable discovery, not player identity. Count structural misses only when another route works.

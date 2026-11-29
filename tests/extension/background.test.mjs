@@ -1807,6 +1807,86 @@ test('controlled direct GIF-like playback offers only the independently verified
   } finally { app.stopWorker(); }
 });
 
+test('a confirmed recovery, not opening the list, changes the next controlled post strategy; the adapter can recover',async()=>{
+  const root='https://www.tiktok.com/@fixture/video/', url='https://cdn.example/selected.mp4';
+  let id='8123456789123456789';
+  const sender={url:root+id,tab:{id:222},frameId:0,documentId:'controlled-recovery'};
+  let sourceWorks=true, pageWorks=false, serial=0;
+  function nextReply(){const r=checkedSource();r.data.mediaSession=(++serial).toString(16).padStart(32,'0');return r;}
+  const app=load({'media-options':()=>pageWorks?{ok:true,data:{...nextReply().data,provider:'tiktok',mediaId:id}}:{ok:false,code:'source-changed'},
+    'media-source-options':()=>sourceWorks?nextReply():{ok:false,code:'no-media'}});
+  try {
+    const start=Date.now();
+    await app.onMedia({url,tabId:222,frameId:0,documentId:sender.documentId,method:'GET',statusCode:200,type:'media',timeStamp:start,
+      responseHeaders:responseHeaders({'Content-Type':'video/mp4','Content-Length':'1900000','ETag':'"file-1"'})});
+    async function attempt(generation,confirm) {
+      id='81234567891234567' + (generation < 5 ? '01' : '0'+generation);
+      const page=root+id; sender.url=page;
+      const scope={pageUrl:page,playerPageUrl:page,playerUrl:url,playerKey:'player-1',generation,mediaChangedAt:start,
+        playerHasMedia:true,serviceWorkerPlayback:true,multiplePlayers:false,playerFacts:{kind:'video',durationSeconds:61,height:720}};
+      const before=app.sent.length;
+      const r=await app.message({...scope,type:'media-options'},sender);
+      assert.equal(r.ok,true);
+      const asked=app.sent.slice(before).map(req=>req.type);
+      if(confirm){
+        const row=r.data.sourceChoices[0];
+        assert.equal(row.requiresConfirmation,true);
+        assert.equal((await app.message({...scope,type:'media-source-select',sourceChoice:row.token},sender)).ok,true);
+      }
+      return asked;
+    }
+    const both=['media-options','media-source-options'];
+    assert.deepEqual(await attempt(1,false),both);
+    assert.deepEqual(await attempt(2,false),both);
+    assert.deepEqual(await attempt(3,true),both);
+    assert.deepEqual(await attempt(4,true),both);
+    assert.deepEqual(await attempt(5,true),both); // two confirmations of post 01 still counted once
+    assert.deepEqual(await attempt(6,false),['media-source-options']);
+    sourceWorks=false;pageWorks=true;
+    assert.deepEqual(await attempt(7,false),['media-source-options','media-options']);
+    assert.deepEqual(await attempt(8,false),['media-options']);
+    assert.doesNotMatch(JSON.stringify(app.localData.vesperExperience),/tiktok|cdn\.example|812345/);
+  } finally {app.stopWorker();}
+});
+
+
+test('controlled player follows a completed browser redirect to the actual CDN and rejects stale or foreign chains', async () => {
+  const page='https://www.tiktok.com/@fixture/video/1234567890123456789';
+  const origin='https://www.tiktok.com/video/opaque',target='https://v16.tiktokcdn.com/video/current.mp4';
+  for(const mode of ['same','foreign-document','foreign-frame','unfinished','redirect-changed','no-redirect','late-old-response']) {
+    const sender={url:page,tab:{id:198},frameId:0,documentId:'redirect-document'};
+    const now=Date.now(),scope={pageUrl:page,playerPageUrl:page,playerUrl:origin,playerKey:'player-1',generation:1,
+      mediaChangedAt:now,playerHasMedia:true,multiplePlayers:false,serviceWorkerPlayback:true,
+      playerFacts:{durationSeconds:15.1,height:720,kind:'video'}};
+    const app=load({'media-options':{ok:false,code:'source-changed'},'media-source-options':checkedSource(15.1),'media-select':{ok:true}});
+    const redirect=(url,destination,id='browser-request',documentId=sender.documentId,frameId=0)=>app.onRedirect({
+      url,redirectUrl:destination,requestId:id,tabId:198,documentId,frameId,method:'GET',type:'media',statusCode:302,timeStamp:id==='new-request'?now+2:now});
+    const response=(url,id='browser-request')=>app.onMedia({url,requestId:id,tabId:198,documentId:sender.documentId,frameId:0,
+      method:'GET',type:'media',statusCode:200,timeStamp:now+1,
+      responseHeaders:responseHeaders({'Content-Type':'video/mp4','Content-Length':'500000'})});
+    try {
+      if(mode==='late-old-response')redirect(origin,target+'?older=1','old-request');
+      if(mode!=='no-redirect') redirect(origin,target,'browser-request',
+        mode==='foreign-document'?'old-document':sender.documentId,mode==='foreign-frame'?1:0);
+      await response(target,mode==='unfinished'?'different-request':'browser-request');
+      await response(target+'?neighbor=1','neighbor-request');
+      if(mode==='late-old-response')await response(target+'?older=1','old-request');
+      const result=await app.message({type:'media-options',...scope},sender);
+      const allowed=mode==='same'||mode==='redirect-changed'||mode==='late-old-response';
+      assert.equal(result.ok,allowed,mode);
+      const probes=app.sent.filter(m=>m.type==='media-source-options');
+      assert.deepEqual(probes.map(m=>m.candidates[0].url),allowed?[target]:[],mode);
+      if(!allowed)continue;
+      assert.equal(result.data.sourceChoices.length,1);
+      const selection=await app.message({type:'media-source-select',...scope,sourceChoice:result.data.sourceChoices[0].token},sender);
+      assert.equal(selection.ok,true,mode);
+      if(mode==='redirect-changed')redirect(origin,target+'?new=1','new-request');
+      const submit=await app.message({type:'media-select',...scope,mediaSession:selection.data.mediaSession,formatChoice:0,mode:'download'},sender);
+      assert.equal(submit.ok,mode==='same'||mode==='late-old-response',mode);
+    }finally{app.stopWorker();}
+  }
+});
+
 test('controlled direct playback may resolve the exact post without replaying the player URL', async () => {
   const id='1234567890123456789',page='https://www.tiktok.com/@fixture/video/'+id;
   const sender={url:page,tab:{id:198},frameId:0,documentId:'controlled-direct'};
