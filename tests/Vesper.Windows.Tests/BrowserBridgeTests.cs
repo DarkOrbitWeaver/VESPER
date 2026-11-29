@@ -512,6 +512,7 @@ public sealed class BrowserBridgeTests
             using var engine = DownloadEngine.Start(new EngineOptions
             {
                 DataDirectory = Path.Combine(root, "data"), DefaultFolder = downloads,
+                EnableDevelopmentTrace = Environment.GetEnvironmentVariable("VESPER_QA_TRACE") == "1",
                 // Only the explicitly selected isolated local HTTP fixture may use loopback.
                 AllowPrivateNetworks = generatedReference && Environment.GetEnvironmentVariable("VESPER_QA_EARLY_DIRECT") == "1"
             });
@@ -619,7 +620,14 @@ public sealed class BrowserBridgeTests
             }
             finally { bridge.CloseResolver(); }
         }
-        finally { Directory.Delete(root, recursive: true); }
+        finally
+        {
+            string trace = Path.Combine(root, "data", "development-trace.jsonl");
+            if (Environment.GetEnvironmentVariable("VESPER_QA_TRACE") == "1" && File.Exists(trace))
+                foreach (string line in File.ReadLines(trace).Where(line => line.Contains("range-verification", StringComparison.Ordinal)))
+                    Console.WriteLine(line);
+            Directory.Delete(root, recursive: true);
+        }
     }
 
     private static Process StartNativeTestProcess(string path, string? qaPipe)

@@ -257,6 +257,24 @@ public sealed class DirectFileFactsTests
         Assert.Equal(!outside, result.IsSuccess);
     }
 
+    [Fact]
+    public void Meta_asset_group_requires_lossless_unique_ids_and_real_cdn_hosts()
+    {
+        const string id = "1234567890123456789";
+        string Url(string json, string host = "video.fbcdn.net") =>
+            "https://" + host + "/media.mp4?efg=" + Uri.EscapeDataString(Convert.ToBase64String(Encoding.UTF8.GetBytes(json)));
+        var page = new Uri("https://www.instagram.com/reels/example/");
+        var video = new Uri(Url("{\"xpv_asset_id\":" + id + "}"));
+        var audio = new Uri(Url("{\"xpv_asset_id\":\"" + id + "\"}"));
+        Assert.Equal("meta:" + id, BrowserAssetIdentity.MetaAsset(video));
+        Assert.True(BrowserAssetIdentity.CanGroup(page, [video, audio]));
+        Assert.False(BrowserAssetIdentity.CanGroup(page, [video, new(Url("{\"xpv_asset_id\":1234567890123456790}"))]));
+        Assert.False(BrowserAssetIdentity.CanGroup(page, [video, new(Url("{\"xpv_asset_id\":" + id + "}", "fbcdn.net.invalid"))]));
+        Assert.Null(BrowserAssetIdentity.MetaAsset(new(Url("{\"xpv_asset_id\":" + id + ",\"xpv_asset_id\":1234567890123456790}"))));
+        Assert.Null(BrowserAssetIdentity.MetaAsset(new(video.AbsoluteUri + "&efg=duplicate")));
+        Assert.False(BrowserAssetIdentity.CanGroup(new Uri("https://unseen-site.example/watch"), [video, audio]));
+    }
+
     private static string InitSegment(params (string Handler, string Format, uint Width, uint Height)[] tracks)
     {
         byte[] mvhd = new byte[100];

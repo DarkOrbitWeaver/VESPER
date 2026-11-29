@@ -2183,6 +2183,22 @@ public sealed class MediaMergeTests
             AssertSamePayloads(track, input, finalTracks.Single(t => t.Kind == track.Kind), output);
     }
 
+    [Fact]
+    public void Browser_group_range_hints_keep_each_members_own_extent_and_validator()
+    {
+        const string json = """
+            {"v":2,"id":"observed-group-001","type":"media-group-options","url":"https://www.instagram.com/reel/example/",
+             "candidates":[{"url":"https://video.fbcdn.net/v.mp4","kind":"direct","mimeType":"video/mp4","observedLength":99,"observedETag":"\"v\""},
+              {"url":"https://video.fbcdn.net/a.mp4","kind":"direct","mimeType":"video/mp4","observedMinimumLength":20}]}
+            """;
+        Assert.True(BridgeProtocol.TryParse(json, out var request, out var error), error);
+        Assert.Equal(2, request.Candidates!.Count);
+        Assert.Equal(99, request.Candidates[0].ObservedLength);
+        Assert.Equal("\"v\"", request.Candidates[0].ObservedETag);
+        Assert.Equal(20, request.Candidates[1].ObservedMinimumLength);
+        Assert.False(BridgeProtocol.TryParse(json.Replace("\"observedMinimumLength\":20", "\"observedMinimumLength\":0"), out _, out _));
+    }
+
     [Theory]
     [InlineData("media-range-options", "\"observedLength\":99,\"observedMinimumLength\":1")]
     [InlineData("media-range-options", "\"observedMinimumLength\":0")]

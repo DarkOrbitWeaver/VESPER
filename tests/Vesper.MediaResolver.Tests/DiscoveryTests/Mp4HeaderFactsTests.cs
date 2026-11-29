@@ -237,10 +237,45 @@ public sealed class Mp4HeaderFactsTests
         }
     }
 
-    private sealed class RangeFixture(byte[] bytes, string mode) : HttpMessageHandler
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MetaGroupChecksBothTrackTablesAndRejectsPartialGroup(bool changedAudio)
+    {
+        const string page = "https://www.instagram.com/reels/fixture/";
+        string efg = Uri.EscapeDataString(Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes("{\"xpv_asset_id\":1234567890123456789}")));
+        string video = "https://video.fbcdn.net/video.mp4?efg=" + efg;
+        string audio = "https://video.fbcdn.net/audio.mp4?efg=" + efg;
+        byte[] VideoFile(string role, string codec, uint width, uint height) =>
+            Join(Box("ftyp", Ascii("isom")), Box("moov", Mvhd(1000, 15000), Track(role, codec, width, height)), Box("mdat", new byte[64]));
+        byte[] v = VideoFile("vide", "avc1", 1280, 720);
+        byte[] a = VideoFile("soun", "mp4a", 0, 0);
+        using var resolver = new DefaultMediaResolver(handler: new RangeFixture(v, "matching", a));
+        var result = await resolver.ResolveAsync(new MediaDiscoveryRequest
+        {
+            Url = new Uri(page), Options = new DiscoveryOptions { ExactBrowserAssetGroup = true },
+            Browser = new BrowserDiscoveryMessage
+            {
+                Schema = BrowserDiscoveryMessage.CurrentSchema, PageUrl = page,
+                Candidates = [
+                    new BrowserMediaCandidate { Url = video, Kind = "direct", MimeType = "video/mp4", ObservedLength = v.Length, ObservedETag = "\"original\"" },
+                    new BrowserMediaCandidate { Url = audio, Kind = "direct", MimeType = "video/mp4", ObservedLength = a.Length, ObservedETag = changedAudio ? "\"wrong\"" : "\"original\"" }]
+            }
+        }, CancellationToken.None);
+        Assert.Equal(!changedAudio, result.IsSuccess);
+        if (!changedAudio)
+        {
+            Assert.Equal(2, result.Item!.Representations.Count);
+            Assert.Contains(result.Item.Representations, rep => rep.HasVideo && !rep.HasAudio && rep.BrowserRangeVerified && !rep.StandaloneVideo);
+            Assert.Contains(result.Item.Representations, rep => !rep.HasVideo && rep.HasAudio && rep.BrowserRangeVerified);
+        }
+    }
+
+    private sealed class RangeFixture(byte[] primary, string mode, byte[]? audio = null) : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
+            byte[] bytes = audio is not null && request.RequestUri?.AbsolutePath == "/audio.mp4" ? audio : primary;
             var range = request.Headers.Range?.Ranges.Single();
             int start = (int)(range?.From ?? 0);
             int end = (int)Math.Min(range?.To ?? bytes.Length - 1, bytes.Length - 1);

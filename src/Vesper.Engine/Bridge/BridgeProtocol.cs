@@ -190,7 +190,7 @@ public static class BridgeProtocol
                         string? observedTag = Str(hint, "observedETag");
                         bool hasLength = hint.TryGetProperty("observedLength", out var size);
                         bool hasMinimum = hint.TryGetProperty("observedMinimumLength", out var minimum);
-                        if (type == "media-range-options")
+                        if (type == "media-range-options" || type == "media-group-options" && (observedTag is not null || hasLength || hasMinimum))
                         {
                             var extent = hasLength ? size : minimum;
                             if (kind != "direct" || hasLength == hasMinimum

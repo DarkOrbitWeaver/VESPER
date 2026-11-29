@@ -580,7 +580,8 @@
     const social = /(?:^|\.)(?:x\.com|twitter\.com|facebook\.com|instagram\.com|tiktok\.com)$/i.test(location.hostname || '');
     const specific = identity && (!/^https?:/.test(identity)
       || !social && document.querySelectorAll('video,audio').length === 1);
-    return (useDocumentTitle && specific && identity === documentIdentity && document.title.replace(/\s+- YouTube$/, ''))
+    const dynamicMeta = /(?:^|\.)(?:instagram\.com|facebook\.com)$/i.test(location.hostname || '');
+    return (useDocumentTitle && !dynamicMeta && specific && identity === documentIdentity && document.title.replace(/\s+- YouTube$/, ''))
       || player.getAttribute?.('aria-label')?.trim().slice(0, 300)
       || (VesperPlayerSource.playbackKind(player) === 'audio' ? 'This audio' : 'This video');
   }
@@ -2106,7 +2107,8 @@
     const title = titleForPlayer(player, targetPage, onPlayerPage);
     // A feed's page-wide Open Graph image often belongs to the site rather than this player.
     const playerPageIsSpecific = identity && !/^https?:/.test(identity);
-    const poster = current ? player.poster || (onPlayerPage && playerPageIsSpecific && document.querySelector('meta[property="og:image"]')?.content) || '' : '';
+    const dynamicMeta = /(?:^|\.)(?:instagram\.com|facebook\.com)$/i.test(location.hostname || '');
+    const poster = current ? player.poster || (onPlayerPage && playerPageIsSpecific && !dynamicMeta && document.querySelector('meta[property="og:image"]')?.content) || '' : '';
     const duration = current && Number.isFinite(player.duration) ? player.duration : null;
     const playerFacts = current ? {} : null;
     if (playerFacts) {

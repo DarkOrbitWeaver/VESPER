@@ -115,6 +115,18 @@ internal sealed class GenericAdapter : IMediaSourceAdapter
             && outcome.Problems.FirstOrDefault(problem => problem.Code == MediaErrorCode.InvalidInput) is { } invalid)
             return MediaDiscoveryResult.Failure(invalid);
 
+        // A partially verified Meta group must not silently turn into a silent-video choice.
+        if (request.Options.ExactBrowserAssetGroup && BrowserAssetIdentity.IsMetaPage(request.Url))
+        {
+            if (outcome.Problems.Count > 0)
+                return MediaDiscoveryResult.Failure(PickError(outcome, candidates.Count, true));
+            // The verified audio sibling means this video is a split rendition,
+            // not a standalone silent program.
+            if (outcome.Representations.Any(r => r.Content == StreamContent.AudioOnly))
+                for (int i = 0; i < outcome.Representations.Count; i++)
+                    if (outcome.Representations[i].Content == StreamContent.VideoOnly)
+                        outcome.Representations[i] = outcome.Representations[i] with { StandaloneVideo = false };
+        }
         if (outcome.Representations.Count == 0)
         {
             var embedded = requiredProgram is null ? await TryEmbedsAsync(request, meta, ct).ConfigureAwait(false) : null;

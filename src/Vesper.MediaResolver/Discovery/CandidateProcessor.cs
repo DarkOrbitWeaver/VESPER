@@ -144,14 +144,23 @@ internal sealed class CandidateProcessor
             }
             if (!probe.IsSuccess)
                 return new(null, null, MediaErrors.FromHttpStatus(probe.StatusCode, c.Url));
-            if (rangedWitness && (probe.StatusCode != 206 || probe.FinalUrl != c.Url
-                || !string.Equals(probe.ContentType, witnessedMime, StringComparison.OrdinalIgnoreCase)
-                || probe.ContentLength is not (> 0 and <= MediaCandidate.MaxObservedLength)
-                || c.ObservedLength is long exact && probe.ContentLength != exact
-                || c.ObservedMinimumLength is long minimum && probe.ContentLength < minimum
-                || probe.StrongETag is null || c.ObservedETag is not null && probe.StrongETag != c.ObservedETag))
-                return new(null, null, MediaErrors.NoMedia("The observed range no longer identifies the same complete file.", false));
-            if (exactAssetGroup && BrowserAssetIdentity.XVideo(c.Url) != BrowserAssetIdentity.XVideo(probe.FinalUrl))
+            if (rangedWitness)
+            {
+                string? mismatch = probe.StatusCode != 206 ? "range-not-honored"
+                    : probe.FinalUrl != c.Url ? "redirected"
+                    : !string.Equals(probe.ContentType, witnessedMime, StringComparison.OrdinalIgnoreCase) ? "mime-changed"
+                    : probe.ContentLength is not (> 0 and <= MediaCandidate.MaxObservedLength) ? "extent-unavailable"
+                    : c.ObservedLength is long exact && probe.ContentLength != exact ? "extent-changed"
+                    : c.ObservedMinimumLength is long minimum && probe.ContentLength < minimum ? "extent-too-short"
+                    : probe.StrongETag is null ? "validator-unavailable"
+                    : c.ObservedETag is not null && probe.StrongETag != c.ObservedETag ? "validator-changed" : null;
+                if (mismatch is not null)
+                {
+                    TraceRange(mismatch);
+                    return new(null, null, MediaErrors.NoMedia("The observed range no longer identifies the same complete file.", false));
+                }
+            }
+            if (exactAssetGroup && BrowserAssetIdentity.AssetKey(c.Url) != BrowserAssetIdentity.AssetKey(probe.FinalUrl))
                 return new(null, null, MediaErrors.Invalid("A source redirected to a different media asset."));
 
             string ctype = probe.ContentType?.ToLowerInvariant() ?? "";
@@ -187,17 +196,29 @@ internal sealed class CandidateProcessor
                 witnessedMime = (facts.HasVideo ? "video/" : "audio/") + (binaryWebm ? "webm" : "mp4");
                 probe = probe with { ContentType = witnessedMime };
             }
-            if (rangedWitness && !CanUseRangedFile(facts, witnessedMime))
+            if (rangedWitness && !CanUseRangedFile(facts, witnessedMime, exactAssetGroup && BrowserAssetIdentity.MetaAsset(c.Url) is not null))
+            {
+                TraceRange(facts is null ? "track-table-unavailable" : !facts.CompleteFileCandidate ? "incomplete-container"
+                    : facts.DurationSeconds is not > 0 ? "duration-unavailable" : "track-or-codec-mismatch");
                 return new(null, null, MediaErrors.NoMedia("The ranged source could not be verified as a complete media file.", false));
+            }
             return new(probe, facts, null, Mp4LayoutUnverified: layoutUnverified);
         }
         catch (MediaResolverException ex) { return new(null, null, ex.Error); }
     }
 
-    private static bool CanUseRangedFile(DirectMediaFacts? facts, string mime)
+    private void TraceRange(string reason)
+    {
+        if (_o.DevelopmentDecision is not { } observe) return;
+        try { observe(new("range-verification", "direct", reason)); }
+        catch (Exception) { /* Diagnostics must not change acquisition. */ }
+    }
+
+    private static bool CanUseRangedFile(DirectMediaFacts? facts, string mime, bool metaGroup)
     {
         if (facts is not { DurationSeconds: > 0, CompleteFileCandidate: true }
-            || facts.HasVideo != mime.StartsWith("video/", StringComparison.Ordinal)) return false;
+            || facts.HasVideo != mime.StartsWith("video/", StringComparison.Ordinal)
+                && !(metaGroup && mime == "video/mp4" && !facts.HasVideo && facts.HasAudio)) return false;
         bool webm = mime.EndsWith("/webm", StringComparison.Ordinal);
         return (!facts.HasVideo || (webm ? facts.VideoCodec is "vp8" or "vp9" or "av1"
                                         : facts.VideoCodec is "h264" or "h265" or "av1"))

@@ -1,3 +1,6 @@
+using System.Text.Json;
+using Vesper.MediaResolver.Utilities;
+
 namespace Vesper.MediaResolver.Models;
 
 /// <summary>
@@ -29,14 +32,55 @@ public static class BrowserAssetIdentity
             && p[status + 1].Length is >= 5 and <= 24 && p[status + 1].All(char.IsAsciiDigit);
     }
 
+    // A Meta asset ID identifies a delivery family, not the current player.
+    public static string? MetaAsset(Uri url)
+    {
+        if (!url.IsAbsoluteUri || url.Scheme != "https" || !url.IsDefaultPort || url.UserInfo.Length != 0
+            || !UrlUtil.HostIs(url, "cdninstagram.com", "fbcdn.net")) return null;
+        string? encoded = null;
+        foreach (string pair in url.Query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries))
+        {
+            int eq = pair.IndexOf('=');
+            if (eq <= 0 || !Uri.UnescapeDataString(pair[..eq]).Equals("efg", StringComparison.OrdinalIgnoreCase)) continue;
+            if (encoded is not null || pair[..eq] != "efg") return null;
+            encoded = Uri.UnescapeDataString(pair[(eq + 1)..]);
+        }
+        if (encoded is not { Length: >= 8 and <= 1026 } || encoded.TrimEnd('=').Length is < 8 or > 1024
+            || encoded.Length - encoded.TrimEnd('=').Length > 2
+            || !encoded.TrimEnd('=').All(c => char.IsAsciiLetterOrDigit(c) || c is '+' or '/' or '-' or '_')) return null;
+        string padded = encoded.TrimEnd('=').Replace('-', '+').Replace('_', '/');
+        if (padded.Length % 4 == 1) return null;
+        padded = padded.PadRight((padded.Length + 3) / 4 * 4, '=');
+        try
+        {
+            byte[] bytes = Convert.FromBase64String(padded);
+            if (bytes.Contains((byte)'\\')) return null;
+            using var doc = JsonDocument.Parse(bytes, new JsonDocumentOptions { MaxDepth = 4 });
+            if (doc.RootElement.ValueKind != JsonValueKind.Object) return null;
+            var ids = doc.RootElement.EnumerateObject().Where(p => p.NameEquals("xpv_asset_id")).Take(2).ToArray();
+            if (ids.Length != 1) return null;
+            JsonElement value = ids[0].Value;
+            string? id = value.ValueKind == JsonValueKind.String ? value.GetString()
+                : value.ValueKind == JsonValueKind.Number ? value.GetRawText() : null;
+            return id is { Length: >= 5 and <= 32 } && id.All(char.IsAsciiDigit) ? "meta:" + id : null;
+        }
+        catch (Exception ex) when (ex is FormatException or JsonException) { return null; }
+    }
+
+    public static bool IsMetaPage(Uri page) => page.IsAbsoluteUri && page.Scheme == "https"
+        && page.IsDefaultPort && page.UserInfo.Length == 0 && UrlUtil.HostIs(page, "instagram.com", "facebook.com", "fb.watch");
+
+    public static string? AssetKey(Uri url) => XVideo(url) ?? MetaAsset(url);
+
     public static bool CanGroup(Uri page, IEnumerable<Uri> urls)
     {
-        if (!IsXPost(page)) return false;
+        bool x = IsXPost(page), meta = IsMetaPage(page);
+        if (!x && !meta) return false;
         string? key = null;
         int count = 0;
         foreach (Uri url in urls)
         {
-            string? candidate = XVideo(url);
+            string? candidate = x ? XVideo(url) : MetaAsset(url);
             if (++count > 5 || candidate is null || key is not null && candidate != key) return false;
             key = candidate;
         }

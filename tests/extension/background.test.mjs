@@ -212,7 +212,7 @@ function load(nativeReplies = {}, { download, downloadHistory = [], signInPermis
       await new Promise(resolve => { finishDigest = resolve; });
     return webcrypto.subtle.digest(...args);
   } };
-  const context = { chrome, URL, AbortController, fetch: earlyFetch, Date: TestDate, TextEncoder, Uint8Array, crypto: { subtle, randomUUID: () => `00000000-0000-4000-8000-${(++sequence).toString(16).padStart(12, '0')}` }, navigator: { userAgent: 'test' }, setTimeout: testSetTimeout, clearTimeout: testClearTimeout, console };
+  const context = { chrome, URL, AbortController, atob, fetch: earlyFetch, Date: TestDate, TextEncoder, Uint8Array, crypto: { subtle, randomUUID: () => `00000000-0000-4000-8000-${(++sequence).toString(16).padStart(12, '0')}` }, navigator: { userAgent: 'test' }, setTimeout: testSetTimeout, clearTimeout: testClearTimeout, console };
   vm.createContext(context);
   context.importScripts = (...files) => {
     for (const file of files) {
@@ -1829,6 +1829,67 @@ test('controlled direct playback may resolve the exact post without replaying th
       mediaSession:result.data.mediaSession,formatChoice:0,mode:'download'},sender)).ok,false);
     assert.equal((await app.message({type:'media-select',...scope,
       mediaSession:result.data.mediaSession,formatChoice:0,mode:'download'},sender)).ok,true);
+  }finally{app.stopWorker();}
+});
+
+test('controlled HTTP player recovers only its byte-slice family, not neighboring signed resources', async () => {
+  const page='https://www.tiktok.com/@fixture/video/7431234567890123456';
+  const base='https://cdn.test/clip.mp4?sig=current';
+  for(const playerUrl of [base,base+'&bytestart=0&byteend=99999']){
+    const sender={url:page,tab:{id:199},frameId:0,documentId:'controlled-direct-slice'};
+    const scope={pageUrl:page,playerPageUrl:page,playerUrl,playerKey:'player-1',generation:1,
+      mediaChangedAt:Date.now(),playerHasMedia:true,multiplePlayers:false,serviceWorkerPlayback:true,
+      playerFacts:{durationSeconds:61,height:720,kind:'video'}};
+    const app=load({'media-options':{ok:false,code:'source-changed'},'media-range-options':checkedSource(61),'media-select':{ok:true}});
+    try {
+      for(const [url,start,end] of [[base,100000,199999],[base.replace('current','neighbor'),0,299999]]) {
+        await app.onMedia({url:url+'&bytestart='+start+'&byteend='+end,tabId:199,frameId:0,documentId:sender.documentId,
+          method:'GET',statusCode:200,type:'xmlhttprequest',timeStamp:scope.mediaChangedAt,
+          responseHeaders:responseHeaders({'Content-Type':'video/mp4','Content-Length':String(end-start+1)})});
+      }
+      const result=await app.message({type:'media-options',...scope},sender);
+      assert.equal(result.ok,true);
+      assert.equal(result.data.sourceChoices.length,1);
+      assert.equal(result.data.sourceChoices[0].independentConfirmation,true);
+      const probes=app.sent.filter(m=>m.type==='media-range-options');
+      assert.equal(probes.length,1);
+      assert.equal(probes[0].candidates[0].url,base);
+      assert.equal(probes[0].candidates[0].observedMinimumLength,200000);
+      const selected=await app.message({type:'media-source-select',...scope,sourceChoice:result.data.sourceChoices[0].token},sender);
+      assert.equal(selected.ok,true);
+    }finally{app.stopWorker();}
+  }
+});
+
+test('Meta range groups preserve every member witness and require independent confirmation', async () => {
+  const page='https://www.instagram.com/reel/FixtureCode/';
+  const sender={url:page,tab:{id:199},frameId:0,documentId:'meta-range-group'};
+  const scope={pageUrl:page,playerPageUrl:page,playerUrl:'blob:https://www.instagram.com/player',
+    playerKey:'player-1',generation:1,mediaChangedAt:Date.now(),playerHasMedia:true,multiplePlayers:false,
+    serviceWorkerPlayback:true,playerFacts:{durationSeconds:61,height:720,kind:'video'}};
+  const token=raw=>Buffer.from(raw).toString('base64url');
+  const id=token('{"xpv_asset_id":1234567890123456789}');
+  const other=token('{"xpv_asset_id":1234567890123456790}');
+  const duplicate=token('{"xpv_asset_id":1234567890123456789,"xpv_asset_id":1234567890123456790}');
+  const base=(name,efg,host='video.fbcdn.net')=>'https://'+host+'/'+name+'.mp4?efg='+efg;
+  const first=base('video',id),second=base('audio',id);
+  const app=load({'media-options':{ok:false,code:'browser-context'},'media-range-options':{ok:false,code:'no-media'},
+    'media-group-options':checkedSource(61),'media-select':{ok:true}});
+  try {
+    for (const url of [first,second,base('unrelated',other),base('duplicate',duplicate),base('spoof',id,'fbcdn.net.invalid')]) {
+      await app.onMedia({url:url+'&bytestart=0&byteend=199999',tabId:199,frameId:0,documentId:sender.documentId,
+        method:'GET',statusCode:200,type:'xmlhttprequest',timeStamp:scope.mediaChangedAt,
+        responseHeaders:responseHeaders({'Content-Type':'video/mp4','Content-Length':'200000'})});
+    }
+    const result=await app.message({type:'media-options',...scope},sender);
+    const groups=app.sent.filter(m=>m.type==='media-group-options');
+    assert.equal(groups.length,1);
+    assert.deepEqual(Array.from(groups[0].candidates,c=>c.url).sort(),[first,second].sort());
+    assert.ok(groups[0].candidates.every(c=>c.observedMinimumLength===200000));
+    assert.equal(result.ok,true);
+    assert.equal(result.data.sourceChoices[0].independentConfirmation,true);
+    const selected=await app.message({type:'media-source-select',...scope,sourceChoice:result.data.sourceChoices[0].token},sender);
+    assert.equal(selected.ok,true);
   }finally{app.stopWorker();}
 });
 

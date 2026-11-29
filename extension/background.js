@@ -780,29 +780,59 @@ function xAssetKey(source) {
   return 'x:' + parts[0] + ':' + parts[1];
 }
 
-function groupObservedAssets(sources, identity) {
-  if (!identity?.startsWith('x:')) return sources;
+// A delivery asset ID is a grouping proposal, never the selected post's identity.
+// Use only in the independently confirmed route, not automatic source association.
+function metaAssetKey(source) {
+  const url = VesperPlayerSource.http(source.url);
+  if (!url || url.protocol !== 'https:' || url.port || url.username || url.password
+      || !/(?:^|\.)(?:cdninstagram\.com|fbcdn\.net)$/i.test(url.hostname)) return null;
+  const values = [...url.searchParams].filter(([key]) => key.toLowerCase() === 'efg');
+  if (values.length !== 1 || values[0][0] !== 'efg' || !/^[A-Za-z0-9+/_-]{8,1024}={0,2}$/.test(values[0][1])) return null;
+  try {
+    const encoded = values[0][1].replace(/-/g,'+').replace(/_/g,'/').replace(/=+$/,'');
+    const raw = atob(encoded);
+    // Reject escaped or duplicate keys and preserve integer identifiers losslessly.
+    if (raw.includes('\\')) return null;
+    const keys = [...raw.matchAll(/"xpv_asset_id"\s*:\s*(?:"(\d{5,32})"|(\d{5,32})(?=\s*[,}]))/g)];
+    const data = JSON.parse(raw);
+    if (keys.length !== 1 || (raw.match(/"xpv_asset_id"\s*:/g)||[]).length !== 1
+        || !data || !Object.hasOwn(data,'xpv_asset_id')) return null;
+    const id = keys[0][1] || keys[0][2];
+    if (typeof data.xpv_asset_id === 'string' ? data.xpv_asset_id !== id
+        : typeof data.xpv_asset_id !== 'number' || data.xpv_asset_id !== Number(id)) return null;
+    return 'meta:' + id;
+  } catch { return null; }
+}
+
+function groupObservedAssets(sources, identity, independentMeta = false) {
+  const x = identity?.startsWith('x:');
+  const meta = independentMeta && (/^(?:instagram|facebook):/.test(identity || '')
+    || /^https:\/\/(?:[\w-]+\.)?(?:instagram\.com|facebook\.com|fb\.watch)\//i.test(identity || ''));
+  if (!x && !meta) return sources;
   const result = [], groups = new Map();
   for (const source of sources) {
-    const key = isRangedMediaCandidate(source) && !isWholeDirectSource(source) ? null : xAssetKey(source);
+    const key = meta ? source.kind === 'direct' ? metaAssetKey(source) : null
+      : isRangedMediaCandidate(source) && !isWholeDirectSource(source) ? null : xAssetKey(source);
     if (!key) { result.push(source); continue; }
     const group = groups.get(key);
     if (!group) {
       const entry = { ...source, assetKey: key, group: [source] };
       groups.set(key, entry); result.push(entry);
-    } else if (group.group.length < 5) group.group.push(source);
+    } else if (group.group.length < (meta ? 3 : 5)) group.group.push(source);
+    else if (meta) result.push(source);
   }
   return result.map(source => source.group?.length === 1 ? source.group[0] : source);
 }
 
 function exactSourceRequest(source, auth, pageUrl, title, playbackFingerprints) {
   const group = source.group || [source];
-  const ranged = group.length === 1 && isRangedMediaCandidate(group[0]) && !isWholeDirectSource(group[0]);
+  const rangedItem = item => isRangedMediaCandidate(item) && !isWholeDirectSource(item);
+  const ranged = group.length === 1 && rangedItem(group[0]);
   return envelope(ranged ? 'media-range-options' : group.length > 1 ? 'media-group-options' : 'media-source-options', {
     ...auth, url: pageUrl, pageTitle: title,
     ...(playbackFingerprints?.length ? { playbackFingerprints } : {}),
     candidates: group.map(item => ({ url: item.url, kind: item.kind, mimeType: item.mime || undefined,
-      ...(ranged ? { observedLength: item.bytes ?? undefined, observedMinimumLength: item.minimumLength,
+      ...(rangedItem(item) ? { observedLength: item.bytes ?? undefined, observedMinimumLength: item.minimumLength,
         observedETag: item.validator } : {}) }))
   });
 }
@@ -848,7 +878,7 @@ async function verifyObservedSerial(sources, options, budget) {
       checked.push({ source: candidate, reply });
       break;
     }
-    if (candidate.group?.length > 1 && !reply?.ok && reply.code === 'invalid')
+    if (candidate.group?.length > 1 && !candidate.assetKey?.startsWith('meta:') && !reply?.ok && reply.code === 'invalid')
       queue.unshift(...candidate.group);
     else checked.push({ source: candidate, reply });
   }
@@ -1142,6 +1172,25 @@ function isRangedMediaCandidate(source) {
     && !!url && !isPartialMediaUrl(url);
 }
 
+// Preserve every non-range parameter byte-for-byte. A shared path, changed
+// signature or arbitrary query rewrite is not a relationship between files.
+function byteSliceFamily(value) {
+  const url = VesperPlayerSource.http(value);
+  if (!url || url.hash || url.username || url.password || isMediaSegment(url.pathname)) return null;
+  const fields = ['bytestart','byteend','range'];
+  if (fields.some(key => url.searchParams.getAll(key).length > 1)) return null;
+  if ([...url.searchParams.keys()].some(key => /^(?:bytestart|byteend|range)$/i.test(key) && !fields.includes(key))) return null;
+  if (url.searchParams.has('range') && (url.searchParams.has('bytestart') || url.searchParams.has('byteend'))) return null;
+  if (url.searchParams.has('byteend') && !url.searchParams.has('bytestart')) return null;
+  if (fields.some(key => url.searchParams.has(key) && !(key === 'range' ? /^\d+-\d+$/ : /^\d+$/).test(url.searchParams.get(key)))) return null;
+  if (url.searchParams.has('byteend') && !queryByteRange(url)) return null;
+  if (url.searchParams.has('range') && !mediaSliceRange(url, 0)) return null;
+  const parts = url.search.slice(1).split('&');
+  const kept = parts.filter(part => part && !/^(?:bytestart|byteend|range)=/.test(part));
+  url.search = kept.length ? '?' + kept.join('&') : '';
+  return isPartialMediaUrl(url) ? null : url.href;
+}
+
 // Reconstructs canonical full-stream URLs from even a SINGLE byte-sliced request (?bytestart=, ?range=, or 206).
 function observedSliceCandidates(sources, witnessed) {
   const groups = new Map();
@@ -1153,14 +1202,12 @@ function observedSliceCandidates(sources, witnessed) {
     if (!url || url.hash || url.username || url.password) continue;
     const range = mediaSliceRange(url, source.rangeEnd - source.rangeStart + 1);
     const conflictingRange = range && (range.start !== source.rangeStart || range.end !== source.rangeEnd);
-    const parts = url.search.slice(1).split('&');
-    const kept = parts.filter(part => part && !/^(?:bytestart|byteend|range)=/i.test(part));
-    url.search = kept.length ? '?' + kept.join('&') : '';
-    if (isPartialMediaUrl(url)) continue;
-    const group = groups.get(url.href) || { members: [], invalid: false };
+    const family = byteSliceFamily(source.url);
+    if (!family) continue;
+    const group = groups.get(family) || { members: [], invalid: false };
     group.invalid ||= !!conflictingRange || source.conflictingValidator;
     group.members.push(source);
-    groups.set(url.href, group);
+    groups.set(family, group);
   }
   const candidates = [];
   for (const [url, { members, invalid }] of groups) {
@@ -1702,23 +1749,25 @@ async function independentObjectOptions(message, sender, page, player) {
   // Unmatched append paths are not evidence against fresh scoped observations.
   // Never substitute another source when a current observation actually matches.
   const weak = !direct && message.multiplePlayers === false && !exact.size && !scoped.some(bound);
-  const candidates = scoped.filter(item=>eligible(item) && (direct ? item.url === direct.href : bound(item) || weak && recent(item)));
+  const directFamily = direct && byteSliceFamily(direct.href);
+  const matchesDirect = item => item.url === direct.href || !!directFamily && byteSliceFamily(item.url) === directFamily;
+  const candidates = scoped.filter(item=>eligible(item) && (direct ? matchesDirect(item) : bound(item) || weak && recent(item)));
   if (trace) for (const item of scoped) trace('object-candidate-checked', {
     sourceKind:item.kind, mime:item.mime, bytes:item.bytes, eligible:eligible(item),
     conflict:!!item.conflictingValidator, reason:item.querySlice ? 'query-slice' : item.rangeResource ? 'range' : item.wholeRepresentation ? 'whole' : 'other'
   },item.url);
-  const sliceWitnesses = new Set(scoped.filter(bound).map(item=>item.url));
-  if(!direct && (sliceWitnesses.size || weak)){
+  const sliceWitnesses = new Set(scoped.filter(direct ? matchesDirect : bound).map(item=>item.url));
+  if(sliceWitnesses.size || weak){
     // Byte-sliced CDN responses may be the only network evidence in a feed.
     // The canonical object is independently probed and remains a confirmation choice.
     const slices=observedSliceCandidates(weak ? scoped.filter(recent) : scoped,sliceWitnesses);
     for(const item of slices) if(!candidates.some(other=>other.url===item.url)) candidates.push(item);
   }
   trace?.('object-candidates-filtered', { responses: state.sources.length, scoped: scoped.length, candidates: candidates.length,
-    exactMatches: exact.size, paths: paths.size, worker });
+    exactMatches: exact.size, paths: paths.size, directMatches: direct ? sliceWitnesses.size : 0, worker });
   if(!candidates.length) return null;
   const identity=VesperPlayerSource.identity(page.href);
-  let ranked=groupObservedAssets(rankObservedSources(candidates,changedAt,new Set(),fragments,exact),identity);
+  let ranked=groupObservedAssets(rankObservedSources(candidates,changedAt,new Set(),fragments,exact),identity,message.multiplePlayers === false);
   // Transfer learning at the transport-shape level: only weak candidates may
   // be reordered. The model cannot change admission or select an identity.
   const shape = item => item.group?.length > 1 ? 'group' : item.sliceEvidence ? 'slice'
@@ -2433,7 +2482,8 @@ async function selectMediaSource(message, sender) {
         && source.querySlice === selected.querySlice
         && source.rangeStart === selected.rangeStart && source.rangeEnd === selected.rangeEnd) && !source.conflictingValidator
       && source.validator === selected.validator && source.bytes === selected.bytes && source.mime === selected.mime));
-  const selectedEvidence = selection.sliceEvidence?.map(source => ({...source, sliceWitness:true})) || selection.group || [selection];
+  const selectedEvidence = (selection.group || [selection]).flatMap(item =>
+    item.sliceEvidence?.map(source => ({...source, sliceWitness:true})) || [item]);
   if (!selectedEvidence.every(current))
     return { ok: false, code: 'expired-selection', message: 'Refresh the formats for the current video.' };
   if (selection.workerObserved) {

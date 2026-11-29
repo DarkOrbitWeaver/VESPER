@@ -210,10 +210,10 @@ public sealed class DefaultMediaResolver : IMediaResolver, IDisposable
             var group = await GetAdapter(GenericAdapter.Descriptor, svc).ResolveAsync(request, ct).ConfigureAwait(false);
             if (group.Item is { } item)
             {
-                string? asset = BrowserAssetIdentity.XVideo(validated.Candidates[0].Url);
+                string? asset = BrowserAssetIdentity.AssetKey(validated.Candidates[0].Url);
                 // A manifest may point to another asset or delivery namespace.
                 // Do not silently fold those tracks into this group.
-                bool Matches(Uri url) => BrowserAssetIdentity.XVideo(url) == asset;
+                bool Matches(Uri url) => asset is not null && BrowserAssetIdentity.AssetKey(url) == asset;
                 var reps = item.Representations.Where(rep => Matches(rep.Url)
                     && (rep.ManifestUrl is null || Matches(rep.ManifestUrl))
                     && (rep.Segments is null || (rep.Segments.InitializationUrl is null || Matches(rep.Segments.InitializationUrl))
