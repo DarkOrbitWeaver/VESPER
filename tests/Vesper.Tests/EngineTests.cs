@@ -395,7 +395,40 @@ public class FileOperationTests
         DeleteResult deleted = await h.Engine.DeleteDownloadedFileAsync(second);
         Assert.True(deleted.Deleted);
         Assert.False(File.Exists(done2.FinalPath));
-        Assert.True((await h.WaitAsync(second, s => s.FileMissing)).FileMissing);   // "completed but file missing", not "failed"
+        Assert.Null(h.Engine.Snapshot(second));
+        h.Restart();
+        Assert.Null(h.Engine.Snapshot(second));
+
+        Guid replacement = h.Add(server.Url("/lmonly"), "second.bin");
+        JobSnapshot newFile = await h.WaitForStateAsync(replacement, JobState.Completed);
+        Assert.Equal(done2.FinalPath, newFile.FinalPath);
+        Assert.Single(h.Engine.Snapshots());
+    }
+
+    [Fact]
+    public async Task A_new_download_at_the_same_path_does_not_revive_or_delete_the_old_file()
+    {
+        if (!OperatingSystem.IsWindows()) return; // Stable file identities are provided by Windows.
+        await using var server = new FaultServer(); await server.StartAsync();
+        using var h = new Harness();
+        Guid old = h.Add(server.Url("/file"), "song.bin");
+        JobSnapshot first = await h.WaitForStateAsync(old, JobState.Completed);
+        string path = first.FinalPath!;
+        File.Delete(path);
+        // Download identical bytes again: content equality alone is not ownership.
+        Guid replacement = h.Add(server.Url("/file"), "song.bin");
+        JobSnapshot second = await h.WaitForStateAsync(replacement, JobState.Completed);
+        Assert.Equal(path, second.FinalPath);
+        await h.Engine.RefreshAvailabilityAsync();
+        Assert.True(h.Engine.Snapshot(old)!.FileMissing);
+        Assert.False(h.Engine.Snapshot(replacement)!.FileMissing);
+        Assert.False((await h.Engine.DeleteDownloadedFileAsync(old)).Deleted);
+        Assert.True(File.Exists(path));
+        Assert.Equal(server.V1, await File.ReadAllBytesAsync(path));
+        h.Restart();
+        await h.Engine.RefreshAvailabilityAsync();
+        Assert.True(h.Engine.Snapshot(old)!.FileMissing);
+        Assert.False(h.Engine.Snapshot(replacement)!.FileMissing);
     }
 
     [Fact]

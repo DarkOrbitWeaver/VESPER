@@ -652,13 +652,7 @@ public sealed partial class DownloadEngine
                 return new RemoveResult(false, "This download is still being saved.", null);
 
             string? retained = job.State != JobState.Completed && File.Exists(job.PartialPath) ? job.PartialPath : null;
-            _store.Delete(id);
-            RemoveDuplicateCandidateLocked(job, job.SourceUrl);
-            _jobs.Remove(id);
-            _mediaDeliveryHistory.Forget(id);
-            _credentials.Remove(id);
-            _missing.Remove(id);
-            _forced.Remove(id);
+            RemoveRecordLocked(job);
             Log(id, "removed", "Entry removed from list; no files deleted.");
             result = new RemoveResult(true, retained is null ? "Removed from the list. No files were touched."
                 : "Removed from the list. The partially downloaded file was kept.", retained);
@@ -666,6 +660,17 @@ public sealed partial class DownloadEngine
         JobRemoved?.Invoke(id);
         ArmWakeTimerLocked();
         return result;
+    }
+
+    private void RemoveRecordLocked(DownloadJob job)
+    {
+        _store.Delete(job.Id);
+        RemoveDuplicateCandidateLocked(job, job.SourceUrl);
+        _jobs.Remove(job.Id);
+        _mediaDeliveryHistory.Forget(job.Id);
+        _credentials.Remove(job.Id);
+        _missing.Remove(job.Id);
+        _forced.Remove(job.Id);
     }
 
     public Task<DeleteResult> DeleteDownloadedFileAsync(Guid id, Action<string>? remove = null, string? confirmedPath = null) =>
@@ -867,6 +872,7 @@ public sealed partial class DownloadEngine
         bool deleting = locatePath is null;
         string path;
         string digest;
+        string? savedIdentity;
         long length;
         lock (_lock)
         {
@@ -881,6 +887,7 @@ public sealed partial class DownloadEngine
             if (job.PublishedSha256 is not { Length: 64 } proof || job.TotalBytes is not long bytes)
                 return new(false, "VESPER has no saved checksum for this entry. Manage the file in File Explorer.", path);
             digest = proof;
+            savedIdentity = job.PublishedFileIdentity;
             length = bytes;
             if (!_completedFileActions.Add(id))
                 return new(false, "Another file action is in progress for this entry.", path);
@@ -897,6 +904,9 @@ public sealed partial class DownloadEngine
             FileShare share = deleting ? FileShare.Read | FileShare.Delete : FileShare.Read;
             using var file = new FileStream(path, FileMode.Open, FileAccess.Read, share, 1 << 16,
                 FileOptions.Asynchronous | FileOptions.SequentialScan);
+            if (deleting && savedIdentity is not null
+                && !string.Equals(savedIdentity, TryGetPublishedFileIdentity(file.SafeFileHandle), StringComparison.Ordinal))
+                return new(false, "This path now belongs to a different file. Remove the old entry from the list.", path);
             if (file.Length != length
                 || !Convert.ToHexString(await SHA256.HashDataAsync(file).ConfigureAwait(false)).Equals(digest, StringComparison.OrdinalIgnoreCase))
                 return new(false, "The file does not match the saved download.", path);
@@ -932,17 +942,27 @@ public sealed partial class DownloadEngine
             file.Dispose();
             if (File.Exists(path))
                 return new(false, "The file is still at the saved path. Check it in File Explorer.", path);
+            bool recordRemoved = false;
             lock (_lock)
             {
-                if (!_disposed)
+                DownloadJob job = _jobs[id];
+                try
+                {
+                    RemoveRecordLocked(job);
+                    recordRemoved = true;
+                    Log(id, "file-deleted", "Downloaded file and entry removed by user.");
+                }
+                catch (SqliteException ex)
                 {
                     _missing.Add(id);
-                    Changed(_jobs[id]);
-                    Log(id, "file-deleted", "Downloaded file deleted by user.");
+                    Changed(job);
+                    Log(id, "file-deleted", "File deleted; entry removal failed: " + ex.Message);
                 }
             }
+            if (recordRemoved) JobRemoved?.Invoke(id);
             FlushOutbox();
-            return new(true, "The file was deleted.", path);
+            return recordRemoved ? new(true, "The file and its entry were removed.", path)
+                : new(false, "The file was deleted, but its entry could not be removed. Use Remove from list to retry.", path);
         }
         catch (OperationCanceledException) { return new(false, "The file action was cancelled.", path); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)

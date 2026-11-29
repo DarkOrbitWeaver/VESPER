@@ -860,16 +860,37 @@ public sealed partial class DownloadEngine
     private void RefreshAvailability()
     {
         using var operation = EnterOperation();
-        List<(Guid Id, string Path)> targets;
+        List<(Guid Id, string Path, string? Identity)> targets;
         lock (_lock)
-            targets = [.. _jobs.Values.Where(j => j.State == JobState.Completed && !string.IsNullOrEmpty(j.FinalPath)).Select(j => (j.Id, j.FinalPath!))];
+            targets = [.. _jobs.Values.Where(j => j.State == JobState.Completed && !string.IsNullOrEmpty(j.FinalPath))
+                .Select(j => (j.Id, j.FinalPath!, j.PublishedFileIdentity))];
 
-        foreach ((Guid id, string path) in targets)
+        foreach ((Guid id, string path, string? identity) in targets)
         {
-            bool missing = !PathSafety.Inspect(path).Exists;
+            FileCheck check = PathSafety.Inspect(path);
+            bool missing = !check.Exists;
+            if (!missing && identity is not null)
+            {
+                if (check.IsDirectory || check.IsReparsePoint || check.IsCloudPlaceholder) missing = true;
+                else
+                {
+                    try
+                    {
+                        using var file = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+                        string? current = TryGetPublishedFileIdentity(file);
+                        if (current is null) continue; // No new proof; retain the previous availability state.
+                        missing = !string.Equals(identity, current, StringComparison.Ordinal);
+                    }
+                    catch (FileNotFoundException) { missing = true; }
+                    catch (DirectoryNotFoundException) { missing = true; }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+                    { continue; } // A transient access failure is not proof of replacement.
+                }
+            }
             lock (_lock)
             {
                 if (!_jobs.TryGetValue(id, out DownloadJob? job) || job.FinalPath != path
+                    || job.PublishedFileIdentity != identity || job.State != JobState.Completed
                     || _completedFileActions.Contains(id) || missing == _missing.Contains(id)) continue;
                 if (missing) _missing.Add(id); else _missing.Remove(id);
                 Changed(job);

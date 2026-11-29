@@ -286,15 +286,14 @@ internal sealed class DownloadActions(IWin32Window owner, DownloadEngine engine,
 
     public async void DeleteFile(JobSnapshot s)
     {
-        if (!Confirm($"Move this file to the Recycle Bin?\n\n{s.FinalPath}\n\nVESPER marks the entry as File missing.",
+        if (!Confirm($"Move this file to the Recycle Bin?\n\n{s.FinalPath}\n\nVESPER also removes this entry from the list.",
                 "Delete downloaded file", MessageBoxIcon.Warning, "Move to Recycle Bin", VesperIcon.Trash)) return;
         owner.Cursor(Cursors.WaitCursor);
         try
         {
             DeleteResult result = await engine.DeleteDownloadedFileAsync(s.Id, EngineHost.RecycleFile, s.FinalPath);
-            if (owner is not Control { IsDisposed: true })
-                Info(result.Deleted ? $"Moved to the Recycle Bin:\n{result.Path}" : result.Message, "Delete downloaded file",
-                    result.Deleted ? MessageBoxIcon.Information : MessageBoxIcon.Warning);
+            if (!result.Deleted && owner is not Control { IsDisposed: true })
+                Info(result.Message, "Delete downloaded file", MessageBoxIcon.Warning);
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         { Info("Could not delete this file: " + ex.Message, "Delete downloaded file", MessageBoxIcon.Warning); }
