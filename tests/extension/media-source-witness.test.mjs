@@ -466,6 +466,18 @@ test('a shared last mdat cannot identify a copied multi-payload response', async
   assert.deepEqual(b.request(a.el),[]);
 });
 
+test('copied multi-payload buffers associate only when all distinctive payloads match in order', async () => {
+  const b=setup(), a=b.player(), other=b.player();
+  const first=fragment(1), second=fragment(3);
+  const bytes=new Uint8Array(first.length+second.length);
+  bytes.set(first); bytes.set(second,first.length);
+  await new b.FetchResponse('https://cdn.test/whole.m4s?secret=1','video/mp4',bytes.buffer).arrayBuffer();
+  a.buffer.appendBuffer(bytes.slice());
+  assert.deepEqual(b.request(a.el),[{path:'https://cdn.test/whole.m4s',seen:100000}]);
+  other.buffer.appendBuffer(second.slice());
+  assert.deepEqual(b.request(other.el),[]);
+});
+
 test('streaming ReadableStream reader chunks associate with the SourceBuffer that appends them', async () => {
   const b = setup(), a = b.player(), neighbour = b.player();
   class MockReader {

@@ -1,6 +1,7 @@
 // Offline training, evaluation, promotion and rollback for VESPER Intelligence models.
 // This script cannot load websites or authorize downloads. Runtime never retrains itself.
 //   node scripts/train-intelligence.mjs fit [corpus.json] [outDir]
+//   node scripts/train-intelligence.mjs merge-reviewed <new-corpus.json> <reviewed-input.json>...
 //   node scripts/train-intelligence.mjs review <reviewed-corpus.json>
 //   node scripts/train-intelligence.mjs fit-reviewed <reviewed-corpus.json> <outDir>
 //   node scripts/train-intelligence.mjs promote <model.json> <reviewed-corpus.json>
@@ -32,11 +33,11 @@ const FIELDS = {
   'vesper.source-association/1': new Set(['id', ...Inference.SCHEMAS['vesper.source-association/1'].features])
 };
 
-export function validateCases(schema, partitions) {
+export function validateCases(schema, partitions, { allowEmpty = false } = {}) {
   if (!FIELDS[schema] || !partitions || !['train','validation','holdout'].every(split => Object.hasOwn(partitions, split))) throw Error('Missing training partitions');
   const groups = new Map();
   for (const [split, cases] of Object.entries(partitions)) {
-    if (!Array.isArray(cases) || !cases.length || cases.length > MAX_CASES) throw Error('Invalid ' + split + ' size');
+    if (!Array.isArray(cases) || !allowEmpty && !cases.length || cases.length > MAX_CASES) throw Error('Invalid ' + split + ' size');
     for (const row of cases) {
       if (!row || typeof row.group !== 'string' || !/^[a-z0-9._-]{1,100}$/i.test(row.group)
           || !['fixture', 'verified', 'user', 'adapter-weak'].includes(row.label)
@@ -324,6 +325,38 @@ function boundedJson(path, maxBytes) {
   return { data: JSON.parse(raw.toString('utf8')), sha256: createHash('sha256').update(raw).digest('hex') };
 }
 
+// Merge independent campaigns without admitting predictions, fixture labels,
+ // raw observations or repeated programs into the release evidence.
+export function mergeReviewed(inputs) {
+  if (!Array.isArray(inputs) || !inputs.length || inputs.length > 64) throw Error('Invalid reviewed campaign count');
+  const output = {schema:'vesper.reviewed-corpus/1'};
+  for (const [kind,schema] of Object.entries({'player':'vesper.player-intent/2','source':'vesper.source-association/1'})) {
+    const partitions = {train:[],validation:[],holdout:[]}, seen = new Map();
+    for (const input of inputs) for (const split of Object.keys(partitions)) {
+      const rows = input?.[kind]?.[split];
+      if (!Array.isArray(rows) || rows.length > MAX_CASES) throw Error('Invalid campaign partition');
+      for (const raw of rows) {
+        if (!raw || !['verified','user'].includes(raw.label)) throw Error('Campaign contains non-independent labels');
+        const {group,label,caseId,programId,sessionId,chosen,candidates} = raw;
+        const row = {group,label,caseId,programId,sessionId,chosen,candidates};
+        if (typeof caseId !== 'string') throw Error('Missing independent case ID');
+        const key=caseId.toLowerCase(), signature=JSON.stringify([split,row]);
+        if (seen.has(key)) {
+          if (seen.get(key)!==signature) throw Error('Conflicting independent case: '+key);
+          continue;
+        }
+        seen.set(key,signature);
+        if (partitions[split].length >= MAX_CASES) throw Error('Merged partition exceeds case cap');
+        partitions[split].push(row);
+      }
+    }
+    validateCases(schema, partitions, {allowEmpty:true});
+    validateReviewIds(partitions);
+    output[kind]=partitions;
+  }
+  return output;
+}
+
 // The operator must assign one opaque, stable review ID per independently
 // collected case. Repeated copies of a case must not inflate the release gate.
 // An ID is bookkeeping, not proof of real-world ground truth.
@@ -510,6 +543,21 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     writeFileSync(`${args[1]}/reviewed-report.json`, JSON.stringify({ corpusSha256: sha256, ...report }, null, 1) + '\n', { flag: 'wx' });
     console.log(JSON.stringify(report, null, 2));
     if (Object.values(report).some(result => !result.promotable)) process.exitCode = 2;
+  } else if (command === 'merge-reviewed') {
+    if (args.length < 2 || args.length > 65) throw Error('Specify a new output and one or more reviewed campaigns');
+    let remaining = 32 * 1024 * 1024;
+    const inputs = [], digests = [];
+    for (const path of args.slice(1)) {
+      const size = statSync(path).size;
+      if (size > remaining) throw Error('Merged campaign input exceeds byte budget');
+      const {data,sha256} = boundedJson(path,remaining);
+      remaining -= size;
+      inputs.push(data); digests.push(sha256);
+    }
+    const merged = {...mergeReviewed(inputs), campaignSha256:digests};
+    writeFileSync(args[0], JSON.stringify(merged,null,1)+'\n',{flag:'wx'});
+    console.log(JSON.stringify(Object.fromEntries(['player','source'].map(kind=>[kind,
+      Object.fromEntries(Object.entries(merged[kind]).map(([split,rows])=>[split,rows.length]))]))));
   } else if (command === 'review') {
     const { data: corpus } = boundedJson(args[0], 32 * 1024 * 1024);
     const models = activeModels(), report = {};

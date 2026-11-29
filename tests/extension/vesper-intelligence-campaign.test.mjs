@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import { readFileSync } from 'node:fs';
 import { generate } from '../../tools/intelligence/corpus.mjs';
-import { validateCases, validateReviewIds, reviewCoverage, fitReviewedSchema, fitWeights, evaluate, promote, guardFailures, wilsonInterval, pairedSafety, pairedFamilyRecall } from '../../scripts/train-intelligence.mjs';
+import { validateCases, validateReviewIds, reviewCoverage, fitReviewedSchema, mergeReviewed, fitWeights, evaluate, promote, guardFailures, wilsonInterval, pairedSafety, pairedFamilyRecall } from '../../scripts/train-intelligence.mjs';
 
 const context = vm.createContext({ URL });
 for (const name of ['vesper-intelligence.js', 'vesper-model.js', 'vesper-inference.js', 'vesper-planner.js'])
@@ -92,6 +92,28 @@ test('promotion review IDs prevent duplicate programs and cross-partition sessio
   data.holdout[0].programId = 'program_3';
   data.holdout[0].sessionId = 'SESSION_1';
   assert.throws(() => validateReviewIds(data), /Session crosses partitions/);
+});
+
+test('independent campaigns merge without counting duplicates, leaking families or accepting weak labels', () => {
+  const base={player:{train:[],validation:[],holdout:[]},source:{train:[],validation:[],holdout:[]}};
+  const make=(i)=>({group:'family-'+i,label:'verified',caseId:'case-000'+i,programId:'program-000'+i,
+    sessionId:'session-000'+i,chosen:'a',candidates:[{id:'a',area:1000,ready:true}],rawObservation:'not exported'});
+  const a=structuredClone(base),b=structuredClone(base);
+  a.player.train.push(make(1));
+  b.player.train.push(make(1));
+  b.player.holdout.push(make(2));
+  const merged=mergeReviewed([a,b]);
+  assert.equal(merged.player.train.length,1);
+  assert.equal(merged.player.holdout.length,1);
+  assert.equal(merged.player.train[0].rawObservation,undefined);
+  const conflict=structuredClone(b); conflict.player.train[0].chosen=null;
+  assert.throws(()=>mergeReviewed([a,conflict]),/Conflicting independent case/);
+  const leakage=structuredClone(b); leakage.player.holdout[0].group='family-1';
+  assert.throws(()=>mergeReviewed([a,leakage]),/Group crosses partitions/);
+  const weak=structuredClone(b); weak.player.holdout[0].label='fixture';
+  assert.throws(()=>mergeReviewed([a,weak]),/non-independent labels/);
+  const duplicate=structuredClone(b); duplicate.player.holdout[0].programId='program-0001';
+  assert.throws(()=>mergeReviewed([a,duplicate]),/Repeated independent programId/);
 });
 
 test('review coverage counts only independently labeled examples and reports missing coverage', () => {

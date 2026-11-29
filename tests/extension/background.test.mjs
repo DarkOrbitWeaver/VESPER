@@ -1749,6 +1749,93 @@ test('shared independent discovery covers unfamiliar object playback and ordinar
   }
 });
 
+test('controlled direct GIF-like playback offers only the independently verified current rendition', async () => {
+  const page='https://x.com/fixture/status/123456789', url='https://video.twimg.com/tweet_video/fixture.mp4';
+  const sender={url:page,tab:{id:198},frameId:0,documentId:'controlled-gif'};
+  const scope={pageUrl:page,playerPageUrl:page,playerUrl:url,playerKey:'player-1',generation:1,
+    mediaChangedAt:Date.now(),playerHasMedia:true,multiplePlayers:false,serviceWorkerPlayback:true,
+    playerFacts:{durationSeconds:4,height:720,kind:'video'}};
+  const app=load({'media-source-options':checkedSource(4),'media-select':{ok:true}});
+  try {
+    assert.equal((await app.message({type:'media-options',...scope},sender)).ok,false);
+    for (const resource of [url,url+'?unrelated=1']) await app.onMedia({
+      url:resource,tabId:198,frameId:0,documentId:sender.documentId,method:'GET',statusCode:200,
+      type:'media',timeStamp:scope.mediaChangedAt,responseHeaders:responseHeaders({'Content-Type':'video/mp4','Content-Length':'100000'})});
+    const result=await app.message({type:'media-options',...scope},sender);
+    assert.equal(result.ok,true);
+    assert.equal(result.data.choices,undefined);
+    assert.equal(result.data.sourceChoices.length,1);
+    const choice=result.data.sourceChoices[0];
+    assert.equal(choice.independentConfirmation,true);
+    assert.deepEqual(app.sent.filter(m=>m.type==='media-source-options').map(m=>m.candidates[0].url),[url]);
+    const selected=await app.message({type:'media-source-select',...scope,sourceChoice:choice.token},sender);
+    assert.equal(selected.ok,true);
+    assert.equal((await app.message({type:'media-select',...scope,multiplePlayers:true,
+      mediaSession:selected.data.mediaSession,formatChoice:0,mode:'download'},sender)).ok,false);
+    assert.equal((await app.message({type:'media-select',...scope,
+      mediaSession:selected.data.mediaSession,formatChoice:0,mode:'download'},sender)).ok,true);
+  } finally { app.stopWorker(); }
+});
+
+test('controlled direct playback may resolve the exact post without replaying the player URL', async () => {
+  const id='1234567890123456789',page='https://www.tiktok.com/@fixture/video/'+id;
+  const sender={url:page,tab:{id:198},frameId:0,documentId:'controlled-direct'};
+  const scope={pageUrl:page,playerPageUrl:page,playerUrl:'https://www.tiktok.com/media/controlled.mp4',
+    playerKey:'player-1',generation:1,mediaChangedAt:Date.now(),playerHasMedia:true,
+    multiplePlayers:false,serviceWorkerPlayback:true,playerFacts:{durationSeconds:15.1,height:3816,kind:'video'}};
+  const reply=checkedSource(15.1);
+  Object.assign(reply.data,{provider:'tiktok',mediaId:id});
+  const app=load({'media-options':reply,'media-select':{ok:true}});
+  try{
+    assert.equal((await app.message({type:'media-options',...scope,multiplePlayers:true},sender)).ok,false);
+    assert.equal((await app.message({type:'media-options',...scope,prefetch:true},sender)).data.prefetchSkipped,true);
+    assert.equal(app.sent.length,0);
+    const result=await app.message({type:'media-options',...scope},sender);
+    assert.equal(result.ok,true);
+    assert.equal(app.sent[0].url,page);
+    assert.equal(app.sent[0].candidates,undefined);
+    assert.equal((await app.message({type:'media-select',...scope,playerUrl:scope.playerUrl+'?changed=1',
+      mediaSession:result.data.mediaSession,formatChoice:0,mode:'download'},sender)).ok,false);
+    assert.equal((await app.message({type:'media-select',...scope,multiplePlayers:true,
+      mediaSession:result.data.mediaSession,formatChoice:0,mode:'download'},sender)).ok,false);
+    assert.equal((await app.message({type:'media-select',...scope,
+      mediaSession:result.data.mediaSession,formatChoice:0,mode:'download'},sender)).ok,true);
+  }finally{app.stopWorker();}
+});
+
+test('byte-slice-only feeds offer verified independent source choices on object and worker playback', async () => {
+  const base='https://cdn.test/video.mp4?sig=opaque';
+  for(const controlled of [true,false]){
+    const page=controlled?'https://www.instagram.com/reel/FixtureCode/':'https://www.facebook.com/reel/123456789';
+    const sender={url:page,tab:{id:199},frameId:0,documentId:'sliced-feed'};
+    const scope={pageUrl:page,playerPageUrl:page,playerUrl:controlled?'blob:https://www.instagram.com/player':'',
+      playerKey:'player-1',generation:1,mediaChangedAt:Date.now(),playerHasMedia:true,multiplePlayers:false,
+      serviceWorkerPlayback:controlled,workerMediaSource:!controlled,playerFacts:{durationSeconds:61,height:720,kind:'video'}};
+    const app=load({'media-options':{ok:false,code:'browser-context'},'media-range-options':checkedSource(61),'media-select':{ok:true}});
+    try{
+      for(const [start,end] of [[0,99999],[100000,199999]]){
+        await app.onMedia({url:base+'&bytestart='+start+'&byteend='+end,tabId:199,frameId:0,documentId:sender.documentId,
+          method:'GET',statusCode:200,type:'xmlhttprequest',timeStamp:scope.mediaChangedAt,
+          responseHeaders:responseHeaders({'Content-Type':'video/mp4','Content-Length':'100000'})});
+      }
+      const result=await app.message({type:'media-options',...scope},sender);
+      assert.equal(result.ok,true);
+      assert.equal(result.data.choices,undefined);
+      const row=result.data.sourceChoices[0];
+      assert.equal(row.independentConfirmation,true);
+      const probe=app.sent.find(m=>m.type==='media-range-options');
+      assert.equal(probe.candidates[0].url,base);
+      assert.equal(probe.candidates[0].observedMinimumLength,200000);
+      const selected=await app.message({type:'media-source-select',...scope,sourceChoice:row.token},sender);
+      assert.equal(selected.ok,true);
+      assert.equal((await app.message({type:'media-select',...scope,multiplePlayers:true,
+        mediaSession:selected.data.mediaSession,formatChoice:0,mode:'download'},sender)).ok,false);
+      assert.equal((await app.message({type:'media-select',...scope,
+        mediaSession:selected.data.mediaSession,formatChoice:0,mode:'download'},sender)).ok,true);
+    }finally{app.stopWorker();}
+  }
+});
+
 test('probe-shape experience transfers across sites without learning media identity', async () => {
   const app=load({'media-source-options':message=>message.candidates[0].kind==='direct'
     ? checkedSource(61) : {ok:false,code:'no-media'}});

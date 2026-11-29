@@ -33,7 +33,7 @@
   let activeBrowserCopy = null;
   let generatedCopy = null;
   let generatedIntentAt = 0;
-  let placementTimer = 0, lastPlacementFailure = 0;
+  let placementTimer = 0, lastPlacementFailure = 0, navigationSettleTimer = 0;
   const still = () => motionMode === 'still';
   const butterflyHidden = () => extensionPaused || !hiddenButterflyHosts || hiddenButterflyHosts.has((location.hostname || '').toLowerCase());
   function setHiddenButterflyHosts(hosts) {
@@ -118,6 +118,7 @@
     lifetime.abort();
     clearTimeout(placementTimer);
     clearTimeout(scrollSettleTimer);
+    clearTimeout(navigationSettleTimer);
     activeBrowserCopy?.controller.abort();
     generatedCopy?.controller.abort();
     visibility.disconnect();
@@ -179,8 +180,8 @@
     if (panelMedia || receiptTimer) closePanel();
     if (video && !video.isConnected) detach();
   }
-  window.navigation?.addEventListener('currententrychange', refreshPlayers, { signal });
-  window.addEventListener('popstate', refreshPlayers, { signal });
+  window.navigation?.addEventListener('currententrychange', refreshNavigation, { signal });
+  window.addEventListener('popstate', refreshNavigation, { signal });
 
   function playerSource(player) {
     return player.srcObject ? '' : player.currentSrc || player.src || '';
@@ -704,6 +705,10 @@
       // social video accessible even if the inference model abstains.
       if (socialFeed && playing.length === 1 && !interacted.some(c => c.id !== playing[0].id))
         best = players.get(playing[0].id);
+      else if (!best && socialFeed && !interacted.length) {
+        const loaded = videos.filter(candidate => candidate.ready && candidate.visibleFraction >= 0.55);
+        if (loaded.length === 1) best = players.get(loaded[0].id);
+      }
     }
     if (best) {
       const same = best === video;
@@ -976,6 +981,23 @@
       changed = true;
     }
     return changed;
+  }
+
+  // SPA route changes can reuse an existing hidden element without a new
+  // intersection or playback event. Reconcile once immediately and once after layout settles.
+  function refreshNavigation() {
+    if (!alive()) return;
+    refreshPlayers();
+    scrolled = true;
+    schedule();
+    clearTimeout(navigationSettleTimer);
+    navigationSettleTimer = setTimeout(() => {
+      navigationSettleTimer = 0;
+      if (!alive() || document.hidden || butterflyHidden()) return;
+      refreshPlayers();
+      scrolled = true;
+      schedule();
+    }, 180);
   }
 
   function refreshPlayers() {
@@ -1705,8 +1727,8 @@
 
   function recoverFeedPlayer() {
     if (butterflyHidden() || document.hidden) return;
-    const playing = el => el?.tagName === 'VIDEO' && !el.paused && !el.ended
-      && el.readyState >= 1 && !advertisementContext(el) && visiblePlayer(el);
+    const loaded = el => el?.tagName === 'VIDEO' && el.readyState >= 1 && !advertisementContext(el) && visiblePlayer(el);
+    const playing = el => !el?.paused && !el?.ended && loaded(el);
     // A small, partly scrolled-out incumbent or a paused card must not prevent recovery.
     const dominant = el => {
       const r = playing(el);
@@ -1740,7 +1762,7 @@
     let remaining = VesperIntelligence.PLAYER_POLICY.limit;
     for (const el of observed) {
       if (remaining-- <= 0) break;
-      if (playing(el)) consider(el);
+      if (loaded(el)) consider(el);
     }
   }
 

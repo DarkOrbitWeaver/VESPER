@@ -460,7 +460,7 @@ async function formatEvidence(selection, selectedEvidence) {
   if (selection.workerDeclaration) return { kind: 'worker-declaration', digest: await evidenceDigest(selection.url) };
   if (selection.workerObserved) return { kind: 'worker-observed', digest: await evidenceDigest(selection.workerEvidence),
     changedAt: selection.workerChangedAt, player: selection.workerPlayerFacts };
-  return { kind: 'observed', ...(selection.independentObject ? {independentObject:true, independentControlled:selection.independentControlled !== false, independentSinglePlayer:selection.independentSinglePlayer === true, independentWorker:selection.independentWorker === true} : {}), members: await Promise.all(selectedEvidence.map(async item => ({
+  return { kind: 'observed', ...(selection.independentObject ? {independentObject:true, independentDirect:selection.independentDirect === true, independentControlled:selection.independentControlled !== false, independentSinglePlayer:selection.independentSinglePlayer === true, independentWorker:selection.independentWorker === true} : {}), members: await Promise.all(selectedEvidence.map(async item => ({
     digest: await evidenceDigest(evidenceSignature(item)), seen: item.seen
   }))) };
 }
@@ -468,15 +468,17 @@ async function formatEvidence(selection, selectedEvidence) {
 async function matchesFormatEvidence(guard, message, sender) {
   if (!guard || typeof guard.kind !== 'string') return false;
   if (message.serviceWorkerPlayback === true && guard.kind !== 'independent-post'
-      && !(guard.independentObject && !VesperPlayerSource.http(message.playerUrl))) return false;
+      && !(guard.independentObject && (!!VesperPlayerSource.http(message.playerUrl) === (guard.independentDirect === true)))) return false;
   if (guard.independentObject && ((message.serviceWorkerPlayback === true) !== (guard.independentControlled !== false) || sender.tab?.incognito
+      || (!!VesperPlayerSource.http(message.playerUrl) !== (guard.independentDirect === true))
       || guard.independentSinglePlayer && message.multiplePlayers !== false
       || guard.independentWorker && (message.workerMediaSource !== true || message.multiplePlayers !== false))) return false;
   if (guard.signed && (sender.tab?.incognito || !await signInEnabled())) return false;
   if (sender.tab?.incognito && guard.kind.startsWith('worker-')) return false;
   if (!await refreshNeverCaptureHosts() || matchesNeverCaptureHost({url:mediaPage(message, sender)?.href,referrer:sender.url})) return false;
   if (guard.kind === 'independent-post')
-    return message.serviceWorkerPlayback === true && !VesperPlayerSource.http(message.playerUrl)
+    return message.serviceWorkerPlayback === true
+      && (guard.directPost === true ? !!VesperPlayerSource.http(message.playerUrl) && message.multiplePlayers === false : !VesperPlayerSource.http(message.playerUrl))
       && VesperPlayerSource.identity(mediaPage(message, sender)?.href) === guard.identity;
   if (guard.kind === 'page') {
     const url = VesperPlayerSource.http(message.playerUrl);
@@ -1644,13 +1646,14 @@ function independentMediaMatch(player, reply) {
 async function independentObjectOptions(message, sender, page, player) {
   const trace = developmentDiagnosticsEnabled() && !sender.tab?.incognito && message.prefetch !== true
     ? (code, facts, resource) => developmentStep(message, sender, page, 'independent-object', code, facts, resource) : null;
+  const direct = message.serviceWorkerPlayback === true && message.multiplePlayers === false && VesperPlayerSource.http(message.playerUrl);
   trace?.('object-route-entered', { worker: message.workerMediaSource === true, multiplePlayers: message.multiplePlayers === true,
     expectedDurationMs: Math.round((player.durationSeconds || 0) * 1000), generation: message.generation });
   if (message.prefetch === true || sender.tab?.incognito || !sender.documentId || !Number.isSafeInteger(sender.tab?.id)
       || VesperPlayerSource.identity(message.playerPageUrl) !== VesperPlayerSource.identity(page.href)
       || !/^player-\d{1,12}$/.test(message.playerKey || '') || !Number.isSafeInteger(message.generation)
       || message.generation < 1 || !player.durationSeconds || player.live === true || !playerActiveForWatch(message)
-      || (!/^blob:/i.test(message.playerUrl || '') && message.workerMediaSource !== true)) return null;
+      || (!direct && !/^blob:/i.test(message.playerUrl || '') && message.workerMediaSource !== true)) return null;
   const now = Date.now(), frame = sender.frameId ?? 0, tab = sender.tab.id;
   const changedAt = message.mediaChangedAt;
   if (!Number.isFinite(changedAt) || changedAt <= 0 || changedAt > now + 1000) return null;
@@ -1666,7 +1669,7 @@ async function independentObjectOptions(message, sender, page, player) {
   // single visible player permits a bounded explicit source confirmation,
   // never automatic identity or a training label.
   const worker = message.workerMediaSource === true && message.multiplePlayers === false;
-  const weak = message.multiplePlayers === false && !exact.size && !paths.size;
+  const weak = !direct && message.multiplePlayers === false && !exact.size && !paths.size;
   const recent = item => item.seen >= Math.max(changedAt - 15000, now - 120000);
   const eligible = item => ['hls','dash'].includes(item.kind) || isWholeDirectSource(item) || isRangedMediaCandidate(item);
   const variants = new Map();
@@ -1679,9 +1682,15 @@ async function independentObjectOptions(message, sender, page, player) {
     return exact.has(item.url) || recent(item) && (paths.has(key) && variants.get(key)===1
       || ['hls','dash'].includes(item.kind) && fragmentAffinity(item.url,fragments)>0);
   };
-  const candidates = scoped.filter(item=>eligible(item) && (bound(item) || weak && recent(item)));
-  if(exact.size){
-    const slices=observedSliceCandidates(scoped,exact);
+  const candidates = scoped.filter(item=>eligible(item) && (direct ? item.url === direct.href : bound(item) || weak && recent(item)));
+  if (trace) for (const item of scoped) trace('object-candidate-checked', {
+    sourceKind:item.kind, mime:item.mime, bytes:item.bytes, eligible:eligible(item),
+    conflict:!!item.conflictingValidator, reason:item.querySlice ? 'query-slice' : item.rangeResource ? 'range' : item.wholeRepresentation ? 'whole' : 'other'
+  },item.url);
+  if(!direct && (exact.size || weak)){
+    // Byte-sliced CDN responses may be the only network evidence in a feed.
+    // The canonical object is independently probed and remains a confirmation choice.
+    const slices=observedSliceCandidates(weak ? scoped.filter(recent) : scoped,exact);
     for(const item of slices) if(!candidates.some(other=>other.url===item.url)) candidates.push(item);
   }
   trace?.('object-candidates-filtered', { responses: state.sources.length, scoped: scoped.length, candidates: candidates.length,
@@ -1725,7 +1734,7 @@ async function independentObjectOptions(message, sender, page, player) {
       .concat([...missed].map(key=>VesperExperience.note('shape:'+key,strategy,'refused',Date.now(),receipt)))).catch(()=>{});
   }
   const context={identity,tab,frame,documentId:sender.documentId,generation:message.generation,playerKey:message.playerKey,
-    playerUrl:message.playerUrl || '',playerFacts:player,title:message.title,signed:auth.authorized===true,independentObject:true,independentControlled:message.serviceWorkerPlayback===true,independentSinglePlayer:weak,independentWorker:worker && weak};
+    playerUrl:message.playerUrl || '',playerFacts:player,title:message.title,signed:auth.authorized===true,independentObject:true,independentDirect:!!direct,independentControlled:message.serviceWorkerPlayback===true,independentSinglePlayer:weak||!!direct,independentWorker:worker && weak};
   return {ok:true,data:{title:message.title,sourceChoices:rememberSourceSelections(usable.map(result=>({...result.source,verified:result.reply})),context)}};
 }
 
@@ -1790,9 +1799,9 @@ async function playerOptions(message, sender) {
     const post = match && (match[1] !== 'instagram'
       || ['p','tv','reel','reels'].includes(VesperPlayerSource.instagramPost(page.pathname.split('/').filter(Boolean))?.kind));
     trace?.('service-worker-route', { boundPost:!!post, boundPlayer:binding, worker:message.workerMediaSource === true, direct:!!source });
-    const canPost = !source && !!post && !!sender.documentId && message.generation > 0
+    const canPost = (!source || message.multiplePlayers === false) && !!post && !!sender.documentId && message.generation > 0
       && playerActiveForWatch(message) && !!player.durationSeconds && player.live !== true;
-    const canObserve = !source && !sender.tab?.incognito && (message.workerMediaSource === true || /^blob:/i.test(message.playerUrl || ''));
+    const canObserve = !sender.tab?.incognito && (source ? message.multiplePlayers === false : message.workerMediaSource === true || /^blob:/i.test(message.playerUrl || ''));
     const witnessed = !!message.playerResourceFingerprints?.length || !!message.playerFragmentUrls?.length;
     const discovery = await VesperPlanner.discover({
       intent:{explicit:true,scoped:true,wants:'media'}, capabilities:{adapter:canPost,observedDiscovery:canObserve},
@@ -1816,7 +1825,7 @@ async function playerOptions(message, sender) {
       if (reply?.ok && reply.data?.choices?.length && postMatches
           && VesperMediaEvidence.mediaFacts(reply).durationSeconds
           && VesperMediaEvidence.mediaFacts(reply).live !== true && VesperMediaEvidence.matchesPlayback(player, VesperMediaEvidence.mediaFacts(reply)))
-        return withFormatEvidence(reply, {kind:'independent-post', identity, signed:auth.authorized === true});
+        return withFormatEvidence(reply, {kind:'independent-post', identity, directPost:!!source, signed:auth.authorized === true});
       if (reply?.ok) return {ok:false, code:'source-changed', message:'The independently resolved post could not be matched to this playback.'};
       return reply;
       },

@@ -196,6 +196,9 @@
       ? {kind, length: end - start, first, middle, last} : null;
   }
   function equalSample(a, b) {
+    if (a?.kind === 'mp4-multi' || b?.kind === 'mp4-multi')
+      return a?.kind === b?.kind && a.samples.length === b.samples.length
+        && a.samples.every((part,i) => equalSample(part,b.samples[i]));
     return !!a && !!b && a.kind === b.kind && a.length === b.length
       && a.first.every((value, i) => value === b.first[i])
       && a.middle.every((value, i) => value === b.middle[i])
@@ -217,7 +220,8 @@
       if (bytes.length >= 188 * 4 && bytes.length % 188 === 0
           && [0,188,376,564,bytes.length-188].every(i => bytes[i] === 0x47 && (bytes[i+3] & 0x30) !== 0))
         return distinctiveSample(bytes, 0, bytes.length, 'ts');
-      let offset = 0, sample = null, mediaBoxes = 0;
+      let offset = 0;
+      const samples = [];
       for (let i = 0; i < 128 && offset + 8 <= bytes.length; i++) {
         let size = view.getUint32(offset), header = 8;
         const type = view.getUint32(offset + 4);
@@ -227,14 +231,16 @@
         } else if (size === 0) size = bytes.length - offset;
         if (size < header || size > bytes.length - offset) return null;
         if (type === 0x6d646174) {
-          // One sampled payload cannot represent a multi-payload entity.
-          // Abstain rather than match an unrelated prefix to the last mdat.
-          if (++mediaBoxes > 1) return null;
-          sample = distinctiveSample(bytes, offset + header, offset + size, 'mp4');
+          // Compare every complete distinctive payload in order. A shared
+          // final mdat alone is never sufficient; cap observation work.
+          const part = distinctiveSample(bytes, offset + header, offset + size, 'mp4');
+          if (!part || samples.length >= 8) return null;
+          samples.push(part);
         }
         offset += size;
       }
-      return offset === bytes.length ? sample : null;
+      return offset !== bytes.length || !samples.length ? null
+        : samples.length === 1 ? samples[0] : {kind:'mp4-multi',samples};
     } catch { return null; }
   }
   function rememberBuffer(buffer, descriptor, view, observedAt = now()) {

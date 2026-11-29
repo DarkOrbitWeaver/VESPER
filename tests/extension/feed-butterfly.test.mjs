@@ -398,6 +398,30 @@ test('scroll discovers a playing card away from the middle row even with a pause
   assert.equal(h.fetchCalls.length, 0);
 });
 
+test('SPA navigation recovers a late visible paused player without a scroll or intersection event', async () => {
+  const h=makeContentHarness();
+  const first=new h.Video({src:'blob:https://www.tiktok.com/first',readyState:4,paused:false});
+  const next=new h.Video({src:'blob:https://www.tiktok.com/next',readyState:4,paused:true,_visible:false});
+  next._rect={left:650,top:40,right:1050,bottom:740,width:400,height:700};
+  h.doc.body.append(first,next);
+  h.triggerIntersection([{target:first,isIntersecting:true}]);
+  await h.tick();
+  h.flushRaf();
+  assert.equal(h.flyVisible,true);
+  const old=h.perch;
+  first._visible=false;
+  h.context.location.href='https://www.tiktok.com/@fixture/video/1234567890123456789';
+  h.window.dispatch('popstate');
+  h.flushRaf();
+  next._visible=true;
+  h.doc.elementsFromPoint=()=>[next];
+  await h.tick(220);
+  h.flushRaf();
+  assert.equal(h.flyVisible,true);
+  assert.notDeepEqual(h.perch,old);
+  assert.equal(h.context.testButtonDisabled(),false);
+});
+
 test('the final scroll event gets one delayed recovery when the next card settles late', async () => {
   const h = makeContentHarness();
   const first = new h.Video({ src: 'blob:https://www.tiktok.com/first', readyState: 4, paused: false });
