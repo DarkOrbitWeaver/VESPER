@@ -44,11 +44,15 @@ internal sealed class GenericAdapter : IMediaSourceAdapter
         ResolveAsync(request, null, ct);
 
     internal async Task<MediaDiscoveryResult> ResolveAsync(MediaDiscoveryRequest request,
-        IEnumerable<MediaCandidate>? additionalCandidates, CancellationToken ct, bool includeBrowserCandidates = true)
+        IEnumerable<MediaCandidate>? additionalCandidates, CancellationToken ct, bool includeBrowserCandidates = true, string? requiredProgram = null)
     {
         var browser = request.ValidatedBrowser;
+        if (requiredProgram is not null && (request.PageResponse is not { IsText: true } page
+            || !string.Equals(page.FinalUrl.GetLeftPart(UriPartial.Authority), request.Url.GetLeftPart(UriPartial.Authority), StringComparison.OrdinalIgnoreCase)
+            || PlayerConfigDiscovery.ExactProgramId(page.FinalUrl) != requiredProgram))
+            return MediaDiscoveryResult.Failure(MediaErrors.SourceChanged("The exact post response could not be established."));
         var candidates = new List<MediaCandidate>();
-        if (includeBrowserCandidates && browser is not null) candidates.AddRange(browser.Candidates);
+        if (requiredProgram is null && includeBrowserCandidates && browser is not null) candidates.AddRange(browser.Candidates);
 
         PageMetadata? meta = null;
         Uri pageUrl = request.Url;
@@ -56,7 +60,7 @@ internal sealed class GenericAdapter : IMediaSourceAdapter
         if (candidates.Count == 0)
         {
             var kind = MediaCandidate.Classify(pageUrl, null);
-            if (kind != CandidateKind.Unknown)
+            if (requiredProgram is null && kind != CandidateKind.Unknown)
             {
                 candidates.Add(new MediaCandidate(pageUrl, kind));
             }
@@ -71,15 +75,15 @@ internal sealed class GenericAdapter : IMediaSourceAdapter
                     var k = MediaCandidate.Classify(resp.FinalUrl, resp.ContentType);
                     candidates.Add(new MediaCandidate(resp.FinalUrl, k == CandidateKind.Unknown ? CandidateKind.Direct : k, resp.ContentType));
                 }
-                else if (SniffManifest(resp.Content) is { } mk)
+                else if (requiredProgram is null && SniffManifest(resp.Content) is { } mk)
                 {
                     candidates.Add(new MediaCandidate(resp.FinalUrl, mk));
                 }
                 else
                 {
-                    meta = PageScanner.Scan(resp.Content, resp.FinalUrl, _svc.Options.MaxCandidatesPerPage);
+                    meta = PageScanner.Scan(resp.Content, resp.FinalUrl, _svc.Options.MaxCandidatesPerPage, requiredProgram);
                     candidates.AddRange(meta.Candidates);
-                    if (candidates.Count == 0 && _svc.Options.LocalSemanticEndpoint is not null)
+                    if (requiredProgram is null && candidates.Count == 0 && _svc.Options.LocalSemanticEndpoint is not null)
                     {
                         var synthesized = await SemanticPageSynthesizer.TrySynthesizeAsync(resp.Content, resp.FinalUrl, _svc.Options, ct).ConfigureAwait(false);
                         candidates.AddRange(synthesized);
@@ -91,7 +95,7 @@ internal sealed class GenericAdapter : IMediaSourceAdapter
 
         var ctx = browser?.Context
             ?? (meta is not null ? new MediaRequestContext { Referer = UrlUtil.WithoutFragment(pageUrl).AbsoluteUri } : MediaRequestContext.Empty);
-        if (additionalCandidates is not null) candidates.AddRange(additionalCandidates);
+        if (requiredProgram is null && additionalCandidates is not null) candidates.AddRange(additionalCandidates);
 
         // Negative evidence (muted loops, isolated fragments) must not consume the bounded probe and manifest
         // budget. An exact browser asset group is one verified program and keeps its order.
@@ -105,7 +109,7 @@ internal sealed class GenericAdapter : IMediaSourceAdapter
 
         if (outcome.Representations.Count == 0)
         {
-            var embedded = await TryEmbedsAsync(request, meta, ct).ConfigureAwait(false);
+            var embedded = requiredProgram is null ? await TryEmbedsAsync(request, meta, ct).ConfigureAwait(false) : null;
             if (embedded is not null) return embedded;
             return MediaDiscoveryResult.Failure(PickError(outcome, candidates.Count, browser is not null));
         }
@@ -124,6 +128,7 @@ internal sealed class GenericAdapter : IMediaSourceAdapter
         {
             SourceUrl = request.Url,
             Provider = "generic",
+            VerifiedPostId = meta?.VerifiedPostId,
             Title = title,
             Description = meta?.Description,
             Duration = outcome.Duration ?? meta?.Duration ?? TextUtil.Seconds(candidateDuration),

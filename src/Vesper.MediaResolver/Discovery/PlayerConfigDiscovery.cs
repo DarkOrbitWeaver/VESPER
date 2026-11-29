@@ -18,6 +18,9 @@ internal sealed class PlayerConfigDiscovery
     private int _remaining = 32_768;
     private bool _incomplete;
     private int _unresolvedAffinity;
+    private readonly string? _requiredProgram;
+
+    internal PlayerConfigDiscovery(string? requiredProgram = null) => _requiredProgram = requiredProgram;
 
     private sealed record ScoredGroup(List<MediaCandidate> Candidates, int Affinity, string? Title, double? DurationSeconds, Uri? Thumbnail, List<SubtitleTrack> Subtitles);
     private readonly List<ScoredGroup> _groups = [];
@@ -35,6 +38,8 @@ internal sealed class PlayerConfigDiscovery
     private ScoredGroup? PickBestGroup()
     {
         if (_incomplete || _groups.Count == 0) return null;
+        // Exact-program recovery cannot guess between two different matched items.
+        if (_requiredProgram is not null) return _groups.Count == 1 ? _groups[0] : null;
         var ordered = _groups.OrderByDescending(group => group.Affinity).ToArray();
         if (_unresolvedAffinity > 0 && ordered[0].Affinity <= _unresolvedAffinity) return null;
         return ordered.Length == 1 || ordered[0].Affinity > ordered[1].Affinity ? ordered[0] : null;
@@ -69,13 +74,36 @@ internal sealed class PlayerConfigDiscovery
         value.ToLowerInvariant() is "watch" or "video" or "videos" or "reel" or "reels" or "shorts" or "embed"
             or "player" or "status" or "posts" or "post" or "comments" or "media" or "stream" or "episodes" or "episode";
 
+    internal static string? ExactProgramId(Uri page)
+    {
+        var ids = new HashSet<string>(StringComparer.Ordinal);
+        void Add(string value)
+        {
+            if (value.Length is >= 4 and <= 80 && value.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-'))
+                ids.Add(value);
+        }
+        string[] path = page.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (path.Length >= 2 && path[^2].ToLowerInvariant() is
+            "video" or "watch" or "reel" or "reels" or "p" or "tv" or "status" or "post" or "shorts" or "embed")
+            Add(Uri.UnescapeDataString(path[^1]));
+        if (path.Length >= 3 && path[^3] == "embed" && path[^2] == "v2")
+            Add(Uri.UnescapeDataString(path[^1]));
+        foreach (string pair in page.Query.TrimStart('?').Split('&', StringSplitOptions.RemoveEmptyEntries))
+        {
+            int eq = pair.IndexOf('=');
+            if (eq > 0 && pair[..eq].ToLowerInvariant() is "v" or "video_id" or "id" or "item_id" or "shortcode")
+                Add(Uri.UnescapeDataString(pair[(eq + 1)..]));
+        }
+        return ids.Count == 1 ? ids.Single() : null;
+    }
+
     internal void Scan(JsonElement root, Uri baseUri, bool explicitPlayer = false)
     {
         HashSet<string> pageTokens = ExtractPageTokens(baseUri);
         Walk(root, baseUri, pageTokens, depth: 0, inPlayerContext: explicitPlayer, inheritedAffinity: 0);
     }
 
-    private void Walk(JsonElement node, Uri baseUri, HashSet<string> pageTokens, int depth, bool inPlayerContext, int inheritedAffinity)
+    private void Walk(JsonElement node, Uri baseUri, HashSet<string> pageTokens, int depth, bool inPlayerContext, int inheritedAffinity, bool inheritedExact = false)
     {
         if (_groups.Count >= MaxGroups || depth > MaxDepth || --_remaining <= 0)
         {
@@ -111,7 +139,8 @@ internal sealed class PlayerConfigDiscovery
             if (--_remaining <= 0) { _incomplete = true; return; }
             string norm = Normalize(prop.Name);
             if (norm.Length > 0 && !props.TryAdd(norm, prop.Value)
-                && (DirectMediaKeys.Contains(norm) || StreamArrayKeys.Contains(norm) || norm is "src" or "url" or "file")
+                && (DirectMediaKeys.Contains(norm) || StreamArrayKeys.Contains(norm) || norm is "src" or "url" or "file"
+                    || _requiredProgram is not null && norm is "id" or "videoid" or "shortcode" or "awemeid" or "mediaid" or "clipid" or "postid" or "itemid")
                 && props[norm].GetRawText() != prop.Value.GetRawText())
             {
                 _incomplete = true;
@@ -147,6 +176,19 @@ internal sealed class PlayerConfigDiscovery
             }
         }
 
+        bool exact = inheritedExact;
+        if (_requiredProgram is not null)
+        {
+            // Only exact ID fields in the actual structured response can bind
+            // a program. URL affinity and a matching duration are not identity.
+            var ids = props.Where(pair => pair.Key is "id" or "videoid" or "shortcode" or "awemeid"
+                or "mediaid" or "clipid" or "postid" or "itemid")
+                .Select(pair => pair.Value.ValueKind == JsonValueKind.String ? pair.Value.GetString()
+                    : pair.Value.ValueKind == JsonValueKind.Number ? pair.Value.GetRawText() : null)
+                .Where(value => !string.IsNullOrEmpty(value)).ToArray();
+            if (ids.Length > 0) exact = ids.All(id => id == _requiredProgram);
+        }
+
         var group = new List<MediaCandidate>();
         var subs = new List<SubtitleTrack>();
 
@@ -180,17 +222,8 @@ internal sealed class PlayerConfigDiscovery
             }
             else if (val.ValueKind == JsonValueKind.Object)
             {
-                ExtractStreamObject(group, baseUri, val, urlKey, duration);
-                // Handle nested UrlList / url_list (TikTok / ByteDance / generic CDN mirror objects)
-                foreach (JsonProperty sub in val.EnumerateObject())
-                {
-                    if (Normalize(sub.Name) is "urllist" or "urls" or "mirrors" or "backupurl" && sub.Value.ValueKind == JsonValueKind.Array)
-                    {
-                        foreach (JsonElement u in sub.Value.EnumerateArray())
-                            if (u.ValueKind == JsonValueKind.String)
-                                AddCandidate(group, baseUri, u.GetString(), hint ?? "video/mp4", objWidth, objHeight, objLabel, duration);
-                    }
-                }
+                ExtractStreamObject(group, baseUri, val, urlKey, duration,
+                    inheritedMime: hint, inheritedWidth: objWidth, inheritedHeight: objHeight, inheritedLabel: objLabel);
             }
         }
 
@@ -226,11 +259,11 @@ internal sealed class PlayerConfigDiscovery
 
         // An explicitly matched program with an unusable declared source must
         // not silently fall back to an unrelated neighbouring program.
-        if (group.Count == 0 && localAffinity > inheritedAffinity
+        if (_requiredProgram is null && group.Count == 0 && localAffinity > inheritedAffinity
             && (DirectMediaKeys.Any(props.ContainsKey) || StreamArrayKeys.Any(props.ContainsKey)))
             _unresolvedAffinity = Math.Max(_unresolvedAffinity, localAffinity);
 
-        if (group.Count > 0)
+        if (group.Count > 0 && (_requiredProgram is null || exact))
         {
             int score = localAffinity;
             var urlSet = group.Select(c => c.Url.AbsoluteUri).ToHashSet(StringComparer.Ordinal);
@@ -253,23 +286,55 @@ internal sealed class PlayerConfigDiscovery
             if (IsIgnoredBranch(norm) || StreamArrayKeys.Contains(norm) || DirectMediaKeys.Contains(norm)) continue;
             bool childPlayer = inPlayerContext || IsPlayerKey(norm);
             int childAffinity = localAffinity + (pageTokens.Contains(prop.Name) ? 25 : 0);
-            Walk(prop.Value, baseUri, pageTokens, depth + 1, childPlayer, childAffinity);
+            Walk(prop.Value, baseUri, pageTokens, depth + 1, childPlayer, childAffinity,
+                exact && prop.Value.ValueKind == JsonValueKind.Object && IsPlayerKey(norm));
         }
     }
 
-    private static void ExtractStreamObject(List<MediaCandidate> group, Uri baseUri, JsonElement obj, string parentKey, double? fallbackDuration)
+    // Specialist adapters commonly expose bitrate entries containing a nested
+    // address object and URL mirrors. Teach that structure to the generic scanner.
+    private void ExtractStreamObject(List<MediaCandidate> group, Uri baseUri, JsonElement obj, string parentKey, double? fallbackDuration,
+        int depth = 0, string? inheritedMime = null, int? inheritedWidth = null, int? inheritedHeight = null,
+        long? inheritedBitrate = null, string? inheritedLabel = null)
     {
+        if (depth > 4 || group.Count >= MaxSourcesPerGroup) return;
         var fields = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
         foreach (JsonProperty p in obj.EnumerateObject())
-            fields.TryAdd(Normalize(p.Name), p.Value);
+        {
+            if (--_remaining <= 0) { _incomplete = true; return; }
+            string key = Normalize(p.Name);
+            if (!fields.TryAdd(key, p.Value) && (DirectMediaKeys.Contains(key) || key is "src" or "file" or "url" or "urllist" or "urls")
+                && fields[key].GetRawText() != p.Value.GetRawText())
+            { _incomplete = true; return; }
+        }
 
-        string? mime = HintMime(parentKey, FirstString(fields, "mimetype", "contenttype", "type", "encodingformat", "format"));
+        string? mime = HintMime(parentKey, FirstString(fields, "mimetype", "contenttype", "type", "encodingformat", "format") ?? inheritedMime);
         string? url = FirstString(fields, "src", "file", "url", "contenturl", "baseurl", "playurl", "hlsurl", "dashurl", "mp4url", "streamurl", "playbackurl");
-        int? width = Int(fields, "width");
-        int? height = Int(fields, "height");
-        long? bitrate = Long(fields, "bitrate", "bandwidth", "tbr");
-        string? label = FirstString(fields, "label", "quality", "qualitylabel", "gearname");
+        int? width = Int(fields, "width") ?? inheritedWidth;
+        int? height = Int(fields, "height") ?? inheritedHeight;
+        long? bitrate = Long(fields, "bitrate", "bandwidth", "tbr") ?? inheritedBitrate;
+        string? label = FirstString(fields, "label", "quality", "qualitylabel", "gearname") ?? inheritedLabel;
         AddCandidate(group, baseUri, url, mime, width, height, label, fallbackDuration, bitrate);
+        foreach (var (key, value) in fields)
+        {
+            if (key is "urllist" or "urls" or "mirrors" or "backupurl")
+            {
+                if (value.ValueKind != JsonValueKind.Array) continue;
+                foreach (JsonElement mirror in value.EnumerateArray().Take(24))
+                {
+                    if (--_remaining <= 0) { _incomplete = true; return; }
+                    if (mirror.ValueKind == JsonValueKind.String)
+                        AddCandidate(group, baseUri, mirror.GetString(), mime, width, height, label, fallbackDuration, bitrate);
+                }
+            }
+            else if (DirectMediaKeys.Contains(key) || key is "address" or "mediaaddress" or "playaddress" or "source" or "src" or "url" or "file")
+            {
+                if (value.ValueKind == JsonValueKind.Object)
+                    ExtractStreamObject(group, baseUri, value, key, fallbackDuration, depth + 1, mime, width, height, bitrate, label);
+                else if (value.ValueKind == JsonValueKind.String && DirectMediaKeys.Contains(key))
+                    AddCandidate(group, baseUri, value.GetString(), HintMime(key, mime), width, height, label, fallbackDuration, bitrate);
+            }
+        }
     }
 
     private static void AddCandidate(List<MediaCandidate> group, Uri baseUri, string? value, string? mime, int? width, int? height,

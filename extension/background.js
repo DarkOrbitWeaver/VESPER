@@ -460,7 +460,7 @@ async function formatEvidence(selection, selectedEvidence) {
   if (selection.workerDeclaration) return { kind: 'worker-declaration', digest: await evidenceDigest(selection.url) };
   if (selection.workerObserved) return { kind: 'worker-observed', digest: await evidenceDigest(selection.workerEvidence),
     changedAt: selection.workerChangedAt, player: selection.workerPlayerFacts };
-  return { kind: 'observed', ...(selection.independentObject ? {independentObject:true, independentWorker:selection.independentWorker === true} : {}), members: await Promise.all(selectedEvidence.map(async item => ({
+  return { kind: 'observed', ...(selection.independentObject ? {independentObject:true, independentControlled:selection.independentControlled !== false, independentSinglePlayer:selection.independentSinglePlayer === true, independentWorker:selection.independentWorker === true} : {}), members: await Promise.all(selectedEvidence.map(async item => ({
     digest: await evidenceDigest(evidenceSignature(item)), seen: item.seen
   }))) };
 }
@@ -469,7 +469,8 @@ async function matchesFormatEvidence(guard, message, sender) {
   if (!guard || typeof guard.kind !== 'string') return false;
   if (message.serviceWorkerPlayback === true && guard.kind !== 'independent-post'
       && !(guard.independentObject && !VesperPlayerSource.http(message.playerUrl))) return false;
-  if (guard.independentObject && (message.serviceWorkerPlayback !== true || sender.tab?.incognito
+  if (guard.independentObject && ((message.serviceWorkerPlayback === true) !== (guard.independentControlled !== false) || sender.tab?.incognito
+      || guard.independentSinglePlayer && message.multiplePlayers !== false
       || guard.independentWorker && (message.workerMediaSource !== true || message.multiplePlayers !== false))) return false;
   if (guard.signed && (sender.tab?.incognito || !await signInEnabled())) return false;
   if (sender.tab?.incognito && guard.kind.startsWith('worker-')) return false;
@@ -840,7 +841,7 @@ async function verifyObservedSerial(sources, options, budget) {
   while (queue.length && budget-- > 0 && Date.now() < options.deadline) {
     const candidate = queue.shift();
     const reply = await verifyObservedSource(candidate, options);
-    if (SOCIAL_LOOKUP_STOPS.has(reply?.code)) {
+    if (SOCIAL_LOOKUP_STOPS.has(reply?.code) && !(options.allowIndependentAlternatives && reply.code === 'browser-context')) {
       checked.push({ source: candidate, reply });
       break;
     }
@@ -1645,7 +1646,8 @@ async function independentObjectOptions(message, sender, page, player) {
     ? (code, facts, resource) => developmentStep(message, sender, page, 'independent-object', code, facts, resource) : null;
   trace?.('object-route-entered', { worker: message.workerMediaSource === true, multiplePlayers: message.multiplePlayers === true,
     expectedDurationMs: Math.round((player.durationSeconds || 0) * 1000), generation: message.generation });
-  if (sender.tab?.incognito || !sender.documentId || !Number.isSafeInteger(sender.tab?.id)
+  if (message.prefetch === true || sender.tab?.incognito || !sender.documentId || !Number.isSafeInteger(sender.tab?.id)
+      || VesperPlayerSource.identity(message.playerPageUrl) !== VesperPlayerSource.identity(page.href)
       || !/^player-\d{1,12}$/.test(message.playerKey || '') || !Number.isSafeInteger(message.generation)
       || message.generation < 1 || !player.durationSeconds || player.live === true || !playerActiveForWatch(message)
       || (!/^blob:/i.test(message.playerUrl || '') && message.workerMediaSource !== true)) return null;
@@ -1664,6 +1666,7 @@ async function independentObjectOptions(message, sender, page, player) {
   // single visible player permits a bounded explicit source confirmation,
   // never automatic identity or a training label.
   const worker = message.workerMediaSource === true && message.multiplePlayers === false;
+  const weak = message.multiplePlayers === false && !exact.size && !paths.size;
   const recent = item => item.seen >= Math.max(changedAt - 15000, now - 120000);
   const eligible = item => ['hls','dash'].includes(item.kind) || isWholeDirectSource(item) || isRangedMediaCandidate(item);
   const variants = new Map();
@@ -1676,29 +1679,53 @@ async function independentObjectOptions(message, sender, page, player) {
     return exact.has(item.url) || recent(item) && (paths.has(key) && variants.get(key)===1
       || ['hls','dash'].includes(item.kind) && fragmentAffinity(item.url,fragments)>0);
   };
-  const candidates = scoped.filter(item=>eligible(item) && (bound(item) || worker && recent(item)));
-  if(exact.size || worker){
-    const slices=observedSliceCandidates(scoped.filter(item=>!worker || exact.size || recent(item)),exact);
+  const candidates = scoped.filter(item=>eligible(item) && (bound(item) || weak && recent(item)));
+  if(exact.size){
+    const slices=observedSliceCandidates(scoped,exact);
     for(const item of slices) if(!candidates.some(other=>other.url===item.url)) candidates.push(item);
   }
   trace?.('object-candidates-filtered', { responses: state.sources.length, scoped: scoped.length, candidates: candidates.length,
     exactMatches: exact.size, paths: paths.size, worker });
   if(!candidates.length) return null;
   const identity=VesperPlayerSource.identity(page.href);
-  const ranked=groupObservedAssets(rankObservedSources(candidates,changedAt,new Set(),fragments,exact),identity);
-  if(worker && !exact.size && !paths.size && ranked.length>5) {
-    trace?.('object-route-refused', { reason:'ambiguous-worker-candidates', ranked:ranked.length });
-    return null;
+  let ranked=groupObservedAssets(rankObservedSources(candidates,changedAt,new Set(),fragments,exact),identity);
+  // Transfer learning at the transport-shape level: only weak candidates may
+  // be reordered. The model cannot change admission or select an identity.
+  const shape = item => item.group?.length > 1 ? 'group' : item.sliceEvidence ? 'slice'
+    : item.kind === 'direct' ? isWholeDirectSource(item) ? 'whole' : 'range' : item.kind;
+  const strategy = 'independent-probe-v1';
+  if (weak && ranked.length > 1) {
+    const shapes = [...new Set(ranked.map(shape))];
+    const history = new Map(await Promise.all(shapes.map(async key =>
+      [key, await VesperExperience.standing('shape:' + key, strategy)])));
+    const preference = item => {
+      const {verified,refused} = history.get(shape(item)) || {};
+      return (verified || 0) + (refused || 0) >= 2 ? (verified-refused)/(verified+refused+2) : 0;
+    };
+    ranked = ranked.map((item,index)=>({item,index,preference:preference(item)}))
+      .sort((a,b)=>b.preference-a.preference || a.index-b.index).map(row=>row.item);
   }
+  trace?.('independent-probe-budget', { ranked:ranked.length, budget:VERIFY_LIMIT, eligible:Math.min(ranked.length,VERIFY_LIMIT) });
   const options=ranked.filter(item=>!(item.group||[item]).some(member=>matchesNeverCaptureHost({url:member.url,referrer:sender.url}))).slice(0,VERIFY_LIMIT);
   const auth=await mediaAuthorization(page.href,sender,{userGesture:true,candidateUrls:options.flatMap(item=>(item.group||[item]).map(member=>member.url))});
   const checked=await verifyObservedSerial(options,{auth,pageUrl:page.href,title:message.title,tab,
-    deadline:Date.now()+VERIFY_DEADLINE_MS, trace},VERIFY_LIMIT);
+    deadline:Date.now()+VERIFY_DEADLINE_MS, trace, allowIndependentAlternatives:true,
+    verificationScope: !auth.authorized && message.refresh !== true ? await formatScope(message,sender) : null},VERIFY_LIMIT);
   const usable=distinctVerifiedDeliveries(checked.filter(result=>independentMediaMatch(player,result.reply)),auth.authorized===true);
   trace?.('object-verification-finished', { verified:checked.length, compatible:usable.length });
   if(!usable.length) return bestRefusal(checked) || null;
+  // These are successful format probes, not correct-player or delivery labels.
+  // Count each shape once per scope; access/expiry/timeout never teach failure.
+  const receipt = await formatScope(message,sender);
+  if (receipt) {
+    const successful = new Set(usable.map(result=>shape(result.source)));
+    const missed = new Set(checked.filter(result=>['no-media','unsupported','no-choices'].includes(result.reply?.code))
+      .map(result=>shape(result.source)).filter(key=>!successful.has(key)));
+    await Promise.all([...successful].map(key=>VesperExperience.note('shape:'+key,strategy,'verified',Date.now(),receipt))
+      .concat([...missed].map(key=>VesperExperience.note('shape:'+key,strategy,'refused',Date.now(),receipt)))).catch(()=>{});
+  }
   const context={identity,tab,frame,documentId:sender.documentId,generation:message.generation,playerKey:message.playerKey,
-    playerUrl:message.playerUrl || '',playerFacts:player,title:message.title,signed:auth.authorized===true,independentObject:true,independentWorker:worker && !exact.size && !paths.size};
+    playerUrl:message.playerUrl || '',playerFacts:player,title:message.title,signed:auth.authorized===true,independentObject:true,independentControlled:message.serviceWorkerPlayback===true,independentSinglePlayer:weak,independentWorker:worker && weak};
   return {ok:true,data:{title:message.title,sourceChoices:rememberSourceSelections(usable.map(result=>({...result.source,verified:result.reply})),context)}};
 }
 
@@ -1715,6 +1742,12 @@ async function playerOptions(message, sender) {
   const socialFeed = (socialSite || /(?:^|\.)(?:x|twitter)\.com$/i.test(page.hostname))
     && (!binding || /^https?:/.test(identity));
   let candidateCount = 0, postBound = false;
+  let independentAttempted = false;
+  async function independentFallback() {
+    if (independentAttempted) return null;
+    independentAttempted = true;
+    return independentObjectOptions(message,sender,page,player);
+  }
   let pageOutcome = null, observedOutcomes = [];
   const player = binding ? VesperMediaEvidence.playerFacts(message.playerFacts) : {};
   const trace = developmentDiagnosticsEnabled() && !sender.tab?.incognito && message.prefetch !== true
@@ -1757,34 +1790,39 @@ async function playerOptions(message, sender) {
     const post = match && (match[1] !== 'instagram'
       || ['p','tv','reel','reels'].includes(VesperPlayerSource.instagramPost(page.pathname.split('/').filter(Boolean))?.kind));
     trace?.('service-worker-route', { boundPost:!!post, boundPlayer:binding, worker:message.workerMediaSource === true, direct:!!source });
-    if (!source && post && sender.documentId && message.generation > 0
-        && playerActiveForWatch(message) && player.durationSeconds && player.live !== true) {
+    const canPost = !source && !!post && !!sender.documentId && message.generation > 0
+      && playerActiveForWatch(message) && !!player.durationSeconds && player.live !== true;
+    const canObserve = !source && !sender.tab?.incognito && (message.workerMediaSource === true || /^blob:/i.test(message.playerUrl || ''));
+    const witnessed = !!message.playerResourceFingerprints?.length || !!message.playerFragmentUrls?.length;
+    const discovery = await VesperPlanner.discover({
+      intent:{explicit:true,scoped:true,wants:'media'}, capabilities:{adapter:canPost,observedDiscovery:canObserve},
+      experience:{adapterPromising:!witnessed}
+    }, {
+      'adapter-lookup': async () => {
       const auth = await mediaAuthorization(page.href, sender, {userGesture:true});
       const reply = explainMediaProtocol(await nativeRequest(envelope('media-options', {
         ...auth, url:page.href, pageTitle:message.title,
         ...(!sender.tab?.incognito ? acquisitionCorrelation(message) : {})
       }), 60000));
+      const postMatches = reply?.data?.provider === match[1]
+        ? (match[1] === 'instagram' ? reply.data.verifiedPostId : reply.data.mediaId) === match[2]
+        : reply?.data?.provider === 'generic' && reply.data.verifiedPostId === match[2];
       if (trace) {
         const actual = VesperMediaEvidence.mediaFacts(reply);
-        trace('independent-post-returned', { native:mediaLookupTrace(reply), routeMatch:reply?.data?.provider===match[1]
-          && (match[1]==='instagram'?reply.data.verifiedPostId:reply.data.mediaId)===match[2],
+        trace('independent-post-returned', { native:mediaLookupTrace(reply), routeMatch:postMatches,
           actualDurationMs:Math.round((actual.durationSeconds||0)*1000), actualHeight:actual.height,
           candidates:reply?.data?.choices?.length||0 });
       }
-      if (reply?.ok && reply.data?.choices?.length && reply.data.provider === match[1]
-          && (match[1] === 'instagram' ? reply.data.verifiedPostId : reply.data.mediaId) === match[2]
+      if (reply?.ok && reply.data?.choices?.length && postMatches
           && VesperMediaEvidence.mediaFacts(reply).durationSeconds
           && VesperMediaEvidence.mediaFacts(reply).live !== true && VesperMediaEvidence.matchesPlayback(player, VesperMediaEvidence.mediaFacts(reply)))
         return withFormatEvidence(reply, {kind:'independent-post', identity, signed:auth.authorized === true});
       if (reply?.ok) return {ok:false, code:'source-changed', message:'The independently resolved post could not be matched to this playback.'};
-      if (['site-refused','sign-in','blocked','rate-limited','desktop-version-mismatch','protected','host-missing','host-error','app-unavailable'].includes(reply?.code)) return reply;
-      const alternative = await independentObjectOptions(message,sender,page,player);
-      return alternative || reply;
-    }
-    if (!source) {
-      const alternative=await independentObjectOptions(message,sender,page,player);
-      if(alternative) return alternative;
-    }
+      return reply;
+      },
+      'verify-observed': () => independentObjectOptions(message,sender,page,player)
+    }, (route,code,reason)=>trace?.('discovery-route-result',{route,native:code,reason}));
+    if (discovery) return discovery;
     trace?.('service-worker-route-exhausted', { reason:'no-independent-source', boundPost:!!post });
     return { ok:false, code:'no-reusable-source', message:'The browser service worker may transform the playback bytes. Only an independently identified post or a complete retained playback copy can be verified.',
       data:{mediaFailure:{boundPlayer:binding,boundPost:!!post,postLookup:'service-worker'}} };
@@ -2006,7 +2044,8 @@ async function playerOptions(message, sender) {
     // Do not let the ordinary page/traffic path bypass explicit confirmation.
     // A specific post identity can still use its existing resolver checks.
     if (message.workerMediaSource === true && !source && !specificIdentity)
-      return workerChoice() || { ok: false, code: 'no-reusable-source', message: 'VESPER couldn’t verify a source for this player.' };
+      return workerChoice() || await independentFallback()
+        || { ok: false, code: 'no-reusable-source', message: 'VESPER couldn’t verify a source for this player.' };
     async function browserFallback(failure) {
       if (!wholeRepresentation || !['host-missing', 'host-error', 'app-unavailable', 'network',
         'sign-in', 'no-media', 'unavailable', 'timeout'].includes(failure?.code)) return failure;
@@ -2035,7 +2074,8 @@ async function playerOptions(message, sender) {
         observedOutcomes = [mediaLookupTrace(reply)];
         return browserFallback(await checkedSourceReply(reply, matching?.url === exact.url ? matching : exact, auth));
       }
-      return workerChoice() || { ok: false, code: 'no-reusable-source', message: 'VESPER couldn’t verify a source for this player.' };
+      return workerChoice() || await independentFallback()
+        || { ok: false, code: 'no-reusable-source', message: 'VESPER couldn’t verify a source for this player.' };
     }
     // A single-video page can give the resolver a better identity than nearby network traffic.
     const pageInput = { ...auth, url: page.href, pageTitle: title,
@@ -2261,7 +2301,14 @@ async function playerOptions(message, sender) {
   // Share the fully decorated answer (including browser-body availability), not
   // the raw native reply. Otherwise concurrent opens can render different formats.
   const result = (async () => {
-    const reply = explainMediaProtocol(await task);
+    let reply = explainMediaProtocol(await task);
+    // Recover a scoped object player through the same independent evidence route,
+    // regardless of whether Chrome reports a service worker or a native worker.
+    if (!prefetch && binding && !source && !candidateCount && !reply?.ok && VesperPlanner.discoveryCanContinue(reply)
+        && !independentAttempted) {
+      const alternative = await independentFallback();
+      if (alternative) reply = alternative;
+    }
     // A native resolver failure may also allow a verified browser copy.
     if (!prefetch && (reply.data?.browserChoice || !reply.ok && MEDIA_BODY_REFUSALS.includes(reply.code))) {
       const useSignIn = await useBrowserSignIn();
@@ -2314,7 +2361,8 @@ async function selectMediaSource(message, sender) {
     return { ok: false, code: 'expired-selection', message: 'Refresh the formats for the current video.' };
   }
   if (message.serviceWorkerPlayback === true && !selection.independentObject) return expiredFormats();
-  if (selection.independentObject && (message.serviceWorkerPlayback !== true || sender.tab?.incognito
+  if (selection.independentObject && ((message.serviceWorkerPlayback === true) !== (selection.independentControlled !== false) || sender.tab?.incognito
+      || selection.independentSinglePlayer && message.multiplePlayers !== false
       || selection.independentWorker && (message.workerMediaSource !== true || message.multiplePlayers !== false))) return expiredFormats();
   const page = mediaPage(message, sender);
   if (!page || selection.tab !== sender.tab?.id || selection.frame !== (sender.frameId ?? 0)

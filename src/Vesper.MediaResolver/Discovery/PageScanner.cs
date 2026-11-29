@@ -10,6 +10,7 @@ namespace Vesper.MediaResolver.Discovery;
 
 internal sealed class PageMetadata
 {
+    public string? VerifiedPostId { get; set; }
     public string? Title { get; set; }
     public string? Description { get; set; }
     public Uri? Thumbnail { get; set; }
@@ -38,7 +39,7 @@ internal static class PageScanner
         @"https?://[^\s""'<>\\]+?\.(?:m3u8|mpd)(?:\?[^\s""'<>\\]*)?",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
 
-    public static PageMetadata Scan(string html, Uri pageUrl, int maxCandidates) => new State(pageUrl, maxCandidates).Run(html);
+    public static PageMetadata Scan(string html, Uri pageUrl, int maxCandidates, string? requiredProgram = null) => new State(pageUrl, maxCandidates, requiredProgram).Run(html);
 
     private sealed class State
     {
@@ -48,12 +49,15 @@ internal static class PageScanner
         private readonly int _max;
         private Uri _base;
         private string? _ldTitle;
-        private readonly PlayerConfigDiscovery _configs = new();
+        private readonly PlayerConfigDiscovery _configs;
+        private readonly string? _requiredProgram;
         private int _lazyBudget = 400;
         private readonly List<string> _scriptFallbacks = new();
 
-        public State(Uri page, int max)
+        public State(Uri page, int max, string? requiredProgram)
         {
+            _requiredProgram = requiredProgram;
+            _configs = new PlayerConfigDiscovery(requiredProgram);
             _page = page;
             _base = page;
             _max = max;
@@ -152,6 +156,24 @@ internal static class PageScanner
                         HandleScript(tag);
                         break;
                 }
+            }
+
+            if (_requiredProgram is not null)
+            {
+                // Do not allow page-wide metadata, embeds, scripts or an unrelated
+                // neighbouring video to stand in for a failed exact post lookup.
+                var exact = new PageMetadata
+                {
+                    Title = _configs.BestTitle, Thumbnail = _configs.BestThumbnail,
+                    Duration = _configs.BestDurationSeconds is { } seconds ? TimeSpan.FromSeconds(seconds) : null
+                };
+                exact.Candidates.AddRange(_configs.BestCandidates.Take(_max));
+                if (exact.Candidates.Count > 0)
+                {
+                    exact.VerifiedPostId = _requiredProgram;
+                    exact.Subtitles.AddRange(_configs.BestSubtitles);
+                }
+                return exact;
             }
 
             string? ogType = metas.GetValueOrDefault("og:video:type");

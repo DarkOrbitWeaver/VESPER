@@ -36,6 +36,32 @@ globalThis.VesperPlanner = (() => {
     return { outcome: 'failed', stop: false, health: null };
   }
 
+  // A discovery miss is not an access refusal. A different independent source
+  // may answer the same scoped request without retrying a refused resource.
+  function discoveryCanContinue(reply) {
+    return !reply || !reply.ok && ['no-media','no-reusable-source','source-changed','source-expired',
+      'source-unavailable','unavailable','unsupported','no-choices','browser-context','network','timeout'].includes(reply.code);
+  }
+
+  // Execute only evidence routes; the caller still owns authorization, source
+  // validation, user confirmation and transfer. A usable answer ends the run.
+  async function discover(situation, handlers, observe) {
+    const run = createRun(situation);
+    let firstFailure = null;
+    for (let i = 0; i < MAX_ATTEMPTS; i++) {
+      const step = run.next();
+      const route = step.next?.route;
+      if (!route || ROUTES[route]?.role !== 'evidence' || !handlers[route]) break;
+      const reply = await handlers[route]();
+      observe?.(route, reply?.code || (reply?.ok ? 'ok' : 'no-candidate'), step.reason);
+      if (reply?.ok) return reply;
+      if (reply && !discoveryCanContinue(reply)) return reply;
+      firstFailure ??= reply;
+      run.report({route, outcome:lookupDisposition(reply).outcome});
+    }
+    return firstFailure;
+  }
+
   function sourceRoute(source) {
     if (source.kind === 'hls') return 'native-hls';
     if (source.kind === 'dash') return 'native-dash';
@@ -146,7 +172,7 @@ globalThis.VesperPlanner = (() => {
   // Cheapest untried evidence route. Observed traffic is checked first unless experience says the
   // site's own lookup is the more reliable identity, in which case the adapter goes first.
   function nextEvidence(sources, caps, experience = {}, attempts = [], selection = {}) {
-    const observed = sources.some(source => source.verified !== true && ['observed', 'associated'].includes(source.provenance));
+    const observed = caps.observedDiscovery === true || sources.some(source => source.verified !== true && ['observed', 'associated'].includes(source.provenance));
     const order = [];
     const adapterFirst = caps.adapter && experience?.adapterPromising !== false;
     if (adapterFirst) order.push(['adapter-lookup', 'specialist-identity']);
@@ -227,5 +253,5 @@ globalThis.VesperPlanner = (() => {
       snapshot: () => ({ active: active.size, sites: siteUntil.size, tabs: tabAt.size, refusals: refusals.size }) });
   }
 
-  return Object.freeze({ ROUTES, MAX_ATTEMPTS, plan, createRun, ownershipRoute, sourceRoute, lookupDisposition, createPrefetchGovernor });
+  return Object.freeze({ ROUTES, MAX_ATTEMPTS, plan, createRun, ownershipRoute, sourceRoute, lookupDisposition, discoveryCanContinue, discover, createPrefetchGovernor });
 })();

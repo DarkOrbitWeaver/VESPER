@@ -1715,6 +1715,103 @@ test('controlled Facebook worker candidate requires a lone player, exact duratio
   }finally{app.stopWorker()}
 });
 
+test('shared independent discovery covers unfamiliar object playback and ordinary Facebook worker playback', async () => {
+  const url='https://cdn.test/media.mp4?sig=opaque';
+  for (const controlled of [true,false]) {
+    const page=controlled?'https://unknown-feed.example/watch':'https://www.facebook.com/reel/123456789';
+    const sender={url:page,tab:{id:195},frameId:0,documentId:'unknown-object'};
+    const app=load({'media-source-options':checkedSource(61,'720p MP4 with audio'),'media-select':{ok:true},
+      'media-options':{ok:false,code:'source-changed'}});
+    const scope={pageUrl:page,playerPageUrl:page,playerUrl:controlled?'blob:https://unknown-feed.example/player':'',playerKey:'player-1',
+      generation:1,mediaChangedAt:Date.now(),playerHasMedia:true,workerMediaSource:!controlled,multiplePlayers:false,
+      serviceWorkerPlayback:controlled,playerFacts:{durationSeconds:61,height:720,kind:'video'}};
+    try {
+      await app.onMedia({url,tabId:195,frameId:0,documentId:sender.documentId,method:'GET',statusCode:200,type:'xmlhttprequest',
+        timeStamp:scope.mediaChangedAt,responseHeaders:responseHeaders({'Content-Type':'video/mp4','Content-Length':'900000','ETag':'"v1"'})});
+      const result=await app.message({type:'media-options',...scope},sender);
+      assert.equal(result.ok,true);
+      assert.equal(result.data.choices,undefined);
+      const row=result.data.sourceChoices[0];
+      assert.equal(row.independentConfirmation,true);
+      assert.equal(row.fingerprint,undefined);
+      const selected=await app.message({type:'media-source-select',...scope,sourceChoice:row.token},sender);
+      assert.equal(selected.ok,true);
+      assert.equal((await app.message({type:'media-select',...scope,multiplePlayers:true,mediaSession:selected.data.mediaSession,formatChoice:0,mode:'download'},sender)).ok,false);
+      assert.equal((await app.message({type:'media-select',...scope,serviceWorkerPlayback:!controlled,mediaSession:selected.data.mediaSession,formatChoice:0,mode:'download'},sender)).ok,false);
+      assert.equal((await app.message({type:'media-select',...scope,mediaSession:selected.data.mediaSession,formatChoice:0,mode:'download'},sender)).ok,true);
+      const history=await app.evaluate('VesperExperience.standing("shape:whole","independent-probe-v1")');
+      assert.ok(history.verified>0 && history.verified<=1);
+      await app.message({type:'media-options',...scope,refresh:true},sender);
+      const repeated=await app.evaluate('VesperExperience.standing("shape:whole","independent-probe-v1")');
+      assert.ok(repeated.verified<=1,'repeated picker refresh is not a new learning trial');
+      assert.doesNotMatch(JSON.stringify(app.localData.vesperExperience || {}), /unknown-feed|sig=opaque/);
+    } finally { app.stopWorker(); }
+  }
+});
+
+test('probe-shape experience transfers across sites without learning media identity', async () => {
+  const app=load({'media-source-options':message=>message.candidates[0].kind==='direct'
+    ? checkedSource(61) : {ok:false,code:'no-media'}});
+  try {
+    for (let i=0;i<4;i++) {
+      const page='https://fixture-'+i+'.example/watch',sender={url:page,tab:{id:200+i},frameId:0,documentId:'shape-'+i};
+      const scope={pageUrl:page,playerPageUrl:page,playerUrl:'blob:'+new URL(page).origin+'/player',
+        playerKey:'player-1',generation:1,mediaChangedAt:Date.now(),playerHasMedia:true,multiplePlayers:false,
+        serviceWorkerPlayback:true,playerFacts:{durationSeconds:61,height:720,kind:'video'}};
+      for (const [suffix,mime] of [['master.m3u8','application/vnd.apple.mpegurl'],['video.mp4','video/mp4']]) {
+        await app.onMedia({url:'https://cdn.test/program-'+i+'/'+suffix,tabId:sender.tab.id,frameId:0,
+          documentId:sender.documentId,method:'GET',statusCode:200,type:'xmlhttprequest',timeStamp:scope.mediaChangedAt,
+          responseHeaders:responseHeaders({'Content-Type':mime,'Content-Length':'900000','ETag':'"v1"'})});
+      }
+      const before=app.sent.length;
+      const result=await app.message({type:'media-options',...scope},sender);
+      assert.equal(result.ok,true);
+      assert.equal(result.data.choices,undefined);
+      assert.equal(result.data.sourceChoices[0].independentConfirmation,true);
+      const probes=app.sent.slice(before).filter(m=>m.type==='media-source-options');
+      if(i===0) assert.equal(probes[0].candidates[0].kind,'hls');
+      if(i===3) assert.equal(probes[0].candidates[0].kind,'direct','verified shape history must affect a different site');
+    }
+  } finally {app.stopWorker();}
+});
+
+test('specialist structural failure falls back to scoped media on a single object player', async () => {
+  const page='https://www.tiktok.com/@fixture/video/1234567890123456789',url='https://cdn.test/stream.mp4?sig=opaque';
+  const sender={url:page,tab:{id:196},frameId:0,documentId:'regression-tiktok'};
+  const scope={pageUrl:page,playerPageUrl:page,playerUrl:'blob:https://www.tiktok.com/player',playerKey:'player-1',
+    generation:1,mediaChangedAt:Date.now(),playerHasMedia:true,multiplePlayers:false,serviceWorkerPlayback:true,
+    playerFacts:{durationSeconds:61,height:720,kind:'video'}};
+  for (const code of ['source-changed','browser-context','rate-limited','protected','sign-in','site-refused']) {
+    const app=load({'media-options':{ok:false,code},'media-source-options':checkedSource(61)});
+    try {
+      await app.onMedia({url,tabId:196,frameId:0,documentId:sender.documentId,method:'GET',statusCode:200,type:'xmlhttprequest',
+        timeStamp:scope.mediaChangedAt,responseHeaders:responseHeaders({'Content-Type':'video/mp4','Content-Length':'900000','ETag':'"v1"'})});
+      const reply=await app.message({type:'media-options',...scope},sender);
+      const fallback=['source-changed','browser-context'].includes(code);
+      assert.equal(reply.ok,fallback);
+      assert.equal(app.sent.some(m=>m.type==='media-source-options'),fallback);
+      if(fallback) assert.equal(reply.data.sourceChoices[0].independentConfirmation,true);
+      else assert.equal(reply.code,code);
+    } finally { app.stopWorker(); }
+  }
+});
+
+test('generic exact post proof is accepted but a generic media ID is not identity proof', async () => {
+  const page='https://www.tiktok.com/@fixture/video/1234567890123456789', id='1234567890123456789';
+  const sender={url:page,tab:{id:197},frameId:0,documentId:'generic-proof'};
+  for (const verifiedPostId of [id,undefined,'wrong']) {
+    const reply=checkedSource(61);
+    Object.assign(reply.data,{provider:'generic',mediaId:id,verifiedPostId});
+    const app=load({'media-options':reply});
+    try {
+      const result=await app.message({type:'media-options',pageUrl:page,playerPageUrl:page,
+        playerUrl:'blob:https://www.tiktok.com/player',playerKey:'player-1',generation:1,
+        mediaChangedAt:Date.now(),playerHasMedia:true,serviceWorkerPlayback:true,playerFacts:{durationSeconds:61,height:720,kind:'video'}},sender);
+      assert.equal(result.ok,verifiedPostId===id);
+    } finally { app.stopWorker(); }
+  }
+});
+
 test('Instagram independent post resolution uses verified shortcode, not numeric media id',async()=>{
   const page='https://www.instagram.com/reel/FixtureCode/';
   const sender={url:page,tab:{id:94},frameId:0,documentId:'controlled-ig'};

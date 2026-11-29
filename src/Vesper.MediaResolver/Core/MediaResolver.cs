@@ -118,13 +118,22 @@ public sealed class DefaultMediaResolver : IMediaResolver, IDisposable
     }
 
     private async Task<MediaDiscoveryResult> ResolveRouteAsync(AdapterDescriptor descriptor, ResolverServices svc,
-        MediaDiscoveryRequest request, CancellationToken ct, string route)
+        MediaDiscoveryRequest request, CancellationToken ct, string route, string? requiredProgram = null)
     {
+        var adapter = GetAdapter(descriptor, svc);
+        if (requiredProgram is not null && adapter is GenericAdapter generic)
+        {
+            var exact = ResultFinalizer.Finalize(await generic.ResolveAsync(request, null, ct, includeBrowserCandidates: false,
+                requiredProgram: requiredProgram).ConfigureAwait(false), _options, svc.Now);
+            if (_options.DevelopmentDecision is not null)
+                EmitDecision("route-finalized", route, exact.Error?.Code.ToString() ?? "ok", after: exact.Item?.Representations.Count ?? 0);
+            return exact;
+        }
         if (_options.DevelopmentDecision is null)
-            return ResultFinalizer.Finalize(await GetAdapter(descriptor, svc).ResolveAsync(request, ct).ConfigureAwait(false), _options, svc.Now);
+            return ResultFinalizer.Finalize(await adapter.ResolveAsync(request, ct).ConfigureAwait(false), _options, svc.Now);
         long started = System.Diagnostics.Stopwatch.GetTimestamp();
         EmitDecision("route-started", route, descriptor.Id);
-        var raw = await GetAdapter(descriptor, svc).ResolveAsync(request, ct).ConfigureAwait(false);
+        var raw = await adapter.ResolveAsync(request, ct).ConfigureAwait(false);
         var finalized = ResultFinalizer.Finalize(raw, _options, svc.Now);
         EmitDecision("route-finalized", route, finalized.Error?.Code.ToString() ?? finalized.Status.ToString(),
             raw.Item?.Representations.Count ?? 0, finalized.Item?.Representations.Count ?? 0,
@@ -261,7 +270,11 @@ public sealed class DefaultMediaResolver : IMediaResolver, IDisposable
 
         if (result is null || (!result.IsSuccess && ShouldTryGeneric(result, request)))
         {
-            var generic = browserResult ?? await ResolveRouteAsync(GenericAdapter.Descriptor, svc, request, ct, "generic-fallback").ConfigureAwait(false);
+            string? exact = result?.Error?.Code == MediaErrorCode.SourceChanged && request.PageResponse is { IsText: true }
+                ? PlayerConfigDiscovery.ExactProgramId(request.Url) : null;
+            var generic = exact is not null
+                ? await ResolveRouteAsync(GenericAdapter.Descriptor, svc, request, ct, "exact-program-fallback", exact).ConfigureAwait(false)
+                : browserResult ?? await ResolveRouteAsync(GenericAdapter.Descriptor, svc, request, ct, "generic-fallback").ConfigureAwait(false);
             // Keep a specific adapter's precise error when the generic scan finds nothing either.
             if (result is null || generic.IsSuccess) result = generic;
             if (generic.IsSuccess) winner = GenericAdapter.Descriptor.Id;
@@ -287,7 +300,8 @@ public sealed class DefaultMediaResolver : IMediaResolver, IDisposable
     {
         if (IsTerminalDiscoveryError(failed.Error)) return false;
         if (failed.Error?.Code == MediaErrorCode.SourceChanged)
-            return request.ValidatedBrowser is { Candidates.Count: > 0 };
+            return request.ValidatedBrowser is { Candidates.Count: > 0 }
+                || request.PageResponse is { IsText: true } && PlayerConfigDiscovery.ExactProgramId(request.Url) is not null;
         if (request.ValidatedBrowser is { Candidates.Count: > 0 }) return true;
         if (failed.Error is { Code: MediaErrorCode.NoDownloadableMedia, BrowserMayHelp: false }) return false;
         return failed.Error?.Code is MediaErrorCode.NoDownloadableMedia

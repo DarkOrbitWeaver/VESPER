@@ -68,6 +68,47 @@ public class PlayerConfigDiscoveryTests
     }
 
     [Theory]
+    [InlineData("https://player-config.example/watch/1234567890123456789", false)]
+    [InlineData("https://www.tiktok.com/@fixture/video/1234567890123456789", true)]
+    public async Task NestedAddressKnowledgeWorksWithoutTheSpecialistLayout(string page, bool specialist)
+    {
+        const string id = "1234567890123456789";
+        var config = new { items = new[]
+        {
+            new { id = "9999999999999999999", video = new { duration = 61, bitrate_info = new[] { new { bitrate = 500000,
+                play_addr = new { url_list = new[] { Decoy } } } } } },
+            new { id, video = new { duration = 61, bitrate_info = new[] { new { bitrate = 500000,
+                play_addr = new { url_list = new[] { Target } } } } } }
+        }};
+        // The shared scanner understands this state envelope; the TikTok adapter does not.
+        string html = "<script id=\"__INITIAL_STATE__\" type=\"application/json\">" + JsonSerializer.Serialize(config) + "</script>";
+        if (specialist) html += "<video src=\"" + Decoy + "\"></video>";
+        var h = new FakeHttpHandler().Add(page, html, "text/html")
+            .AddMedia(Target, "video/mp4", 4096).AddMedia(Decoy, "video/mp4", 4096);
+        using var resolver = T.Resolver(h);
+        var result = await resolver.ResolveAsync(T.Req(page), CancellationToken.None);
+        Assert.True(result.IsSuccess, result.Error?.Diagnostic);
+        Assert.Equal(Target, Assert.Single(result.Item!.Representations).Url.AbsoluteUri);
+        if (specialist) Assert.Equal(id, result.Item.VerifiedPostId);
+        Assert.DoesNotContain(h.Requests, request => request.Url.AbsoluteUri == Decoy);
+        Assert.Single(h.Requests.Where(request => request.Url.AbsoluteUri == page));
+    }
+
+    [Fact]
+    public async Task FailedSpecialistCannotRecoverFromAnUnrelatedPageVideo()
+    {
+        string page = "https://www.tiktok.com/@fixture/video/1234567890123456789";
+        string html = "<script id=\"__INITIAL_STATE__\" type=\"application/json\">" +
+            JsonSerializer.Serialize(new { items = new[] { new { id = "9999999999999999999", video_url = Decoy } } }) +
+            "</script><video src=\"" + Decoy + "\"></video>";
+        var h = new FakeHttpHandler().Add(page, html, "text/html").AddMedia(Decoy, "video/mp4", 4096);
+        using var resolver = T.Resolver(h);
+        var result = await resolver.ResolveAsync(T.Req(page), CancellationToken.None);
+        Assert.False(result.IsSuccess);
+        Assert.DoesNotContain(h.Requests, request => request.Url.AbsoluteUri == Decoy);
+    }
+
+    [Theory]
     [MemberData(nameof(SourceListLayouts))]
     public async Task TypedSourceListSurvivesStructuralSpellingChanges(string player, string list, string source)
     {

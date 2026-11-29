@@ -1234,6 +1234,7 @@
         .t{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;font:600 14px/1.25 Georgia,serif;
           overflow:hidden;overflow-wrap:anywhere}.d{font-size:11px;color:var(--muted);margin-top:3px;overflow-wrap:anywhere}
         .x{flex:none;margin-left:auto;border:0;background:none;font-size:18px;color:var(--muted);cursor:pointer;align-self:flex-start;padding:0 2px}
+        .source-back{display:inline-flex;align-items:center;gap:5px;width:max-content;border:0;background:transparent;color:var(--muted);font:inherit;font-size:11px;font-weight:600;line-height:1.3;cursor:pointer;padding:2px 0 0}.source-back:hover,.source-back:focus-visible{color:var(--ink)}
         .output{display:flex;flex-wrap:wrap;min-width:0;justify-content:flex-end;align-items:center;gap:8px;padding:8px 12px 0;color:var(--muted);font-size:11px}
         .clip{box-sizing:border-box;display:grid;gap:9px;width:calc(100% - 16px);margin:8px 8px 0;padding:10px 11px;
           border:1px solid var(--border);border-radius:8px;background:var(--surface);font-size:12px;color:var(--text)}
@@ -2770,11 +2771,6 @@
       };
       body.push(more);
     }
-    if (formats.fromSourceChoice) {
-      const sources = element('button', 'vesper-button', 'Sources');
-      sources.onclick = () => { if (isCurrentRequest(request)) void loadFormats(true, false); };
-      body.push(sources);
-    }
     if (formats.hasRelatedCollection && !formats.browserChoice && !formats.browserBody) {
       collectionControls = collectionPickerControls(title, request, formats);
       body.push(collectionControls.status);
@@ -2808,6 +2804,13 @@
     }
     select(pinned ? -1 : Math.max(0, all.indexOf(choice)), false);
     renderShell(title, poster, seconds, ...body, footer);
+    if (formats.fromSourceChoice) {
+      const sources = element('button', 'source-back', '← Sources');
+      sources.setAttribute('aria-label','Back to sources');
+      sources.onclick = () => { if (isCurrentRequest(request)) void loadFormats(true,false); };
+      panel.querySelector('.head > div:nth-child(2)')?.prepend(sources);
+      place(true);
+    }
   }
 
   function renderSourceChoices(title, poster, seconds, formats) {
