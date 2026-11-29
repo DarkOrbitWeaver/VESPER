@@ -49,7 +49,8 @@ internal sealed class BrowserBodyReceiver : IDisposable
         IReadOnlyList<BrowserBodyTrackSpec>? tracks = null,
         string? pageUrl = null,
         string? outputContainer = null,
-        bool verifyWebm = false) : IDisposable
+        bool verifyWebm = false,
+        long? expectedPlaybackMs = null) : IDisposable
     {
         internal Guid JobId { get; } = jobId;
         internal string Origin { get; } = origin;
@@ -58,6 +59,7 @@ internal sealed class BrowserBodyReceiver : IDisposable
         internal long? ExpectedLength { get; } = expectedLength;
         internal bool VerifyMp4 { get; } = verifyMp4;
         internal bool VerifyWebm { get; } = verifyWebm;
+        internal long? ExpectedPlaybackMs { get; } = expectedPlaybackMs;
         internal string Folder { get; } = folder;
         internal PartialFile File { get; } = file;
         internal string? Identity { get; } = identity;
@@ -132,13 +134,17 @@ internal sealed class BrowserBodyReceiver : IDisposable
         IReadOnlyList<BrowserBodyTrackSpec>? tracks = null,
         string? pageUrl = null,
         string? outputContainer = null,
-        bool verifyWebm = false)
+        bool verifyWebm = false,
+        long? expectedPlaybackMs = null)
     {
         if (!BridgeProtocol.IsRequestId(id) || origin.Length > 512 || !Uri.TryCreate(origin, UriKind.Absolute, out Uri? uri)
             || uri.Scheme is not ("http" or "https") || uri.UserInfo.Length != 0
             || uri.AbsoluteUri != uri.GetLeftPart(UriPartial.Authority) + "/"
             || expectedLength is < 1 or > MaxBytes || name.Length is < 1 or > 255
-            || verifyMp4 && verifyWebm || verifyWebm && tracks is { Count: > 1 })
+            || verifyMp4 && verifyWebm || verifyWebm && tracks is { Count: > 1 }
+            || expectedPlaybackMs is not null && (expectedPlaybackMs is < 1 or > 604800000
+                || expectedLength is null || tracks is not { Count: >= 1 and <= 2 }
+                || tracks.Any(t => t.Length is null)))
             return new(false, "invalid");
         name = FileNames.Sanitize(name);
         await _gate.WaitAsync(ct).ConfigureAwait(false);
@@ -151,6 +157,7 @@ internal sealed class BrowserBodyReceiver : IDisposable
                 if (exclusiveSession) return new(false, "busy");
                 if (existing.Origin != origin || existing.Name != name || existing.ExpectedLength != expectedLength || existing.VerifyMp4 != verifyMp4
                     || existing.VerifyWebm != verifyWebm || existing.PageUrl != pageUrl || existing.OutputContainer != outputContainer
+                    || existing.ExpectedPlaybackMs != expectedPlaybackMs
                     || !(existing.Tracks ?? []).SequenceEqual(tracks ?? []))
                     return new(false, "conflict");
                 Renew(existing);
@@ -182,7 +189,7 @@ internal sealed class BrowserBodyReceiver : IDisposable
                 ForgetJournal(id);
                 throw;
             }
-            var transfer = new Transfer(jobId, origin, name, expectedLength, folder, file, identity, verifyMp4, tracks, pageUrl, outputContainer, verifyWebm);
+            var transfer = new Transfer(jobId, origin, name, expectedLength, folder, file, identity, verifyMp4, tracks, pageUrl, outputContainer, verifyWebm, expectedPlaybackMs);
             _active.Add(id, transfer);
             Renew(transfer);
             return new(true, "ok");

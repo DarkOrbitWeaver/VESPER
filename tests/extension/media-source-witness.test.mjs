@@ -119,6 +119,27 @@ test('MSE keeps an identical init and refuses incomplete, inactive or edited tra
   assert.equal(fixture.provenance(el).tracks.length, 0);
 });
 
+test('finite open MSE snapshots require full current playback duration and immutable track revision', () => {
+  const b=setup(),{el,source,buffer}=b.player();
+  el.duration=10; el.buffered=buffer.buffered; source.readyState='open'; source.duration=10;
+  const bytes=readFileSync(new URL('../Vesper.Tests/Fixtures/Media/instinct-mse.mp4',import.meta.url));
+  buffer.appendBuffer(new Uint8Array(bytes));
+  const track=b.provenance(el).tracks[0];
+  assert.equal(track.ended,false); assert.equal(track.bufferedComplete,true); assert.equal(track.durationMs,10000);
+  const tracks=[{id:track.id,revision:track.revision,length:track.retainedBytes}];
+  assert.equal(b.exportChunk(el,{tracks,validateOnly:true}),null);
+  assert.equal(b.exportChunk(el,{tracks,durationMs:10000,validateOnly:true}).valid,true);
+  source.duration=11;
+  assert.equal(b.provenance(el).tracks[0].bufferedComplete,false);
+  assert.equal(b.exportChunk(el,{tracks,durationMs:10000,validateOnly:true}),null);
+  source.duration=10;buffer.updating=true;
+  assert.equal(b.provenance(el).tracks[0].bufferedComplete,false);
+  buffer.updating=false; el.duration=source.duration=11;
+  assert.equal(b.exportChunk(el,{tracks,durationMs:10000,validateOnly:true}),null);
+  el.duration=source.duration=10; buffer.appendBuffer(new Uint8Array([1,2,3]));
+  assert.equal(b.exportChunk(el,{tracks,durationMs:10000,validateOnly:true}),null);
+});
+
 test('active object URL survives feed churn without crossing source replacement', async () => {
   const b=setup(), a=b.player(), bytes=fragment();
   await new b.FetchResponse('https://cdn.test/live.m4s','video/mp4',bytes.buffer).arrayBuffer();

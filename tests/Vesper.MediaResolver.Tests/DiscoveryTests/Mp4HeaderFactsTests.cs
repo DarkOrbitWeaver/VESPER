@@ -103,17 +103,23 @@ public sealed class Mp4HeaderFactsTests
     [InlineData("tail-fragmented", false)]
     [InlineData("slice-lower-bound", true)]
     [InlineData("slice-outside-extent", false)]
+    [InlineData("binary-mp4", true)]
+    [InlineData("binary-tail", true)]
+    [InlineData("binary-html", false)]
+    [InlineData("binary-type-changed", false)]
     public async Task Observed_partial_response_requires_the_same_complete_muxed_representation(string mode, bool success)
     {
         const string url = "https://cdn.example.com/opaque";
         const string page = "https://video.example.com/watch";
-        bool tail = mode.StartsWith("tail-", StringComparison.Ordinal);
+        bool tail = mode.StartsWith("tail-", StringComparison.Ordinal) || mode == "binary-tail";
+        bool binary = mode.StartsWith("binary-", StringComparison.Ordinal);
         byte[] moov = Box("moov", Mvhd(1000, mode == "init-only" ? 0u : 15_000u),
             Track("vide", mode == "tail-muxed" ? "hvc1" : "avc1", 1280, 720),
             mode == "tail-silent" ? [] : Track("soun", "mp4a", 0, 0),
             mode == "tail-fragmented" ? Box("mvex") : []);
         byte[] file = tail ? Join(Box("ftyp", Ascii("isom")), Box("mdat", new byte[300_000]), moov)
             : Join(Box("ftyp", Ascii("isom")), moov, Box("mdat", new byte[64]));
+        if (mode == "binary-html") file = System.Text.Encoding.UTF8.GetBytes("<html>Not media</html>");
         bool slice = mode.StartsWith("slice-", StringComparison.Ordinal);
         using var resolver = new DefaultMediaResolver(handler: new RangeFixture(file, mode));
         var result = await resolver.ResolveAsync(new MediaDiscoveryRequest
@@ -122,7 +128,7 @@ public sealed class Mp4HeaderFactsTests
             Browser = new BrowserDiscoveryMessage
             {
                 Schema = BrowserDiscoveryMessage.CurrentSchema, PageUrl = page,
-                Candidates = [new BrowserMediaCandidate { Url = url, Kind = "direct", MimeType = "video/mp4",
+                Candidates = [new BrowserMediaCandidate { Url = url, Kind = "direct", MimeType = binary ? "application/octet-stream" : "video/mp4",
                     ObservedLength = slice ? null : file.Length + (mode == "wrong-size" ? 1 : 0),
                     ObservedMinimumLength = slice ? file.Length + (mode == "slice-outside-extent" ? 1 : -1) : null,
                     ObservedETag = "\"original\"" }]
@@ -179,7 +185,7 @@ public sealed class Mp4HeaderFactsTests
                 RequestMessage = request,
                 Content = new ByteArrayContent(partial ? bytes[start..(end + 1)] : bytes)
             };
-            result.Content.Headers.ContentType = new MediaTypeHeaderValue("video/mp4");
+            result.Content.Headers.ContentType = new MediaTypeHeaderValue(mode.StartsWith("binary-", StringComparison.Ordinal) && mode != "binary-type-changed" ? "application/octet-stream" : "video/mp4");
             if (partial) result.Content.Headers.ContentRange = new ContentRangeHeaderValue(start, end, bytes.Length);
             result.Headers.ETag = new EntityTagHeaderValue(mode == "wrong-tag" || mode == "tail-changed" && start > 0 ? "\"changed\"" : "\"original\"");
             return Task.FromResult(result);

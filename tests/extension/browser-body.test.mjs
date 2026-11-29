@@ -44,7 +44,7 @@ function connection() {
   return [left, right];
 }
 
-function bridge({ deny = false, wrongOffset = false, loseFinish = false, oldHelper = false, invalidMedia = false, sender = {} } = {}) {
+function bridge({ deny = false, wrongOffset = false, loseFinish = false, oldHelper = false, oldSnapshotHelper = false, invalidMedia = false, sender = {} } = {}) {
   const [client, worker] = connection();
   const [native, host] = connection();
   worker.sender = { tab: { id: 2 }, frameId: 0, documentId: 'test-document', url: origin + '/watch', ...sender };
@@ -53,7 +53,7 @@ function bridge({ deny = false, wrongOffset = false, loseFinish = false, oldHelp
   host.onMessage.addListener(message => {
     messages.push(message);
     let data;
-    if (message.operation === 'begin') { length = message.length; data = { offset: 0, accepted: false, mediaCheck: oldHelper ? undefined : message.mediaCheck }; }
+    if (message.operation === 'begin') { length = message.length; data = { offset: 0, accepted: false, mediaCheck: oldHelper ? undefined : message.mediaCheck, expectedPlaybackMs: oldHelper || oldSnapshotHelper ? undefined : message.expectedPlaybackMs }; }
     if (message.operation === 'append') {
       const bytes = Buffer.from(message.chunk, 'base64');
       assert.equal(message.offset, offset);
@@ -125,6 +125,19 @@ function msePlayer(id, bytes) {
   };
   return {player,tracks,invalidate:()=>valid=false};
 }
+
+test('finite MSE export requires native duration acknowledgement and rejects changed duration',async()=>{
+  const make=id=>{const value=msePlayer(id,source.slice(0,2048));value.player.duration=10;
+    Object.assign(value.tracks[0],{ended:false,durationMs:10000});return value;};
+  const old=make('open-old'), incompatible=bridge({oldSnapshotHelper:true});
+  await assert.rejects(body.exportMseBuffer({...old,title:'Fixture',pageUrl:origin+'/watch',connect:incompatible.connect}),/Update the native/);
+  assert.equal(incompatible.messages.some(m=>m.operation==='finish'),false);
+  const current=make('open-current'), b=bridge();
+  await body.exportMseBuffer({...current,title:'Fixture',pageUrl:origin+'/watch',connect:b.connect});
+  assert.equal(b.messages[0].expectedPlaybackMs,10000);
+  const changed=make('open-changed');changed.player.duration=11;
+  await assert.rejects(body.exportMseBuffer({...changed,title:'Fixture',pageUrl:origin+'/watch',connect:bridge().connect}),/duration changed/);
+});
 
 test('MSE copy checks exact snapshot before publication and recovers a lost finish receipt',async()=>{
   const bytes=source.slice(0,2048);

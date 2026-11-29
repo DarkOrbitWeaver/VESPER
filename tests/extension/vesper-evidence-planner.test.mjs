@@ -144,6 +144,9 @@ test('retained media is a reconstruction only when every current track is comple
   assert.equal(check([video]).verdict,'reconstructable-playback');
   assert.equal(check([video,audio]).sizeBytes,2000);
   assert.equal(check([audio]).container,'M4A');
+  const open={...video,ended:false,durationMs:10000};
+  assert.equal(check([open],{durationMs:10000}).verdict,'reconstructable-playback');
+  assert.equal(check([open],{durationMs:11000}).verdict,'abstain');
   for(const changed of [
     {ended:false},{bufferedComplete:false},{timelineAdjusted:true},{hasInit:false},{revision:-1},{revision:undefined},
     {retainedBytes:0},{initLength:2000},{totalAppendedBytes:999},{role:'audio'}

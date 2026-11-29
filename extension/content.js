@@ -2182,7 +2182,7 @@
         const retained = tracks?.length && globalThis.VesperEvidenceGraph?.create().assessRetained({
           scope:location.origin,playerKey:evidenceKey(player),generation:binding.generation,
           worker:workerMediaSource(player),tracks,protectedMedia:!!player.mediaKeys||protectedVideos.has(player),
-          live:playerFacts?.live===true
+          live:playerFacts?.live===true,durationMs:Math.round((playerFacts?.durationSeconds||0)*1000)
         });
         if(retained?.verdict==='reconstructable-playback'){
           mseExportTracks=tracks;

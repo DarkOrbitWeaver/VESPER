@@ -21,7 +21,8 @@ public sealed record BrowserBodyRequest(
     IReadOnlyList<BrowserBodyTrackSpec>? Tracks = null,
     string? PageUrl = null,
     string? OutputContainer = null,
-    bool VerifyWebm = false);
+    bool VerifyWebm = false,
+    long? ExpectedPlaybackMs = null);
 
 public sealed partial class DownloadEngine
 {
@@ -65,9 +66,11 @@ public sealed partial class DownloadEngine
         switch (request.Operation)
         {
             case "begin" when request.Origin is not null && request.FileName is not null:
+                if (request.ExpectedPlaybackMs is not null && request.Automatic)
+                    return BridgeResponse.Fail(requestId, "invalid", "Finite playback snapshots require explicit selection.");
                 reply = await receiver.BeginAsync(
                     request.TransferId, request.Origin, request.FileName, request.Length, ct,
-                    request.Session, request.VerifyMp4, request.Tracks, request.PageUrl, request.OutputContainer, request.VerifyWebm)
+                    request.Session, request.VerifyMp4, request.Tracks, request.PageUrl, request.OutputContainer, request.VerifyWebm, request.ExpectedPlaybackMs)
                     .ConfigureAwait(false);
                 if (reply.Code == "storage")
                     return BridgeResponse.Fail(requestId, "storage", "Not enough free space for the browser file, or its folder is unavailable.");
@@ -90,7 +93,8 @@ public sealed partial class DownloadEngine
         if (!reply.Ok)
             return BridgeResponse.Fail(requestId, reply.Code, "The browser stream could not be accepted. No completed file was claimed.");
         return BridgeResponse.Success(requestId, data: new { offset = reply.Offset, accepted = reply.JobId is not null, jobId = reply.JobId,
-            mediaCheck = request.Operation == "begin" ? request.VerifyMp4 ? "mp4" : request.VerifyWebm ? "webm" : null : null });
+            mediaCheck = request.Operation == "begin" ? request.VerifyMp4 ? "mp4" : request.VerifyWebm ? "webm" : null : null,
+            expectedPlaybackMs = request.Operation == "begin" ? request.ExpectedPlaybackMs : null });
     }
 
     private string? BrowserBodyDestination(string name, long length)
@@ -148,6 +152,7 @@ public sealed partial class DownloadEngine
                 OutputContainer = outContainer,
                 RequireVideo = specs.Any(t => t.Role is "video" or "muxed"),
                 RequireAudio = specs.Any(t => t.Role is "audio" or "muxed"),
+                ExpectedPlaybackMs = body.ExpectedPlaybackMs,
                 Tracks = mergeTracks
             };
             string cursorState = JsonSerializer.Serialize(new MergeTransfer.Cursor(1, mergePlan.Fingerprint, "download"));

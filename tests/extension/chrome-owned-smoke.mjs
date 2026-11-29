@@ -1070,12 +1070,15 @@ async function main() {
         assert.ok(!result.exceptionDetails, JSON.stringify(result.exceptionDetails));
       }
       async function clickButton(className) {
+        let last = null;
         const { x, y } = await waitFor(async () => {
           const target = await findButton(className);
           try {
             const { model } = await browser.send('DOM.getBoxModel', { nodeId: target.nodeId }, tab);
             const x = (model.border[0] + model.border[4]) / 2, y = (model.border[1] + model.border[5]) / 2;
-            return x > 0 && y > 0 ? { x, y } : null;
+            const stable = last && Math.abs(last.x-x)<0.5 && Math.abs(last.y-y)<0.5;
+            last={x,y};
+            return x > 0 && y > 0 && stable ? { x, y } : null;
           } catch { return null; }
         }, 2500, 'No visible button bounds for ' + className);
         await browser.send('Input.dispatchMouseEvent', { type: 'mouseMoved', x, y }, tab);
@@ -1089,6 +1092,7 @@ async function main() {
         globalThis.__beforeWorkerRequest = nativeRequest;
         nativeRequest = async (...args) => {
           const message = args[0];
+          if (message.type === 'hello') return {ok:true,data:{siteRules:{neverCaptureHosts:[]}}};
           if (message.type === 'media-options' && message.url.endsWith('/worker-mse'))
             return { ok:false, code:'no-media' };
           if (message.type === 'media-source-options' && message.url.endsWith('/worker-mse')) {
@@ -1125,7 +1129,12 @@ async function main() {
       await findButton('opt');
       assert.deepEqual(await evaluate('No unconfirmed manifest request','__workerMedia.checks'),[]);
       await clickButton('opt');
-      await findButton('primary');
+      try { await findButton('primary'); } catch (error) {
+        const {root} = await browser.send('DOM.getDocument', {depth:-1,pierce:true}, tab);
+        const nodes=[root]; for(const node of nodes) nodes.push(...(node.children||[]),...(node.shadowRoots||[]));
+        console.error('worker picker state',JSON.stringify({checks:await evaluate('Worker checks','__workerMedia.checks'), text:nodes.filter(n=>n.nodeName==='#text').map(n=>n.nodeValue).filter(t=>t && t.length<250 && t.trim()).slice(-80)}));
+        throw error;
+      }
       assert.deepEqual(await evaluate('Confirmed manifest request','__workerMedia.checks'),
         [{url:'https://fixture.invalid/first.mpd',signed:false}]);
       await clickWith('primary', "this.ownerDocument.querySelector('video').fixtureLibrary.manifestUrl='https://fixture.invalid/second.mpd'");
@@ -1183,6 +1192,9 @@ async function main() {
 
       await evaluate('Observe service worker picker requests', `(() => {
         globalThis.__swPicker = [];
+        const request = nativeRequest;
+        nativeRequest = async (...args) => args[0]?.type === 'hello'
+          ? {ok:true,data:{siteRules:{neverCaptureHosts:[]}}} : request(...args);
         const previous = playerOptions;
         playerOptions = async (...args) => {
           const result = await previous(...args);

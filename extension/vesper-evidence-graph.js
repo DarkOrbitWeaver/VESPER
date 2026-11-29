@@ -306,7 +306,7 @@ globalThis.VesperEvidenceGraph = (() => {
 
     // A retained playback artifact is a reconstruction, not an original HTTP
     // representation. Admission requires a complete unedited active track set.
-    function assessRetained({scope,playerKey,generation,worker=false,tracks=[],protectedMedia=false,live=false}) {
+    function assessRetained({scope,playerKey,generation,worker=false,tracks=[],protectedMedia=false,live=false,durationMs=null}) {
       const gen=observePlayer({scope,playerKey,generation});
       if(!gen||worker||protectedMedia||live||!Array.isArray(tracks)||tracks.length<1||tracks.length>2)
         return {verdict:'abstain'};
@@ -317,7 +317,9 @@ globalThis.VesperEvidenceGraph = (() => {
         if(!match||typeof track.id!=='string'||track.id.length>100||ids.has(track.id)
           || !Number.isSafeInteger(track.revision)||track.revision<0
           || !['audio','video','muxed'].includes(track.role)||track.bufferedComplete!==true
-          || track.ended!==true||track.timelineAdjusted!==false||track.hasInit!==true
+          || (track.ended!==true && !(track.ended===false && Number.isSafeInteger(durationMs)
+            && durationMs>0 && durationMs<=604800000 && track.durationMs===durationMs))
+          ||track.timelineAdjusted!==false||track.hasInit!==true
           || !Number.isSafeInteger(track.retainedBytes)||track.retainedBytes<=0||track.retainedBytes>24*1024*1024
           || !Number.isSafeInteger(track.initLength)||track.initLength<=0||track.initLength>track.retainedBytes
           || !Number.isSafeInteger(track.totalAppendedBytes)||track.totalAppendedBytes<track.retainedBytes)

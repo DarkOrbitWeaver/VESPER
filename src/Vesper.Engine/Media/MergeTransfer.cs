@@ -334,6 +334,11 @@ internal sealed class MergeTransfer(DownloadEngine engine, JobSession session, H
                         return RunOutcome.NeedsAttention("missing-media-track",
                             "The downloaded media is missing a selected audio or video track. Nothing was published; saved data was kept.");
 
+                    if (plan.ExpectedPlaybackMs is long expectedPlaybackMs
+                        && inputs.Where(input => input.Track.Kind is TrackKind.Audio or TrackKind.Video)
+                            .Any(input => !MediaTrackProbe.MatchesFinitePlayback(input.Track, expectedPlaybackMs, ct)))
+                        return RunOutcome.NeedsAttention("incomplete-playback", "The retained media samples do not cover the selected playback duration. Nothing was published; saved data was kept.");
+
                     string? container = MediaMerger.ChooseContainer(inputs.Select(input => input.Track).ToArray(), plan.OutputContainer);
                     if (container is null)
                         return RunOutcome.NeedsAttention("unsupported-container",

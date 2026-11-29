@@ -19,6 +19,32 @@ internal static class MediaTrackProbe
     private const int MaxBoxesPerLevel = 10_000;
     private readonly record struct Mp4ProbeResult(bool HasAudio, bool HasVideo, bool HasFragments, bool HasMovieExtends);
 
+    // Finite open-MSE snapshots require independent sample coverage.
+    internal static bool MatchesFinitePlayback(DemuxedTrack track, long expectedMs, CancellationToken ct)
+    {
+        if (expectedMs <= 0 || track.Timescale <= 0 || track.Samples.Count == 0) return false;
+        double expected = expectedMs / 1000d;
+        double tolerance = Math.Min(expected * 0.1, Math.Min(1d, Math.Max(0.35, expected * 0.01)));
+        double gapLimit = track.Kind == TrackKind.Audio ? 0.12 : 0.25;
+        var samples = track.Samples;
+        long first = samples[0].Dts;
+        if (Math.Abs(first / (double)track.Timescale) > tolerance) return false;
+        long end = first;
+        double covered = 0;
+        for (int i = 0; i < samples.Count; i++)
+        {
+            if ((i & 4095) == 0) ct.ThrowIfCancellationRequested();
+            var sample = samples[i];
+            if (sample.Duration <= 0 || sample.Size <= 0
+                || Math.Abs((sample.Dts - (double)end) / track.Timescale) > gapLimit
+                || sample.Dts > long.MaxValue - sample.Duration) return false;
+            end = sample.Dts + sample.Duration;
+            covered += sample.Duration / (double)track.Timescale;
+        }
+        return Math.Abs((end - (double)first) / track.Timescale - expected) <= tolerance
+            && Math.Abs(covered - expected) <= tolerance;
+    }
+
     internal static void RequireAudio(PartialFile file, string format, CancellationToken ct,
         bool allowSilentProgressiveMp4 = false, string? expectedIdentity = null)
     {

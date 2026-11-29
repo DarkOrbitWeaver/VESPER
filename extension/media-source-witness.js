@@ -892,9 +892,12 @@
   }
 
   function completeTrack(player, track) {
-    const buffer = activeBuffer(track);
+    const buffer = activeBuffer(track), owner = track.ownerRef.deref();
+    const finiteOpen = owner?.readyState === 'open' && Number.isFinite(owner.duration)
+      && Math.abs(owner.duration - player.duration) <= 0.05
+      && !Array.from(owner.activeSourceBuffers || []).some(item => item.updating);
     return track.initBytes && !track.evicted && !track.timelineAdjusted
-      && track.ownerRef.deref()?.readyState === 'ended'
+      && (owner?.readyState === 'ended' || finiteOpen)
       && (track.initHasMedia || track.chunks.length > 0) && buffer && !buffer.updating
       && Number.isFinite(player.duration) && player.duration > 0
       && coversPlayback(player.buffered, player.duration)
@@ -983,7 +986,8 @@
             totalAppendedBytes: track.totalAppendedBytes,
             bufferedComplete,
             timelineAdjusted: track.timelineAdjusted,
-            ended: track.ownerRef.deref()?.readyState === 'ended'
+            ended: track.ownerRef.deref()?.readyState === 'ended',
+            ...(bufferedComplete && Number.isFinite(player.duration) ? {durationMs:Math.round(player.duration*1000)} : {})
           });
         }
       }
@@ -1008,6 +1012,9 @@
       const msState = mediaSourceState(player);
       if (!msState) return;
       const active = [...msState.tracks].filter(activeBuffer);
+      const open = active.some(t => t.ownerRef.deref()?.readyState !== 'ended');
+      if ((open || req.durationMs !== undefined) && (!Number.isSafeInteger(req.durationMs)
+          || Math.round(player.duration*1000) !== req.durationMs)) return;
       if (!Array.isArray(req.tracks) || req.tracks.length !== active.length || active.length < 1 || active.length > 2
           || new Set(req.tracks.map(t => t?.id)).size !== active.length
           || !active.every(t => req.tracks.some(expected => expected?.id === t.id

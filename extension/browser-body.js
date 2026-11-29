@@ -434,6 +434,9 @@ globalThis.VesperBrowserBody = (() => {
       length: t.retainedBytes
     }));
 
+    const durationMs = tracks.some(t => t.ended === false) ? Math.round(player.duration*1000) : undefined;
+    if (durationMs !== undefined && (!Number.isSafeInteger(durationMs) || durationMs <= 0 || durationMs > 604800000
+        || tracks.some(t => t.durationMs !== durationMs))) throw new Error('The selected finite playback duration changed.');
     const snapshot = tracks.map(t => ({ id: t.id, revision: t.revision, length: t.retainedBytes }));
     if (snapshot.some(t => typeof t.id !== 'string' || !Number.isSafeInteger(t.revision) || t.revision < 0))
       throw new Error('Refresh the playback copy before downloading.');
@@ -450,7 +453,7 @@ globalThis.VesperBrowserBody = (() => {
     function readSnapshot(query) {
       if (signal?.aborted || !isCurrent()) throw new Error('The selected playback changed.');
       player.removeAttribute('data-vesper-mse-export-chunk');
-      player.setAttribute('data-vesper-mse-export-query', JSON.stringify({ ...query, tracks: snapshot }));
+      player.setAttribute('data-vesper-mse-export-query', JSON.stringify({ ...query, tracks: snapshot, ...(durationMs !== undefined ? {durationMs} : {}) }));
       try {
         player.dispatchEvent(new Event('vesper-mse-export-request', { bubbles: true, composed: true }));
         const raw = player.getAttribute('data-vesper-mse-export-chunk');
@@ -476,10 +479,13 @@ globalThis.VesperBrowserBody = (() => {
         outputContainer,
         length: totalEstimate,
         tracks: trackSpecs,
+        ...(durationMs !== undefined ? {expectedPlaybackMs:durationMs} : {}),
         ...(mediaCheck ? { mediaCheck } : {})
       });
       transferId = begin.transferId;
       requireNativeBegin(begin, mediaCheck);
+      if (durationMs !== undefined && begin.expectedPlaybackMs !== durationMs)
+        throw new Error('Update the native VESPER helper to verify finite playback snapshots.');
       const buffer = new Uint8Array(CHUNK);
       let used = 0, activeTrackIdx = 0;
 
@@ -795,6 +801,9 @@ globalThis.VesperBrowserBody = (() => {
         phase = 'finished';
       } else if (operation === 'begin' && phase === 'new') {
         const hasLen = message.length !== undefined && message.length !== null;
+        if (message.expectedPlaybackMs !== undefined && (!Number.isSafeInteger(message.expectedPlaybackMs)
+            || message.expectedPlaybackMs <= 0 || message.expectedPlaybackMs > 604800000 || !Array.isArray(message.tracks)
+            || !hasLen || message.automatic === true)) return refuse('Invalid finite playback metadata.');
         if (message.mediaCheck !== undefined && !['mp4', 'webm'].includes(message.mediaCheck)
             || (hasLen && (!Number.isSafeInteger(message.length) || message.length < 1 || message.length > MAX_BYTES))
             || typeof message.fileName !== 'string' || !message.fileName || message.fileName.length > 255
@@ -818,6 +827,7 @@ globalThis.VesperBrowserBody = (() => {
           ...(typeof message.pageUrl === 'string' ? { pageUrl: message.pageUrl } : {}),
           ...(typeof message.outputContainer === 'string' ? { outputContainer: message.outputContainer } : {}),
           ...(Array.isArray(message.tracks) ? { tracks: message.tracks } : {}),
+          ...(message.expectedPlaybackMs !== undefined ? {expectedPlaybackMs:message.expectedPlaybackMs} : {}),
           automatic: message.automatic === true,
           ...(message.mediaCheck ? { mediaCheck: message.mediaCheck } : {})
         });

@@ -54,6 +54,8 @@ public sealed record MediaMergePlan
     public bool RequireAudio { get; init; } = true;
     public bool RequireVideo { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? ExpectedPlaybackMs { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public MediaMergeMetadata? Metadata { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public MediaTimeRange? ClipRange { get; init; }
@@ -98,6 +100,7 @@ public sealed record MediaMergePlan
             var sb = new StringBuilder();
             sb.Append(Version).Append('|').Append(Provider).Append('|').Append(MediaId).Append('|').Append(OutputContainer)
               .Append('|').Append(RequireAudio).Append('|').Append(RequireVideo);
+            if (ExpectedPlaybackMs is long expected) sb.Append("|P:").Append(expected);
             if (OutputRange is not null) sb.Append("|O:").Append(JsonSerializer.Serialize(OutputRange));
             if (ClipRange is not null) sb.Append("|C:").Append(JsonSerializer.Serialize(ClipRange));
             foreach (var t in Tracks)
@@ -157,6 +160,9 @@ public sealed record MediaMergePlan
                 || (value.Provider?.Length ?? 0) > 80 || (value.MediaId?.Length ?? 0) > 256) return false;
             if (value.Metadata is { } metadata && !ValidMetadata(metadata)) return false;
             bool segmented = value.Tracks.Any(track => track?.Source is not null);
+            if (value.ExpectedPlaybackMs is not null && (value.ExpectedPlaybackMs is < 1 or > 604800000
+                || value.Provider != "browser" || segmented || value.ClipRange is not null || value.OutputRange is not null
+                || value.Subtitles.Count != 0)) return false;
             bool muxed = value.Tracks.Any(track => track?.Role == "muxed");
             int expectedVersion = segmented ? 2 : value.Subtitles.Count > 0 || muxed ? 3 : 1;
             if (value.Version != expectedVersion) return false;

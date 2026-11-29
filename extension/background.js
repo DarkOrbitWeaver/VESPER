@@ -675,9 +675,10 @@ function sourceLifetime(source) {
 }
 
 function pruneSourceList(sources, now = Date.now()) {
-  return (Array.isArray(sources) ? sources : [])
-    .filter(source => Number.isFinite(source.seen) && source.seen >= now - sourceLifetime(source) && source.seen <= now + 1000)
-    .slice(-MAX_SOURCES);
+  const fresh = (Array.isArray(sources) ? sources : [])
+    .filter(source => Number.isFinite(source.seen) && source.seen >= now - sourceLifetime(source) && source.seen <= now + 1000);
+  const binary = new Set(fresh.filter(source => source.binaryRange).slice(-8));
+  return fresh.filter(source => !source.binaryRange || binary.has(source)).slice(-MAX_SOURCES);
 }
 
 // How strongly one observed request suggests it carries the selected player's media. Strength only
@@ -945,12 +946,14 @@ function watchTabForManifests(tabId) {
       if (/\.(m3u8|mpd)(\?|$)/i.test(details.url)) return;
       return observeMediaResponse({ ...details, typedManifest: true });
     }
-    if (!/^(?:audio|video)\//i.test(type) || DIRECT.test(details.url)) return;
+    const binary = isBinaryRangeMime(type.split(';')[0].trim().toLowerCase());
+    if ((!/^(?:audio|video)\//i.test(type) && !binary) || DIRECT.test(details.url)) return;
     // Segment/range responses must never become full-file suggestions just because
     // their MIME says video. The normal observer still validates headers and kind.
     const url = VesperPlayerSource.http(details.url);
-    if (!url || isPartialMediaUrl(url) && !queryByteRange(url)
-        || VesperIntelligence.sourceKind(url.href, type) === 'fragment') return;
+    const slice = mediaSliceRange(url, Number(details.responseHeaders?.find(h => h.name.toLowerCase() === 'content-length')?.value));
+    if (!url || isPartialMediaUrl(url) && !slice
+        || VesperIntelligence.sourceKind(url.href, type) === 'fragment' && !slice) return;
     return observeMediaResponse(details);
   };
   try {
@@ -1105,12 +1108,31 @@ function queryByteRange(url) {
   return null;
 }
 
+const TYPED_RANGE_MIME = new Set(['video/mp4','audio/mp4','audio/m4a','audio/x-m4a','video/webm','audio/webm']);
+function isBinaryRangeMime(mime) { return ['application/mp4','application/octet-stream','binary/octet-stream'].includes(mime); }
+function rangeMime(mime) { return TYPED_RANGE_MIME.has(mime) || isBinaryRangeMime(mime); }
+
+function mediaSliceRange(url, contentLength) {
+  if (!url) return null;
+  const starts = url.searchParams.getAll('bytestart'), ends = url.searchParams.getAll('byteend'), ranges = url.searchParams.getAll('range');
+  if (starts.length > 1 || ends.length > 1 || ranges.length > 1 || ranges.length && (starts.length || ends.length)) return null;
+  const pair = queryByteRange(url);
+  if (pair) return pair;
+  let start, end;
+  if (starts.length === 1 && !ends.length && /^\d+$/.test(starts[0]) && Number.isSafeInteger(contentLength) && contentLength > 0) {
+    start = Number(starts[0]); end = start + contentLength - 1;
+  } else if (ranges.length === 1 && /^\d+-\d+$/.test(ranges[0])) {
+    [start,end] = ranges[0].split('-').map(Number);
+  }
+  return Number.isSafeInteger(start) && Number.isSafeInteger(end) && start >= 0 && end >= start && end < MAX_MEDIA_RANGE_LENGTH ? {start,end} : null;
+}
+
 function isRangedMediaCandidate(source) {
   const url = VesperPlayerSource.http(source.url);
   const length = source.bytes ?? source.minimumLength;
   return source.kind === 'direct' && source.rangeResource === true && !source.conflictingValidator
     && Number.isSafeInteger(length) && length > 0 && length <= MAX_MEDIA_RANGE_LENGTH
-    && ['video/mp4', 'audio/mp4', 'audio/m4a', 'audio/x-m4a', 'video/webm', 'audio/webm'].includes(source.mime)
+    && rangeMime(source.mime)
     && !!url && !isPartialMediaUrl(url);
 }
 
@@ -1119,11 +1141,11 @@ function observedSliceCandidates(sources, witnessed) {
   const groups = new Map();
   for (const source of sources) {
     if (!(source.rangeResource || source.querySlice)
-        || !['video/mp4', 'audio/mp4', 'audio/m4a', 'audio/x-m4a', 'video/webm', 'audio/webm'].includes(source.mime)
+        || !rangeMime(source.mime)
         || !Number.isSafeInteger(source.rangeStart) || !Number.isSafeInteger(source.rangeEnd)) continue;
     const url = VesperPlayerSource.http(source.url);
     if (!url || url.hash || url.username || url.password) continue;
-    const range = queryByteRange(url);
+    const range = mediaSliceRange(url, source.rangeEnd - source.rangeStart + 1);
     const conflictingRange = range && (range.start !== source.rangeStart || range.end !== source.rangeEnd);
     const parts = url.search.slice(1).split('&');
     const kept = parts.filter(part => part && !/^(?:bytestart|byteend|range)=/i.test(part));
@@ -1161,7 +1183,7 @@ function observedSliceCandidates(sources, witnessed) {
 }
 
 function isWholeDirectSource(source) {
-  if (!source.wholeRepresentation || source.kind !== 'direct') return false;
+  if (!source.wholeRepresentation || source.kind !== 'direct' || source.binaryRange) return false;
   const url = VesperPlayerSource.http(source.url);
   if (!url || isPartialMediaUrl(url)) return false;
   return /^(?:audio|video)\//i.test(source.mime || '') || DIRECT.test(url.href);
@@ -1340,27 +1362,16 @@ const observeMediaResponse = (details) => {
   const validator = !isPlaylist && (!encoding || encoding === 'identity')
     && (details.statusCode === 200 && !range || validRange)
     && rawTag && /^"[^"\x00-\x20\x7f]{1,254}"$/.test(rawTag) ? rawTag : null;
-  if (!isPlaylist && !(details.type === 'media' || DIRECT.test(details.url) || /^(?:audio|video)\//i.test(type))) return;
   const mime = type.split(';')[0].trim().toLowerCase();
+  const binary = !isPlaylist && isBinaryRangeMime(mime);
   const sliceUrl = details.statusCode === 200 && !range
-    && ['video/mp4', 'audio/mp4', 'video/webm', 'audio/webm'].includes(mime)
+    && rangeMime(mime)
     && (details.url.includes('bytestart=') || details.url.includes('range='))
     ? VesperPlayerSource.http(details.url) : null;
-  const slice = sliceUrl && (queryByteRange(sliceUrl) || (() => {
-    const start = sliceUrl.searchParams.get('bytestart');
-    if (/^\d+$/.test(start || '') && !sliceUrl.searchParams.has('byteend')
-        && Number.isSafeInteger(contentLength) && contentLength > 0) {
-      const s = Number(start), e = s + contentLength - 1;
-      if (Number.isSafeInteger(e)) return { start: s, end: e };
-    }
-    const r = sliceUrl.searchParams.get('range');
-    if (r && /^\d+-\d+$/.test(r)) {
-      const [s, e] = r.split('-').map(Number);
-      if (Number.isSafeInteger(s) && Number.isSafeInteger(e) && e >= s) return { start: s, end: e };
-    }
-    return null;
-  })());
+  const slice = sliceUrl && mediaSliceRange(sliceUrl, contentLength);
   const querySlice = !!slice && (contentLength === null || contentLength === slice.end - slice.start + 1);
+  const binaryRange = binary && !!(validRange || querySlice);
+  if (!isPlaylist && !(details.type === 'media' || DIRECT.test(details.url) || /^(?:audio|video)\//i.test(type) || binaryRange)) return;
   return addSource(details.tabId, {
     url: details.url,
     kind: VesperPlayerSource.kind(details.url, type), mime, bytes, validator,
@@ -1374,7 +1385,8 @@ const observeMediaResponse = (details) => {
     corsExposeEtag: (header('access-control-expose-headers') || '').split(',').some(name => name.trim().toLowerCase() === 'etag'),
     corsExposeWildcard: (header('access-control-expose-headers') || '').split(',').some(name => name.trim() === '*'),
     // This means headers describe the whole representation; VESPER still fetches and validates the URL itself.
-    wholeRepresentation: !isPlaylist && (details.statusCode === 200 && !range && !querySlice || fullRange),
+    wholeRepresentation: !isPlaylist && !binaryRange && (details.statusCode === 200 && !range && !querySlice || fullRange),
+    ...(binaryRange ? {binaryRange:true} : {}),
     rangeResource: !isPlaylist && !!validRange,
     querySlice,
     rangeStart: validRange ? rangeStart : querySlice ? slice.start : null,

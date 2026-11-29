@@ -170,6 +170,50 @@ public sealed class BrowserBodyTests
     }
 
     [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FinitePlaybackCopyRequiresIndependentSampleDurationBeforePublication(bool incomplete)
+    {
+        using var h = new Harness();
+        byte[] bytes = DashTransferTests.Fixture("video-only.mp4");
+        using var input = new MemoryStream(bytes);
+        var track = Assert.Single(Mp4Demuxer.Read(input, input.Length, default));
+        long duration = (long)Math.Round(track.DurationSeconds * 1000);
+        long requested = incomplete ? duration + 4000 : duration;
+        var begin = new BrowserBodyRequest("begin", Transfer, Origin, "finite.mp4", bytes.Length,
+            Automatic: false, Tracks: [new("video", "mp4", bytes.Length)], OutputContainer: "mp4",
+            ExpectedPlaybackMs: requested);
+        Assert.False((await Send(h, begin with { Automatic = true })).Ok);
+        var ready = await Send(h, begin);
+        Assert.True(ready.Ok, ready.Message);
+        Assert.Equal(requested, JsonSerializer.SerializeToElement(ready.Data, BridgeProtocol.Json).GetProperty("expectedPlaybackMs").GetInt64());
+        Assert.False((await Send(h, begin with { ExpectedPlaybackMs = requested + 1 })).Ok);
+        for (int offset = 0; offset < bytes.Length; offset += BrowserBodyReceiver.ChunkBytes)
+            Assert.True((await Send(h, Append(offset, bytes.AsSpan(offset, Math.Min(BrowserBodyReceiver.ChunkBytes, bytes.Length - offset)).ToArray()))).Ok);
+        Guid id = AcceptedId(await Send(h, Finish()));
+        var finished = await h.WaitForStateAsync(id, incomplete ? JobState.NeedsAttention : JobState.Completed);
+        Assert.Equal(!incomplete, File.Exists(finished.FinalPath));
+    }
+
+    [Fact]
+    public void FinitePlaybackValidationRejectsHolesOverlapsAndShortTracks()
+    {
+        var track = new DemuxedTrack { Kind = TrackKind.Video, Timescale = 1000 };
+        track.Samples.AddRange(Enumerable.Range(0, 30).Select(i => new TrackSample
+            { Dts = i * 100, Duration = 100, Size = 32, Key = i == 0 }));
+        Assert.True(MediaTrackProbe.MatchesFinitePlayback(track, 3000, default));
+        Assert.False(MediaTrackProbe.MatchesFinitePlayback(track, 5000, default));
+        var last = track.Samples[^1]; last.Duration = 0; track.Samples[^1] = last;
+        Assert.False(MediaTrackProbe.MatchesFinitePlayback(track, 3000, default));
+        last.Duration = 100; track.Samples[^1] = last;
+        for (int i = 1; i < track.Samples.Count; i++)
+        {
+            var sample = track.Samples[i]; sample.Dts += 500; track.Samples[i] = sample;
+        }
+        Assert.False(MediaTrackProbe.MatchesFinitePlayback(track, 3500, default));
+    }
+
+    [Theory]
     [InlineData("muxed.webm", "muxed", false)]
     [InlineData("video-only.webm", "video", false)]
     [InlineData("quiet-track.webm", "audio", false)]

@@ -425,9 +425,17 @@ public static class BridgeProtocol
                 if (tracks?.All(track => track.Length is not null) == true && length is long total
                     && tracks.Sum(track => track.Length!.Value) != total) return false;
 
+                long? expectedPlaybackMs = null;
+                if (root.TryGetProperty("expectedPlaybackMs", out var playback))
+                {
+                    if (playback.ValueKind != JsonValueKind.Number || !playback.TryGetInt64(out long duration)
+                        || duration is < 1 or > 604800000 || automatic || length is null
+                        || tracks is not { Count: >= 1 and <= 2 } || tracks.Any(t => t.Length is null)) return false;
+                    expectedPlaybackMs = duration;
+                }
                 request = new(operation, transferId!, page.AbsoluteUri, FileNames.Sanitize(name), length,
                     Session: session, VerifyMp4: verifyMp4, Automatic: automatic, Tracks: tracks,
-                    PageUrl: pageUrl, OutputContainer: outputContainer, VerifyWebm: verifyWebm);
+                    PageUrl: pageUrl, OutputContainer: outputContainer, VerifyWebm: verifyWebm, ExpectedPlaybackMs: expectedPlaybackMs);
                 return true;
             }
             case "append":

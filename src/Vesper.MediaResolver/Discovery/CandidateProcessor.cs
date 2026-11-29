@@ -110,7 +110,8 @@ internal sealed class CandidateProcessor
         {
             bool rangedWitness = c.HasRangeEvidence;
             string witnessedMime = c.MimeType?.ToLowerInvariant() ?? "video/mp4";
-            if (rangedWitness && witnessedMime is not ("video/mp4" or "audio/mp4" or "audio/m4a" or "audio/x-m4a" or "video/webm" or "audio/webm"))
+            bool binaryRange = rangedWitness && witnessedMime is ("application/mp4" or "application/octet-stream" or "binary/octet-stream");
+            if (rangedWitness && !binaryRange && witnessedMime is not ("video/mp4" or "audio/mp4" or "audio/m4a" or "audio/x-m4a" or "video/webm" or "audio/webm"))
                 return new(null, null, MediaErrors.NoMedia("The observed range uses an unsupported media type.", false));
             byte[]? start = null;
             ProbeResult probe;
@@ -156,11 +157,16 @@ internal sealed class CandidateProcessor
             string ctype = probe.ContentType?.ToLowerInvariant() ?? "";
             if (ctype.Contains("mpegurl") || ctype.Contains("dash+xml"))
                 return new(null, null, null, true);
-            if (!IsMedia(probe, c))
+            if (!binaryRange && !IsMedia(probe, c))
                 return new(null, null, MediaErrors.NoMedia($"{UrlRedactor.Redact(c.Url)} is not media (content-type '{ctype}')", false));
             DirectMediaFacts? facts = null;
             bool layoutUnverified = false;
-            if (IsMp4(probe, c))
+            bool binaryMp4 = binaryRange && start is { Length: >= 8 } && start.AsSpan(4,4).SequenceEqual("ftyp"u8);
+            bool binaryWebm = binaryRange && witnessedMime != "application/mp4" && start is { Length: >= 4 }
+                && start.AsSpan(0,4).SequenceEqual(new byte[] { 0x1a, 0x45, 0xdf, 0xa3 });
+            if (binaryRange && !binaryMp4 && !binaryWebm)
+                return new(null, null, MediaErrors.NoMedia("The binary range has no recognizable complete media container.", false));
+            if (binaryMp4 || !binaryRange && IsMp4(probe, c))
             {
                 if (Mp4HeaderFacts.DirectFileProblem(c.Url, probe, start, out layoutUnverified) is { } problem)
                     return new(null, null, problem);
@@ -169,12 +175,18 @@ internal sealed class CandidateProcessor
                     return new(null, null, MediaErrors.NoMedia("MP4 sample offsets refer to bytes outside the resource.", true));
 
             }
-            else if (start is not null && (CodecInfo.ContainerFromMime(ctype) ?? ExtensionOf(probe, c)) == "webm")
+            else if (start is not null && (binaryWebm || (CodecInfo.ContainerFromMime(ctype) ?? ExtensionOf(probe, c)) == "webm"))
                 facts = WebmHeaderFacts.Read(start, probe.ContentLength);
             else if (start is not null && (CodecInfo.ContainerFromMime(ctype) ?? ExtensionOf(probe, c)) is "ogg" or "oga" or "ogv" or "opus")
                 facts = ReadOggAudioFacts(start);
             if (facts is { Encrypted: true })
                 return new(null, null, MediaErrors.Drm($"{UrlRedactor.Redact(c.Url)} declares encrypted tracks"));
+            // Normalize only after the original response identity and container are checked.
+            if (binaryRange && facts is not null)
+            {
+                witnessedMime = (facts.HasVideo ? "video/" : "audio/") + (binaryWebm ? "webm" : "mp4");
+                probe = probe with { ContentType = witnessedMime };
+            }
             if (rangedWitness && !CanUseRangedFile(facts, witnessedMime))
                 return new(null, null, MediaErrors.NoMedia("The ranged source could not be verified as a complete media file.", false));
             return new(probe, facts, null, Mp4LayoutUnverified: layoutUnverified);
