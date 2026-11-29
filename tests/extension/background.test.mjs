@@ -1861,6 +1861,45 @@ test('controlled HTTP player recovers only its byte-slice family, not neighborin
   }
 });
 
+test('native digest-pinned source survives observation eviction but not contradiction or player change', async () => {
+  const page='https://www.instagram.com/reel/FixtureCode/';
+  const url='https://video.fbcdn.net/verified.mp4?signature=one';
+  const urlDigest=Buffer.from(await webcrypto.subtle.digest('SHA-256',new TextEncoder().encode(url))).toString('hex');
+  for (const mode of ['progress','eviction','contradiction','changed-player','unproven']) {
+    const sender={url:page,tab:{id:199},frameId:0,documentId:'pinned-range'};
+    const scope={pageUrl:page,playerPageUrl:page,playerUrl:'blob:https://www.instagram.com/player',
+      playerKey:'player-1',generation:1,mediaChangedAt:Date.now(),playerHasMedia:true,multiplePlayers:false,
+      serviceWorkerPlayback:true,playerFacts:{durationSeconds:61,height:720,kind:'video'}};
+    const reply=checkedSource(61);
+    if(mode!=='unproven')Object.assign(reply.data,{wholeObjectResources:[{urlDigest,bytes:700000}],
+      formatsExpireAt:new Date(Date.now()+60000).toISOString(),deliveryFingerprint:'a'.repeat(64)});
+    const app=load({'media-options':{ok:false,code:'browser-context'},'media-range-options':reply,'media-select':{ok:true}});
+    const report=(address,start,total)=>app.onMedia({url:total ? address : address+(address.includes('?')?'&':'?')+'bytestart='+start+'&byteend='+(start+99999),
+      tabId:199,frameId:0,documentId:sender.documentId,method:'GET',statusCode:total?206:200,type:'xmlhttprequest',timeStamp:Date.now(),
+      responseHeaders:responseHeaders({'Content-Type':'video/mp4','Content-Length':'100000',
+        ...(total?{'Content-Range':'bytes '+start+'-'+(start+99999)+'/'+total}:{})})});
+    try{
+      await report(url,0);
+      const options=await app.message({type:'media-options',...scope},sender);
+      assert.equal(options.ok,true,mode+': '+JSON.stringify(options));
+      assert.equal(options.data.sourceChoices.length,1,mode);
+      if(mode==='eviction'||mode==='unproven'){
+        for(let i=0;i<27;i++)await report('https://video.fbcdn.net/other-'+i+'.mp4',0);
+      }else if(mode==='contradiction')await report(url,1000,800000);
+      else await report(url,100000);
+      const selected=await app.message({type:'media-source-select',...scope,
+        generation:mode==='changed-player'?2:1,sourceChoice:options.data.sourceChoices[0].token},sender);
+      const allowed=mode==='progress'||mode==='eviction';
+      assert.equal(selected.ok,allowed,mode);
+      if(allowed){
+        const submitted=await app.message({type:'media-select',...scope,mediaSession:reply.data.mediaSession,formatChoice:0,mode:'download'},sender);
+        assert.equal(submitted.ok,true,mode);
+      }
+      assert.equal(app.sent.filter(r=>r.type==='media-select').length,allowed?1:0,mode);
+    }finally{app.stopWorker();}
+  }
+});
+
 test('Meta range groups preserve every member witness and require independent confirmation', async () => {
   const page='https://www.instagram.com/reel/FixtureCode/';
   const sender={url:page,tab:{id:199},frameId:0,documentId:'meta-range-group'};

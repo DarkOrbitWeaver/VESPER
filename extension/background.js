@@ -456,6 +456,32 @@ function evidenceSignature(item) {
     item.minimumLength, item.wholeRepresentation === true, item.unexpectedRange === true]);
 }
 
+// A native whole-object proof survives range progression and observation-ring
+// eviction. This applies only to an explicitly confirmed, scoped source.
+async function pinnedObjectEvidence(selection) {
+  const proof = selection.objectProof;
+  if (!selection.independentObject || !proof || !Number.isFinite(proof.expiresAt)
+      || proof.expiresAt <= Date.now() || !Array.isArray(proof.resources)
+      || !/^[a-f0-9]{64}$/i.test(proof.fingerprint || '')) return null;
+  const members = [];
+  for (const item of selection.group || [selection]) {
+    const url = byteSliceFamily(item.url);
+    if (!url || url !== item.url || !isRangedMediaCandidate(item)) return null;
+    const digest = await evidenceDigest(url);
+    const resource = proof.resources.find(value => value?.urlDigest?.toLowerCase() === digest);
+    if (!resource || !Number.isSafeInteger(resource.bytes) || resource.bytes <= 0
+        || resource.bytes > MAX_MEDIA_RANGE_LENGTH || (item.bytes != null && item.bytes !== resource.bytes)
+        || (item.minimumLength || 0) > resource.bytes) return null;
+    members.push({digest, bytes:resource.bytes, mime:item.mime, validator:item.validator ?? null});
+  }
+  if (!members.length || members.length > 5) return null;
+  return {kind:'pinned-observed', members, expiresAt:proof.expiresAt,
+    independentObject:true, independentDirect:selection.independentDirect === true,
+    independentControlled:selection.independentControlled !== false,
+    independentSinglePlayer:selection.independentSinglePlayer === true,
+    independentWorker:selection.independentWorker === true};
+}
+
 async function formatEvidence(selection, selectedEvidence) {
   if (selection.workerDeclaration) return { kind: 'worker-declaration', digest: await evidenceDigest(selection.url) };
   if (selection.workerObserved) return { kind: 'worker-observed', digest: await evidenceDigest(selection.workerEvidence),
@@ -504,6 +530,25 @@ async function matchesFormatEvidence(guard, message, sender) {
     const sources = workerObservedCandidates(state.sources, sender.documentId, frame, guard.changedAt, now, guard.player);
     return !!sources && await evidenceDigest(workerCandidateSnapshot(sources)) === guard.digest
       && sources.every(source => !matchesNeverCaptureHost({url:source.url,referrer:sender.url}));
+  }
+  if (guard.kind === 'pinned-observed') {
+    if (!guard.independentObject || !Number.isFinite(guard.expiresAt) || guard.expiresAt <= now
+        || !Array.isArray(guard.members) || !guard.members.length || guard.members.length > 5) return false;
+    for (const source of state.sources) {
+      if (source.documentId !== sender.documentId || (source.frameId ?? 0) !== frame) continue;
+      const family = byteSliceFamily(source.url);
+      if (!family) continue;
+      const digest = await evidenceDigest(family);
+      const member = guard.members.find(item => item.digest === digest);
+      if (!member) continue;
+      if (source.conflictingValidator || source.unexpectedRange
+          || source.validator && source.validator !== member.validator
+          || source.mime && source.mime !== member.mime
+          || !source.querySlice && source.bytes != null && source.bytes !== member.bytes
+          || Number.isSafeInteger(source.rangeEnd) && source.rangeEnd >= member.bytes
+          || matchesNeverCaptureHost({url:source.url,referrer:sender.url})) return false;
+    }
+    return true;
   }
   if (guard.kind !== 'observed' || !Array.isArray(guard.members) || !guard.members.length || guard.members.length > MAX_SOURCES) return false;
   const sources = await Promise.all(state.sources.filter(source => source.documentId === sender.documentId
@@ -1368,7 +1413,10 @@ function rememberSourceSelections(sources, context) {
       wholeRepresentation: source.wholeRepresentation, group: source.group,
       sliceEvidence: source.sliceEvidence, experienceCase: source.experienceCase,
       workerDeclaration: source.workerDeclaration === true, workerObserved: source.workerObserved === true,
-      expires: now + 60_000, verified: context.signed ? undefined : source.verified });
+      expires: now + 60_000, verified: context.signed ? undefined : source.verified,
+      objectProof: context.independentObject && Array.isArray(source.verified?.data?.wholeObjectResources)
+        ? {resources:source.verified.data.wholeObjectResources, fingerprint:source.verified.data.deliveryFingerprint,
+           expiresAt:Date.parse(source.verified.data.formatsExpireAt || '')} : null });
     if (source.workerDeclaration || source.workerObserved) return {
       token, requiresConfirmation: true, requiresDeclaration: source.workerDeclaration === true,
       label: source.workerDeclaration ? 'Declared ' + source.kind.toUpperCase() + ' stream'
@@ -2443,20 +2491,25 @@ async function selectBrowserFile(message, sender) {
 async function selectMediaSource(message, sender) {
   const token = message.sourceChoice;
   const selection = sourceSelections.get(token);
+  const refuse = reason => {
+    const page = mediaPage(message, sender);
+    if (page) developmentStep(message, sender, page, 'source-selection', 'source-selection-refused', {reason});
+    return expiredFormats();
+  };
   if (!selection || selection.expires <= Date.now()) {
     sourceSelections.delete(token);
-    return { ok: false, code: 'expired-selection', message: 'Refresh the formats for the current video.' };
+    return refuse('token-expired');
   }
-  if (message.serviceWorkerPlayback === true && !selection.independentObject) return expiredFormats();
+  if (message.serviceWorkerPlayback === true && !selection.independentObject) return refuse('controlled-playback');
   if (selection.independentObject && ((message.serviceWorkerPlayback === true) !== (selection.independentControlled !== false) || sender.tab?.incognito
       || selection.independentSinglePlayer && message.multiplePlayers !== false
-      || selection.independentWorker && (message.workerMediaSource !== true || message.multiplePlayers !== false))) return expiredFormats();
+      || selection.independentWorker && (message.workerMediaSource !== true || message.multiplePlayers !== false))) return refuse('player-context');
   const page = mediaPage(message, sender);
   if (!page || selection.tab !== sender.tab?.id || selection.frame !== (sender.frameId ?? 0)
       || selection.documentId !== sender.documentId || selection.identity !== VesperPlayerSource.identity(page.href)
       || selection.generation !== message.generation || selection.playerKey !== message.playerKey || selection.playerUrl !== (message.playerUrl || '')) {
     sourceSelections.delete(token);
-    return { ok: false, code: 'expired-selection', message: 'Refresh the formats for the current video.' };
+    return refuse('scope-changed');
   }
   sourceSelections.delete(token);
   if (selection.workerDeclaration) {
@@ -2484,8 +2537,8 @@ async function selectMediaSource(message, sender) {
       && source.validator === selected.validator && source.bytes === selected.bytes && source.mime === selected.mime));
   const selectedEvidence = (selection.group || [selection]).flatMap(item =>
     item.sliceEvidence?.map(source => ({...source, sliceWitness:true})) || [item]);
-  if (!selectedEvidence.every(current))
-    return { ok: false, code: 'expired-selection', message: 'Refresh the formats for the current video.' };
+  const pinned = await pinnedObjectEvidence(selection);
+  if (!pinned && !selectedEvidence.every(current)) return refuse('witness-changed');
   if (selection.workerObserved) {
     const stillEligible = workerObservedCandidates(state.sources, selection.documentId, selection.frame,
       selection.workerChangedAt, now, selection.workerPlayerFacts);
@@ -2509,8 +2562,8 @@ async function selectMediaSource(message, sender) {
       return { ok: false, code: 'source-changed', message: 'The detected stream could not be matched to this playback.' };
     return bindFormatSession(reply, message, sender, await formatEvidence(selection));
   }
-  const guard = await formatEvidence(selection, selectedEvidence);
-  if (!await matchesFormatEvidence(guard, message, sender)) return expiredFormats();
+  const guard = pinned || await formatEvidence(selection, selectedEvidence);
+  if (!await matchesFormatEvidence(guard, message, sender)) return refuse('guard-changed');
   const auth = await mediaAuthorization(page.href, sender, { userGesture: true,
     candidateUrls: (selection.group || [selection]).map(source => source.url) });
   // Signed choices get a fresh check so changing sign-in permissions cannot reuse the earlier session.
@@ -2522,8 +2575,10 @@ async function selectMediaSource(message, sender) {
       && (selection.independentObject ? !independentMediaMatch(selection.playerFacts,reply)
         : !VesperMediaEvidence.matchesPlayback(selection.playerFacts || {}, VesperMediaEvidence.mediaFacts(reply))))
     return { ok: false, code: 'source-changed', message: 'The selected source no longer matches this playback.' };
+  if (pinned && (!reply?.ok || reply.data?.deliveryFingerprint !== selection.objectProof.fingerprint
+      || !Array.isArray(reply.data?.wholeObjectResources))) return refuse('proof-changed');
   const finalGuard = { ...guard, signed: auth.authorized === true };
-  if (!await matchesFormatEvidence(finalGuard, message, sender)) return expiredFormats();
+  if (!await matchesFormatEvidence(finalGuard, message, sender)) return refuse('final-guard-changed');
   if (selection.experienceCase && reply?.ok && reply.data?.choices?.length)
     await VesperExperience.note(page.hostname, 'observed-lookup-v2', 'verified', Date.now(), selection.experienceCase).catch(() => {});
   return bindFormatSession(reply, message, sender, finalGuard);

@@ -496,8 +496,9 @@ public sealed class BrowserBridgeTests
         bool generatedReference = Environment.GetEnvironmentVariable("VESPER_QA_GENERATED_REFERENCE") == "1";
         string? generatedPath = generatedReference ? Path.Combine(root, "generated-source.zip") : null;
         bool socialReference = Environment.GetEnvironmentVariable("VESPER_QA_SOCIAL_REFERENCE") == "1";
-        bool metaReference = Environment.GetEnvironmentVariable("VESPER_QA_META_REFERENCE") == "1";
-        string url = metaReference ? "https://www.instagram.com/reels/DgEoaD8hkpt/" : socialReference ? "https://www.tiktok.com/@nasa/video/7665075736742530317"
+        string? metaCase = Environment.GetEnvironmentVariable("VESPER_QA_META_REFERENCE");
+        bool metaReference = metaCase is "1" or "previous";
+        string url = metaCase == "previous" ? "https://www.instagram.com/reels/Ddjcc4HyUIX/" : metaReference ? "https://www.instagram.com/reels/DgEoaD8hkpt/" : socialReference ? "https://www.tiktok.com/@nasa/video/7665075736742530317"
             : "https://interactive-examples.mdn.mozilla.net/media/cc0-videos/flower.webm";
         try
         {
@@ -589,6 +590,49 @@ public sealed class BrowserBridgeTests
                     try { await decode.WaitForExitAsync(ct); }
                     finally { if (!decode.HasExited) decode.Kill(entireProcessTree: true); }
                     Assert.True(decode.ExitCode == 0, await decodeErr);
+                    if (Environment.GetEnvironmentVariable("VESPER_QA_META_FRAMES") == "1")
+                    {
+                        var proof = row.GetProperty("frameProof");
+                        Assert.True(proof.TryGetProperty("frames", out var frames), proof.GetRawText());
+                        Assert.Equal(3, frames.GetArrayLength());
+                        foreach (var frame in frames.EnumerateArray())
+                        {
+                            double time = frame.GetProperty("time").GetDouble();
+                            int[] luma = frame.GetProperty("luma").EnumerateArray().Select(pixel => pixel.GetInt32()).ToArray();
+                            Assert.Equal(1024, luma.Length);
+                            double best = double.PositiveInfinity;
+                            // The remuxer may normalize the initial presentation timestamp.
+                            foreach (double offset in new[] { 0.0, -0.12, 0.12 })
+                            {
+                                using var extract = new Process();
+                                extract.StartInfo = new ProcessStartInfo("ffmpeg")
+                                {
+                                    UseShellExecute = false, CreateNoWindow = true,
+                                    RedirectStandardOutput = true, RedirectStandardError = true
+                                };
+                                foreach (string arg in new[] { "-v", "error", "-ss",
+                                    Math.Max(0, time + offset).ToString("F6", System.Globalization.CultureInfo.InvariantCulture),
+                                    "-i", snapshot.FinalPath!, "-frames:v", "1", "-vf", "scale=32:32:flags=area",
+                                    "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1" })
+                                    extract.StartInfo.ArgumentList.Add(arg);
+                                Assert.True(extract.Start());
+                                using var bytes = new MemoryStream();
+                                Task read = extract.StandardOutput.BaseStream.CopyToAsync(bytes, ct);
+                                Task<string> err = extract.StandardError.ReadToEndAsync(ct);
+                                try { await Task.WhenAll(read, extract.WaitForExitAsync(ct)); }
+                                finally { if (!extract.HasExited) extract.Kill(entireProcessTree: true); }
+                                Assert.True(extract.ExitCode == 0, await err);
+                                byte[] rgb = bytes.ToArray();
+                                if (rgb.Length != luma.Length * 3) continue;
+                                double diff = 0;
+                                for (int p = 0; p < luma.Length; p++)
+                                    diff += Math.Abs(luma[p] - Math.Round(.299 * rgb[p * 3] + .587 * rgb[p * 3 + 1] + .114 * rgb[p * 3 + 2]));
+                                best = Math.Min(best, diff / luma.Length);
+                            }
+                            Console.WriteLine($"Browser/output frame comparison at {time:F3}s: mean absolute luma error {best:F2}/255.");
+                            Assert.InRange(best, 0, 15);
+                        }
+                    }
                     Console.WriteLine($"Meta reference: browser {duration:F3}s; independently decoded {facts.RootElement.GetRawText()}");
                 }
                 else if (socialReference)
@@ -665,7 +709,8 @@ public sealed class BrowserBridgeTests
             if (Environment.GetEnvironmentVariable("VESPER_QA_TRACE") == "1" && File.Exists(trace))
                 foreach (string line in File.ReadLines(trace).Where(line => line.Contains("range-verification", StringComparison.Ordinal)
                     || line.Contains("player-input", StringComparison.Ordinal) || line.Contains("candidate-verification-returned", StringComparison.Ordinal)
-                    || line.Contains("object-verification-finished", StringComparison.Ordinal) || line.Contains("object-route-entered", StringComparison.Ordinal)))
+                    || line.Contains("object-verification-finished", StringComparison.Ordinal) || line.Contains("object-route-entered", StringComparison.Ordinal)
+                    || line.Contains("media-failed", StringComparison.Ordinal) || line.Contains("source-selection-refused", StringComparison.Ordinal)))
                     Console.WriteLine(line);
             Directory.Delete(root, recursive: true);
         }

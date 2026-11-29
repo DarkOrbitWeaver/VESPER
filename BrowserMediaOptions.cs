@@ -345,10 +345,26 @@ internal sealed partial class BrowserBridgeHandler
             Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(recipe)))).ToArray();
         string deliveryTrackFingerprint = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
             System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new { item.AudioTracks, item.Subtitles, item.Duration, item.IsLive, item.Related })));
+        // A whole-object digest pins delivery bytes, not the player identity.
+        bool DigestBound(string? identity) => identity is { Length: 74 }
+            && identity.StartsWith("sha256-v1:", StringComparison.Ordinal) && identity[10..].All(Uri.IsHexDigit);
+        var wholeObjectResources = playable.Representations.All(rep => rep.BrowserRangeVerified
+            && rep.FileSize is > 0 && DigestBound(rep.ContentIdentity))
+            && jobs.All(job => job.Kind == JobKind.Merge
+                && job.MediaPlanJson is { } json
+                && System.Text.Json.JsonSerializer.Deserialize<MediaMergePlan>(json) is { } merge
+                && merge.Tracks.Count > 0
+                && merge.Tracks.All(track => DigestBound(track.Identity)))
+            ? playable.Representations.Select(rep => new
+            {
+                urlDigest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+                    System.Text.Encoding.UTF8.GetBytes(rep.Url.AbsoluteUri))),
+                bytes = rep.FileSize!.Value
+            }).Distinct().ToArray() : null;
         int playbackMatches = ManifestPlaybackEvidence.CountMatches(playable.Representations, playbackFingerprints, ct);
         return BridgeResponse.Success(requestId, data: new
         {
-            playbackMatches,
+            playbackMatches, wholeObjectResources,
             mediaSession = session.ToString("N"), formatsExpireAt = formatsExpire, deliveryFingerprint, deliveryRecipeFingerprints, deliveryTrackFingerprint, item.Title, item.Provider, item.MediaId, item.VerifiedPostId, duration = item.Duration?.TotalSeconds,
             isLive = item.IsLive,
             thumbnail = item.Thumbnail is { Scheme: "https" } thumb ? thumb.AbsoluteUri : null,

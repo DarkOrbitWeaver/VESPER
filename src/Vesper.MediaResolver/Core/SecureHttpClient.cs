@@ -318,10 +318,12 @@ public sealed class SecureHttpClient : IDisposable
     // A missing validator is not permission to combine independent responses.
     // Accept one complete, identity-encoded response and compare its prefix to
     // the original observation. The caller binds its full digest to publication.
-    internal async Task<byte[]?> ReadCompleteForProofAsync(Uri url, MediaRequestContext? ctx, ProbeResult probe,
-        byte[] prefix, CancellationToken ct)
+    internal sealed record WholeProof(string Digest, byte[] Prefix, byte[]? Tail);
+
+    internal async Task<WholeProof?> ReadCompleteForProofAsync(Uri url, MediaRequestContext? ctx, ProbeResult probe,
+        byte[] prefix, long? tailOffset, CancellationToken ct)
     {
-        const int maxProofBytes = 8 * 1024 * 1024;
+        const int maxProofBytes = 64 * 1024 * 1024;
         if (probe.ContentLength is not (> 0 and <= maxProofBytes) || prefix.Length == 0) return null;
         int length = (int)probe.ContentLength.Value;
         using var response = await SendAsync(HttpMethod.Get, url, ctx, ct,
@@ -341,10 +343,36 @@ public sealed class SecureHttpClient : IDisposable
         try
         {
             await using var body = await response.Content.ReadAsStreamAsync(timeout.Token).ConfigureAwait(false);
-            byte[] data = new byte[length];
+            // Preserve the previous small-file metadata coverage. For large files
+            // retain only the verified prefix and an explicitly located MP4 tail.
+            int retained = length <= 8 * 1024 * 1024 ? length : prefix.Length;
+            byte[] data = new byte[retained];
+            byte[]? tail = retained < length && tailOffset is long offset && offset >= retained
+                && offset < length && length - offset <= 256 * 1024 ? new byte[length - (int)offset] : null;
             await body.ReadExactlyAsync(data, timeout.Token).ConfigureAwait(false);
-            if (!data.AsSpan().StartsWith(prefix) || await body.ReadAsync(new byte[1], timeout.Token).ConfigureAwait(false) != 0) return null;
-            return data;
+            if (!data.AsSpan().StartsWith(prefix)) return null;
+            using var hash = System.Security.Cryptography.IncrementalHash.CreateHash(System.Security.Cryptography.HashAlgorithmName.SHA256);
+            hash.AppendData(data);
+            byte[] buffer = ArrayPool<byte>.Shared.Rent(64 * 1024);
+            try
+            {
+                int position = retained;
+                while (position < length)
+                {
+                    int n = await body.ReadAsync(buffer.AsMemory(0, Math.Min(64 * 1024, length - position)), timeout.Token).ConfigureAwait(false);
+                    if (n == 0) return null;
+                    hash.AppendData(buffer, 0, n);
+                    if (tail is not null && tailOffset is long from && position + n > from)
+                    {
+                        int skip = (int)Math.Max(0, from - position);
+                        buffer.AsSpan(skip, n - skip).CopyTo(tail.AsSpan((int)Math.Max(0, position - from)));
+                    }
+                    position += n;
+                }
+                if (await body.ReadAsync(buffer.AsMemory(0, 1), timeout.Token).ConfigureAwait(false) != 0) return null;
+                return new(Convert.ToHexString(hash.GetHashAndReset()), data, tail);
+            }
+            finally { ArrayPool<byte>.Shared.Return(buffer); }
         }
         catch (Exception ex) when (ex is IOException or HttpRequestException
             || ex is OperationCanceledException && !ct.IsCancellationRequested) { return null; }

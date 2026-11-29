@@ -177,20 +177,22 @@ public sealed class Mp4HeaderFactsTests
     [InlineData("no-tag-conflict", false)]
     [InlineData("no-tag-changed", false)]
     [InlineData("no-tag-over-budget", false)]
+    [InlineData("no-tag-large", true)]
+    [InlineData("no-tag-large-tail", true)]
     public async Task Observed_partial_response_requires_the_same_complete_muxed_representation(string mode, bool success)
     {
         const string url = "https://cdn.example.com/opaque";
         const string page = "https://video.example.com/watch";
-        bool tail = mode.StartsWith("tail-", StringComparison.Ordinal) || mode == "binary-tail" || mode is "no-tag-tail" or "no-tag-changed";
+        bool tail = mode.StartsWith("tail-", StringComparison.Ordinal) || mode == "binary-tail" || mode is "no-tag-tail" or "no-tag-changed" or "no-tag-large-tail";
         bool binary = mode.StartsWith("binary-", StringComparison.Ordinal);
         byte[] moov = Box("moov", Mvhd(1000, mode == "init-only" ? 0u : 15_000u),
             Track("vide", mode == "tail-muxed" ? "hvc1" : "avc1", 1280, 720),
             mode == "tail-silent" ? [] : Track("soun", "mp4a", 0, 0),
             mode == "tail-fragmented" ? Box("mvex") : []);
-        byte[] file = tail ? Join(Box("ftyp", Ascii("isom")), Box("mdat", new byte[300_000]), moov)
+        byte[] file = tail ? Join(Box("ftyp", Ascii("isom")), Box("mdat", new byte[mode == "no-tag-large-tail" ? 9 * 1024 * 1024 : 300_000]), moov)
             : Join(Box("ftyp", Ascii("isom")), moov, Box("mdat", new byte[64]));
         if (mode == "binary-html") file = System.Text.Encoding.UTF8.GetBytes("<html>Not media</html>");
-        if (mode == "no-tag-over-budget") file = Join(file, Box("free", new byte[8 * 1024 * 1024]));
+        if (mode == "no-tag-large") file = Join(file, Box("free", new byte[9 * 1024 * 1024]));
         bool slice = mode.StartsWith("slice-", StringComparison.Ordinal);
         using var resolver = new DefaultMediaResolver(handler: new RangeFixture(file, mode));
         var result = await resolver.ResolveAsync(new MediaDiscoveryRequest
@@ -200,7 +202,7 @@ public sealed class Mp4HeaderFactsTests
             {
                 Schema = BrowserDiscoveryMessage.CurrentSchema, PageUrl = page,
                 Candidates = [new BrowserMediaCandidate { Url = url, Kind = "direct", MimeType = binary ? "application/octet-stream" : "video/mp4",
-                    ObservedLength = slice ? null : file.Length + (mode == "wrong-size" ? 1 : 0),
+                    ObservedLength = slice ? null : mode == "no-tag-over-budget" ? 65 * 1024 * 1024 : file.Length + (mode == "wrong-size" ? 1 : 0),
                     ObservedMinimumLength = slice ? file.Length + (mode == "slice-outside-extent" ? 1 : -1) : null,
                     ObservedETag = mode.StartsWith("no-tag", StringComparison.Ordinal) && mode != "no-tag-conflict" ? null : "\"original\"" }]
             }
@@ -297,7 +299,7 @@ public sealed class Mp4HeaderFactsTests
                 Content = new ByteArrayContent(partial ? bytes[start..(end + 1)] : bytes)
             };
             result.Content.Headers.ContentType = new MediaTypeHeaderValue(mode.StartsWith("binary-", StringComparison.Ordinal) && mode != "binary-type-changed" ? "application/octet-stream" : "video/mp4");
-            if (partial) result.Content.Headers.ContentRange = new ContentRangeHeaderValue(start, end, bytes.Length);
+            if (partial) result.Content.Headers.ContentRange = new ContentRangeHeaderValue(start, end, mode == "no-tag-over-budget" ? 65 * 1024 * 1024 : bytes.Length);
             if (!mode.StartsWith("no-tag", StringComparison.Ordinal))
                 result.Headers.ETag = new EntityTagHeaderValue(mode == "wrong-tag" || mode == "tail-changed" && start > 0 ? "\"changed\"" : "\"original\"");
             if (mode == "no-tag-changed" && range?.To == bytes.Length - 1)

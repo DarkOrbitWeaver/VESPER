@@ -145,6 +145,7 @@ internal sealed class CandidateProcessor
             if (!probe.IsSuccess)
                 return new(null, null, MediaErrors.FromHttpStatus(probe.StatusCode, c.Url));
             string? completeDigest = null;
+            byte[]? completeTail = null;
             if (rangedWitness)
             {
                 string? mismatch = probe.StatusCode != 206 ? "range-not-honored"
@@ -162,10 +163,11 @@ internal sealed class CandidateProcessor
             }
             if (rangedWitness && probe.StrongETag is null)
             {
-                byte[]? complete = null;
+                SecureHttpClient.WholeProof? complete = null;
                 if (start is not null && !headerToken.IsCancellationRequested)
                 {
-                    try { complete = await _http.ReadCompleteForProofAsync(c.Url, ctx, probe, start, headerToken).ConfigureAwait(false); }
+                    try { complete = await _http.ReadCompleteForProofAsync(c.Url, ctx, probe, start,
+                        Mp4HeaderFacts.TailOffset(start, probe.ContentLength!.Value, HeaderBytes), headerToken).ConfigureAwait(false); }
                     catch (OperationCanceledException) when (!ct.IsCancellationRequested) { }
                 }
                 if (complete is null)
@@ -173,8 +175,9 @@ internal sealed class CandidateProcessor
                     TraceRange("whole-proof-unavailable");
                     return new(null, null, MediaErrors.NoMedia("The unvalidated range could not be proven as one complete response.", false));
                 }
-                start = complete;
-                completeDigest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(complete));
+                start = complete.Prefix;
+                completeTail = complete.Tail;
+                completeDigest = complete.Digest;
                 TraceRange("whole-proof-verified");
             }
             if (exactAssetGroup && BrowserAssetIdentity.AssetKey(c.Url) != BrowserAssetIdentity.AssetKey(probe.FinalUrl))
@@ -197,6 +200,7 @@ internal sealed class CandidateProcessor
                 if (Mp4HeaderFacts.DirectFileProblem(c.Url, probe, start, out layoutUnverified) is { } problem)
                     return new(null, null, problem);
                 if (start is not null) facts = await ReadMp4FactsAsync(c.Url, ctx, probe, start, headerToken, ct).ConfigureAwait(false);
+                if (facts is null && completeTail is not null) facts = Mp4HeaderFacts.ReadTail(completeTail);
                 if (Mp4HeaderFacts.SamplesOutsideExtent(facts, probe.ContentLength))
                     return new(null, null, MediaErrors.NoMedia("MP4 sample offsets refer to bytes outside the resource.", true));
 
