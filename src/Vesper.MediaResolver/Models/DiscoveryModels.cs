@@ -35,6 +35,8 @@ public sealed class MediaDiscoveryRequest
     public IProgress<DiscoveryProgress>? Progress { get; init; }
 
     internal HttpTextResponse? PageResponse { get; set; }
+    // Per-resolution state; a specialist may already have exhausted the generic page search.
+    internal bool GenericPageExhausted { get; set; }
 
     internal void Publish(DiscoveryProgress update)
     {

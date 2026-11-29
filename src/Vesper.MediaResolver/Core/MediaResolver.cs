@@ -335,7 +335,7 @@ public sealed class DefaultMediaResolver : IMediaResolver, IDisposable
 
     private static bool ShouldTryGeneric(MediaDiscoveryResult failed, MediaDiscoveryRequest request)
     {
-        if (IsTerminalDiscoveryError(failed.Error)) return false;
+        if (IsTerminalDiscoveryError(failed.Error) || request.GenericPageExhausted && request.Browser is null) return false;
         if (failed.Error?.Code == MediaErrorCode.SourceChanged)
             return request.ValidatedBrowser is { Candidates.Count: > 0 }
                 || request.PageResponse is { IsText: true } && PlayerConfigDiscovery.ExactProgramId(request.Url) is not null;

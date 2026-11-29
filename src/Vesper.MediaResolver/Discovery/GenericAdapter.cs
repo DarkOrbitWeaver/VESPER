@@ -91,11 +91,6 @@ internal sealed class GenericAdapter : IMediaSourceAdapter
                         candidates.AddRange(meta.Candidates.Where(c => !tried.Contains(c.Url.AbsoluteUri)));
                     }
                     else candidates.AddRange(meta.Candidates);
-                    if (requiredProgram is null && candidates.Count == 0 && _svc.Options.LocalSemanticEndpoint is not null)
-                    {
-                        var synthesized = await SemanticPageSynthesizer.TrySynthesizeAsync(resp.Content, resp.FinalUrl, _svc.Options, ct).ConfigureAwait(false);
-                        candidates.AddRange(synthesized);
-                    }
                     request.Publish(new DiscoveryProgress(meta.Title, meta.Thumbnail));
                 }
             }
@@ -130,8 +125,38 @@ internal sealed class GenericAdapter : IMediaSourceAdapter
         }
         if (outcome.Representations.Count == 0)
         {
+            // Only a clean structural miss can try a single public embed.
+            // Do not replay authenticated, browser-bound, or refused requests.
+            if (requiredProgram is null && request.Browser is null && !request.GenericPageExhausted
+                && request.Options.ResolveEmbeds && request.Options.EmbedDepth == 0
+                && candidates.Count == 0 && meta is not null
+                && PublicMetaEmbed.Find(request.Url, request.PageResponse) is { } target)
+            {
+                request.GenericPageExhausted = true;
+                HttpTextResponse embed;
+                try { embed = await _svc.Http.GetStringAsync(target.Embed, null, ct, accept: PageAccept).ConfigureAwait(false); }
+                catch (MediaResolverException ex) { return MediaDiscoveryResult.Failure(ex.Error); }
+                if (!embed.IsSuccess) return MediaDiscoveryResult.Failure(MediaErrors.FromHttpStatus(embed.StatusCode, embed.FinalUrl));
+                if (embed.IsText && PublicMetaEmbed.SameEmbed(target, embed.FinalUrl))
+                {
+                    var recovered = PublicMetaEmbed.Read(target, embed.Content);
+                    if (recovered.Refused) return MediaDiscoveryResult.Failure(MediaErrors.AuthRequired("The public embed explicitly restricts this media."));
+                    if (recovered.Candidates.Count > 0)
+                    {
+                        var embedContext = new MediaRequestContext { Referer = target.Embed.AbsoluteUri };
+                        outcome = await _svc.Candidates.ProcessAsync(recovered.Candidates, embedContext, ct).ConfigureAwait(false);
+                        if (outcome.Representations.Count > 0) meta.VerifiedPostId = target.Id;
+                        else return MediaDiscoveryResult.Failure(PickError(outcome, recovered.Candidates.Count, false));
+                    }
+                }
+            }
+        }
+        if (outcome.Representations.Count == 0)
+        {
             var embedded = requiredProgram is null ? await TryEmbedsAsync(request, meta, ct).ConfigureAwait(false) : null;
             if (embedded is not null) return embedded;
+            if (requiredProgram is null && request.Browser is null && candidates.Count == 0 && meta is not null)
+                request.GenericPageExhausted = true;
             return MediaDiscoveryResult.Failure(PickError(outcome, candidates.Count, browser is not null));
         }
 

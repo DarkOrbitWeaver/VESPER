@@ -72,7 +72,7 @@ internal sealed class InstagramAdapter : AdapterBase
             {
                 Provider = "instagram",
                 MediaId = embedded?.Videos.FirstOrDefault()?.MediaId ?? target.MediaId,
-                VerifiedPostId = embedded?.VerifiedPostId
+                VerifiedPostId = embedded?.VerifiedPostId ?? item.VerifiedPostId
             }, result.Warnings, result.Notes);
         if (result.Collection is not null) return result;
 

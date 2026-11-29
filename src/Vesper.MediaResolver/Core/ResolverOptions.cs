@@ -40,10 +40,6 @@ public sealed class ResolverOptions
     /// <summary>Optional trusted P-256 public key for signed extractor packs.</summary>
     public string? RulePackPublicKeySpki { get; init; }
 
-    /// <summary>Optional loopback-only local LLM endpoint (e.g. http://127.0.0.1:11434/api/generate) for obfuscated script synthesis.</summary>
-    public Uri? LocalSemanticEndpoint { get; init; }
-    public string LocalSemanticModel { get; init; } = "qwen2.5-coder:1.5b";
-
     /// <summary>Disables the private-network (SSRF) guard. Only for tests/loopback fixtures.</summary>
     public bool AllowPrivateNetworks { get; init; }
 

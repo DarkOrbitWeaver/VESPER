@@ -216,6 +216,77 @@ public class SiteAdapterTests
         Assert.Single(h.Requests);
     }
 
+    [Theory]
+    [InlineData("exact", true)]
+    [InlineData("neighbor", false)]
+    [InlineData("copyright", false)]
+    [InlineData("private", false)]
+    [InlineData("spoof-host", false)]
+    [InlineData("ambiguous", false)]
+    [InlineData("redirect", false)]
+    [InlineData("rate-limit", false)]
+    [InlineData("original-refusal", false)]
+    public async Task Instagram_PublicEmbedRequiresExactUnrestrictedPost(string mode, bool success)
+    {
+        const string embed = "https://www.instagram.com/reel/FixtureCode/embed/";
+        const string video = "https://scontent.cdninstagram.com/video.mp4";
+        string code = mode == "neighbor" ? "AnotherCode" : "FixtureCode";
+        string Inner(string url) => JsonSerializer.Serialize(new
+        {
+            context = new { shortcode = code, copyright_blocked = mode == "copyright" },
+            gql_data = new { shortcode_media = new { shortcode = code, is_video = true,
+                is_private = mode == "private", video_url = url } }
+        });
+        string body = "<script>s.handle(" + JsonSerializer.Serialize(new
+        {
+            records = mode == "ambiguous"
+                ? new[] { new { contextJSON = Inner(video) }, new { contextJSON = Inner(video + "?different=1") } }
+                : new[] { new { contextJSON = Inner(mode == "spoof-host" ? "https://cdninstagram.com.invalid/video.mp4" : video) } }
+        }) + ");</script>";
+        var h = new FakeHttpHandler()
+            .Add(InstagramPage, "<html><title>Fixture</title><link rel=\"canonical\" href=\"" + InstagramPage + "\">"
+                + (mode == "original-refusal" ? "<script>{\"challenge_required\": true}</script>" : "") + "</html>")
+            .AddMedia(video, "video/mp4", 12000);
+        if (mode == "redirect") h.AddRedirect(embed, "https://www.instagram.com/accounts/login/")
+            .Add("https://www.instagram.com/accounts/login/", body);
+        else if (mode == "rate-limit") h.Add(embed, "", status: 429);
+        else h.Add(embed, body);
+        var result = await Resolve(h, InstagramPage);
+        Assert.Equal(success, result.IsSuccess);
+        Assert.Equal(success ? 1 : 0, h.Requests.Count(r => r.Url.AbsoluteUri == video));
+        Assert.Equal(mode == "original-refusal" ? 0 : 1, h.Requests.Count(r => r.Url.AbsoluteUri == embed));
+        if (success) Assert.Equal("FixtureCode", result.Item!.VerifiedPostId);
+        if (mode == "rate-limit") Assert.Equal(MediaErrorCode.RateLimited, result.Error!.Code);
+        if (mode is "copyright" or "private") Assert.Equal(MediaErrorCode.AuthorizationRequired, result.Error!.Code);
+    }
+
+    [Theory]
+    [InlineData("exact", true)]
+    [InlineData("neighbor", false)]
+    [InlineData("mixed", false)]
+    [InlineData("live", false)]
+    public async Task Facebook_PublicEmbedRequiresExactSingleFiniteVideo(string mode, bool success)
+    {
+        const string id = "123456789012345";
+        const string page = "https://www.facebook.com/fixture/videos/" + id + "/";
+        const string canonical = "https://www.facebook.com/reel/" + id + "/";
+        string embed = "https://www.facebook.com/plugins/video.php?href=" + Uri.EscapeDataString(page);
+        const string video = "https://video.fbcdn.net/video.mp4";
+        var record = new { video_id = mode == "neighbor" ? "123456789012346" : id,
+            is_live_stream = mode == "live", is_hls = false, sd_src = video };
+        string body = "<script>s.handle(" + JsonSerializer.Serialize(new
+        {
+            video_id = id, videoData = mode == "mixed" ? new[] { record, record } : new[] { record }
+        }) + ");</script>";
+        var h = new FakeHttpHandler()
+            .Add(page, "<html><title>Fixture</title><link rel=\"canonical\" href=\"" + canonical + "\"></html>")
+            .Add(embed, body).AddMedia(video, "video/mp4", 12000);
+        var result = await Resolve(h, page);
+        Assert.Equal(success, result.IsSuccess);
+        Assert.Equal(success ? 1 : 0, h.Requests.Count(r => r.Url.AbsoluteUri == video));
+        if (success) Assert.Equal(id, result.Item!.VerifiedPostId);
+    }
+
     [Fact]
     public async Task Instagram_CarouselListsOnlyVerifiedVideoSlidesAsSeparateItems()
     {
