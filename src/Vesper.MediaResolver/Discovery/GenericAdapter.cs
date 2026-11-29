@@ -82,7 +82,15 @@ internal sealed class GenericAdapter : IMediaSourceAdapter
                 else
                 {
                     meta = PageScanner.Scan(resp.Content, resp.FinalUrl, _svc.Options.MaxCandidatesPerPage, requiredProgram);
-                    candidates.AddRange(meta.Candidates);
+                    // The browser route failed its own budget/validation. Admit only
+                    // *new* exact-record addresses; reinterpreting an observed
+                    // range without its original validator would erase a constraint.
+                    if (requiredProgram is not null && browser is { Candidates.Count: > 0 })
+                    {
+                        var tried = browser.Candidates.Select(c => c.Url.AbsoluteUri).ToHashSet(StringComparer.Ordinal);
+                        candidates.AddRange(meta.Candidates.Where(c => !tried.Contains(c.Url.AbsoluteUri)));
+                    }
+                    else candidates.AddRange(meta.Candidates);
                     if (requiredProgram is null && candidates.Count == 0 && _svc.Options.LocalSemanticEndpoint is not null)
                     {
                         var synthesized = await SemanticPageSynthesizer.TrySynthesizeAsync(resp.Content, resp.FinalUrl, _svc.Options, ct).ConfigureAwait(false);
@@ -114,13 +122,16 @@ internal sealed class GenericAdapter : IMediaSourceAdapter
             return MediaDiscoveryResult.Failure(PickError(outcome, candidates.Count, browser is not null));
         }
 
-        string title = browser?.Title ?? meta?.Title ?? TitleFromUrl(request.Url);
+        // Credentials remain scoped by the HTTP client. Player metadata and
+        // tracks from a failed browser binding are not properties of this post.
+        var boundBrowser = requiredProgram is null ? browser : null;
+        string title = boundBrowser?.Title ?? meta?.Title ?? TitleFromUrl(request.Url);
         var subtitles = new List<SubtitleTrack>();
         if (request.Options.IncludeSubtitles)
         {
             subtitles.AddRange(outcome.Subtitles);
             if (meta is not null) subtitles.AddRange(meta.Subtitles);
-            if (browser is not null) subtitles.AddRange(browser.Subtitles);
+            if (boundBrowser is not null) subtitles.AddRange(boundBrowser.Subtitles);
         }
 
         double? candidateDuration = candidates.Select(c => c.DurationSeconds).FirstOrDefault(d => d is not null);
@@ -134,7 +145,7 @@ internal sealed class GenericAdapter : IMediaSourceAdapter
             Duration = outcome.Duration ?? meta?.Duration ?? TextUtil.Seconds(candidateDuration),
             Thumbnail = meta?.Thumbnail,
             Representations = outcome.Representations,
-            AudioTracks = outcome.AudioTracks.Concat(browser?.AudioTracks ?? []).ToList(),
+            AudioTracks = outcome.AudioTracks.Concat(boundBrowser?.AudioTracks ?? []).ToList(),
             Subtitles = subtitles
         };
         return MediaDiscoveryResult.FromItem(item, outcome.Problems, browser?.Warnings);
@@ -184,6 +195,9 @@ internal sealed class GenericAdapter : IMediaSourceAdapter
             or MediaErrorCode.RateLimited or MediaErrorCode.RegionRestricted or MediaErrorCode.ResponseTooLarge
             or MediaErrorCode.BlockedBySecurityPolicy);
         if (specific is not null) return specific;
+        if (candidateCount == 1 && outcome.Problems is [var problem]
+            && (problem.IsFragmentInsteadOfFile || problem.Code is MediaErrorCode.NetworkFailure or MediaErrorCode.SourceExpired))
+            return problem;
 
         string diag = candidateCount == 0
             ? "No media tags, metadata or manifest URLs were found in the page"

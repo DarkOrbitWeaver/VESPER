@@ -169,15 +169,16 @@ globalThis.VesperPlanner = (() => {
     return result('stopped', null, 'no-safe-route');
   }
 
-  // Cheapest untried evidence route. Observed traffic is checked first unless experience says the
-  // site's own lookup is the more reliable identity, in which case the adapter goes first.
+  // An exact, current browser observation can be checked before a page lookup.
+  // This changes probe order only: the verifier and selection guards still own identity.
   function nextEvidence(sources, caps, experience = {}, attempts = [], selection = {}) {
     const observed = caps.observedDiscovery === true || sources.some(source => source.verified !== true && ['observed', 'associated'].includes(source.provenance));
     const order = [];
-    const adapterFirst = caps.adapter && experience?.adapterPromising !== false;
+    const exactFirst = observed && selection?.exactObserved === true && selection?.ambiguous !== true;
+    const adapterFirst = caps.adapter && experience?.adapterPromising !== false && !exactFirst;
     if (adapterFirst) order.push(['adapter-lookup', 'specialist-identity']);
     if (observed && selection?.ambiguous !== true)
-      order.push(['verify-observed', adapterFirst ? 'observed-fallback' : caps.adapter ? 'adapter-refused-recently' : 'observed-traffic']);
+      order.push(['verify-observed', exactFirst ? 'current-observation' : adapterFirst ? 'observed-fallback' : caps.adapter ? 'adapter-refused-recently' : 'observed-traffic']);
     if (caps.adapter && !adapterFirst) order.push(['adapter-lookup', 'specialist-fallback']);
     if (caps.generic) order.push(['generic-discovery', 'generic-structure']);
     const next = order.find(([route]) => !tried(attempts, route));

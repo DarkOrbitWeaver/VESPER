@@ -22,10 +22,15 @@ internal sealed class PlayerConfigDiscovery
 
     internal PlayerConfigDiscovery(string? requiredProgram = null) => _requiredProgram = requiredProgram;
 
-    private sealed record ScoredGroup(List<MediaCandidate> Candidates, int Affinity, string? Title, double? DurationSeconds, Uri? Thumbnail, List<SubtitleTrack> Subtitles);
+    private sealed record ScoredGroup(List<MediaCandidate> Candidates, int Affinity, string? Title, double? DurationSeconds, Uri? Thumbnail, List<SubtitleTrack> Subtitles, double Strength = 0);
+    private const int MaxProposalGroups = 8;
+    // Structural proposals for unfamiliar spellings. Separate from _groups so they can never create a tie with,
+    // or outrank, a vocabulary group; they are consulted only when the vocabulary found nothing.
+    private readonly List<ScoredGroup> _proposals = new();
+    private bool _proposalOverflow;
     private readonly List<ScoredGroup> _groups = [];
 
-    internal bool HasEvidence => _groups.Count > 0 || _incomplete || _unresolvedAffinity > 0;
+    internal bool HasEvidence => _groups.Count > 0 || _proposals.Count > 0 || _proposalOverflow || _incomplete || _unresolvedAffinity > 0;
 
     internal string? BestTitle => PickBestGroup()?.Title;
     internal double? BestDurationSeconds => PickBestGroup()?.DurationSeconds;
@@ -37,11 +42,14 @@ internal sealed class PlayerConfigDiscovery
 
     private ScoredGroup? PickBestGroup()
     {
-        if (_incomplete || _groups.Count == 0) return null;
+        if (_incomplete) return null;
+        List<ScoredGroup> groups = _groups.Count > 0 ? _groups : _proposalOverflow ? [] : _proposals;
+        if (groups.Count == 0) return null;
         // Exact-program recovery cannot guess between two different matched items.
-        if (_requiredProgram is not null) return _groups.Count == 1 ? _groups[0] : null;
-        var ordered = _groups.OrderByDescending(group => group.Affinity).ToArray();
+        if (_requiredProgram is not null) return groups.Count == 1 ? groups[0] : null;
+        var ordered = groups.OrderByDescending(group => group.Affinity).ThenByDescending(group => group.Strength).ToArray();
         if (_unresolvedAffinity > 0 && ordered[0].Affinity <= _unresolvedAffinity) return null;
+        // Structural plausibility orders proposals; it cannot decide between distinct programs.
         return ordered.Length == 1 || ordered[0].Affinity > ordered[1].Affinity ? ordered[0] : null;
     }
 
@@ -190,6 +198,18 @@ internal sealed class PlayerConfigDiscovery
             if (ids.Length > 0) exact = ids.All(id => id == _requiredProgram);
         }
 
+        List<(string Name, JsonElement Value)>? addresses = null;
+        if (_requiredProgram is null || exact)
+            foreach (JsonProperty prop in node.EnumerateObject())
+            {
+                bool address = prop.Value.ValueKind == JsonValueKind.String
+                    ? prop.Value.GetString() is { Length: >= 8 and <= 4096 } text && text.Contains('/')
+                    : prop.Value.ValueKind == JsonValueKind.Array && prop.Value.GetArrayLength() is > 0 and <= 8
+                        && prop.Value[0].ValueKind == JsonValueKind.String;
+                if (!address) continue;
+                (addresses ??= []).Add((prop.Name, prop.Value));
+                if (addresses.Count >= StructuralMediaFields.MaxFieldsPerObject) break;
+            }
         var group = new List<MediaCandidate>();
         var subs = new List<SubtitleTrack>();
 
@@ -256,6 +276,9 @@ internal sealed class PlayerConfigDiscovery
 
         // An explicitly matched program with an unusable declared source must
         // not silently fall back to an unrelated neighbouring program.
+        if (group.Count == 0 && addresses is { Count: > 0 })
+            ProposeStructural(addresses, props, baseUri, declaredMime, objWidth, objHeight, objLabel, duration,
+                mediaContext, localAffinity, title, thumbnail, subs);
         if (_requiredProgram is null && group.Count == 0 && localAffinity > inheritedAffinity
             && (DirectMediaKeys.Any(props.ContainsKey) || StreamArrayKeys.Any(props.ContainsKey)
                 || mediaContext && ContextualMediaKeys.Any(props.ContainsKey)
@@ -293,6 +316,47 @@ internal sealed class PlayerConfigDiscovery
 
     // Source collections may be arrays, typed descriptors, or maps keyed by
     // representation roles. Arbitrary program-keyed maps are not an asset group.
+    // Investigative fallback for unfamiliar spellings: bounded proposals scored from structure. Each still needs
+    // CandidateProcessor verification; nothing here establishes a source or a program identity.
+    private void ProposeStructural(List<(string Name, JsonElement Value)> fields, Dictionary<string, JsonElement> props,
+        Uri baseUri, string? declaredMime, int? width, int? height, string? label, double? duration, bool mediaContext,
+        int affinity, string? title, Uri? thumbnail, List<SubtitleTrack> subs)
+    {
+        bool descriptors = props.Keys.Any(StructuralMediaFields.IsDescriptor);
+        string? typedMime = IsMediaMime(declaredMime) ? declaredMime : null;
+        var proposals = new List<MediaCandidate>();
+        double strength = 0;
+        foreach ((string name, JsonElement value) in fields)
+        {
+            if (proposals.Count >= StructuralMediaFields.MaxProposalsPerObject) break;
+            IReadOnlyList<string> words = StructuralMediaFields.Words(name);
+            IEnumerable<string?> texts = value.ValueKind == JsonValueKind.String ? [value.GetString()]
+                : value.EnumerateArray().Take(2).Select(item => item.ValueKind == JsonValueKind.String ? item.GetString() : null);
+            foreach (string? text in texts)
+            {
+                if (text is not { Length: >= 8 and <= 4096 }
+                    || UrlUtil.Resolve(baseUri, CleanAddress(text)) is not { Scheme: "http" or "https" } uri) continue;
+                double score = StructuralMediaFields.Score(words, uri, typedMime, descriptors, mediaContext);
+                bool shaped = MediaCandidate.Classify(uri, typedMime) != CandidateKind.Unknown;
+                string? hint = typedMime ?? (shaped ? null : StructuralMediaFields.MimeHint(words));
+                if (score < StructuralMediaFields.Threshold
+                    || !shaped && (score < StructuralMediaFields.ExtensionlessThreshold || hint is null)) continue;
+                int before = proposals.Count;
+                AddCandidate(proposals, baseUri, text, hint, width, height, label, duration);
+                if (proposals.Count > before) strength = Math.Max(strength, score);
+                if (proposals.Count >= StructuralMediaFields.MaxProposalsPerObject) break;
+            }
+        }
+        if (proposals.Count == 0) return;
+        var urls = proposals.Select(c => c.Url.AbsoluteUri).ToHashSet(StringComparer.Ordinal);
+        if (_proposals.Any(g => g.Candidates.Count == urls.Count && g.Candidates.All(c => urls.Contains(c.Url.AbsoluteUri)))) return;
+        if (_proposals.Count >= MaxProposalGroups) { _proposalOverflow = true; return; }
+        _proposals.Add(new ScoredGroup(proposals, affinity, title, duration, thumbnail, subs, strength));
+    }
+
+    private static string CleanAddress(string value) => value.Replace("\\/", "/", StringComparison.Ordinal)
+        .Replace("\\u002F", "/", StringComparison.OrdinalIgnoreCase).Replace("\\u0026", "&", StringComparison.OrdinalIgnoreCase);
+
     private void ExtractStreamCollection(List<MediaCandidate> group, Uri baseUri, JsonElement list, string parentKey, double? duration)
     {
         if (list.ValueKind == JsonValueKind.Array)
@@ -311,8 +375,11 @@ internal sealed class PlayerConfigDiscovery
         if (list.ValueKind != JsonValueKind.Object) return;
         var entries = list.EnumerateObject().Take(MaxSourcesPerGroup + 1).ToArray();
         if (entries.Length == 0) return;
-        if (entries.Length <= MaxSourcesPerGroup && entries.All(p => IsRepresentationKey(Normalize(p.Name))
-            && p.Value.ValueKind is JsonValueKind.String or JsonValueKind.Object))
+        if (entries.Length > MaxSourcesPerGroup && entries.Any(p => IsRepresentationKey(p.Name)))
+        { _incomplete = true; return; }
+        if (entries.All(p => IsRepresentationKey(p.Name)
+            && (p.Value.ValueKind is JsonValueKind.String or JsonValueKind.Object
+                || p.Value.ValueKind == JsonValueKind.Array && StreamArrayKeys.Contains(Normalize(p.Name)))))
         {
             if (entries.Select(p => Normalize(p.Name)).Distinct(StringComparer.Ordinal).Count() != entries.Length)
             { _incomplete = true; return; }
@@ -320,18 +387,28 @@ internal sealed class PlayerConfigDiscovery
             {
                 if (--_remaining <= 0) { _incomplete = true; return; }
                 string key = Normalize(entry.Name);
-                string? mime = HintMime(key, HintMime(parentKey, null));
-                if (entry.Value.ValueKind == JsonValueKind.String)
+                string? mime = RepresentationMime(entry.Name) ?? HintMime(key, HintMime(parentKey, null));
+                if (entry.Value.ValueKind == JsonValueKind.Array)
+                    ExtractStreamCollection(group, baseUri, entry.Value, key, duration);
+                else if (entry.Value.ValueKind == JsonValueKind.String)
                     AddCandidate(group, baseUri, entry.Value.GetString(), mime, null, null, entry.Name, duration);
                 else
                     ExtractStreamObject(group, baseUri, entry.Value, key, duration, inheritedMime: mime, inheritedLabel: entry.Name);
             }
         }
-        else if (!entries.Any(p => IsRepresentationKey(Normalize(p.Name))))
+        else if (!entries.Any(p => IsRepresentationKey(p.Name)))
             ExtractStreamObject(group, baseUri, list, parentKey, duration);
     }
 
-    private static bool IsRepresentationKey(string key) =>
+    // A media type can be the column name, not just a value in the row. Do not
+    // interpret arbitrary keys or a mixed program/representation map as formats.
+    private static string? RepresentationMime(string name) => name.Length <= 64 && name.Contains('/')
+        && (Formats.CodecInfo.ContainerFromMime(name) is not null || name.ToLowerInvariant() is
+            "application/vnd.apple.mpegurl" or "application/x-mpegurl" or "application/dash+xml") ? name : null;
+
+    private static bool IsRepresentationKey(string name) => RepresentationMime(name) is not null || IsQualityKey(Normalize(name));
+
+    private static bool IsQualityKey(string key) =>
         key is "auto" or "original" or "low" or "medium" or "high" or "sd" or "hd" or "fhd" or "uhd"
             or "4k" or "8k" or "hls" or "dash" or "m3u8" or "mpd" or "mp4" or "webm" or "audio" or "video" or "progressive"
         || key.EndsWith('p') && int.TryParse(key.AsSpan(0, key.Length - 1), out int height) && height is >= 144 and <= 8640;
@@ -400,7 +477,49 @@ internal sealed class PlayerConfigDiscovery
             }
         }
         if (group.Count == startCount && IsMediaMime(mime))
+        {
             AddTypedAddress(group, baseUri, fields, mime, width, height, label, fallbackDuration, bitrate);
+            if (group.Count == startCount && obj.GetPropertyCount() == 2 && fields.Count == 2
+                && mime is "application/vnd.apple.mpegurl" or "application/x-mpegurl" or "application/dash+xml")
+                AddCandidate(group, baseUri, SelectedDelivery(fields), mime, width, height, label, fallbackDuration, bitrate);
+        }
+    }
+
+    // Local equality join: a manifest descriptor names one member of its own
+    // delivery table. Never enumerate addresses as alternatives or rewrite URLs.
+    private string? SelectedDelivery(Dictionary<string, JsonElement> fields)
+    {
+        foreach (var (table, members) in fields)
+        {
+            if (table is not ("cdns" or "mirrors" or "edges") || members.ValueKind != JsonValueKind.Object) continue;
+            if (members.GetPropertyCount() > MaxSourcesPerGroup) { _incomplete = true; return null; }
+            var selector = fields.First(pair => pair.Key != table);
+            string role = table[..^1];
+            if (!(selector.Key is "default" or "active" or "selected" || selector.Key == "default" + role
+                || selector.Key == "active" + role || selector.Key == "selected" + role)
+                || selector.Value.ValueKind != JsonValueKind.String || selector.Value.GetString() is not { Length: > 0 and <= 80 } target)
+                return null;
+            JsonElement selected = default;
+            foreach (var member in members.EnumerateObject())
+            {
+                if (--_remaining <= 0) { _incomplete = true; return null; }
+                if (!member.NameEquals(target)) continue;
+                if (selected.ValueKind != JsonValueKind.Undefined) return null;
+                selected = member.Value;
+            }
+            if (selected.ValueKind == JsonValueKind.Object && selected.GetPropertyCount() == 1)
+            {
+                var field = selected.EnumerateObject().First();
+                if (Normalize(field.Name) is not ("url" or "src" or "uri" or "href" or "file")) return null;
+                selected = field.Value;
+            }
+            // A symbolic ID is not an invitation to construct a relative URL.
+            if (selected.ValueKind == JsonValueKind.String && selected.GetString() is { Length: > 0 and <= 4096 } address
+                && (address.StartsWith('/') || UrlUtil.TryAbsolute(address) is not null
+                    || address.EndsWith(".m3u8", StringComparison.OrdinalIgnoreCase) || address.EndsWith(".mpd", StringComparison.OrdinalIgnoreCase)))
+                return address;
+        }
+        return null;
     }
 
     private static void AddCandidate(List<MediaCandidate> group, Uri baseUri, string? value, string? mime, int? width, int? height,

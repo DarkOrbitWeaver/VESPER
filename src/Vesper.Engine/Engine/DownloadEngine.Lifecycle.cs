@@ -54,7 +54,26 @@ public sealed partial class DownloadEngine
                 return RunOutcome.NeedsAttention("trim-failed", "Invalid WebM media plan. The original source was kept; nothing was published.");
             if (webmClip && format != "webm")
                 return RunOutcome.NeedsAttention("trim-failed", "The selected WebM is not available. The source was kept; nothing was published.");
-            if (format is not null)
+            // A switch of transport is not a change of the requested tracks.
+            if (job.MediaPlanJson == HlsTrackPlan.Muxed)
+            {
+                try
+                {
+                    if (extension == ".mp4" && format == "mp4")
+                        MediaTrackProbe.RequireMuxedMp4(file, ct);
+                    else if (extension == ".ts")
+                    {
+                        var transport = new TransportStreamValidator();
+                        using var digest = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                        MediaPartialIntegrity.HashPrefix(file, total, digest, ct, transport);
+                        transport.Finish(requireAudio: true, requireVideo: true);
+                    }
+                    else throw new MediaContainerException("The replacement did not preserve the selected container.");
+                }
+                catch (MediaContainerException ex)
+                { return RunOutcome.NeedsAttention("media-validation", ex.Message + " Saved data was kept; nothing was published."); }
+            }
+            else if (format is not null)
             {
                 using var probe = ProcessingTiming.Measure(job.Id, ProcessingPhase.Probe, total);
                 bool allowSilentStandalone = job.Output == MediaOutput.Original

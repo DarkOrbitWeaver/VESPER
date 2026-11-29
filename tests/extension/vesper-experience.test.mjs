@@ -156,3 +156,61 @@ test('clearing during a hash cannot restore old experience', async () => {
   assert.equal(data.vesperExperience, undefined);
   assert.equal(await experience.promising('files.example', 'takeover'), true);
 });
+
+function loadRelease(saved, version) {
+  const data = structuredClone(saved);
+  const chrome = { runtime: { getManifest: () => ({ version }) }, storage: { local: {
+    get: async key => structuredClone({ [key]: data[key] }),
+    set: async values => { Object.assign(data, structuredClone(values)); },
+    remove: async key => { delete data[key]; }
+  } } };
+  const context = { chrome, crypto: webcrypto, TextEncoder, Uint8Array, Date };
+  vm.createContext(context);
+  vm.runInContext(source + '\n;globalThis.experience = VesperExperience;', context);
+  return { experience: context.experience, data };
+}
+
+test('a timed verified result teaches pace; refusals lengthen the expected time to a verified result', async () => {
+  const { experience } = load();
+  const now = Date.now();
+  assert.equal(await experience.pace('feed.example', 'observed'), null, 'nothing measured is neither fast nor slow');
+  await experience.note('feed.example', 'observed', 'verified', now, null, 800);
+  await experience.note('feed.example', 'lookup', 'verified', now, null, 4000);
+  const observed = await experience.pace('feed.example', 'observed', now);
+  const lookup = await experience.pace('feed.example', 'lookup', now);
+  assert.equal(observed, 1200);
+  assert.equal(lookup, 6000);
+  assert.equal(experience.clearlyFaster(observed, lookup), true);
+  assert.equal(experience.clearlyFaster(lookup, observed), false);
+  assert.equal(experience.clearlyFaster(null, lookup), false, 'an unmeasured route never jumps the queue');
+  await experience.note('feed.example', 'observed', 'refused', now);
+  assert.equal(await experience.pace('feed.example', 'observed', now), 1600, 'a refusal keeps the pace but lowers the chance of success');
+});
+
+test('pace is a weighted average and untimed outcomes keep the original entry shape', async () => {
+  const { experience, data } = load();
+  const now = Date.now();
+  await experience.note('files.example', 'takeover', 'verified', now);
+  assert.equal(Object.values(data.vesperExperience.entries)[0].length, 3);
+  await experience.note('files.example', 'timed', 'verified', now, null, 1000);
+  await experience.note('files.example', 'timed', 'verified', now, null, 2000);
+  assert.ok(Object.values(data.vesperExperience.entries).some(entry => entry.length === 4 && entry[3] === 1300));
+  await experience.note('files.example', 'timed', 'verified', now, null, 60 * 60_000);
+  assert.ok(Object.values(data.vesperExperience.entries).some(entry => entry[3] === 1300), 'an implausible duration is ignored');
+});
+
+test('a new VESPER release gives a stood-down route one fresh chance without forgetting verified history', async () => {
+  const first = loadRelease({}, '2.0.0-aaa.42');
+  await first.experience.note('www.tiktok.com', 'page-lookup-v3', 'verified');
+  await first.experience.note('www.tiktok.com', 'page-lookup-v3', 'refused');
+  await first.experience.note('www.tiktok.com', 'page-lookup-v3', 'refused');
+  await first.experience.note('www.tiktok.com', 'page-lookup-v3', 'refused');
+  assert.equal(await first.experience.promising('www.tiktok.com', 'page-lookup-v3'), false);
+  const same = loadRelease(first.data, '2.0.0-aaa.42');
+  assert.equal(await same.experience.promising('www.tiktok.com', 'page-lookup-v3'), false, 'the same release keeps refusals');
+  const next = loadRelease(first.data, '2.0.0-aaa.43');
+  assert.equal(await next.experience.promising('www.tiktok.com', 'page-lookup-v3'), true);
+  const standing = await next.experience.standing('www.tiktok.com', 'page-lookup-v3');
+  assert.equal(standing.refused, 0);
+  assert.ok(standing.verified > 0.9, 'verified history survives the release change');
+});

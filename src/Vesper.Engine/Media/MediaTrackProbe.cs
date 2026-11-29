@@ -129,6 +129,42 @@ internal static class MediaTrackProbe
         return new Mp4ProbeResult(audio, video, fragment, movie.Any(b => b.Type == "mvex"));
     }
 
+    // The session already owns the open partial. Do not reopen its path or
+    // transfer ownership of its handle to a FileStream just to demux samples.
+    private sealed class CommittedReader(PartialFile file, long length) : Stream
+    {
+        public override bool CanRead => true;
+        public override bool CanSeek => true;
+        public override bool CanWrite => false;
+        public override long Length => length;
+        public override long Position { get; set; }
+        public override int Read(byte[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
+        public override int Read(Span<byte> buffer)
+        {
+            if (Position < 0) throw Bad("Invalid MP4 sample offset.");
+            if (Position >= length) return 0;
+            int n = file.Read(buffer[..(int)Math.Min(length - Position, buffer.Length)], Position);
+            Position += n;
+            return n;
+        }
+        public override long Seek(long n, SeekOrigin origin) => Position = checked(n + (origin switch
+        { SeekOrigin.Begin => 0, SeekOrigin.Current => Position, SeekOrigin.End => length, _ => throw new ArgumentOutOfRangeException(nameof(origin)) }));
+        public override void Flush() { }
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+    }
+
+    internal static void RequireMuxedMp4(PartialFile file, CancellationToken ct)
+    {
+        var layout = ProbeMp4(file, ct);
+        if (!layout.HasVideo || !layout.HasAudio) throw Bad("The replacement MP4 lacks a selected track.");
+        using var view = new CommittedReader(file, file.Length);
+        var tracks = Mp4Demuxer.Read(view, view.Length, ct);
+        if (!tracks.Any(t => t.Kind == TrackKind.Video && t.Samples.Count > 0)
+            || !tracks.Any(t => t.Kind == TrackKind.Audio && t.Samples.Count > 0))
+            throw Bad("The replacement MP4 is missing selected audio or video samples.");
+    }
+
     private static void RequireVideoSamples(PartialFile file, string? expectedIdentity, CancellationToken ct)
     {
         PathSafety.RequireTemporaryIdentity(file.Handle, expectedIdentity);

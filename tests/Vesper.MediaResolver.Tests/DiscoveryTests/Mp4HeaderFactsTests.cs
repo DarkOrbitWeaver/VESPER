@@ -3,6 +3,7 @@ using System.Text;
 using Vesper.MediaResolver.Discovery;
 using Vesper.MediaResolver.Core;
 using Vesper.MediaResolver.Models;
+using Vesper.MediaResolver.Tests.TestSupport;
 using System.Net;
 using System.Net.Http.Headers;
 using Xunit;
@@ -47,6 +48,70 @@ public sealed class Mp4HeaderFactsTests
         var rep = Assert.Single(result.Representations);
         Assert.Equal(expected, rep.Content);
         Assert.False(rep.AudioUnverified);
+    }
+
+    [Theory]
+    [InlineData("mp4a.40.2", true, false, StreamContent.VideoOnly)]
+    [InlineData("avc1.4d401f", false, true, StreamContent.AudioOnly)]
+    [InlineData("mp4a.40.2", true, true, StreamContent.VideoAndAudio)]
+    public async Task Master_hls_probed_variant_uses_initialization_not_misleading_codecs(string declared, bool video, bool audio, StreamContent expected)
+    {
+        var tracks = new List<byte[]> { Mvhd(1000, 0), Box("mvex") };
+        if (video) tracks.Add(Track("vide", "avc1", 1280, 720));
+        if (audio) tracks.Add(Track("soun", "mp4a", 0, 0));
+        byte[] init = Join(Box("ftyp", Ascii("iso5")), Box("moov", tracks.ToArray()));
+        const string variant = "https://cdn.example.com/variant.m3u8";
+        const string initUrl = "https://cdn.example.com/init.mp4";
+        const string vod = "#EXTM3U\n#EXT-X-TARGETDURATION:6\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:6,\nseg.m4s\n#EXT-X-ENDLIST\n";
+        var handler = new FakeHttpHandler().Add(variant, vod, "application/vnd.apple.mpegurl").AddBinary(initUrl, init);
+        var options = new ResolverOptions();
+        using var client = new SecureHttpClient(options, handler);
+        var resolver = new Vesper.MediaResolver.Protocols.ManifestResolver(client, options);
+        var result = await resolver.ResolveTextAsync("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=500000,CODECS=\"" + declared + "\"\nvariant.m3u8\n",
+            new Uri("https://cdn.example.com/master.m3u8"), MediaRequestContext.Empty, CancellationToken.None);
+        var rep = Assert.Single(result.Representations);
+        Assert.Equal(expected, rep.Content);
+        Assert.False(rep.AudioUnverified);
+        Assert.Equal(video, rep.HasVideo);
+        Assert.Equal(audio, rep.HasAudio);
+        Assert.False(rep.StandaloneVideo); // a video-only rendition is not automatically a complete program
+        Assert.InRange(handler.Count(initUrl), 1, 2);
+    }
+
+    [Theory]
+    [InlineData(401, MediaErrorCode.LoginRequired)]
+    [InlineData(403, MediaErrorCode.AuthorizationRequired)]
+    [InlineData(429, MediaErrorCode.RateLimited)]
+    [InlineData(451, MediaErrorCode.RegionRestricted)]
+    public async Task Hls_initialization_refusals_are_terminal(int status, MediaErrorCode expected)
+    {
+        const string variant = "https://cdn.example.com/variant.m3u8";
+        const string init = "https://cdn.example.com/init.mp4";
+        const string vod = "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:6,\nseg.m4s\n#EXT-X-ENDLIST\n";
+        var handler = new FakeHttpHandler().Add(variant, vod, "application/vnd.apple.mpegurl").Add(init, "refused", status: status);
+        var options = new ResolverOptions();
+        using var client = new SecureHttpClient(options, handler);
+        var resolver = new Vesper.MediaResolver.Protocols.ManifestResolver(client, options);
+        var error = await Assert.ThrowsAsync<MediaResolverException>(() => resolver.ResolveTextAsync(
+            "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=500000,CODECS=\"mp4a.40.2\"\nvariant.m3u8\n",
+            new Uri("https://cdn.example.com/master.m3u8"), MediaRequestContext.Empty, CancellationToken.None));
+        Assert.Equal(expected, error.Error.Code);
+        Assert.Equal(1, handler.Count(init));
+    }
+
+    [Fact]
+    public async Task Changing_hls_initialization_does_not_prove_one_track_layout()
+    {
+        const string variant = "https://cdn.example.com/variant.m3u8";
+        const string vod = "#EXTM3U\n#EXT-X-MAP:URI=\"init1.mp4\"\n#EXTINF:6,\na.m4s\n#EXT-X-MAP:URI=\"init2.mp4\"\n#EXTINF:6,\nb.m4s\n#EXT-X-ENDLIST\n";
+        var handler = new FakeHttpHandler().Add(variant, vod, "application/vnd.apple.mpegurl");
+        var options = new ResolverOptions();
+        using var client = new SecureHttpClient(options, handler);
+        var result = await new Vesper.MediaResolver.Protocols.ManifestResolver(client, options).ResolveTextAsync(
+            "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=500000,CODECS=\"mp4a.40.2\"\nvariant.m3u8\n",
+            new Uri("https://cdn.example.com/master.m3u8"), MediaRequestContext.Empty, CancellationToken.None);
+        Assert.Equal(StreamContent.AudioOnly, Assert.Single(result.Representations).Content);
+        Assert.Equal(0, handler.Count("init1.mp4"));
     }
 
     [Fact]
@@ -227,5 +292,36 @@ public sealed class Mp4HeaderFactsTests
         Ascii(format).CopyTo(stsd, 12);
         return Box("trak", Box("tkhd", tkhd),
             Box("mdia", Box("hdlr", hdlr), Box("minf", Box("stbl", Box("stsd", stsd)))));
+    }
+
+    [Fact]
+    public void DashOnDemandSelfInitializingFragmentedMp4WithSidxVerifiesCompleteExtentAndDuration()
+    {
+        byte[] sidxBody = new byte[24 + 2 * 12];
+        BinaryPrimitives.WriteUInt32BigEndian(sidxBody.AsSpan(8), 1000); // timescale = 1000
+        BinaryPrimitives.WriteUInt32BigEndian(sidxBody.AsSpan(16), 0);   // first_offset = 0
+        BinaryPrimitives.WriteUInt16BigEndian(sidxBody.AsSpan(22), 2);   // reference_count = 2
+        BinaryPrimitives.WriteUInt32BigEndian(sidxBody.AsSpan(24), 500); // subsegment 1 bytes
+        BinaryPrimitives.WriteUInt32BigEndian(sidxBody.AsSpan(28), 3000);// subsegment 1 duration (3.0s)
+        BinaryPrimitives.WriteUInt32BigEndian(sidxBody.AsSpan(36), 700); // subsegment 2 bytes
+        BinaryPrimitives.WriteUInt32BigEndian(sidxBody.AsSpan(40), 4500);// subsegment 2 duration (4.5s)
+
+        byte[] header = Join(
+            Box("ftyp", Ascii("dash")),
+            Box("moov", Mvhd(1000, 0), Box("mvex"), Track("vide", "avc1", 1080, 1920)),
+            Box("sidx", sidxBody),
+            Box("moof", new byte[16]));
+
+        long exactResourceLength = header.Length - 24 + 1200; // boxEnd(sidx) + 500 + 700
+        DirectMediaFacts? verified = Mp4HeaderFacts.Read(header, exactResourceLength);
+        Assert.NotNull(verified);
+        Assert.True(verified.CompleteFileCandidate);
+        Assert.True(verified.Fragmented);
+        Assert.Equal(7.5, verified.DurationSeconds);
+
+        // Mismatched Content-Length or missing sidx cannot claim a complete fragmented file.
+        Assert.False(Mp4HeaderFacts.Read(header, exactResourceLength + 64)!.CompleteFileCandidate);
+        byte[] bareInit = Join(Box("ftyp", Ascii("dash")), Box("moov", Mvhd(1000, 0), Box("mvex"), Track("vide", "avc1", 1080, 1920)));
+        Assert.False(Mp4HeaderFacts.Read(bareInit, bareInit.Length)!.CompleteFileCandidate);
     }
 }

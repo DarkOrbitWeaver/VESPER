@@ -997,6 +997,15 @@
       refreshPlayers();
       scrolled = true;
       schedule();
+      if (!video) {
+        navigationSettleTimer = setTimeout(() => {
+          navigationSettleTimer = 0;
+          if (!alive() || document.hidden || butterflyHidden()) return;
+          refreshPlayers();
+          scrolled = true;
+          schedule();
+        }, 320);
+      }
     }, 180);
   }
 
@@ -1004,7 +1013,7 @@
     if (!alive()) return;
     syncPage();
     pruneObservedPlayers();
-    for (const el of nearby) consider(el);
+    for (const el of observed) consider(el);
     if (panelMedia) isCurrentRequest(panelRequest);
     schedule();
   }

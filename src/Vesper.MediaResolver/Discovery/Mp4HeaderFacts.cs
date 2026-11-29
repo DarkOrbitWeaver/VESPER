@@ -11,7 +11,8 @@ namespace Vesper.MediaResolver.Discovery;
 /// Facts from an MP4's bounded track table, at the start or a verified top-level tail boundary.
 /// </summary>
 internal sealed record DirectMediaFacts(bool HasVideo, bool HasAudio, int? Width, int? Height,
-    string? VideoCodec, string? AudioCodec, double? DurationSeconds, bool Encrypted, bool CompleteFileCandidate = true, long? MaxChunkOffset = null);
+    string? VideoCodec, string? AudioCodec, double? DurationSeconds, bool Encrypted, bool CompleteFileCandidate = true,
+    long? MaxChunkOffset = null, bool Fragmented = false);
 
 internal static class Mp4HeaderFacts
 {
@@ -82,7 +83,7 @@ internal static class Mp4HeaderFacts
         return null;
     }
 
-    public static DirectMediaFacts? Read(ReadOnlySpan<byte> data)
+    public static DirectMediaFacts? Read(ReadOnlySpan<byte> data, long? resourceLength = null)
     {
         if (!TryBox(data, out string first, out _, out _) || first is not ("ftyp" or "styp" or "moov")) return null;
         if (!TryFind(data, "moov", out ReadOnlySpan<byte> moov)) return null;
@@ -91,6 +92,8 @@ internal static class Mp4HeaderFacts
         int? width = null, height = null;
         string? videoCodec = null, audioCodec = null;
         double? duration = null;
+        ulong? mehdTicks = null;
+        uint movieScale = 0;
         long? maxChunk = null;
 
         ReadOnlySpan<byte> rest = moov;
@@ -102,18 +105,28 @@ internal static class Mp4HeaderFacts
                 bool wide = body[0] == 1;
                 if (wide && body.Length >= 32)
                 {
-                    uint scale = BinaryPrimitives.ReadUInt32BigEndian(body[20..]);
+                    movieScale = BinaryPrimitives.ReadUInt32BigEndian(body[20..]);
                     ulong ticks = BinaryPrimitives.ReadUInt64BigEndian(body[24..]);
-                    if (scale > 0 && ticks is > 0 and < ulong.MaxValue) duration = ticks / (double)scale;
+                    if (movieScale > 0 && ticks is > 0 and < ulong.MaxValue) duration = ticks / (double)movieScale;
                 }
                 else if (body[0] == 0)
                 {
-                    uint scale = BinaryPrimitives.ReadUInt32BigEndian(body[12..]);
+                    movieScale = BinaryPrimitives.ReadUInt32BigEndian(body[12..]);
                     uint ticks = BinaryPrimitives.ReadUInt32BigEndian(body[16..]);
-                    if (scale > 0 && ticks is > 0 and < uint.MaxValue) duration = ticks / (double)scale;
+                    if (movieScale > 0 && ticks is > 0 and < uint.MaxValue) duration = ticks / (double)movieScale;
                 }
             }
-            else if (type == "mvex") fragmented = true;
+            else if (type == "mvex")
+            {
+                fragmented = true;
+                if (TryFind(body, "mehd", out ReadOnlySpan<byte> mehd) && mehd.Length >= 8)
+                {
+                    if (mehd[0] == 1 && mehd.Length >= 12)
+                        mehdTicks = BinaryPrimitives.ReadUInt64BigEndian(mehd[4..]);
+                    else if (mehd[0] == 0)
+                        mehdTicks = BinaryPrimitives.ReadUInt32BigEndian(mehd[4..]);
+                }
+            }
             else if (type == "trak")
             {
                 if (!ReadTrack(body, out string? handler, out string? format, out int? w, out int? h, out bool protectedTrack, out long? trackChunk))
@@ -135,8 +148,80 @@ internal static class Mp4HeaderFacts
             }
             rest = rest[size..];
         }
+
+        if (duration is null && movieScale > 0 && mehdTicks is > 0 and < ulong.MaxValue)
+            duration = mehdTicks.Value / (double)movieScale;
+
+        bool sidxCoversResource = false;
+        if (fragmented && TryReadSidx(data, out long indexedEnd, out double? sidxDuration))
+        {
+            duration ??= sidxDuration;
+            sidxCoversResource = resourceLength is long expected && expected > 0 && indexedEnd == expected;
+        }
+
         if (duration is > 31_536_000) duration = null;
-        return video || audio ? new(video, audio, width, height, videoCodec, audioCodec, duration, encrypted, CompleteFileCandidate: !fragmented, MaxChunkOffset: maxChunk) : null;
+        bool complete = !fragmented || sidxCoversResource;
+        return video || audio ? new(video, audio, width, height, videoCodec, audioCodec, duration, encrypted,
+            CompleteFileCandidate: complete, MaxChunkOffset: maxChunk, Fragmented: fragmented) : null;
+    }
+
+    // ISO/IEC 14496-12 §8.16.3 Segment Index Box (sidx). Proves a DASH OnDemand self-initializing
+    // representation spans every subsegment up to Content-Length and supplies exact duration when mvhd is 0.
+    private static bool TryReadSidx(ReadOnlySpan<byte> data, out long indexedEnd, out double? durationSeconds)
+    {
+        indexedEnd = 0;
+        durationSeconds = null;
+        int offset = 0;
+        while (offset < data.Length)
+        {
+            if (!TryBox(data[offset..], out string type, out ReadOnlySpan<byte> body, out int size)) break;
+            int boxEnd = offset + size;
+            if (type == "sidx")
+            {
+                if (body.Length < 12) return false;
+                byte version = body[0];
+                if (version > 1) return false;
+                uint timescale = BinaryPrimitives.ReadUInt32BigEndian(body[8..]);
+                if (timescale == 0) return false;
+                ulong firstOffset;
+                ushort refCount;
+                int cursor;
+                if (version == 0)
+                {
+                    if (body.Length < 24) return false;
+                    firstOffset = BinaryPrimitives.ReadUInt32BigEndian(body[16..]);
+                    refCount = BinaryPrimitives.ReadUInt16BigEndian(body[22..]);
+                    cursor = 24;
+                }
+                else
+                {
+                    if (body.Length < 32) return false;
+                    firstOffset = BinaryPrimitives.ReadUInt64BigEndian(body[24..]);
+                    refCount = BinaryPrimitives.ReadUInt16BigEndian(body[30..]);
+                    cursor = 32;
+                }
+                if (refCount == 0 || body.Length < cursor + refCount * 12 || firstOffset > (ulong)long.MaxValue) return false;
+                long totalBytes = 0;
+                ulong totalTicks = 0;
+                for (int i = 0; i < refCount; i++)
+                {
+                    var entry = body.Slice(cursor + i * 12, 12);
+                    uint info = BinaryPrimitives.ReadUInt32BigEndian(entry);
+                    if ((info >> 31) != 0) return false; // hierarchical sidx reference; do not claim media extent
+                    uint refSize = info & 0x7FFF_FFFFu;
+                    uint subDur = BinaryPrimitives.ReadUInt32BigEndian(entry[4..]);
+                    if (refSize == 0) return false;
+                    totalBytes += refSize;
+                    totalTicks += subDur;
+                }
+                if (totalBytes <= 0 || (ulong)boxEnd + firstOffset > (ulong)(long.MaxValue - totalBytes)) return false;
+                indexedEnd = boxEnd + (long)firstOffset + totalBytes;
+                if (totalTicks > 0) durationSeconds = totalTicks / (double)timescale;
+                return true;
+            }
+            offset = boxEnd;
+        }
+        return false;
     }
 
     private static bool ReadTrack(ReadOnlySpan<byte> trak, out string? handler, out string? format,

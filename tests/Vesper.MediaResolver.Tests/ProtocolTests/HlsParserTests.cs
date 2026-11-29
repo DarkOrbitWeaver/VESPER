@@ -170,7 +170,9 @@ public class HlsParserTests
         var audio = result.Representations.Single(r => r.IsDefaultAudio);
         Assert.Equal("mp4", Vesper.MediaResolver.Formats.MergeCapability.MergeContainer(video, audio));
         Assert.Null(result.Representations.Single(r => r.Label == "Other").Container);
-        Assert.Equal(3, handler.Requests.Count);
+        // One bounded initialization check supplements the master, video and audio playlists.
+        Assert.Equal(4, handler.Requests.Count);
+        Assert.Single(handler.Requests, request => request.Url.AbsoluteUri == "https://cdn.example.com/hls/init.mp4");
     }
 
     [Fact]

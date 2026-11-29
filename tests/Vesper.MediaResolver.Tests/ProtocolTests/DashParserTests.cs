@@ -432,4 +432,32 @@ public class DashParserTests
     [InlineData("$Number%x$")]
     public void Substitute_RejectsMalformedTemplates(string template) =>
         Assert.Throws<MediaResolverException>(() => DashTemplate.Substitute(template, "v", 1, 1, 1));
+
+    [Fact]
+    public void ApplicationMp4AndMislabeledContentTypeInferTrackRoleFromCodecs()
+    {
+        const string mpd = """
+<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT8S">
+  <Period>
+    <AdaptationSet mimeType="application/mp4">
+      <SegmentTemplate timescale="1" duration="4" media="v$Number$.m4s" initialization="vinit.mp4"/>
+      <Representation id="v1" bandwidth="1200000" width="1280" height="720" codecs="avc1.64001f"/>
+    </AdaptationSet>
+    <AdaptationSet contentType="AUDIO" mimeType="application/mp4">
+      <SegmentTemplate timescale="1" duration="4" media="mislabeled$Number$.m4s" initialization="minit.mp4"/>
+      <Representation id="v2" bandwidth="900000" width="720" height="720" codecs="avc1.4d401f"/>
+    </AdaptationSet>
+    <AdaptationSet mimeType="application/mp4">
+      <SegmentTemplate timescale="1" duration="4" media="a$Number$.m4s" initialization="ainit.mp4"/>
+      <Representation id="a1" bandwidth="128000" codecs="mp4a.40.2"/>
+    </AdaptationSet>
+  </Period>
+</MPD>
+""";
+        var parsed = DashParser.Parse(mpd, ManifestUrl);
+        Assert.Equal(3, parsed.Representations.Count);
+        Assert.Equal("video", parsed.Representations.Single(r => r.Id == "v1").ContentType);
+        Assert.Equal("video", parsed.Representations.Single(r => r.Id == "v2").ContentType);
+        Assert.Equal("audio", parsed.Representations.Single(r => r.Id == "a1").ContentType);
+    }
 }

@@ -567,3 +567,28 @@ test('MSE: a full-buffer quality switch rebuilds the track; a partial remove sti
   assert.equal(provenance().tracks[1].role, 'video');
   assert.equal(provenance().tracks[1].mimeType, 'video/mp4');
 });
+
+test('SPA navigation promotes an already-observed offscreen player once layout makes it visible', async () => {
+  const hiddenAtMount = { left: 200, top: 2400, right: 600, bottom: 3100, width: 400, height: 700 };
+  const visibleAfterNav = { left: 200, top: 40, right: 600, bottom: 740, width: 400, height: 700 };
+  const h = makeContentHarness({ href: 'https://www.instagram.com/' });
+  const reelVideo = new h.Video({
+    src: 'blob:https://www.instagram.com/reel-1', currentSrc: 'blob:https://www.instagram.com/reel-1',
+    readyState: 4, paused: false, _rect: hiddenAtMount
+  });
+  h.doc.body.appendChild(reelVideo);
+  h.triggerMO([{ type: 'childList', target: h.doc.body, addedNodes: [reelVideo], removedNodes: [] }]);
+  await h.tick();
+  h.flushRaf();
+  assert.equal(h.flyVisible, false);
+
+  // SPA navigates to the Reel and reveals the pre-mounted observed video without firing a new intersection callback.
+  reelVideo._rect = visibleAfterNav;
+  h.doc.elementsFromPoint = () => [reelVideo];
+  h.context.location.href = 'https://www.instagram.com/reel/CxNav999/';
+  h.window.dispatch('popstate');
+  h.flushRaf();
+  await h.tick();
+  h.flushRaf();
+  assert.equal(h.flyVisible, true);
+});

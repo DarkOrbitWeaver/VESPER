@@ -17,6 +17,63 @@ public class ResolverCoreTests
     private static AdapterDescriptor Fixed(MediaDiscoveryResult answer) => new("fixture", "Fixture", _ => true,
         _ => new FixedAdapter(answer), new(["media.generic-fixture.example"], ["*"], true, false, false, false, "none", [], ""));
 
+    private sealed class BrokenAdapter(ResolverServices services, Exception failure) : IMediaSourceAdapter
+    {
+        public bool CanHandle(Uri url) => true;
+        public async Task<MediaDiscoveryResult> ResolveAsync(MediaDiscoveryRequest request, CancellationToken ct)
+        {
+            request.PageResponse = (await services.Http.GetStringAsync(request.Url, MediaRequestContext.Empty, ct)).EnsureSuccess();
+            throw failure;
+        }
+    }
+
+    private static AdapterDescriptor Broken(Exception failure) => new("broken", "Broken fixture", _ => true,
+        svc => new BrokenAdapter(svc, failure), new(["fixture.example"], ["*"], true, false, false, false, "none", [], ""));
+
+    [Theory]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    public async Task StructuralParserExceptionReusesOnlyAnExactProgram(bool diagnostics, bool matching)
+    {
+        const string page = "https://fixture.example/video/123456";
+        const string media = "https://cdn.example/video.mp4";
+        string id = matching ? "123456" : "999999";
+        string html = "<script type=\"application/json\">{\"id\":\"" + id
+            + "\",\"video\":{\"sources\":[{\"src\":\"" + media + "\",\"type\":\"video/mp4\"}]}}</script>";
+        var h = new FakeHttpHandler().Add(page, html).AddMedia(media, "video/mp4", 4096);
+        using var resolver = new DefaultMediaResolver(new ResolverOptions { CacheTtl = TimeSpan.Zero,
+            DevelopmentDecision = diagnostics ? _ => { } : null }, h, [Broken(new System.Text.Json.JsonException())]);
+        var result = await resolver.ResolveAsync(T.Req(page), CancellationToken.None);
+        Assert.Equal(matching, result.IsSuccess);
+        Assert.Equal(1, h.Count(page));
+        if (matching)
+        {
+            Assert.Equal("123456", result.Item!.VerifiedPostId);
+            Assert.Equal(media, Assert.Single(result.Item.Representations).Url.AbsoluteUri);
+        }
+        else
+        {
+            Assert.Equal(MediaErrorCode.SourceChanged, result.Error!.Code);
+            Assert.Equal(0, h.Count(media));
+        }
+    }
+
+    [Fact]
+    public async Task ParserRouteDoesNotConvertARateLimitIntoRecovery()
+    {
+        const string page = "https://fixture.example/video/123456";
+        const string media = "https://cdn.example/video.mp4";
+        string html = "<script type=\"application/json\">{\"id\":\"123456\",\"video_url\":\"" + media + "\"}</script>";
+        var h = new FakeHttpHandler().Add(page, html).AddMedia(media, "video/mp4", 4096);
+        using var resolver = new DefaultMediaResolver(T.Options(), h, [Broken(new MediaResolverException(MediaErrors.RateLimited("fixture")))]);
+        var result = await resolver.ResolveAsync(T.Req(page), CancellationToken.None);
+        Assert.Equal(MediaErrorCode.RateLimited, result.Error!.Code);
+        Assert.Equal(0, h.Count(media));
+        Assert.Equal(1, h.Count(page));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

@@ -250,7 +250,7 @@ internal sealed class CandidateProcessor
     private async Task<DirectMediaFacts?> ReadMp4FactsAsync(Uri url, MediaRequestContext ctx, ProbeResult probe,
         byte[] start, CancellationToken headerToken, CancellationToken ct)
     {
-        if (Mp4HeaderFacts.Read(start) is { } facts) return facts;
+        if (Mp4HeaderFacts.Read(start, probe.ContentLength) is { } facts) return facts;
         if (probe.StrongETag is null || probe.ContentLength is not long total
             || Mp4HeaderFacts.TailOffset(start, total, HeaderBytes) is not long offset) return null;
         try
@@ -321,7 +321,7 @@ internal sealed class CandidateProcessor
             // Without a readable track table, whether a video file has sound stays honestly unverified.
             AudioUnverified = !audio && facts is null,
             Mp4LayoutVerified = container is "mp4" or "m4v" or "m4a" or "mov" ? facts is not null && !layoutUnverified : null,
-            StandaloneVideo = facts is { HasVideo: true, HasAudio: false, CompleteFileCandidate: true },
+            StandaloneVideo = facts is { HasVideo: true, HasAudio: false, CompleteFileCandidate: true } && (!facts.Fragmented || c.HasRangeEvidence),
             MutedLoop = !audio && c.MutedLoop,
             Container = container,
             Width = facts?.Width ?? c.Width,

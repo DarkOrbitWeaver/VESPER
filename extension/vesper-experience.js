@@ -11,11 +11,18 @@ const VesperExperience = (() => {
   const STAND_DOWN = 1.5;
   // Caps how long repeated refusals can keep VESPER away: about seventeen days at the limit.
   const MAX_WEIGHT = 8;
+// Pace is an exponentially weighted time to a verified result. It only orders routes that are already reliable.
+const MAX_PACE_MS = 10 * 60_000;
+const PACE_WEIGHT = 0.3;
+const FASTER_RATIO = 1.5;
+// A new VESPER release may repair an adapter, so it is new evidence: refusals learned under another release are
+// forgotten once, while verified history is kept. Without a manifest (tests, workers) nothing is reset.
+const release = (() => { try { const manifest = globalThis.chrome?.runtime?.getManifest?.(); return manifest?.version_name || manifest?.version || null; } catch { return null; } })();
   let state;
   let writes = Promise.resolve();
 
   const hex = bytes => Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
-  const fresh = () => ({ salt: crypto.randomUUID(), entries: {}, receipts: {} });
+  const fresh = () => ({ salt: crypto.randomUUID(), entries: {}, receipts: {}, ...(release ? { release } : {}) });
 
   function load() {
     state ??= chrome.storage.local.get(KEY).then(saved => {
@@ -24,15 +31,17 @@ const VesperExperience = (() => {
           || !value.entries || typeof value.entries !== 'object') return fresh();
       const entries = {};
       for (const [key, entry] of Object.entries(value.entries).slice(0, MAX_ENTRIES))
-        if (/^[0-9a-f]{24}$/.test(key) && Array.isArray(entry) && entry.length === 3
+        if (/^[0-9a-f]{24}$/.test(key) && Array.isArray(entry) && (entry.length === 3 || entry.length === 4)
             && entry.every(Number.isFinite) && entry[0] >= 0 && entry[0] <= MAX_WEIGHT
-            && entry[1] >= 0 && entry[1] <= MAX_WEIGHT && entry[2] >= 0 && entry[2] <= Date.now() + 2000)
-          entries[key] = entry;
+            && entry[1] >= 0 && entry[1] <= MAX_WEIGHT && entry[2] >= 0 && entry[2] <= Date.now() + 2000
+          && (entry.length === 3 || entry[3] > 0 && entry[3] <= MAX_PACE_MS))
+          entries[key] = release && typeof value.release === 'string' && value.release !== release
+          ? [entry[0], 0, entry[2], ...entry.slice(3)] : entry;
       const receipts = {};
       for (const [key, at] of Object.entries(value.receipts || {}).slice(0, MAX_ENTRIES))
         if (/^[0-9a-f]{24}$/.test(key) && Number.isFinite(at) && at >= Date.now() - 86400_000
             && at <= Date.now() + 2000) receipts[key] = at;
-      return { salt: value.salt, entries, receipts };
+      return { salt: value.salt, entries, receipts, ...(release || value.release ? { release: release || value.release } : {}) };
     }).catch(fresh);
     return state;
   }
@@ -81,7 +90,7 @@ const VesperExperience = (() => {
     return refused < STAND_DOWN || verified >= refused;
   }
 
-  async function note(site, strategy, outcome, now = Date.now(), caseKey = null) {
+  async function note(site, strategy, outcome, now = Date.now(), caseKey = null, elapsedMs = null) {
     if (outcome !== 'verified' && outcome !== 'refused') return;
     const loaded = load();
     const memory = await loaded;
@@ -92,11 +101,16 @@ const VesperExperience = (() => {
     // One refusal and one subsequent success can be learned for a generation.
     if (receipt && memory.receipts[receipt] >= now - 86400_000) return;
     if (receipt) memory.receipts[receipt] = now;
-    const [verified, refused] = memory.entries[key] ? faded(memory.entries[key], now) : [0, 0];
+    const old = memory.entries[key];
+  const [verified, refused] = old ? faded(old, now) : [0, 0];
     // A positive outcome clears refusal history for this strategy.
-    memory.entries[key] = outcome === 'verified'
-      ? [Math.min(MAX_WEIGHT, verified + 1), 0, now]
-      : [verified, Math.min(MAX_WEIGHT, refused + 1), now];
+    const pace = old?.[3] || 0;
+  const elapsed = outcome === 'verified' && Number.isFinite(elapsedMs) && elapsedMs > 0 && elapsedMs <= MAX_PACE_MS ? elapsedMs : 0;
+  const nextPace = elapsed ? Math.max(1, Math.round(pace ? pace + PACE_WEIGHT * (elapsed - pace) : elapsed)) : pace;
+  const entry = outcome === 'verified'
+    ? [Math.min(MAX_WEIGHT, verified + 1), 0, now]
+    : [verified, Math.min(MAX_WEIGHT, refused + 1), now];
+  memory.entries[key] = nextPace ? [...entry, nextPace] : entry;
     await save(memory);
   }
 
@@ -113,5 +127,19 @@ const VesperExperience = (() => {
     return alpha / total + Math.sqrt(alpha * beta / (total * total * (total + 1)));
   }
 
-  return { note, promising, standing, score, clear };
+  // Expected time to a verified result here: measured pace divided by the chance of success. Null until a verified
+// result was timed, so an unmeasured route is never treated as slow or fast.
+async function pace(site, strategy, now = Date.now()) {
+  const loaded = load();
+  const memory = await loaded;
+  if (Object.keys(memory.entries).length === 0) return null;
+  const key = await keyFor(memory, site, strategy);
+  const entry = state === loaded && key && memory.entries[key];
+  if (!entry?.[3]) return null;
+  const [verified, refused] = faded(entry, now);
+  return entry[3] * (verified + refused + 2) / (verified + 1);
+}
+const clearlyFaster = (candidate, incumbent) => Number.isFinite(candidate) && Number.isFinite(incumbent)
+  && candidate * FASTER_RATIO < incumbent;
+return { note, promising, standing, score, pace, clearlyFaster, clear };
 })();

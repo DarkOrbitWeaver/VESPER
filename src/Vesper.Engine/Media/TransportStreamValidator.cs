@@ -98,6 +98,8 @@ internal sealed class TransportStreamValidator
         }
     }
 
+    internal bool HasVideo => _media.Values.Any(stream => stream.IsVideo);
+
     internal void Finish(bool requireAudio = false, bool requireVideo = false)
     {
         foreach (var pair in _pendingPes.ToArray()) FinishPes(pair.Key, _media[pair.Key]);

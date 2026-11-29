@@ -233,6 +233,19 @@ test('evidence routes follow experience and stop when exhausted or over budget',
   assert.equal(P.plan({ intent: explicit, attempts: [{ route: 'native-hls', outcome: 'succeeded' }] }).status, 'done');
 });
 
+test('an exact current observation is checked before an adapter without granting acquisition', () => {
+  const sources = [{ key: 'current', kind: 'direct', provenance: 'observed', verified: false }];
+  const run = P.createRun({ intent: explicit, sources, selection: { exactObserved: true, ambiguous: false },
+    capabilities: { adapter: true }, experience: { adapterPromising: true } });
+  assert.equal(run.next().next.route, 'verify-observed');
+  run.report({ route: 'verify-observed', outcome: 'failed' });
+  assert.equal(run.next().next.route, 'adapter-lookup');
+  run.report({ route: 'adapter-lookup', outcome: 'blocked' });
+  assert.equal(run.next().status, 'stopped');
+  assert.equal(P.plan({ intent: explicit, sources, selection: { exactObserved: true, ambiguous: true },
+    capabilities: { adapter: true } }).status, 'needs-user');
+});
+
 test('a plan run revises after evidence changes and falls back to the next verified route', () => {
   const run = P.createRun({ intent: explicit, sources: [], capabilities: { adapter: true } }, { now: () => 0 });
   assert.equal(run.next().next.route, 'adapter-lookup');

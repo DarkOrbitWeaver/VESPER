@@ -54,28 +54,10 @@ public sealed class ManifestResolver
         {
             GuardMedia(media);
             var result = HlsRepresentationBuilder.FromMedia(media, url, ctx);
-            // A bare fMP4 playlist does not declare whether its initialization
-            // contains audio, video or both. Verify clear bounded init metadata
-            // before offering a muxed representation or pairing separate tracks.
-            if (media.Protection != HlsProtection.None || media.Segments[0].Map is not { Range: null } map)
-                return result;
-            try
-            {
-                var (initializationProbe, bytes) = await _http.ProbeWithStartAsync(map.Url, ctx, 128 * 1024, ct).ConfigureAwait(false);
-                if (!initializationProbe.IsSuccess || initializationProbe.FinalUrl != map.Url || bytes is null
-                    || Mp4HeaderFacts.Read(bytes) is not { } facts) return result;
-                if (facts.Encrypted) throw new MediaResolverException(MediaErrors.Drm("HLS initialization contains protected tracks"));
-                var rep = result.Representations.Single() with
-                {
-                    Content = facts.HasVideo ? facts.HasAudio ? StreamContent.VideoAndAudio : StreamContent.VideoOnly : StreamContent.AudioOnly,
-                    AudioUnverified = false, Width = facts.Width, Height = facts.Height,
-                    VideoCodec = facts.VideoCodec, AudioCodec = facts.AudioCodec,
-                    Container = facts.HasVideo ? "mp4" : "m4a"
-                };
-                return result with { Representations = [rep] };
-            }
-            catch (MediaResolverException ex) when (ex.Error.Code is MediaErrorCode.NetworkFailure or MediaErrorCode.VideoUnavailable)
-            { return result; }
+            // A bare playlist has no declared track roles. Read only a clear,
+            // stable initialization; missing evidence leaves the old uncertainty.
+            var facts = await InspectHlsInitializationAsync(media, ctx, ct).ConfigureAwait(false);
+            return facts is null ? result : result with { Representations = [WithTrackFacts(result.Representations.Single(), facts)] };
         }
 
         var master = parsed.Master!;
@@ -112,7 +94,65 @@ public sealed class ManifestResolver
             _o.Diagnostics?.Invoke("HLS probe playlist unavailable");
         }
 
-        return HlsRepresentationBuilder.FromMaster(master, url, ctx, probe, probedVariant, audioProbe, probedAudio);
+        var built = HlsRepresentationBuilder.FromMaster(master, url, ctx, probe, probedVariant, audioProbe, probedAudio);
+        // The master CODECS list is a declaration, not proof of the selected
+        // variant's track table. Inspect only the one already-probed variant.
+        var trackFacts = probe is null ? null : await InspectHlsInitializationAsync(probe, ctx, ct).ConfigureAwait(false);
+        if (trackFacts is null || probedVariant is null) return built;
+        // A track table proves the rendition, not the absence of an audio sibling.
+        // Mark it standalone only when the master itself declares a single-role
+        // variant without an audio group and the probed bytes confirm it.
+        var variants = master.Variants.Where(v => v.Url == probedVariant).Take(2).ToArray();
+        bool standalone = variants.Length == 1 && variants[0].AudioGroup is null
+            && trackFacts.HasVideo && !trackFacts.HasAudio
+            && !built.Representations.Any(rep => rep.Url != probedVariant && rep.HasAudio);
+        return built with { Representations = built.Representations.Select(rep => rep.Url == probedVariant
+            ? WithTrackFacts(rep, trackFacts) with { StandaloneVideo = standalone
+                && rep.Content == StreamContent.VideoOnly && rep.VideoCodec is not null && !rep.AudioUnverified }
+            : rep).ToArray() };
+    }
+
+    private async Task<DirectMediaFacts?> InspectHlsInitializationAsync(HlsMediaPlaylist media, MediaRequestContext ctx, CancellationToken ct)
+    {
+        if (media.Protection != HlsProtection.None || media.HasDiscontinuities || media.Segments.Count == 0
+            || media.Segments[0].Map is not { } map || media.Segments.Any(segment => segment.Map != map || segment.Key is not null)
+            || map.Range is { } range && (range.Offset < 0 || range.Length <= 0 || range.Offset > 128 * 1024L - range.Length))
+            return null;
+        try
+        {
+            var (probe, bytes) = await _http.ProbeWithStartAsync(map.Url, ctx, 128 * 1024, ct).ConfigureAwait(false);
+            if (probe.StatusCode is 401 or 403 or 429 or 451)
+                throw new MediaResolverException(MediaErrors.FromHttpStatus(probe.StatusCode, map.Url));
+            byte[]? initialization = InitializationWindow(bytes, map.Range);
+            if (!probe.IsSuccess || probe.FinalUrl != map.Url || initialization is null || Mp4HeaderFacts.Read(initialization) is not { } facts) return null;
+            if (facts.Encrypted) throw new MediaResolverException(MediaErrors.Drm("HLS initialization contains protected tracks"));
+            return facts;
+        }
+        catch (MediaResolverException ex) when (ex.Error.Code is MediaErrorCode.NetworkFailure or MediaErrorCode.VideoUnavailable)
+        { return null; }
+    }
+
+    internal static byte[]? InitializationWindow(byte[]? prefix, ByteRange? range)
+    {
+        if (prefix is null || range is not { } r) return prefix;
+        return r.Offset >= 0 && r.Length > 0 && r.Offset <= prefix.Length - r.Length
+            ? prefix.AsSpan((int)r.Offset, (int)r.Length).ToArray() : null;
+    }
+
+    private static MediaRepresentation WithTrackFacts(MediaRepresentation rep, DirectMediaFacts facts)
+    {
+        StreamContent content = facts.HasVideo ? facts.HasAudio ? StreamContent.VideoAndAudio : StreamContent.VideoOnly : StreamContent.AudioOnly;
+        return rep with
+        {
+            Content = content, AudioUnverified = false,
+            Width = facts.HasVideo ? facts.Width ?? rep.Width : null,
+            Height = facts.HasVideo ? facts.Height ?? rep.Height : null,
+            VideoCodec = facts.HasVideo ? facts.VideoCodec ?? rep.VideoCodec : null,
+            AudioCodec = facts.HasAudio ? facts.AudioCodec ?? rep.AudioCodec : null,
+            RawCodecs = content == rep.Content ? rep.RawCodecs : null,
+            AudioGroupId = content == StreamContent.VideoOnly ? rep.AudioGroupId : null,
+            Container = facts.HasVideo ? "mp4" : "m4a"
+        };
     }
 
     private async Task<HlsMediaPlaylist?> ProbeHlsAsync(Uri url, MediaRequestContext ctx, CancellationToken ct)

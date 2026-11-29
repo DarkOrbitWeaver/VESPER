@@ -855,21 +855,27 @@ async function verifyObservedSerial(sources, options, budget) {
   return checked;
 }
 
-async function verifyObservedSources(sources, options) {
+async function verifyObservedSources(sources, options, budget = VERIFY_LIMIT) {
   const deadline = options.deadline ?? Date.now() + VERIFY_DEADLINE_MS;
+  const limit = Math.max(0, Math.min(VERIFY_LIMIT, Number.isSafeInteger(budget) ? budget : 0));
+  const initial = sources.slice(0, limit);
   const verify = source => verifyObservedSource(source, { ...options, deadline });
-  const groups = await Promise.all(sources.map(async source => {
-    const reply = await verify(source);
-    // If a grouped manifest refers outside the known asset namespace, retain
-    // the original independent verification route. Never try unchecked URLs.
-    if (source.group?.length > 1 && !reply?.ok && reply.code === 'invalid' && Date.now() < deadline) {
-      return Promise.all(source.group.map(async member => ({
-        source: member,
-        reply: await verify(member)
-      })));
-    }
-    return [{ source, reply }];
-  }));
+  const results = await Promise.all(initial.map(async source => ({ source, reply: await verify(source) })));
+  let remaining = limit - initial.length;
+  // Spend the same wave budget on original members after an invalid grouping.
+  // A refusal anywhere in the wave stops follow-up probes, not just that group.
+  let stopped = results.some(result => SOCIAL_LOOKUP_STOPS.has(result.reply?.code));
+  const groups = [];
+  for (const result of results) {
+    if (!stopped && remaining > 0 && Date.now() < deadline && result.source.group?.length > 1
+        && !result.reply?.ok && result.reply?.code === 'invalid') {
+      const members = result.source.group.slice(0, remaining);
+      remaining -= members.length;
+      const checked = await Promise.all(members.map(async source => ({ source, reply: await verify(source) })));
+      stopped ||= checked.some(item => SOCIAL_LOOKUP_STOPS.has(item.reply?.code));
+      groups.push(checked);
+    } else groups.push([result]);
+  }
   return groups.flat();
 }
 
@@ -1597,7 +1603,7 @@ function lookupPlan({ scope, message, source, possibleSources, changedAt, adapte
     && possibleSources.some(item => item.url === candidate.url)).length === 1;
   return VesperPlanner.createRun({
     intent: { explicit: true, scoped: true, wants: 'media' },
-    selection: { decisive, ambiguous: false },
+    selection: { decisive, exactObserved: decisive, ambiguous: false },
     sources: candidates.map(candidate => ({ key: candidate.url, kind: candidate.kind, provenance: candidate.provenance, verified: false })),
     capabilities: { adapter: true, generic: false },
     experience: { adapterPromising: adapterPromising || !decisive && candidates.length > 1 }
@@ -2145,12 +2151,16 @@ async function playerOptions(message, sender) {
       ? [sender.documentId, frame, message.playerKey, message.generation].join(':') : null;
     let adapterPromising = true;
     if (bothRoutes) {
-      const [promising, adapterScore, trafficScore] = await Promise.all([
+      const [promising, adapterScore, trafficScore, adapterPace, trafficPace] = await Promise.all([
         VesperExperience.promising(page.hostname, lookupStrategy),
         VesperExperience.score(page.hostname, lookupStrategy),
-        VesperExperience.score(page.hostname, trafficStrategy)
+        VesperExperience.score(page.hostname, trafficStrategy),
+        VesperExperience.pace(page.hostname, lookupStrategy),
+        VesperExperience.pace(page.hostname, trafficStrategy)
       ]);
-      adapterPromising = promising && trafficScore <= adapterScore + 0.35;
+      // Reliability gates both routes; among reliable routes, one that verified clearly faster here goes first.
+      adapterPromising = promising && trafficScore <= adapterScore + 0.35
+        && !VesperExperience.clearlyFaster(trafficPace, adapterPace);
     }
     const lookupRun = bothRoutes ? lookupPlan({ scope: [tab, frame, sender.documentId].join(':'), message, source,
       possibleSources, changedAt, adapterPromising }) : null;
@@ -2158,17 +2168,19 @@ async function playerOptions(message, sender) {
     const trafficFirst = serialLookups && witnessedPlayback || lookupRun?.next().next?.route === 'verify-observed';
     trace?.('route-planned', { route:trafficFirst?'verify-observed':'adapter-lookup', candidates:possibleSources.length,
       witnessed:witnessedPlayback, signedIn:auth.authorized===true, reuse:adapterPromising });
-    let pageHealth = null;
+    let pageHealth = null, lookupStartedAt = 0, trafficStartedAt = 0;
     const learnLookup = reply => {
       const disposition = VesperPlanner.lookupDisposition(reply);
       lookupRun?.report({ route: 'adapter-lookup', outcome: disposition.outcome });
       pageHealth = disposition.health;
       return bothRoutes && pageHealth === 'usable' && experienceCase
-        ? VesperExperience.note(page.hostname, lookupStrategy, 'verified', Date.now(), experienceCase).catch(() => {}) : undefined;
+        ? VesperExperience.note(page.hostname, lookupStrategy, 'verified', Date.now(), experienceCase,
+        lookupStartedAt ? Date.now() - lookupStartedAt : null).catch(() => {}) : undefined;
     };
     let trafficWork;
     const startTraffic = () => {
       if (!trafficWork) {
+        trafficStartedAt = Date.now();
         trafficWork = (async () => {
           const pickerTitle = binding ? message.title : undefined;
           const context = { identity, tab, frame, documentId: sender.documentId, signed: auth.authorized === true,
@@ -2203,6 +2215,7 @@ async function playerOptions(message, sender) {
       // bounded exact-source check so a refusal does not cost two serial waits.
       const hedge = bothRoutes && !serialLookups && !formatLookups.has(pageKey) ? setTimeout(startTraffic, LOOKUP_HEDGE_MS) : null;
       let reply;
+      lookupStartedAt = Date.now();
       try { reply = await pageLookup(); }
       finally { if (hedge !== null) clearTimeout(hedge); }
       await learnLookup(reply);
@@ -2251,7 +2264,7 @@ async function playerOptions(message, sender) {
             || ['host-missing', 'app-unavailable', 'host-error'].includes(result.reply?.code))) {
         const remaining = ranked.slice(VERIFY_LIMIT, VERIFY_LIMIT + 4);
         checked.push(...await (serialLookups
-          ? verifyObservedSerial(remaining, options, 4) : verifyObservedSources(remaining, options)));
+          ? verifyObservedSerial(remaining, options, 4) : verifyObservedSources(remaining, options, 4)));
       }
       observedOutcomes = checked.slice(0, 8).map(result => mediaLookupTrace(result.reply));
       const socialRefusal = serialLookups && checked.find(result => SOCIAL_LOOKUP_STOPS.has(result.reply?.code));
@@ -2274,7 +2287,8 @@ async function playerOptions(message, sender) {
         auth.authorized === true);
       if (association.selected && !association.selected.source.sliceEvidence && usable.includes(association.selected)) {
         if (bothRoutes && experienceCase) {
-          await VesperExperience.note(page.hostname, trafficStrategy, 'verified', Date.now(), experienceCase).catch(() => {});
+          await VesperExperience.note(page.hostname, trafficStrategy, 'verified', Date.now(), experienceCase,
+            trafficStartedAt ? Date.now() - trafficStartedAt : null).catch(() => {});
           if (pageHealth === 'structural-miss')
             await VesperExperience.note(page.hostname, lookupStrategy, 'refused', Date.now(), experienceCase).catch(() => {});
         }

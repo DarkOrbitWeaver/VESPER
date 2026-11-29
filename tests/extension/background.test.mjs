@@ -763,6 +763,35 @@ function singleVideoPlayer(app, page) {
   };
 }
 
+test('an exact current ranged player is verified before the specialist and falls back on a miss', async () => {
+  const page = 'https://www.tiktok.com/@example/video/1234567';
+  const url = 'https://cdn.example.com/current.mp4';
+  for (const code of ['ok', 'no-media', 'rate-limited']) {
+    const app = load({ 'media-range-options': code === 'ok' ? checkedSource(15) : {ok:false,code},
+      'media-options': checkedSource(15) });
+    const sender = {url:page,tab:{id:121},frameId:0,documentId:'exact-range-document'};
+    const changedAt = Date.now();
+    try {
+      await app.onMedia({url,tabId:121,frameId:0,documentId:sender.documentId,method:'GET',statusCode:206,
+        type:'media',timeStamp:changedAt,responseHeaders:responseHeaders({
+          'Content-Type':'video/mp4','Content-Range':'bytes 0-999/700000','Content-Length':'1000','ETag':'"v1"'})});
+      const reply = await app.message({type:'media-options',pageUrl:page,playerPageUrl:page,playerUrl:url,
+        generation:4,playerKey:'player-1',playerPlaying:true,mediaChangedAt:changedAt}, sender);
+      assert.equal(app.sent[0].type, 'media-range-options');
+      if (code === 'no-media') {
+        assert.equal(app.sent.at(-1).type, 'media-options');
+        assert.equal(reply.ok, true);
+      } else if (code === 'rate-limited') {
+        assert.equal(reply.code, 'rate-limited');
+        assert.equal(app.sent.some(request => request.type === 'media-options'), false);
+      } else {
+        assert.equal(reply.ok, true);
+        assert.equal(app.sent.some(request => request.type === 'media-options'), false);
+      }
+    } finally { app.stopWorker(); }
+  }
+});
+
 test('a slow social page verdict is read before any CDN lookup', async () => {
   for (const code of ['no-media', 'protected']) {
     let finishPage;
@@ -3507,6 +3536,34 @@ test('rejected grouping checks original members independently rather than losing
     assert.equal(app.sent.length,3);
   }finally{app.stopWorker();}
 });
+test('parallel grouped fallback shares one bounded verification wave', async () => {
+  const app = load({ 'media-group-options': { ok: false, code: 'invalid' },
+    'media-source-options': checkedSource(18) });
+  try {
+    const verify = app.evaluate('verifyObservedSources');
+    const members = Array.from({length: 8}, (_, i) => ({url:`https://cdn.example/${i}.mp4`,kind:'direct'}));
+    const checked = await verify([{...members[0],group:members}], {auth:{},pageUrl:'https://example.com/watch'});
+    assert.equal(app.sent.length, 5); // one group plus four members
+    assert.equal(checked.length, 4);
+    const before = app.sent.length;
+    const groups = Array.from({length: 5}, (_, i) => ({...members[i],group:[members[i],members[i+1]]}));
+    await verify(groups, {auth:{},pageUrl:'https://example.com/watch'});
+    assert.equal(app.sent.length - before, 5); // no room for expansions
+  } finally { app.stopWorker(); }
+});
+
+test('parallel grouped fallback does not expand after a refusal', async () => {
+  const app = load({ 'media-group-options': {ok:false,code:'invalid'},
+    'media-source-options': {ok:false,code:'rate-limited'} });
+  try {
+    const verify = app.evaluate('verifyObservedSources');
+    const members = [{url:'https://cdn.example/a.mp4',kind:'direct'}, {url:'https://cdn.example/b.mp4',kind:'direct'}];
+    await verify([{...members[0],group:members},{url:'https://cdn.example/c.mp4',kind:'direct'}],
+      {auth:{},pageUrl:'https://example.com/watch'});
+    assert.equal(app.sent.length, 2);
+  } finally { app.stopWorker(); }
+});
+
 test('strict recipe subset is suppressed only when auxiliary tracks are also identical',()=>{
   const app=load();
   try {

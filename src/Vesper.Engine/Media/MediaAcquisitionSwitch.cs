@@ -39,6 +39,7 @@ public sealed partial class DownloadEngine
 
         DownloadJob original, snapshot;
         ExtentSet savedExtents;
+        string? nextPlan;
         DashDownloadPlan? dash = null;
         lock (_lock)
         {
@@ -61,23 +62,30 @@ public sealed partial class DownloadEngine
             if (!extension.Equals(Path.GetExtension(replacement.FileName), StringComparison.OrdinalIgnoreCase)
                 || extension.ToLowerInvariant() is not (".mp4" or ".m4a" or ".ts"))
                 return Rejected("The replacement would change the selected output container.");
-            if (job.Kind == JobKind.Dash && (!DashDownloadPlan.TryParse(job.MediaPlanJson, Options.AllowPrivateNetworks, out var oldDash, out _)
+            DashDownloadPlan? oldDash = null;
+            if (job.Kind == JobKind.Dash && (!DashDownloadPlan.TryParse(job.MediaPlanJson, Options.AllowPrivateNetworks, out oldDash, out _)
                 || oldDash.ClipRange is not null || oldDash.Provider != source.Provider || oldDash.MediaId != source.MediaId
                 || oldDash.RepresentationId != source.FormatId)
-                || job.Kind == JobKind.Http && (job.MediaPlanJson is not null || job.NonResumable)
-                || job.Kind == JobKind.Hls && (job.MediaPlanJson is not null || HlsTransfer.IsLiveState(job.MediaState)))
+                || job.Kind == JobKind.Http && (job.MediaPlanJson is not (null or HlsTrackPlan.Muxed) || job.NonResumable)
+                || job.Kind == JobKind.Hls && (job.MediaPlanJson is not (null or HlsTrackPlan.Muxed)
+                    || job.MediaPlanJson == HlsTrackPlan.Muxed && extension.ToLowerInvariant() is not (".mp4" or ".ts")
+                    || HlsTransfer.IsLiveState(job.MediaState)))
                 return Rejected("The existing selection includes a clip, live recording or incompatible output plan.");
+            bool muxed = job.MediaPlanJson == HlsTrackPlan.Muxed || oldDash is { RequireAudio: true, RequireVideo: true };
             if (replacement.Kind == JobKind.Dash)
             {
                 if (!DashDownloadPlan.TryParse(replacement.PlanJson, Options.AllowPrivateNetworks, out dash, out _)
                     || dash.ClipRange is not null || dash.Provider != source.Provider || dash.MediaId != source.MediaId
                     || dash.RepresentationId != source.FormatId || extension.ToLowerInvariant() is not (".mp4" or ".m4a")
+                    || muxed && !(dash.RequireAudio && dash.RequireVideo)
                     || dash.RequireVideo != extension.Equals(".mp4", StringComparison.OrdinalIgnoreCase))
                     return Rejected("The replacement DASH plan does not match the selected representation.");
             }
-            else if (replacement.PlanJson is not null || replacement.ExactSize is <= 0
+            else if ((replacement.Kind == JobKind.Hls ? replacement.PlanJson is not (null or HlsTrackPlan.Muxed) : replacement.PlanJson is not null)
+                || replacement.ExactSize is <= 0
                 || replacement.Kind == JobKind.Hls && extension.ToLowerInvariant() is not (".mp4" or ".ts"))
                 return Rejected("The replacement file has an incompatible output plan or size.");
+            nextPlan = dash?.ToJson() ?? (muxed || replacement.PlanJson == HlsTrackPlan.Muxed ? HlsTrackPlan.Muxed : null);
             if (source.ExpiresAt <= DateTimeOffset.UtcNow) return Rejected("The replacement source is already expired.");
             if (replacement.Kind != JobKind.Http && job.Extents.TotalBytes != job.Extents.ContiguousFromZero())
                 return Rejected("Saved ranges are not a contiguous prefix. No data was changed.");
@@ -152,7 +160,7 @@ public sealed partial class DownloadEngine
             updated.PreviousUrls = AppendPreviousUrl(updated.PreviousUrls, job.SourceUrl);
             updated.Kind = replacement.Kind;
             updated.SourceUrl = url.AbsoluteUri;
-            updated.MediaPlanJson = dash?.ToJson();
+            updated.MediaPlanJson = nextPlan;
             updated.MediaState = newCursor;
             updated.MediaExpiresAt = source.ExpiresAt;
             updated.Referer = replacement.Referer;

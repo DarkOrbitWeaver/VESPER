@@ -55,13 +55,9 @@ internal sealed class HlsTransfer(DownloadEngine engine, JobSession session, Htt
     {
         if (!PathSafety.TryResolveFolder(Job.DestinationFolder, create: true, out _, out string folderError))
             return RunOutcome.NeedsAttention("destination", folderError + " Saved data was kept.");
-        MediaTimeRange? clipRange = null;
-        if (Job.MediaPlanJson is not null)
-        {
-            if (!MediaTimeRange.TryParse(Job.MediaPlanJson, out MediaTimeRange parsedRange))
-                return RunOutcome.NeedsAttention("clip-range", "The saved HLS time range is invalid. Saved data was kept.");
-            clipRange = parsedRange;
-        }
+        if (!HlsTrackPlan.TryRead(Job.MediaPlanJson, Job.MediaProvider is not null, out var plan))
+            return RunOutcome.NeedsAttention("clip-range", "The saved HLS selection is invalid. Saved data was kept.");
+        var clipRange = plan.Range;
         Cursor? cursor = ReadCursor();
         if (Job.MediaState is not null && cursor is null)
             return RunOutcome.NeedsAttention("cursor", "The saved streaming cursor is invalid. Saved data was kept.");
@@ -74,6 +70,7 @@ internal sealed class HlsTransfer(DownloadEngine engine, JobSession session, Htt
         if (!HlsParser.IsPlaylist(text)) return RunOutcome.NeedsAttention("not-playlist", "The address did not return an HLS playlist.");
         if (HlsParser.IsMaster(text))
         {
+            if (plan.Explicit) return RunOutcome.NeedsAttention("source-changed", "The selected media playlist is now a master. Refresh the formats; no other variant was substituted.");
             string[] sessionKeys = text.Split('\n').Select(line => line.Trim())
                 .Where(line => line.StartsWith("#EXT-X-SESSION-KEY:", StringComparison.Ordinal)).ToArray();
             if (sessionKeys.Length > 0)
@@ -103,12 +100,12 @@ internal sealed class HlsTransfer(DownloadEngine engine, JobSession session, Htt
                 new { segments = media.Segments.Count, media.IsVod, media.MediaSequence, media.TargetDuration,
                     fragmented = media.Segments.FirstOrDefault()?.Map is not null,
                     encrypted = media.Segments.Any(s => s.Key is not null), unsupported = media.UnsupportedReasonCode,
-                    requireAudio = Job.MediaProvider is not null }, jobId: Job.Id);
+                    plan.RequireAudio, plan.RequireVideo }, jobId: Job.Id);
         if (media.Unsupported is { } reason) return RunOutcome.NeedsAttention(media.UnsupportedReasonCode, reason);
         if (clipRange is not null && !media.IsVod)
             return RunOutcome.NeedsAttention("clip-live", "Time-range extraction is available for completed HLS playlists, not live recordings.");
         if (cursor?.Mode == LiveMode || !media.IsVod)
-            return await RunLiveAsync(playlistUrl, media, cursor, ct).ConfigureAwait(false);
+            return await RunLiveAsync(playlistUrl, media, cursor, plan, ct).ConfigureAwait(false);
         if (media.Segments.Count == 0) return RunOutcome.Failed("empty", "The playlist contains no media segments.");
         if (media.Segments.Any(segment => segment.IsGap))
             return RunOutcome.NeedsAttention("unsupported", "A playlist gap cannot be included in a complete file. Saved data was kept.");
@@ -141,7 +138,8 @@ internal sealed class HlsTransfer(DownloadEngine engine, JobSession session, Htt
         long offset = Job.Extents.ContiguousFromZero();
         if (next < 0 || next > segments.Count || (next == 0) != (offset == 0) || Job.Extents.TotalBytes != offset)
             return RunOutcome.NeedsAttention("cursor", "Saved progress no longer matches the playlist. Saved data was kept.");
-        SetOutputName(fragmented ? ".mp4" : ".ts");
+        if (!SetCheckedOutputName(plan, fragmented))
+            return RunOutcome.NeedsAttention("invalid-container", "The selected file name contradicts the HLS container. No output was published.");
         PartialFile file = session.OpenFile();
         if (file.Length < offset) return RunOutcome.NeedsAttention("cursor", "The partial file is shorter than committed progress. Saved data was kept.");
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
@@ -211,6 +209,7 @@ internal sealed class HlsTransfer(DownloadEngine engine, JobSession session, Htt
                 {
                     (mp4, initLength) = await WriteInitializationAsync(map, segment.Sequence, offset, hash, keys,
                         liveKeyFingerprints: null, ct).ConfigureAwait(false);
+                    plan.VerifyInitialization(mp4);
                     mediaOffset += initLength;
                 }
                 Prefetch();
@@ -280,16 +279,15 @@ internal sealed class HlsTransfer(DownloadEngine engine, JobSession session, Htt
             }
             if (engine.Options.EnableDevelopmentTrace)
                 engine.RecordDevelopmentStep("hls-validation", "finish-validation", "observation",
-                    new { requireAudio = Job.MediaProvider is not null, requireVideo = false,
+                    new { plan.RequireAudio, plan.RequireVideo,
                         audio = mp4?.HasAudio, video = mp4?.HasVideo, bytes = offset, segments = segments.Count }, jobId: Job.Id);
-            mp4?.Finish(requireAudio: Job.MediaProvider is not null, requireVideo: false);
-            transport?.Finish(requireAudio: Job.MediaProvider is not null);
+            plan.Finish(mp4, transport);
         }
         catch (MediaContainerException ex)
         {
             if (engine.Options.EnableDevelopmentTrace)
                 engine.RecordDevelopmentStep("hls-validation", "invalid-container", "failure",
-                    new { message = ex.Message, bytes = offset, requireAudio = Job.MediaProvider is not null }, jobId: Job.Id);
+                    new { message = ex.Message, bytes = offset, plan.RequireAudio, plan.RequireVideo }, jobId: Job.Id);
             return RunOutcome.NeedsAttention("invalid-container", ex.Message + " No output was published; saved data was kept.");
         }
         finally { foreach (byte[] key in keys.Values) CryptographicOperations.ZeroMemory(key); }
@@ -298,7 +296,7 @@ internal sealed class HlsTransfer(DownloadEngine engine, JobSession session, Htt
         return await engine.FinalizeAsync(session, ct).ConfigureAwait(false);
     }
 
-    private async Task<RunOutcome> RunLiveAsync(string playlistUrl, HlsMedia media, Cursor? cursor, CancellationToken ct)
+    private async Task<RunOutcome> RunLiveAsync(string playlistUrl, HlsMedia media, Cursor? cursor, HlsTrackPlan.Selection plan, CancellationToken ct)
     {
         if (media.TargetDuration <= 0 || media.PlaylistType == "VOD" && !media.IsVod)
             return RunOutcome.NeedsAttention("live-playlist", "The live playlist has no usable target duration or is marked VOD without ENDLIST.");
@@ -377,7 +375,8 @@ internal sealed class HlsTransfer(DownloadEngine engine, JobSession session, Htt
         else if (cursor.PrefixHash != EmptyHash() || cursor.InitLength != 0 || cursor.Progress is not null)
             return RunOutcome.NeedsAttention("cursor", "The empty live cursor contains unexpected media state. Saved data was kept.");
 
-        SetOutputName(container == "ts" ? ".ts" : ".mp4");
+        if (!SetCheckedOutputName(plan, container == "mp4"))
+            return RunOutcome.NeedsAttention("invalid-container", "The selected file name contradicts the live container. No output was published.");
         session.SetPhase(JobState.Downloading);
         engine.UpdateJob(Job, job => { job.TotalBytes = null; job.Message = RecordingMessage(capturedSeconds); });
         var keys = new Dictionary<string, byte[]>(StringComparer.Ordinal);
@@ -531,10 +530,11 @@ internal sealed class HlsTransfer(DownloadEngine engine, JobSession session, Htt
         FragmentedMp4? mp4, bool userStopped, CancellationToken ct)
     {
         if (cursor.Offset <= 0) return RunOutcome.NeedsAttention("live-empty", "No complete live segment is available to keep.");
+        if (!HlsTrackPlan.TryRead(Job.MediaPlanJson, Job.MediaProvider is not null, out var plan))
+            return RunOutcome.NeedsAttention("clip-range", "The saved HLS selection is invalid. Saved data was kept.");
         try
         {
-            if (cursor.Container == "ts") transport?.Finish(requireAudio: Job.MediaProvider is not null);
-            else mp4?.Finish(requireAudio: Job.MediaProvider is not null, requireVideo: false);
+            plan.Finish(mp4, transport);
         }
         catch (MediaContainerException ex)
         { return RunOutcome.NeedsAttention("invalid-container", ex.Message + " Saved data was kept."); }
@@ -650,13 +650,9 @@ internal sealed class HlsTransfer(DownloadEngine engine, JobSession session, Htt
             return (false, null, "The saved HLS cursor is invalid or is a live recording.");
         if (Job.Extents.ContiguousFromZero() != offset || (cursor is null) != (offset == 0))
             return (false, null, "The saved HLS cursor does not match the committed bytes.");
-        MediaTimeRange? clipRange = null;
-        if (Job.MediaPlanJson is not null)
-        {
-            if (!MediaTimeRange.TryParse(Job.MediaPlanJson, out MediaTimeRange range))
-                return (false, null, "The saved HLS time range is invalid.");
-            clipRange = range;
-        }
+        if (!HlsTrackPlan.TryRead(Job.MediaPlanJson, Job.MediaProvider is not null, out var plan))
+            return (false, null, "The saved HLS selection is invalid.");
+        var clipRange = plan.Range;
         (string text, Uri baseUri) = await FetchTextAsync(replacementUrl, ct).ConfigureAwait(false);
         if (!HlsParser.IsPlaylist(text) || HlsParser.IsMaster(text))
             return (false, null, "The refreshed link must resolve to the selected HLS media playlist.");
@@ -1004,6 +1000,15 @@ internal sealed class HlsTransfer(DownloadEngine engine, JobSession session, Htt
         if (string.IsNullOrEmpty(json)) return null;
         try { return JsonSerializer.Deserialize<Cursor>(json, new JsonSerializerOptions { MaxDepth = 16 }); }
         catch (JsonException) { return null; }
+    }
+
+    private bool SetCheckedOutputName(HlsTrackPlan.Selection plan, bool fragmented)
+    {
+        string ext = plan.Extension(fragmented);
+        if (plan.Explicit && Job.NameLocked && Path.GetExtension(Job.FileName).ToLowerInvariant() is ".ts" or ".mp4" or ".m4a" or ".webm"
+            && !Job.FileName.EndsWith(ext, StringComparison.OrdinalIgnoreCase)) return false;
+        SetOutputName(ext);
+        return true;
     }
 
     private void SetOutputName(string extension)

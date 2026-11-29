@@ -64,7 +64,7 @@ internal static class MediaTransferBridge
 
     private static bool IsDirect(MediaRepresentation r) => !r.IsLive
         && (r.Content is StreamContent.VideoAndAudio or StreamContent.AudioOnly
-            || r.StandaloneVideo && r.Protocol == StreamProtocol.Http)
+            || r.StandaloneVideo && r.Protocol is StreamProtocol.Http or StreamProtocol.Hls)
         && (r.Protocol == StreamProtocol.Http || r.Protocol == StreamProtocol.Hls && r.Segments?.HasDiscontinuities != true
             || r.Protocol == StreamProtocol.Dash && r.Segments is { IsFragmentedMp4: true, InitializationUrl: not null, HasDiscontinuities: false }
                && r.Container is "mp4" or "m4a")
@@ -503,8 +503,13 @@ internal static class MediaTransferBridge
             name = Path.ChangeExtension(name, ".ogg");
         string? mediaPlan = dashPlan;
         string summary = selection.Summary;
-        if (step.Protocol == StreamProtocol.Hls && clipStartSeconds is double clipStart)
-            mediaPlan = JsonSerializer.Serialize(new MediaTimeRange(clipStart, clipEndSeconds!.Value));
+        if (step.Protocol == StreamProtocol.Hls)
+        {
+            if (!selection.HasAudio && selection.Video is not { StandaloneVideo: true, AudioUnverified: false, Container: "mp4" })
+                return (null, "This HLS video needs a verified compatible audio rendition.");
+            mediaPlan = HlsTrackPlan.Encode(selection.HasAudio, selection.Video is not null,
+                clipStartSeconds is double clipStart ? new MediaTimeRange(clipStart, clipEndSeconds!.Value) : null);
+        }
         if (item.Provider == "generic" && step.Protocol == StreamProtocol.Http && step.Container is ("mp4" or "webm")
             && selection.Video is { } directVideo && (directVideo.StandaloneVideo || step.Container == "mp4" && directVideo is { AudioUnverified: true, MutedLoop: true })
             && !UrlUtil.HostIs(item.SourceUrl, "instagram.com", "tiktok.com", "youtube.com", "youtube-nocookie.com", "youtu.be", "facebook.com", "fb.watch"))

@@ -40,6 +40,8 @@ public sealed record MediaError(
     public string? EntryId { get; init; }
     public DateTimeOffset? RetryAt { get; init; }
     public int? HttpStatus { get; init; }
+    // Positive container evidence, not a timeout, URL expiry, or anonymous refusal.
+    public bool IsFragmentInsteadOfFile { get; init; }
 
     public override string ToString() => $"{Code}: {UserMessage}";
 }

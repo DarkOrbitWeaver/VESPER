@@ -77,13 +77,18 @@ public static class DashParser
                 string repId = rep.Attribute("id")?.Value ?? $"rep{reps.Count}";
                 string? mime = rep.Attribute("mimeType")?.Value ?? asMime;
                 string? codecs = rep.Attribute("codecs")?.Value ?? asCodecs;
-                string? ctype = aset.Attribute("contentType")?.Value ?? rep.Attribute("contentType")?.Value ?? mime?.Split('/')[0];
-                if (ctype is null)
-                {
-                    Formats.CodecInfo.Split(codecs, out var cv, out var ca, out _);
-                    ctype = cv is not null ? "video" : ca is not null ? "audio" : null;
-                }
-                if (mime is not null && (mime.StartsWith("application/ttml") || mime.StartsWith("text/"))) ctype = "text";
+                Formats.CodecInfo.Split(codecs, out var cv, out var ca, out _);
+                string? declaredType = (aset.Attribute("contentType")?.Value ?? rep.Attribute("contentType")?.Value)?.Trim().ToLowerInvariant();
+                string? mimePrefix = mime?.Split(';')[0].Trim().Split('/')[0].ToLowerInvariant();
+                int? repHeight = PositiveInt(rep.Attribute("height")?.Value ?? aset.Attribute("height")?.Value);
+                string? ctype = declaredType is "video" or "audio" or "text" ? declaredType
+                    : mimePrefix is "video" or "audio" or "text" ? mimePrefix
+                    : cv is not null ? "video" : ca is not null ? "audio"
+                    : repHeight is not null ? "video" : null;
+                if (mime is not null && (mime.StartsWith("application/ttml", StringComparison.OrdinalIgnoreCase)
+                    || mime.StartsWith("text/", StringComparison.OrdinalIgnoreCase))) ctype = "text";
+                else if (ctype == "audio" && cv is not null && ca is null) ctype = "video";
+                else if (ctype == "video" && ca is not null && cv is null && repHeight is null) ctype = "audio";
                 if (ctype is not ("video" or "audio" or "text"))
                 {
                     warnings.Add($"Skipped representation '{repId}' with unsupported content type '{ctype}'");

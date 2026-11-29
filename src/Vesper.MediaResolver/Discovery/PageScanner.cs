@@ -49,6 +49,8 @@ internal static class PageScanner
         private readonly int _max;
         private Uri _base;
         private string? _ldTitle;
+        private PageMetadata? _linkedMain;
+        private bool _conflictingMain;
         private readonly PlayerConfigDiscovery _configs;
         private readonly string? _requiredProgram;
         private int _lazyBudget = 400;
@@ -186,6 +188,16 @@ internal static class PageScanner
             }
             foreach (var a in ogAudios) AddCandidate(a, metas.GetValueOrDefault("og:audio:type") ?? "audio/*", null, null, null);
 
+            if (_linkedMain is not null)
+            {
+                // Independent page declarations may describe a teaser, another program,
+                // or a different delivery. Do not pool their addresses, tracks or titles.
+                if (_conflictingMain || _linkedMain.Candidates.Count != 1 || _configs.HasEvidence && _configs.BestCandidates.Count == 0) return new PageMetadata();
+                var selected = _linkedMain.Candidates[0].Url;
+                return _meta.Candidates.Concat(_configs.BestCandidates).Any(c => c.Url != selected)
+                    ? new PageMetadata() : _linkedMain;
+            }
+
             if (_meta.Candidates.Count == 0)
             {
                 foreach (MediaCandidate candidate in _configs.BestCandidates.Take(_max))
@@ -224,7 +236,7 @@ internal static class PageScanner
             if ((tag.Attr("type") ?? "").Contains("ld+json", StringComparison.OrdinalIgnoreCase))
             {
                 using var doc = JsonExt.TryParse(body);
-                if (doc is not null) WalkLd(doc.RootElement, 0);
+                if (doc is not null && _requiredProgram is null) WalkLd(doc.RootElement, 0);
                 return;
             }
 
@@ -283,6 +295,53 @@ internal static class PageScanner
             }
         }
 
+        // A compact, local subset of schema.org, not JSON-LD expansion. When a
+        // graph explicitly names the main entity, other VideoObjects are not
+        // fallback sources. Never dereference a node ID or load a remote context.
+        private bool ReadMainEntity(JsonElement root)
+        {
+            if (root.P("@graph") is not { ValueKind: JsonValueKind.Array } graph) return false;
+            if (graph.GetArrayLength() > 50 || root.GetPropertyCount() > 16) { _linkedMain ??= new(); _conflictingMain = true; return true; }
+            static bool Simple(JsonElement obj) => obj.ValueKind == JsonValueKind.Object && obj.GetPropertyCount() <= 32
+                && obj.EnumerateObject().Select(p => p.Name).Distinct(StringComparer.Ordinal).Count() == obj.GetPropertyCount();
+            static string? LocalRef(JsonElement? obj) => obj is { ValueKind: JsonValueKind.Object } r && r.GetPropertyCount() == 1
+                && r.P("@id").Str() is { Length: > 1 and <= 128 } id && id[0] == '#' ? id : null;
+
+            var pages = graph.EnumerateArray().Where(n => n.P("@type").Str() == "WebPage" && n.P("mainEntity") is not null).ToArray();
+            if (pages.Length == 0) return false;
+            if (_linkedMain is not null) { _conflictingMain = true; return true; }
+            _linkedMain = new PageMetadata();
+            if (!Simple(root) || root.P("@context").Str()?.TrimEnd('/') is not ("https://schema.org" or "http://schema.org")
+                || pages.Length != 1 || _base != _page || UrlUtil.TryAbsolute(pages[0].P("@id").Str()) is not { } canonical
+                || canonical.AbsoluteUri != UrlUtil.WithoutFragment(_page).AbsoluteUri) return true;
+            var nodes = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
+            foreach (var node in graph.EnumerateArray())
+            {
+                if (!Simple(node) || node.P("@context") is not null || node.P("@graph") is not null) return true;
+                if (node.P("@id").Str() is { } key && (key.Length > 4096 || !nodes.TryAdd(key, node))) return true;
+            }
+            if (LocalRef(pages[0].P("mainEntity")) is not { } main || !nodes.TryGetValue(main, out var media)
+                || media.P("@type").Str() is not ("VideoObject" or "AudioObject")) return true;
+            var delivery = media;
+            if (media.P("encoding") is { } encoding)
+            {
+                if (media.P("contentUrl") is not null || LocalRef(encoding) is not { } id || id == main
+                    || !nodes.TryGetValue(id, out delivery) || delivery.P("@type").Str() != "MediaObject"
+                    || delivery.P("encoding") is not null) return true;
+            }
+            if (delivery.P("contentUrl") is not { ValueKind: JsonValueKind.String } source
+                || UrlUtil.Resolve(_base, source.GetString()) is not { } url
+                || PlayerConfigDiscovery.IsAdOrTrackingHost(url.Host)) return true;
+            var mime = delivery.P("encodingFormat").Str();
+            var kind = MediaCandidate.Classify(url, mime);
+            if (kind == CandidateKind.Unknown) return true;
+            _linkedMain.Candidates.Add(new MediaCandidate(UrlUtil.WithoutFragment(url), kind, mime,
+                Dim(delivery.P("width").Str()), Dim(delivery.P("height").Str())));
+            _linkedMain.Title = Clean(media.P("name").Str());
+            if (media.P("duration").Str() is { } iso) _linkedMain.Duration = DashParser.ParseIsoDuration(iso);
+            return true;
+        }
+
         private void WalkLd(JsonElement e, int depth)
         {
             if (depth > 6) return;
@@ -293,6 +352,7 @@ internal static class PageScanner
             }
             if (e.ValueKind != JsonValueKind.Object) return;
 
+            if (ReadMainEntity(e)) return;
             if (e.P("@graph") is { } graph) WalkLd(graph, depth + 1);
 
             var typeEl = e.P("@type");

@@ -121,6 +121,18 @@ public sealed class DefaultMediaResolver : IMediaResolver, IDisposable
         MediaDiscoveryRequest request, CancellationToken ct, string route, string? requiredProgram = null)
     {
         var adapter = GetAdapter(descriptor, svc);
+        async Task<MediaDiscoveryResult> ResolveAdapterAsync()
+        {
+            try { return await adapter.ResolveAsync(request, ct).ConfigureAwait(false); }
+            catch (Exception ex) when (adapter is not GenericAdapter && request.PageResponse is { IsText: true }
+                && ex is (JsonException or XmlException or FormatException or InvalidOperationException))
+            {
+                // The response was already fetched. Treat a broken parser as a structural
+                // miss so the same exact-program safeguards can inspect that response.
+                // Access refusals, cancellation and network failures do not enter here.
+                return MediaDiscoveryResult.Failure(MediaErrors.SourceChanged($"Specialist parser failed: {ex.GetType().Name}"));
+            }
+        }
         if (requiredProgram is not null && adapter is GenericAdapter generic)
         {
             var exact = ResultFinalizer.Finalize(await generic.ResolveAsync(request, null, ct, includeBrowserCandidates: false,
@@ -130,10 +142,10 @@ public sealed class DefaultMediaResolver : IMediaResolver, IDisposable
             return exact;
         }
         if (_options.DevelopmentDecision is null)
-            return ResultFinalizer.Finalize(await adapter.ResolveAsync(request, ct).ConfigureAwait(false), _options, svc.Now);
+            return ResultFinalizer.Finalize(await ResolveAdapterAsync().ConfigureAwait(false), _options, svc.Now);
         long started = System.Diagnostics.Stopwatch.GetTimestamp();
         EmitDecision("route-started", route, descriptor.Id);
-        var raw = await adapter.ResolveAsync(request, ct).ConfigureAwait(false);
+        var raw = await ResolveAdapterAsync().ConfigureAwait(false);
         var finalized = ResultFinalizer.Finalize(raw, _options, svc.Now);
         EmitDecision("route-finalized", route, finalized.Error?.Code.ToString() ?? finalized.Status.ToString(),
             raw.Item?.Representations.Count ?? 0, finalized.Item?.Representations.Count ?? 0,
@@ -270,13 +282,18 @@ public sealed class DefaultMediaResolver : IMediaResolver, IDisposable
 
         if (result is null || (!result.IsSuccess && ShouldTryGeneric(result, request)))
         {
-            string? exact = result?.Error?.Code == MediaErrorCode.SourceChanged && request.PageResponse is { IsText: true }
+            // A parsed post with changed fields (or only expired renditions) is
+            // still the right search space. Page-wide tags and a previously failed
+            // browser result are not substitutes for a record naming this post.
+            string? exact = (result?.Error?.Code is MediaErrorCode.SourceChanged or MediaErrorCode.SourceExpired
+                || result?.Error is { Code: MediaErrorCode.NoDownloadableMedia, BrowserMayHelp: true })
+                && request.PageResponse is { IsText: true }
                 ? PlayerConfigDiscovery.ExactProgramId(request.Url) : null;
             var generic = exact is not null
                 ? await ResolveRouteAsync(GenericAdapter.Descriptor, svc, request, ct, "exact-program-fallback", exact).ConfigureAwait(false)
                 : browserResult ?? await ResolveRouteAsync(GenericAdapter.Descriptor, svc, request, ct, "generic-fallback").ConfigureAwait(false);
             // Keep a specific adapter's precise error when the generic scan finds nothing either.
-            if (result is null || generic.IsSuccess) result = generic;
+            if (result is null || generic.IsSuccess || IsTerminalDiscoveryError(generic.Error)) result = generic;
             if (generic.IsSuccess) winner = GenericAdapter.Descriptor.Id;
         }
 
