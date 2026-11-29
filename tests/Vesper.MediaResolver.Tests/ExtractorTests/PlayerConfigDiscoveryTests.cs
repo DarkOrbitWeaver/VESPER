@@ -91,7 +91,7 @@ public class PlayerConfigDiscoveryTests
         Assert.Equal(Target, Assert.Single(result.Item!.Representations).Url.AbsoluteUri);
         if (specialist) Assert.Equal(id, result.Item.VerifiedPostId);
         Assert.DoesNotContain(h.Requests, request => request.Url.AbsoluteUri == Decoy);
-        Assert.Single(h.Requests.Where(request => request.Url.AbsoluteUri == page));
+        Assert.Single(h.Requests, request => request.Url.AbsoluteUri == page);
     }
 
     [Fact]
@@ -240,6 +240,90 @@ public class PlayerConfigDiscoveryTests
         using var resolver = T.Resolver(h);
         var result = await resolver.ResolveAsync(T.Req(page), CancellationToken.None);
         Assert.False(result.IsSuccess);
+        Assert.DoesNotContain(h.Requests, request => request.Url.AbsoluteUri == Decoy);
+    }
+
+    [Theory]
+    [InlineData("uri")]
+    [InlineData("href")]
+    [InlineData("location")]
+    [InlineData("media_locator")]
+    [InlineData("link")]
+    [InlineData("source")]
+    [InlineData("stream")]
+    public async Task TypedRepresentationCanProposeAnAlternativeAddressField(string address)
+    {
+        var source = new Dictionary<string, object> { [address] = Target, ["mime_type"] = "video/mp4" };
+        await AssertExact(new { player = new { sources = new[] { source } } });
+    }
+
+    [Fact]
+    public async Task UntypedOrCompetingWeakAddressesAreNotProvenMedia()
+    {
+        await AssertRefused(new { player = new { sources = new[] { new { uri = Decoy } } } });
+        await AssertRefused(new { player = new { sources = new[] { new { uri = Target, href = Decoy, type = "video/mp4" } } } });
+    }
+
+    [Fact]
+    public async Task RepeatedKnownAddressDoesNotAdmitAWeakDecoy()
+    {
+        object[] sources = [new { src = Target, type = "video/mp4" }, new { src = Target, href = Decoy, type = "video/mp4" }];
+        await AssertExact(new { player = new { sources } });
+    }
+
+    [Fact]
+    public async Task QualityKeyedRepresentationMapAndSingleDescriptorAreDiscovered()
+    {
+        await AssertExact(new { player = new { sources = new Dictionary<string, object>
+        {
+            ["720p"] = new { uri = Target, mime_type = "video/mp4" }
+        } } });
+        await AssertExact(new { player = new { sources = new { href = Target, type = "video/mp4" } } });
+        await AssertRefused(new { player = new { sources = new Dictionary<string, object>
+        {
+            ["720p"] = new { uri = Target, mime_type = "video/mp4" },
+            ["another-program"] = new { uri = Decoy, mime_type = "video/mp4" }
+        } } });
+    }
+
+    [Fact]
+    public async Task ContextualManifestRoleCanDescribeAnExtensionlessResource()
+    {
+        const string manifest = "https://player-config.example/manifest-object";
+        string html = "<script type=\"application/json\">" +
+            JsonSerializer.Serialize(new { player = new { hls = manifest } }) + "</script>";
+        var h = Handler(html).Add(manifest, "#EXTM3U\n#EXTINF:2,\nsegment.ts\n#EXT-X-ENDLIST\n", "application/vnd.apple.mpegurl");
+        using var resolver = T.Resolver(h);
+        var result = await resolver.ResolveAsync(T.Req(Page), CancellationToken.None);
+        Assert.True(result.IsSuccess, result.Error?.Diagnostic);
+        Assert.Equal(StreamProtocol.Hls, Assert.Single(result.Item!.Representations).Protocol);
+    }
+
+    [Fact]
+    public async Task StructuredRepresentationFactsSurvivePageScanning()
+    {
+        var h = Config(new { player = new { sources = new[] { new { uri = Target, type = "video/mp4", bitrate = 850000, height = 720 } } } });
+        using var resolver = T.Resolver(h);
+        var result = await resolver.ResolveAsync(T.Req(Page), CancellationToken.None);
+        Assert.True(result.IsSuccess, result.Error?.Diagnostic);
+        Assert.Equal(850, Assert.Single(result.Item!.Representations).BitrateKbps);
+    }
+
+    [Fact]
+    public async Task ExactProgramBeyondFirst64FeedItemsIsFoundWithoutProbingNeighbours()
+    {
+        const string id = "1234567890123456789";
+        string page = "https://www.tiktok.com/@fixture/video/" + id;
+        var items = Enumerable.Range(0, 80).Select(i => new { id = (9000000000000000000L + i).ToString(),
+            shortcode_media = new { sources = new[] { new { uri = Decoy, type = "video/mp4" } } } })
+            .Append(new { id, shortcode_media = new { sources = new[] { new { uri = Target, type = "video/mp4" } } } }).ToArray();
+        string html = "<script type=\"application/json\">" + JsonSerializer.Serialize(new { items }) + "</script>";
+        var h = new FakeHttpHandler().Add(page, html, "text/html").AddMedia(Target, "video/mp4", 4096).AddMedia(Decoy, "video/mp4", 4096);
+        using var resolver = T.Resolver(h);
+        var result = await resolver.ResolveAsync(T.Req(page), CancellationToken.None);
+        Assert.True(result.IsSuccess, result.Error?.Diagnostic);
+        Assert.Equal(id, result.Item!.VerifiedPostId);
+        Assert.Equal(Target, Assert.Single(result.Item.Representations).Url.AbsoluteUri);
         Assert.DoesNotContain(h.Requests, request => request.Url.AbsoluteUri == Decoy);
     }
 

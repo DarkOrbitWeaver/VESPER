@@ -1804,13 +1804,14 @@ test('controlled direct playback may resolve the exact post without replaying th
 });
 
 test('byte-slice-only feeds offer verified independent source choices on object and worker playback', async () => {
-  for (const mime of ['video/mp4','application/octet-stream']) for(const controlled of [true,false]){
+  for (const mime of ['video/mp4','application/octet-stream']) for(const controlled of [true,false]) for(const unmatched of [false,true]){
     const base=mime==='video/mp4'?'https://cdn.test/video.mp4?sig=opaque':'https://cdn.test/opaque?sig=opaque';
     const page=controlled?'https://www.instagram.com/reel/FixtureCode/':'https://www.facebook.com/reel/123456789';
     const sender={url:page,tab:{id:199},frameId:0,documentId:'sliced-feed'};
     const scope={pageUrl:page,playerPageUrl:page,playerUrl:controlled?'blob:https://www.instagram.com/player':'',
       playerKey:'player-1',generation:1,mediaChangedAt:Date.now(),playerHasMedia:true,multiplePlayers:false,
       serviceWorkerPlayback:controlled,workerMediaSource:!controlled,playerFacts:{durationSeconds:61,height:720,kind:'video'}};
+    if (unmatched) scope.playerFragmentUrls=['https://cdn.test/expired-init-segment'];
     const app=load({'media-options':{ok:false,code:'browser-context'},'media-range-options':checkedSource(61),'media-select':{ok:true}});
     try{
       for(const [start,end] of [[0,99999],[100000,199999]]){

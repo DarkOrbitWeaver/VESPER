@@ -116,7 +116,7 @@ internal sealed class PlayerConfigDiscovery
             int idx = 0;
             foreach (JsonElement item in node.EnumerateArray())
             {
-                if (++idx > 64 || _remaining <= 0)
+                if ((++idx > 64 && _requiredProgram is null) || _remaining <= 0)
                 {
                     _incomplete = true;
                     break;
@@ -139,7 +139,8 @@ internal sealed class PlayerConfigDiscovery
             if (--_remaining <= 0) { _incomplete = true; return; }
             string norm = Normalize(prop.Name);
             if (norm.Length > 0 && !props.TryAdd(norm, prop.Value)
-                && (DirectMediaKeys.Contains(norm) || StreamArrayKeys.Contains(norm) || norm is "src" or "url" or "file"
+                && (DirectMediaKeys.Contains(norm) || StreamArrayKeys.Contains(norm) || ContextualMediaKeys.Contains(norm)
+                    || WeakAddressKeys.Contains(norm) || norm is "src" or "url" or "file"
                     || _requiredProgram is not null && norm is "id" or "videoid" or "shortcode" or "awemeid" or "mediaid" or "clipid" or "postid" or "itemid")
                 && props[norm].GetRawText() != prop.Value.GetRawText())
             {
@@ -195,15 +196,8 @@ internal sealed class PlayerConfigDiscovery
         // 1. Array-valued stream collections (sources, video_versions,progressive, dash/hls lists, formats, renditions)
         foreach (string listKey in StreamArrayKeys)
         {
-            if (!props.TryGetValue(listKey, out JsonElement list) || list.ValueKind != JsonValueKind.Array) continue;
-            foreach (JsonElement entry in list.EnumerateArray())
-            {
-                if (group.Count >= MaxSourcesPerGroup) break;
-                if (entry.ValueKind == JsonValueKind.String)
-                    AddCandidate(group, baseUri, entry.GetString(), HintMime(listKey, null), null, null, null, duration);
-                else if (entry.ValueKind == JsonValueKind.Object)
-                    ExtractStreamObject(group, baseUri, entry, listKey, duration);
-            }
+            if (props.TryGetValue(listKey, out JsonElement list))
+                ExtractStreamCollection(group, baseUri, list, listKey, duration);
         }
 
         // 2. Direct stream/manifest keys on player/video/media objects
@@ -212,7 +206,8 @@ internal sealed class PlayerConfigDiscovery
         int? objHeight = Int(props, "height");
         string? objLabel = FirstString(props, "label", "quality", "qualitylabel", "gearname");
 
-        foreach (string urlKey in DirectMediaKeys)
+        bool mediaContext = inPlayerContext || exact || IsMediaMime(declaredMime);
+        foreach (string urlKey in mediaContext ? DirectMediaKeys.Concat(ContextualMediaKeys) : DirectMediaKeys)
         {
             if (!props.TryGetValue(urlKey, out JsonElement val)) continue;
             string? hint = HintMime(urlKey, declaredMime);
@@ -233,6 +228,8 @@ internal sealed class PlayerConfigDiscovery
             if (IsMediaMime(declaredMime) || MediaCandidate.Classify(UrlUtil.Resolve(baseUri, genericUrl) ?? baseUri, declaredMime) != CandidateKind.Unknown)
                 AddCandidate(group, baseUri, genericUrl, declaredMime, objWidth, objHeight, objLabel, duration);
         }
+        if (group.Count == 0 && IsMediaMime(declaredMime))
+            AddTypedAddress(group, baseUri, props, declaredMime, objWidth, objHeight, objLabel, duration);
 
         // 3. Subtitles / captions arrays
         foreach (string subKey in new[] { "subtitles", "captions", "tracks", "texttracks", "subtitleinfos" })
@@ -260,7 +257,9 @@ internal sealed class PlayerConfigDiscovery
         // An explicitly matched program with an unusable declared source must
         // not silently fall back to an unrelated neighbouring program.
         if (_requiredProgram is null && group.Count == 0 && localAffinity > inheritedAffinity
-            && (DirectMediaKeys.Any(props.ContainsKey) || StreamArrayKeys.Any(props.ContainsKey)))
+            && (DirectMediaKeys.Any(props.ContainsKey) || StreamArrayKeys.Any(props.ContainsKey)
+                || mediaContext && ContextualMediaKeys.Any(props.ContainsKey)
+                || IsMediaMime(declaredMime) && WeakAddressKeys.Any(props.ContainsKey)))
             _unresolvedAffinity = Math.Max(_unresolvedAffinity, localAffinity);
 
         if (group.Count > 0 && (_requiredProgram is null || exact))
@@ -283,12 +282,74 @@ internal sealed class PlayerConfigDiscovery
         {
             if (prop.Value.ValueKind is not (JsonValueKind.Object or JsonValueKind.Array)) continue;
             string norm = Normalize(prop.Name);
-            if (IsIgnoredBranch(norm) || StreamArrayKeys.Contains(norm) || DirectMediaKeys.Contains(norm)) continue;
+            if (IsIgnoredBranch(norm) || StreamArrayKeys.Contains(norm) || DirectMediaKeys.Contains(norm)
+                || mediaContext && ContextualMediaKeys.Contains(norm)) continue;
             bool childPlayer = inPlayerContext || IsPlayerKey(norm);
             int childAffinity = localAffinity + (pageTokens.Contains(prop.Name) ? 25 : 0);
             Walk(prop.Value, baseUri, pageTokens, depth + 1, childPlayer, childAffinity,
                 exact && prop.Value.ValueKind == JsonValueKind.Object && IsPlayerKey(norm));
         }
+    }
+
+    // Source collections may be arrays, typed descriptors, or maps keyed by
+    // representation roles. Arbitrary program-keyed maps are not an asset group.
+    private void ExtractStreamCollection(List<MediaCandidate> group, Uri baseUri, JsonElement list, string parentKey, double? duration)
+    {
+        if (list.ValueKind == JsonValueKind.Array)
+        {
+            foreach (JsonElement entry in list.EnumerateArray())
+            {
+                if (group.Count >= MaxSourcesPerGroup) break;
+                if (--_remaining <= 0) { _incomplete = true; return; }
+                if (entry.ValueKind == JsonValueKind.String)
+                    AddCandidate(group, baseUri, entry.GetString(), HintMime(parentKey, null), null, null, null, duration);
+                else if (entry.ValueKind == JsonValueKind.Object)
+                    ExtractStreamObject(group, baseUri, entry, parentKey, duration);
+            }
+            return;
+        }
+        if (list.ValueKind != JsonValueKind.Object) return;
+        var entries = list.EnumerateObject().Take(MaxSourcesPerGroup + 1).ToArray();
+        if (entries.Length == 0) return;
+        if (entries.Length <= MaxSourcesPerGroup && entries.All(p => IsRepresentationKey(Normalize(p.Name))
+            && p.Value.ValueKind is JsonValueKind.String or JsonValueKind.Object))
+        {
+            if (entries.Select(p => Normalize(p.Name)).Distinct(StringComparer.Ordinal).Count() != entries.Length)
+            { _incomplete = true; return; }
+            foreach (var entry in entries)
+            {
+                if (--_remaining <= 0) { _incomplete = true; return; }
+                string key = Normalize(entry.Name);
+                string? mime = HintMime(key, HintMime(parentKey, null));
+                if (entry.Value.ValueKind == JsonValueKind.String)
+                    AddCandidate(group, baseUri, entry.Value.GetString(), mime, null, null, entry.Name, duration);
+                else
+                    ExtractStreamObject(group, baseUri, entry.Value, key, duration, inheritedMime: mime, inheritedLabel: entry.Name);
+            }
+        }
+        else if (!entries.Any(p => IsRepresentationKey(Normalize(p.Name))))
+            ExtractStreamObject(group, baseUri, list, parentKey, duration);
+    }
+
+    private static bool IsRepresentationKey(string key) =>
+        key is "auto" or "original" or "low" or "medium" or "high" or "sd" or "hd" or "fhd" or "uhd"
+            or "4k" or "8k" or "hls" or "dash" or "m3u8" or "mpd" or "mp4" or "webm" or "audio" or "video" or "progressive"
+        || key.EndsWith('p') && int.TryParse(key.AsSpan(0, key.Length - 1), out int height) && height is >= 144 and <= 8640;
+
+    // A novel address spelling is only a proposal inside a typed media
+    // descriptor. Multiple different weak addresses do not establish a source.
+    private static void AddTypedAddress(List<MediaCandidate> group, Uri baseUri, Dictionary<string, JsonElement> fields,
+        string? mime, int? width, int? height, string? label, double? duration, long? bitrate = null)
+    {
+        if (fields.Keys.Any(key => DirectMediaKeys.Contains(key) || ContextualMediaKeys.Contains(key)
+            || StreamArrayKeys.Contains(key) || key is "src" or "file" or "url" or "baseurl" or "urllist" or "urls" or "mirrors" or "backupurl"))
+            return;
+        var proposals = new List<MediaCandidate>();
+        foreach (string key in WeakAddressKeys)
+            if (fields.TryGetValue(key, out var value) && value.ValueKind == JsonValueKind.String)
+                AddCandidate(proposals, baseUri, value.GetString(), mime, width, height, label, duration, bitrate);
+        if (proposals.Count == 1 && group.Count < MaxSourcesPerGroup && !group.Any(c => c.Url == proposals[0].Url))
+            group.Add(proposals[0]);
     }
 
     // Specialist adapters commonly expose bitrate entries containing a nested
@@ -298,12 +359,14 @@ internal sealed class PlayerConfigDiscovery
         long? inheritedBitrate = null, string? inheritedLabel = null)
     {
         if (depth > 4 || group.Count >= MaxSourcesPerGroup) return;
+        int startCount = group.Count;
         var fields = new Dictionary<string, JsonElement>(StringComparer.Ordinal);
         foreach (JsonProperty p in obj.EnumerateObject())
         {
             if (--_remaining <= 0) { _incomplete = true; return; }
             string key = Normalize(p.Name);
-            if (!fields.TryAdd(key, p.Value) && (DirectMediaKeys.Contains(key) || key is "src" or "file" or "url" or "urllist" or "urls")
+            if (!fields.TryAdd(key, p.Value) && (DirectMediaKeys.Contains(key) || ContextualMediaKeys.Contains(key)
+                || WeakAddressKeys.Contains(key) || key is "src" or "file" or "url" or "urllist" or "urls")
                 && fields[key].GetRawText() != p.Value.GetRawText())
             { _incomplete = true; return; }
         }
@@ -327,14 +390,17 @@ internal sealed class PlayerConfigDiscovery
                         AddCandidate(group, baseUri, mirror.GetString(), mime, width, height, label, fallbackDuration, bitrate);
                 }
             }
-            else if (DirectMediaKeys.Contains(key) || key is "address" or "mediaaddress" or "playaddress" or "source" or "src" or "url" or "file")
+            else if (DirectMediaKeys.Contains(key) || ContextualMediaKeys.Contains(key)
+                || key is "address" or "mediaaddress" or "playaddress" or "source" or "src" or "url" or "file")
             {
                 if (value.ValueKind == JsonValueKind.Object)
                     ExtractStreamObject(group, baseUri, value, key, fallbackDuration, depth + 1, mime, width, height, bitrate, label);
-                else if (value.ValueKind == JsonValueKind.String && DirectMediaKeys.Contains(key))
+                else if (value.ValueKind == JsonValueKind.String && (DirectMediaKeys.Contains(key) || ContextualMediaKeys.Contains(key)))
                     AddCandidate(group, baseUri, value.GetString(), HintMime(key, mime), width, height, label, fallbackDuration, bitrate);
             }
         }
+        if (group.Count == startCount && IsMediaMime(mime))
+            AddTypedAddress(group, baseUri, fields, mime, width, height, label, fallbackDuration, bitrate);
     }
 
     private static void AddCandidate(List<MediaCandidate> group, Uri baseUri, string? value, string? mime, int? width, int? height,
@@ -400,9 +466,15 @@ internal sealed class PlayerConfigDiscovery
         "playaddr", "downloadaddr", "fallbackurl"
     ];
 
+    private static readonly string[] ContextualMediaKeys =
+        ["hls", "dash", "m3u8", "mpd", "mp4", "manifest", "masterplaylisturl", "playurl"];
+
+    private static readonly string[] WeakAddressKeys =
+        ["uri", "href", "location", "medialocator", "link", "source", "stream"];
+
     private static bool IsPlayerKey(string norm) => norm is
         "player" or "playerconfig" or "videoconfig" or "video" or "audio" or "media" or "playback"
-        or "streamingdata" or "itemstruct" or "clip" or "episode" or "shortcode_media" or "xdtshortcode_media";
+        or "streamingdata" or "itemstruct" or "clip" or "episode" or "shortcodemedia" or "xdtshortcodemedia";
 
     private static bool IsIgnoredBranch(string norm) => norm is
         "comments" or "related" or "recommendations" or "suggested" or "ads" or "adbreaks" or "advertisements"

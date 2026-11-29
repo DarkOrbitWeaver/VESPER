@@ -1681,7 +1681,6 @@ async function independentObjectOptions(message, sender, page, player) {
   // single visible player permits a bounded explicit source confirmation,
   // never automatic identity or a training label.
   const worker = message.workerMediaSource === true && message.multiplePlayers === false;
-  const weak = !direct && message.multiplePlayers === false && !exact.size && !paths.size;
   const recent = item => item.seen >= Math.max(changedAt - 15000, now - 120000);
   const eligible = item => ['hls','dash'].includes(item.kind) || isWholeDirectSource(item) || isRangedMediaCandidate(item);
   const variants = new Map();
@@ -1694,15 +1693,19 @@ async function independentObjectOptions(message, sender, page, player) {
     return exact.has(item.url) || recent(item) && (paths.has(key) && variants.get(key)===1
       || ['hls','dash'].includes(item.kind) && fragmentAffinity(item.url,fragments)>0);
   };
+  // Unmatched append paths are not evidence against fresh scoped observations.
+  // Never substitute another source when a current observation actually matches.
+  const weak = !direct && message.multiplePlayers === false && !exact.size && !scoped.some(bound);
   const candidates = scoped.filter(item=>eligible(item) && (direct ? item.url === direct.href : bound(item) || weak && recent(item)));
   if (trace) for (const item of scoped) trace('object-candidate-checked', {
     sourceKind:item.kind, mime:item.mime, bytes:item.bytes, eligible:eligible(item),
     conflict:!!item.conflictingValidator, reason:item.querySlice ? 'query-slice' : item.rangeResource ? 'range' : item.wholeRepresentation ? 'whole' : 'other'
   },item.url);
-  if(!direct && (exact.size || weak)){
+  const sliceWitnesses = new Set(scoped.filter(bound).map(item=>item.url));
+  if(!direct && (sliceWitnesses.size || weak)){
     // Byte-sliced CDN responses may be the only network evidence in a feed.
     // The canonical object is independently probed and remains a confirmation choice.
-    const slices=observedSliceCandidates(weak ? scoped.filter(recent) : scoped,exact);
+    const slices=observedSliceCandidates(weak ? scoped.filter(recent) : scoped,sliceWitnesses);
     for(const item of slices) if(!candidates.some(other=>other.url===item.url)) candidates.push(item);
   }
   trace?.('object-candidates-filtered', { responses: state.sources.length, scoped: scoped.length, candidates: candidates.length,

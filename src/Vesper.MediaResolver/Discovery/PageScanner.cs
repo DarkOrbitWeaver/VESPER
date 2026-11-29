@@ -188,8 +188,9 @@ internal static class PageScanner
 
             if (_meta.Candidates.Count == 0)
             {
-                foreach (MediaCandidate candidate in _configs.BestCandidates)
-                    AddCandidate(candidate.Url.AbsoluteUri, candidate.MimeType, candidate.Width, candidate.Height, candidate.Label);
+                foreach (MediaCandidate candidate in _configs.BestCandidates.Take(_max))
+                    if (_seen.Add(candidate.Url.AbsoluteUri))
+                        _meta.Candidates.Add(candidate);
                 foreach (SubtitleTrack sub in _configs.BestSubtitles)
                     if (_meta.Subtitles.Count < 32 && !_meta.Subtitles.Any(s => s.Url == sub.Url))
                         _meta.Subtitles.Add(sub);
