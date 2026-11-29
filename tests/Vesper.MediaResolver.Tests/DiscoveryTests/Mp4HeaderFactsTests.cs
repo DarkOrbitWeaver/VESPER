@@ -29,6 +29,26 @@ public sealed class Mp4HeaderFactsTests
         Assert.False(facts.Encrypted);
     }
 
+    [Theory]
+    [InlineData(true, false, StreamContent.VideoOnly)]
+    [InlineData(false, true, StreamContent.AudioOnly)]
+    [InlineData(true, true, StreamContent.VideoAndAudio)]
+    public async Task Bare_hls_manifest_checks_initialization_track_layout(bool video, bool audio, StreamContent expected)
+    {
+        var tracks = new List<byte[]> { Mvhd(1000, 0), Box("mvex") };
+        if (video) tracks.Add(Track("vide", "avc1", 1280, 720));
+        if (audio) tracks.Add(Track("soun", "mp4a", 0, 0));
+        byte[] init = Join(Box("ftyp", Ascii("iso5")), Box("moov", tracks.ToArray()));
+        var options = new ResolverOptions();
+        using var client = new SecureHttpClient(options, new RangeFixture(init, "ignored-range"));
+        var resolver = new Vesper.MediaResolver.Protocols.ManifestResolver(client, options);
+        var result = await resolver.ResolveTextAsync("#EXTM3U\n#EXT-X-VERSION:7\n#EXT-X-TARGETDURATION:6\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:6,\nseg.m4s\n#EXT-X-ENDLIST\n",
+            new Uri("https://cdn.example.com/stream.m3u8"), MediaRequestContext.Empty, CancellationToken.None);
+        var rep = Assert.Single(result.Representations);
+        Assert.Equal(expected, rep.Content);
+        Assert.False(rep.AudioUnverified);
+    }
+
     [Fact]
     public void A_video_track_alone_is_reported_as_silent_instead_of_assumed_to_have_sound()
     {

@@ -411,7 +411,7 @@ test('the final scroll event gets one delayed recovery when the next card settle
   first._visible = false;
   h.window.dispatch('scroll');
   h.flushRaf();
-  assert.ok(h.flyVisible, 'presentation survives the transition');
+  assert.equal(h.flyVisible, false, 'old social-feed perch must disappear during a missing-player transition');
   assert.equal(h.context.testButtonDisabled(), true, 'old media cannot be acquired during transition');
   next._visible = true;
   h.doc.elementsFromPoint = () => [next];

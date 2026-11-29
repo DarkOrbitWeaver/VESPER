@@ -612,6 +612,7 @@ test('a temporary layout gap keeps the live overlay and rearms only after the pl
   const timers = [];
   const player = { isConnected: true, getBoundingClientRect: () => rect };
   const context = vm.createContext({
+    VesperPlayerSource: {isSocialFeedSite: () => false}, pageAddress: () => 'https://example.test/',
     alive: () => true, video: player, manualPlayer: null, panelMedia: null, host: { isConnected: false },
     mount() { context.host.isConnected = true; }, fullscreenTarget: () => null, fullscreenPlayer: false,
     holdMissingPreview: () => false, visiblePlayer: () => rendered ? rect : null, pickerTransitionRect: () => null,

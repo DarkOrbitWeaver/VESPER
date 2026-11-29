@@ -1,4 +1,5 @@
 using Vesper.MediaResolver.Core;
+using Vesper.MediaResolver.Discovery;
 using Vesper.MediaResolver.Models;
 using Vesper.MediaResolver.Protocols.Dash;
 using Vesper.MediaResolver.Protocols.Hls;
@@ -52,7 +53,29 @@ public sealed class ManifestResolver
         if (parsed.Media is { } media)
         {
             GuardMedia(media);
-            return HlsRepresentationBuilder.FromMedia(media, url, ctx);
+            var result = HlsRepresentationBuilder.FromMedia(media, url, ctx);
+            // A bare fMP4 playlist does not declare whether its initialization
+            // contains audio, video or both. Verify clear bounded init metadata
+            // before offering a muxed representation or pairing separate tracks.
+            if (media.Protection != HlsProtection.None || media.Segments[0].Map is not { Range: null } map)
+                return result;
+            try
+            {
+                var (initializationProbe, bytes) = await _http.ProbeWithStartAsync(map.Url, ctx, 128 * 1024, ct).ConfigureAwait(false);
+                if (!initializationProbe.IsSuccess || initializationProbe.FinalUrl != map.Url || bytes is null
+                    || Mp4HeaderFacts.Read(bytes) is not { } facts) return result;
+                if (facts.Encrypted) throw new MediaResolverException(MediaErrors.Drm("HLS initialization contains protected tracks"));
+                var rep = result.Representations.Single() with
+                {
+                    Content = facts.HasVideo ? facts.HasAudio ? StreamContent.VideoAndAudio : StreamContent.VideoOnly : StreamContent.AudioOnly,
+                    AudioUnverified = false, Width = facts.Width, Height = facts.Height,
+                    VideoCodec = facts.VideoCodec, AudioCodec = facts.AudioCodec,
+                    Container = facts.HasVideo ? "mp4" : "m4a"
+                };
+                return result with { Representations = [rep] };
+            }
+            catch (MediaResolverException ex) when (ex.Error.Code is MediaErrorCode.NetworkFailure or MediaErrorCode.VideoUnavailable)
+            { return result; }
         }
 
         var master = parsed.Master!;

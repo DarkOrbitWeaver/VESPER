@@ -250,11 +250,37 @@ internal sealed class TikTokAdapter : AdapterBase
         {
             if (!scripts.TryGetValue(id, out string? json) || JsonExt.TryParse(json) is not { } document) continue;
             var found = FindItem(document.RootElement, layout, videoId);
-            if (found.Item is not null || found.Status != 0)
+            if (found.Status != 0)
                 return (document, found.Item, found.Status, found.Message, layout);
+            if (found.Item is { } known && (videoId is null || known.P("id").Str() == videoId))
+                return (document, known, 0, found.Message, layout);
+            // Embed hydration can wrap the exact item in a different object. Search only
+            // the recognized public state document, and require the requested ID and video.
+            if (videoId is not null && FindExactVideo(document.RootElement, videoId) is { } exact)
+                return (document, exact, 0, null, layout + "-exact-item");
+            if (found.Item is not null) return (document, found.Item, 0, found.Message, layout);
             document.Dispose();
         }
         return (null, null, 0, null, null);
+    }
+
+    private static JsonElement? FindExactVideo(JsonElement root, string id)
+    {
+        var pending = new Stack<(JsonElement Node, int Depth)>();
+        pending.Push((root, 0));
+        int budget = 12000;
+        while (pending.Count > 0 && budget-- > 0)
+        {
+            var (node, depth) = pending.Pop();
+            if (node.ValueKind == JsonValueKind.Object && node.P("id").Str() == id
+                && node.P("video") is { ValueKind: JsonValueKind.Object }) return node;
+            if (depth >= 16) continue;
+            if (node.ValueKind == JsonValueKind.Object)
+                foreach (var property in node.EnumerateObject()) { if (pending.Count >= budget) break; pending.Push((property.Value, depth + 1)); }
+            else if (node.ValueKind == JsonValueKind.Array)
+                foreach (var child in node.EnumerateArray()) { if (pending.Count >= budget) break; pending.Push((child, depth + 1)); }
+        }
+        return null;
     }
 
     private static (JsonElement? Item, int Status, string? Message) FindItem(JsonElement root, string layout, string? videoId)

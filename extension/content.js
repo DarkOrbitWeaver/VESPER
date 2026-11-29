@@ -421,7 +421,27 @@
     return null;
   }
 
-  function cardPage(node) { return cardContext(node, false)?.page || null; }
+  function cardPage(node) {
+    // Instagram's feed cards can contain hundreds of decorative nodes and
+    // profile links. Prefer a unique timestamp permalink inside the nearest
+    // semantic card; do not climb across cards to guess a post identity.
+    if (/(?:^|\.)instagram\.com$/i.test(location.hostname || '') && node?.tagName === 'VIDEO') {
+      for (let card = composedParent(node), depth = 0; card && card !== document.body && depth < 24;
+          card = composedParent(card), depth++) {
+        if (!card.matches?.('article,[role="article"]')) continue;
+        const videos = [...card.querySelectorAll('video')].filter(el => el === node || visiblePlayer(el));
+        if (videos.length !== 1 || videos[0] !== node) break;
+        const times = [...card.querySelectorAll('time[datetime]')].slice(0, 32);
+        const links = times.map(time => time.closest('a[href]')).filter(link => link && card.contains(link))
+          .map(link => ({ href: link.href, permalink: true }))
+          .filter(link => VesperPlayerSource.identity(link.href)?.startsWith('instagram:'));
+        const page = VesperPlayerSource.cardPage(links, location.origin);
+        if (page) return page;
+        break;
+      }
+    }
+    return cardContext(node, false)?.page || null;
+  }
 
   function cardPreview(target) {
     if (VesperPlayerSource.isSocialFeedSite(pageAddress())) return null;
@@ -595,8 +615,10 @@
       return;
     }
     if (drag?.player === video && video?.isConnected) {
-      if (visiblePlayer(video, 110, 70)) place(true);
-      return;
+      if (visiblePlayer(video, 110, 70)) { place(true); return; }
+      // Do not leave a draggable companion suspended over an unrelated card.
+      drag = null;
+      movedPerch = null;
     }
     // Opening the picker is an explicit selection. Do not switch to a
     // larger or newly autoplaying neighbour until the picker closes.
@@ -1371,6 +1393,7 @@
       return;
     }
     const switching = Boolean(video);
+    if (switching) movedPerch = null;
     clearLayoutGrace();
     cancelPrefetch();
     if (video && video !== el) retainedPickerDraft = null;
@@ -1458,13 +1481,16 @@
     if (!rect && !held && scrollSettleTimer && perch && !fullscreen && !fullscreenPlayer
         && !butterflyHidden() && !document.hidden) {
       if (panelMedia) closePanel();
-      button.hidden = false;
+      // Social feeds can recycle a video into an image-only card while scrolling.
+      // Never show the old perch in empty space during that transition.
+      button.hidden = VesperPlayerSource.isSocialFeedSite(pageAddress());
       button.disabled = true;
       updateFlyVisibility();
       return;
     }
     button.disabled = false;
-    if (held || (!rect && !switching && !fullscreen && !fullscreenPlayer && holdPlayerLayout())) {
+    if (held || (!rect && !switching && !fullscreen && !fullscreenPlayer
+        && !VesperPlayerSource.isSocialFeedSite(pageAddress()) && holdPlayerLayout())) {
       button.hidden = false;
     } else if (!video.isConnected) {
       if (!perch || !panelMedia || !panel?.classList.contains('show')) return detach();

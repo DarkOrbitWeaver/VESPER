@@ -1597,11 +1597,10 @@ function workerObservedCandidates(sources, documentId, frame, changedAt, now, pl
     && item.seen >= now - sourceLifetime(item) && item.seen <= now + 1000
     && item.seen >= changedAt - 2000 && item.seen >= now - 30000);
   trace?.('worker-candidate-scope', { responses: sources.length, scoped: plausible.length });
-  if (!plausible.length || plausible.length > 3) {
-    trace?.('worker-candidates-refused', { reason: plausible.length ? 'too-many-candidates' : 'no-current-responses', candidates: plausible.length });
-    return null;
-  }
-  const eligible = plausible.every(item => {
+  // Count viable whole-resource candidates, not every fragment response.
+  // Fragment and initialization traffic is not a complete competing delivery.
+  const complete = plausible.filter(item => ['hls','dash'].includes(item.kind) || isWholeDirectSource(item));
+  const eligible = complete.filter(item => {
     const url = VesperPlayerSource.http(item.url);
     const accepted = url?.protocol === 'https:' && !url.search && !isPartialMediaUrl(url)
       && !item.conflictingValidator && (['hls', 'dash'].includes(item.kind)
@@ -1612,7 +1611,12 @@ function workerObservedCandidates(sources, documentId, frame, changedAt, now, pl
       query: !!url?.search, conflict: !!item.conflictingValidator, eligible: !!accepted }, item.url);
     return accepted;
   });
-  return eligible ? plausible : null;
+  // An opaque signed/conflicting whole source remains ambiguous; do not ignore it.
+  if (eligible.length !== complete.length || !eligible.length || eligible.length > 3) {
+    trace?.('worker-candidates-refused', { reason: eligible.length ? 'too-many-eligible-candidates' : 'no-eligible-responses', candidates: eligible.length });
+    return null;
+  }
+  return eligible;
 }
 
 function workerCandidateSnapshot(sources) {
@@ -1748,8 +1752,10 @@ async function playerOptions(message, sender) {
     // explicit click, independently resolve the exact post, with no browser
     // media hints or CDN credentials, and check the returned program ID.
     const match = /^(youtube|tiktok|instagram):([\w-]+)$/.exec(identity || '');
+    // The native Instagram adapter must verify the exact post ID; a carousel
+    // collection or a result without matching playback facts still abstains.
     const post = match && (match[1] !== 'instagram'
-      || ['reel','reels'].includes(VesperPlayerSource.instagramPost(page.pathname.split('/').filter(Boolean))?.kind));
+      || ['p','tv','reel','reels'].includes(VesperPlayerSource.instagramPost(page.pathname.split('/').filter(Boolean))?.kind));
     trace?.('service-worker-route', { boundPost:!!post, boundPlayer:binding, worker:message.workerMediaSource === true, direct:!!source });
     if (!source && post && sender.documentId && message.generation > 0
         && playerActiveForWatch(message) && player.durationSeconds && player.live !== true) {
