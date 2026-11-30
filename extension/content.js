@@ -314,6 +314,32 @@
     return false;
   }
 
+  // Some feeds present a composited surface while the underlying, active
+  // video is transparent. Its own visible card can establish presentation,
+  // not acquisition authority. Never admit an offscreen/preloaded player.
+  function visiblePlaybackSurface(el, box, rect) {
+    if (!feedPage || el.tagName !== 'VIDEO' || el.readyState < 2 || el.ended
+        || !(el.videoWidth > 0 && el.videoHeight > 0)
+        || (el.paused && !(el.currentTime > 0))) return false;
+    const style = getComputedStyle(el);
+    if (style.opacity !== '0' || style.visibility !== 'visible' || style.display === 'none'
+        || style.contentVisibility === 'hidden' || hiddenPlayerContainer(el)) return false;
+    const hit = document.elementFromPoint((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2);
+    if (!hit) return false;
+    const area = (rect.right - rect.left) * (rect.bottom - rect.top);
+    for (let parent = el.parentElement, depth = 0; parent && parent !== document.body
+        && parent !== document.documentElement && depth < 4; parent = parent.parentElement, depth++) {
+      if (!parent.contains(hit) || !renderedPlayerBox(parent)) continue;
+      const p = parent.getBoundingClientRect();
+      if (p.width < box.width * 0.8 || p.width > box.width * 1.5
+          || p.height < box.height * 0.8 || p.height > box.height * 1.5) continue;
+      const overlap = Math.max(0, Math.min(p.right, rect.right) - Math.max(p.left, rect.left))
+        * Math.max(0, Math.min(p.bottom, rect.bottom) - Math.max(p.top, rect.top));
+      if (overlap >= area * 0.9) return true;
+    }
+    return false;
+  }
+
   function visiblePlayer(el, minWidth = MIN_WIDTH, minHeight = MIN_HEIGHT) {
     const anchor = playerAnchor(el);
     if (el?.tagName === 'AUDIO') {
@@ -323,7 +349,7 @@
     if (!el?.isConnected || !anchor) return null;
     const r = anchor.getBoundingClientRect();
     const rect = clippedPlayerRect(r, minWidth, minHeight);
-    if (rect && renderedPlayerBox(anchor)) return rect;
+    if (rect && (renderedPlayerBox(anchor) || (anchor === el && visiblePlaybackSurface(el, r, rect)))) return rect;
     if (anchor !== el || !isCurrentEndedPlayer(el) || hiddenPlayerContainer(el)) return null;
 
     for (let parent = el.parentElement, depth = 0; parent && parent !== document.body && depth < 5; parent = parent.parentElement, depth++) {
@@ -781,7 +807,9 @@
       const cutoff = Math.max(now - 120_000, binding.changedAt - 2000);
       const recent = [...new Set(valid.filter(item=>item.seen>=cutoff).map(item=>item.fingerprint)
         .filter(value=>typeof value==='string' && /^[a-f0-9]{64}$/.test(value)))].slice(0,12);
-      return { paths, canonicalUrls, fingerprints, recent, tracks };
+      const partial = [...new Set(valid.filter(item => item.fragmentOnly === true).map(item => item.fingerprint)
+        .filter(value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)))];
+      return { paths, canonicalUrls, fingerprints, recent, tracks, partial };
     } catch { return { paths: [], canonicalUrls: [], fingerprints: [], tracks: [] }; }
   }
   function watchMediaResources() {
@@ -1091,7 +1119,7 @@
       playerPlaying: !el.paused && !el.ended, playerHasMedia: current && (el.readyState >= 1 || el.ended || ended), playerPageUrl: targetPage,
       playerUrl: current ? src : '', playerKey: evidenceKey(el), generation: current ? binding.generation : 0,
       mutedLoop: current && activePreview?.player !== el && isMutedLoop(el, src),
-      playerResourceFingerprints: witness?.fingerprints, playerFragmentUrls: witness?.paths,
+      playerResourceFingerprints: witness?.fingerprints, playerPartialFingerprints: witness?.partial, playerFragmentUrls: witness?.paths,
       workerMediaSource: workerMediaSource(el), serviceWorkerPlayback: serviceWorkerPlayback(el),
       manifestUrl: current && !VesperPlayerSource.http(src) ? declaredManifest(identity) : undefined
     }).then(reply => {
@@ -2238,7 +2266,7 @@
       fragmentUrls: current ? recentFragments(binding.changedAt) : undefined,
       playerFragmentUrls: playerWitness?.paths,
       playerCanonicalUrls: playerWitness?.canonicalUrls,
-      playerResourceFingerprints: playerWitness?.fingerprints, recentAppendFingerprints: playerWitness?.recent,
+      playerResourceFingerprints: playerWitness?.fingerprints, playerPartialFingerprints: playerWitness?.partial, recentAppendFingerprints: playerWitness?.recent,
       ...(current && onPlayerPage ? freshPostEvidence(player, targetPage) : {}),
       manifestUrl: bestManifest, manifestOnPlayer: Boolean(bestManifest && attachedManifest),
       workerMediaSource: current && workerMediaSource(player), serviceWorkerPlayback: current && serviceWorkerPlayback(player) });
@@ -2412,7 +2440,7 @@
           playerKey: copy.panelMedia.playerKey, playerUrl: src, pageUrl: copy.panelMedia.pageUrl, playerPageUrl: copy.panelMedia.pageUrl,
           generation: binding.generation, mediaChangedAt: binding.changedAt, playerCanonicalUrls: witness.canonicalUrls,
           multiplePlayers: hasOtherPlayer(player),
-          playerResourceFingerprints: witness.fingerprints, workerMediaSource: workerMediaSource(player),
+          playerResourceFingerprints: witness.fingerprints, playerPartialFingerprints: witness.partial, workerMediaSource: workerMediaSource(player),
           serviceWorkerPlayback: serviceWorkerPlayback(player)
         } });
       } else {

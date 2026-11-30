@@ -938,7 +938,7 @@ public class BridgeProtocolTests
         Assert.True(BridgeProtocol.TryParse(Msg(lookup + "\"playbackFingerprints\":" + good), out var parsed, out string why), why);
         Assert.Equal(digest, Assert.Single(parsed.PlaybackFingerprints!));
         foreach (string bad in new[] { "null", "[1]", "[\"not-a-digest\"]",
-            System.Text.Json.JsonSerializer.Serialize(Enumerable.Repeat(digest, 13)) })
+            System.Text.Json.JsonSerializer.Serialize(Enumerable.Repeat(digest, 25)) })
             Assert.False(BridgeProtocol.TryParse(Msg(lookup + "\"playbackFingerprints\":" + bad), out _, out _));
         Assert.False(BridgeProtocol.TryParse(Msg("\"type\":\"hello\",\"playbackFingerprints\":" + good), out _, out _));
     }

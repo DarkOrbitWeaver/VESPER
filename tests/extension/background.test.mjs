@@ -4874,3 +4874,66 @@ test('controlled playback can offer only a scoped independently identified valid
     }finally{app.stopWorker();}
   }
 });
+
+test('long segmented playback retains its parent and uses all 24 witnesses without probing partial bodies',async()=>{
+  const page='https://video.example/watch/long', parent='https://cdn.example/asset12345/index.mpd';
+  const now=Date.now(),sender={url:page,tab:{id:199},frameId:0,documentId:'long-stream'};
+  const manifestReply=checkedSource(238.4);
+  const app=load({'media-options':{ok:false,code:'no-media'},'media-source-options':manifestReply});
+  try{
+    const report=(url,mime,at)=>app.onMedia({url,tabId:199,frameId:0,documentId:sender.documentId,
+      method:'GET',statusCode:200,type:'xmlhttprequest',timeStamp:at,
+      responseHeaders:responseHeaders({'Content-Type':mime,'Content-Length':'500000'})});
+    await report(parent,'application/dash+xml',now-60000);
+    const fragments=Array.from({length:40},(_,i)=>'https://cdn.example/asset12345/object.mp4?partid='+i);
+    for(const [i,url] of fragments.entries())await report(url,'video/mp4',now-40000+i*1000);
+    const hashes=await Promise.all(fragments.slice(-24).map(async url=>Buffer.from(await webcrypto.subtle.digest('SHA-256',new TextEncoder().encode(url))).toString('hex')));
+    const request={type:'media-options',pageUrl:page,playerPageUrl:page,playerUrl:'blob:https://video.example/player',
+      playerKey:'player-1',generation:1,playerHasMedia:true,playerPlaying:true,multiplePlayers:false,mediaChangedAt:now-61000,
+      playerFacts:{durationSeconds:238.4,height:1080,kind:'video'},playerResourceFingerprints:hashes,
+      playerPartialFingerprints:hashes,playerFragmentUrls:['https://cdn.example/asset12345/object.mp4']};
+    const result=await app.message(request,sender);
+    const probes=app.sent.filter(m=>m.type==='media-source-options'||m.type==='media-range-options');
+    assert.deepEqual(probes.map(m=>m.candidates[0].url),[parent]);
+    assert.equal(probes[0].playbackFingerprints.length,24);
+    assert.ok(result.ok);
+    const retained=await app.evaluate('tabState(199)');
+    assert.ok(retained.sources.some(x=>x.url===parent));
+    assert.equal(retained.sources.length,25);
+  }finally{app.stopWorker();}
+});
+
+test('the newest half of a full witness window still prioritizes the matching signed resource',async()=>{
+  const page='https://video.example/watch/42',actual='https://cdn.example/movie.mp4?sig=current',neighbor='https://cdn.example/movie.mp4?sig=neighbor';
+  const now=Date.now(),sender={url:page,tab:{id:199},frameId:0,documentId:'late-witness'};
+  const app=load({'media-source-options':checkedSource(60)});
+  try{
+    for(const url of [neighbor,actual])await app.onMedia({url,tabId:199,frameId:0,documentId:sender.documentId,
+      method:'GET',statusCode:200,type:'xmlhttprequest',timeStamp:now,responseHeaders:responseHeaders({'Content-Type':'video/mp4','Content-Length':'500000'})});
+    const fingerprint=Buffer.from(await webcrypto.subtle.digest('SHA-256',new TextEncoder().encode(actual))).toString('hex');
+    const hashes=[...Array.from({length:23},(_,i)=>i.toString(16).padStart(64,'0')),fingerprint];
+    await app.message({type:'media-options',pageUrl:page,playerPageUrl:page,playerUrl:'blob:https://video.example/player',
+      playerKey:'player-1',generation:1,playerHasMedia:true,mediaChangedAt:now,playerResourceFingerprints:hashes,
+      playerFacts:{durationSeconds:60,kind:'video'}},sender);
+    const checks=app.sent.filter(x=>x.type==='media-source-options');
+    assert.equal(checks[0].candidates[0].url,actual);
+    assert.equal(checks[0].playbackFingerprints.length,24);
+  }finally{app.stopWorker();}
+});
+
+test('one retained fragment is not an original file fallback after native discovery refuses it',async()=>{
+  const page='https://video.example/watch/42',url='https://cdn.example/opaque.mp4';
+  const now=Date.now(),sender={url:page,tab:{id:199},frameId:0,documentId:'fragment-body'};
+  const app=load({'media-options':{ok:false,code:'no-media'},'media-source-options':{ok:false,code:'site-refused'}});
+  try{
+    await app.onMedia({url,tabId:199,frameId:0,documentId:sender.documentId,method:'GET',statusCode:200,type:'xmlhttprequest',
+      timeStamp:now,responseHeaders:responseHeaders({'Content-Type':'video/mp4','Content-Length':'500000',ETag:'"fragment"'})});
+    const digest=Buffer.from(await webcrypto.subtle.digest('SHA-256',new TextEncoder().encode(url))).toString('hex');
+    const request={type:'media-options',pageUrl:page,playerPageUrl:page,playerUrl:'blob:https://video.example/player',
+      playerKey:'player-1',generation:1,playerHasMedia:true,mediaChangedAt:now,playerResourceFingerprints:[digest],
+      playerPartialFingerprints:[digest],playerFacts:{durationSeconds:60,kind:'video'}};
+    const result=await app.message(request,sender);
+    assert.equal(result.data?.browserBodyAvailable,undefined);
+    assert.equal(app.sent.some(m=>m.type==='media-source-options'),false);
+  }finally{app.stopWorker();}
+});

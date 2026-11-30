@@ -148,7 +148,7 @@
 
       // WebM / Matroska EBML header (0x1A45DFA3) vs Cluster (0x1F43B675)
       if (firstWord === 0x1a45dfa3) return { container: 'webm', hasInit: true, hasMedia: bytes.length > 4096 };
-      if (firstWord === 0x1f43b675) return { container: 'webm', hasInit: false, hasMedia: true };
+      if (firstWord === 0x1f43b675) return { container: 'webm', hasInit: false, hasMedia: true, fragmentOnly: true };
 
       // MPEG-TS 188-byte packets
       if (bytes.length >= 376 && bytes[0] === 0x47 && bytes[188] === 0x47)
@@ -179,7 +179,10 @@
           container: 'mp4',
           hasInit: hasMoov,
           initEnd: hasMoov ? Math.min(initEnd || bytes.length, MAX_INIT_BYTES) : 0,
-          hasMedia: hasMdat || hasMoof
+          hasMedia: hasMdat || hasMoof,
+          // Only classify a completely parsed body. A prefix of a full
+          // representation may contain no moov or no media yet.
+          fragmentOnly: offset === bytes.length && (!hasMoov || !(hasMdat || hasMoof))
         };
       }
       return bytes.length >= 128 ? { container: 'unknown', hasInit: false, hasMedia: true } : null;
@@ -250,7 +253,9 @@
     const existing = bufferProvenance.get(buffer);
     if (existing?.address === descriptor.address && existing.start === start && existing.end === end && now() - existing.at <= TTL) return;
     const sample = buffer instanceof ArrayBuffer ? mediaSample(view || buffer) : null;
-    const record = { ...descriptor, at: observedAt, sample, start, end };
+    const fragmentOnly = descriptor.fragmentOnly ?? (descriptor.completeResponse === true && !descriptor.slice
+      && buffer instanceof ArrayBuffer && inspectMediaBytes(view || buffer)?.fragmentOnly === true);
+    const record = { ...descriptor, at: observedAt, sample, start, end, fragmentOnly };
     computeDigestAsync(record);
     bufferProvenance.set(buffer, record);
     bufferRing.push({ ref: new WeakRef(buffer), record });
@@ -323,8 +328,11 @@
               meta?.reqRange || '',
               this.headers?.get('content-length')
             );
-            if (desc) promise.then(buf => ArrayBuffer.isView(buf)
-              ? rememberBuffer(buf.buffer, desc, buf) : rememberBuffer(buf, desc), () => {});
+            if (desc) {
+              desc.completeResponse = this.status === 200 && !desc.slice;
+              promise.then(buf => ArrayBuffer.isView(buf)
+                ? rememberBuffer(buf.buffer, desc, buf) : rememberBuffer(buf, desc), () => {});
+            }
           } catch {}
           return promise;
         });
@@ -485,7 +493,10 @@
                       meta?.rangeHeader || '',
                       headers.get('content-length')
                     );
-                    if (desc) rememberBuffer(val, desc, undefined, meta.completedAt);
+                    if (desc) {
+                      desc.completeResponse = this.status === 200 && !desc.slice;
+                      rememberBuffer(val, desc, undefined, meta.completedAt);
+                    }
                   }
                 }
               } catch {}
@@ -979,6 +990,7 @@
           path: evidence.path,
           seen,
           ...(evidence.canonicalUrl ? { canonicalUrl: evidence.canonicalUrl } : {}),
+          ...(evidence.fragmentOnly ? { fragmentOnly: true } : {}),
           ...(evidence.fingerprint ? { fingerprint: evidence.fingerprint } : {})
         }));
 

@@ -7,7 +7,7 @@ namespace Vesper.MediaResolver.Models;
 /// A match is a membership observation, never proof of byte identity or authority to download.</summary>
 public static class ManifestPlaybackEvidence
 {
-    public const int MaxWitnesses = 12;
+    public const int MaxWitnesses = 24;
     private const int MaxInspectedAddresses = 32_768;
 
     public static int CountMatches(IEnumerable<MediaRepresentation> representations,

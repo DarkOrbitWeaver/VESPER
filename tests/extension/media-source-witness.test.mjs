@@ -576,3 +576,19 @@ test('an identical init-only append after init and media preserves the original 
   assert.equal(track.bufferedComplete,true);
   assert.equal(track.retainedBytes,bytes.length);
 });
+
+test('only a complete non-range response identifies an initialization or media fragment as non-standalone',async()=>{
+  const box=type=>Uint8Array.of(0,0,0,8,...[...type].map(c=>c.charCodeAt(0)));
+  for(const mode of ['fragment','init','full','range','unknown-status']){
+    const b=setup(),a=b.player();
+    const init=Uint8Array.of(...box('ftyp'),...box('moov'));
+    const bytes=mode==='init'?init:mode==='full'?Uint8Array.of(...init,...fragment()):fragment();
+    const response=new b.FetchResponse('https://cdn.test/opaque?id=1','video/mp4',bytes.buffer);
+    response.status=mode==='range'?206:mode==='unknown-status'?undefined:200;
+    await response.arrayBuffer();
+    a.buffer.appendBuffer(bytes);
+    const row=b.request(a.el)[0];
+    assert.ok(row,mode);
+    assert.equal(row.fragmentOnly===true,mode==='fragment'||mode==='init',mode);
+  }
+});

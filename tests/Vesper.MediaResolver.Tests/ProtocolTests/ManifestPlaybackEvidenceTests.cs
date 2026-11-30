@@ -68,6 +68,6 @@ public class ManifestPlaybackEvidenceTests
         Assert.Equal(1, ManifestPlaybackEvidence.CountMatches([rep,rep], [Hash(url.AbsoluteUri)]));
         Assert.Equal(0, ManifestPlaybackEvidence.CountMatches([rep], [Hash(rep.Segments.InitializationUrl!.AbsoluteUri)]));
         Assert.Equal(0, ManifestPlaybackEvidence.CountMatches([rep with {Protocol = StreamProtocol.Http}], [Hash(url.AbsoluteUri)]));
-        Assert.Equal(0, ManifestPlaybackEvidence.CountMatches([rep], Enumerable.Repeat(Hash(url.AbsoluteUri), 13).ToArray()));
+        Assert.Equal(0, ManifestPlaybackEvidence.CountMatches([rep], Enumerable.Repeat(Hash(url.AbsoluteUri), 25).ToArray()));
     }
 }

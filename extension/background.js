@@ -9,6 +9,8 @@ importScripts('native-session.js', 'vesper-experience.js', 'player-source.js', '
 const HOST = 'com.vesper.downloader';
 const PROTOCOL = 2;
 const MAX_SOURCES = 25;
+const MAX_MANIFESTS = 6;
+const MAX_PLAYBACK_WITNESSES = 24;
 const MAX_TOTAL_SOURCES = 200;
 const SOURCE_TTL = 10 * 60_000;
 const PLAYER_SOURCE_TTL = 60 * 60_000;
@@ -771,7 +773,14 @@ function pruneSourceList(sources, now = Date.now()) {
   const fresh = (Array.isArray(sources) ? sources : [])
     .filter(source => Number.isFinite(source.seen) && source.seen >= now - sourceLifetime(source) && source.seen <= now + 1000);
   const binary = new Set(fresh.filter(source => source.binaryRange).slice(-8));
-  return fresh.filter(source => !source.binaryRange || binary.has(source)).slice(-MAX_SOURCES);
+  const eligible = fresh.filter(source => !source.binaryRange || binary.has(source));
+  if (eligible.length <= MAX_SOURCES) return eligible;
+  // Segment traffic must not evict the catalogue needed to interpret it.
+  // Reserve a bounded share of the existing budget, not an extra cache.
+  const parents = new Set(eligible.filter(source => ['hls','dash'].includes(source.kind)
+    && (VesperEvidenceGraph.expiresAt(source.url) ?? Infinity) > now).slice(-MAX_MANIFESTS));
+  const keep = new Set([...parents, ...eligible.filter(source => !parents.has(source)).slice(-(MAX_SOURCES - parents.size))]);
+  return eligible.filter(source => keep.has(source));
 }
 
 // How strongly one observed request suggests it carries the selected player's media. Strength only
@@ -1870,8 +1879,11 @@ async function observedBrowserBodyProof(state, message, sender, useSignIn) {
     && s.seen >= Math.max(now - sourceLifetime(s), changedAt - 15000) && s.seen <= now + 1000
   );
   const playerUrl = VesperPlayerSource.http(message.playerUrl);
+  // A segmented append is not a self-contained playback file. Do not turn
+  // the last remaining standalone-looking track into an automatic copy.
+  if (!playerUrl && (await partialPlaybackResources(scoped, message)).size) return null;
   const canonical = new Set((Array.isArray(message.playerCanonicalUrls) ? message.playerCanonicalUrls : [])
-    .slice(0, 12).map(raw => VesperPlayerSource.http(raw)?.href).filter(Boolean));
+    .slice(0, MAX_PLAYBACK_WITNESSES).map(raw => VesperPlayerSource.http(raw)?.href).filter(Boolean));
   const witnessedUrls = await matchPlaybackFingerprints(scoped, message.playerResourceFingerprints);
   if (playerUrl && isPartialMediaUrl(playerUrl)) witnessedUrls.add(playerUrl.href);
   const slices = observedSliceCandidates(scoped, witnessedUrls).filter(s =>
@@ -1908,8 +1920,8 @@ async function observedBrowserBodyProof(state, message, sender, useSignIn) {
   };
 }
 
-function playbackWitnesses(values) {
-  return [...new Set((Array.isArray(values)?values:[]).slice(0,12)
+function playbackWitnesses(values, limit = MAX_PLAYBACK_WITNESSES) {
+  return [...new Set((Array.isArray(values)?values:[]).slice(0,limit)
     .filter(value=>typeof value==='string'&&/^[a-f0-9]{64}$/.test(value)))].sort();
 }
 async function matchPlaybackFingerprints(sources, fingerprints) {
@@ -1920,6 +1932,15 @@ async function matchPlaybackFingerprints(sources, fingerprints) {
     catch { return null; }
   }));
   return new Set(matches.filter(Boolean));
+}
+
+// Negative evidence only: exact full-body initialization/fragment witnesses
+// cannot authorize a resource, but can rule it out as a standalone file.
+async function partialPlaybackResources(scoped, message) {
+  const witnessed = new Set(playbackWitnesses(message.playerResourceFingerprints));
+  const partial = playbackWitnesses(message.playerPartialFingerprints).filter(digest => witnessed.has(digest));
+  if (!partial.length) return new Set();
+  return matchPlaybackFingerprints(scoped, partial);
 }
 
 async function browserBodyMediaProof(message, sender, { worker = false } = {}) {
@@ -2032,7 +2053,7 @@ function independentMediaMatch(player, reply) {
 async function recoverObservedParent(message,sender,page,player,state,trace) {
   if(message.serviceWorkerPlayback!==true || message.workerMediaSource===true
       || VesperPlayerSource.http(message.playerUrl) || !player.kind || !diagnosticCaseId(message.attempt)) return null;
-  const witnesses=playbackWitnesses(message.recentAppendFingerprints);
+  const witnesses=playbackWitnesses(message.recentAppendFingerprints,12);
   if(!witnesses.length)return null;
   const tab=sender.tab.id,frame=sender.frameId??0,changedAt=message.mediaChangedAt;
   const parents=recentParents(state.sources,sender.documentId,frame,changedAt,Date.now());
@@ -2127,7 +2148,8 @@ async function independentObjectOptions(message, sender, page, player, missedPos
     && item.seen >= now - sourceLifetime(item) && item.seen <= now + 1000
     && !item.conflictingValidator && (VesperEvidenceGraph.expiresAt(item.url) ?? Infinity) > now);
   const exact = await matchPlaybackFingerprints(scoped, message.playerResourceFingerprints);
-  const paths = new Set((Array.isArray(message.playerFragmentUrls) ? message.playerFragmentUrls : []).slice(0,12)
+  const partial = !direct ? await partialPlaybackResources(scoped, message) : new Set();
+  const paths = new Set((Array.isArray(message.playerFragmentUrls) ? message.playerFragmentUrls : []).slice(0,MAX_PLAYBACK_WITNESSES)
     .map(VesperPlayerSource.http).filter(url=>url && !url.search).map(url=>url.origin+url.pathname));
   const fragments = [...paths].map(value=>{const u=new URL(value);return {host:u.host,parts:u.pathname.split('/').filter(Boolean)}});
   // An opaque dedicated worker has no window-level append witness. A
@@ -2135,7 +2157,8 @@ async function independentObjectOptions(message, sender, page, player, missedPos
   // never automatic identity or a training label.
   const worker = message.workerMediaSource === true && message.multiplePlayers === false;
   const recent = item => item.seen >= Math.max(changedAt - 15000, now - 120000);
-  const eligible = item => ['hls','dash'].includes(item.kind) || isWholeDirectSource(item) || isRangedMediaCandidate(item);
+  const eligible = item => ['hls','dash'].includes(item.kind)
+    || !partial.has(item.url) && (isWholeDirectSource(item) || isRangedMediaCandidate(item));
   const variants = new Map();
   for(const item of scoped){
     const u=VesperPlayerSource.http(item.url);
@@ -2218,7 +2241,7 @@ async function independentObjectOptions(message, sender, page, player, missedPos
   if((requireExact || options.some(item=>item.postDeclaration)) && !auth.authorized) return null;
   const checked=await verifyObservedSerial(options,{auth,pageUrl:page.href,title:message.title,tab,
     deadline:Date.now()+VERIFY_DEADLINE_MS, trace, allowIndependentAlternatives:true,
-    expectedPlaybackDuration:weak ? player.durationSeconds : undefined,
+    expectedPlaybackDuration:player.durationSeconds,
     verificationScope: !auth.authorized && message.refresh !== true ? await formatScope(message,sender) : null},VERIFY_LIMIT);
   const usable=distinctVerifiedDeliveries(checked.filter(result=>independentMediaMatch(player,result.reply)),auth.authorized===true);
   trace?.('object-verification-finished', { verified:checked.length, compatible:usable.length });
@@ -2377,7 +2400,7 @@ async function playerOptions(message, sender) {
     && entry.documentId === sender.documentId && (entry.frameId ?? 0) === frame);
   const currentUrls = [
     source?.href, manifest?.href,
-    ...(binding && Array.isArray(message.playerCanonicalUrls) ? message.playerCanonicalUrls.slice(0, 12) : [])
+    ...(binding && Array.isArray(message.playerCanonicalUrls) ? message.playerCanonicalUrls.slice(0, MAX_PLAYBACK_WITNESSES) : [])
   ];
   const scopedUrls = new Set([...scoped.map(entry => entry.url),
     ...observedSliceCandidates(scoped, new Set()).map(entry => entry.url)]);
@@ -2386,15 +2409,16 @@ async function playerOptions(message, sender) {
   const auth = prefetch ? {} : await mediaAuthorization(page.href, sender, { userGesture: true, candidateUrls: extraAuthUrls });
   const playbackFingerprints = binding && Number.isInteger(message.generation) && message.generation > 0
     && sender.documentId && Array.isArray(message.playerResourceFingerprints)
-    ? [...new Set(message.playerResourceFingerprints.slice(0, 12)
-      .filter(value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)))].sort() : [];
+    ? playbackWitnesses(message.playerResourceFingerprints) : [];
   const playerPaths = binding && message.generation > 0 && sender.documentId
-    ? [...new Set((Array.isArray(message.playerFragmentUrls) ? message.playerFragmentUrls : []).slice(0, 12)
+    ? [...new Set((Array.isArray(message.playerFragmentUrls) ? message.playerFragmentUrls : []).slice(0, MAX_PLAYBACK_WITNESSES)
       .map(value => VesperPlayerSource.http(value)).filter(url => url && !url.search)
       .map(url => url.origin + url.pathname))].sort() : [];
   const playerScope = [tab, frame, sender.documentId, identity, page.href, message.playerKey, message.generation, source?.href, manifest?.href,
     message.manifestOnPlayer === true, message.workerMediaSource === true, mutedLoop, message.multiplePlayers === true, message.mediaChangedAt].join('|');
-  const lookupKey = [playerScope, playbackFingerprints.join(','), JSON.stringify(playerPaths)].join('|');
+  const partialFingerprints = binding && !source && message.generation > 0 && sender.documentId
+    ? playbackWitnesses(message.playerPartialFingerprints).filter(digest => playbackFingerprints.includes(digest)) : [];
+  const lookupKey = [playerScope, playbackFingerprints.join(','), partialFingerprints.join(','), JSON.stringify(playerPaths)].join('|');
   const verificationScope = !auth.authorized && !message.refresh && binding && sender.documentId
     && Number.isInteger(message.generation) && message.generation > 0 ? playerScope : null;
   if (message.refresh === true && message.prefetch !== true) mediaPrefetchCache.delete(lookupKey);
@@ -2443,7 +2467,7 @@ async function playerOptions(message, sender) {
       .map(value => VesperPlayerSource.http(value)).filter(url => url && !url.search)
       .map(url => ({ host: url.host, origin: url.origin, parts: url.pathname.split('/').filter(Boolean) })) : [];
     const playerFragments = binding && message.generation > 0 ? (Array.isArray(message.playerFragmentUrls) ? message.playerFragmentUrls : [])
-      .slice(0, 12).map(value => VesperPlayerSource.http(value)).filter(url => url && !url.search)
+      .slice(0, MAX_PLAYBACK_WITNESSES).map(value => VesperPlayerSource.http(value)).filter(url => url && !url.search)
       .map(url => ({ host: url.host, origin: url.origin, parts: url.pathname.split('/').filter(Boolean) })) : [];
     const rankingFragments = playerFragments.length ? playerFragments : fragments;
     const possibleSources = [];
@@ -2454,6 +2478,7 @@ async function playerOptions(message, sender) {
     if (!matchedManifest && (source === null || slicedPlayer) && playerActiveOrLoaded && Number.isInteger(message.generation) && message.generation > 0
         && changedAt > 0 && sender.documentId && Number.isInteger(tab)) {
       const scoped = state.sources.filter(currentEvidence);
+      const partial = await matchPlaybackFingerprints(scoped, partialFingerprints);
       // Preloaded media can precede loadedmetadata by many seconds. Only a
       // current object's exact URL fingerprint may widen the timing window.
       // It admits a candidate for independent verification, not auto-selection.
@@ -2484,6 +2509,7 @@ async function playerOptions(message, sender) {
         const sourceCutoff = Math.max(now - sourceLifetime(evidence), changedAt - 15_000);
         const witnessed = exactResources.has(evidence.url);
         const isManifest = ['hls', 'dash'].includes(evidence.kind);
+        if (!isManifest && partial.has(evidence.url)) continue;
         const url = VesperPlayerSource.http(evidence.url);
         const pathHint = !prefetch && url && pathVariants.get(url.origin + url.pathname)?.size === 1
           && evidence.seen >= directCutoff && !evidence.conflictingValidator
@@ -2705,7 +2731,7 @@ async function playerOptions(message, sender) {
           const ranked = groupObservedAssets(rankObservedSources(possibleSources, changedAt, resourceWitness, rankingFragments, exactResources, source?.href || '')
             .slice(0, VERIFY_LIMIT + 4), identity);
           const options = { auth, pageUrl: page.href, title: pickerTitle, playbackFingerprints: [...fingerprints], tab, verificationScope,
-            deadline: Date.now() + VERIFY_DEADLINE_MS, trace };
+            expectedPlaybackDuration: player.durationSeconds, deadline: Date.now() + VERIFY_DEADLINE_MS, trace };
           const checked = [];
           if (serialLookups) {
             // Respect refusals and a single shared verification budget, even

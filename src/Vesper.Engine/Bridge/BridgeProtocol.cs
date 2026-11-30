@@ -139,7 +139,7 @@ public static class BridgeProtocol
             List<string>? playbackFingerprints = null;
             if (root.TryGetProperty("playbackFingerprints", out var playback))
             {
-                if (!mediaLookup || playback.ValueKind != JsonValueKind.Array || playback.GetArrayLength() > 12)
+                if (!mediaLookup || playback.ValueKind != JsonValueKind.Array || playback.GetArrayLength() > 24)
                 { error = "Invalid playback evidence."; return false; }
                 playbackFingerprints = [];
                 foreach (var entry in playback.EnumerateArray())
