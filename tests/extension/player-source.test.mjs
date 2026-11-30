@@ -115,4 +115,8 @@ test('TikTok browser state yields only the selected post’s legitimate media de
   assert.deepEqual([...parse(page,read(item,10216),15.1)],[]);
   assert.deepEqual([...parse(page,read({...item,imagePost:{}}),15.1)],[]);
   assert.deepEqual([...parse(page,name=>name==='SIGI_STATE'?JSON.stringify({ItemModule:{[id]:item,other:{...item,id:'other'}}}):null,15.1)],[url,mirror]);
+  const persisted={...item,video:{duration:15,playAddr:{url_list:[{url:url.replace('https:','')}]},
+    downloadAddr:{src:mirror}}};
+  assert.deepEqual([...parse(page,name=>name==='sigi-persisted-data'?JSON.stringify({ItemModule:{[id]:persisted}}):null,15.1)],[url,mirror]);
+  assert.deepEqual([...parse(page,name=>name==='sigi-persisted-data'?JSON.stringify({ItemModule:{[id]:{...persisted,id:'other'}}}):null,15.1)],[]);
 });

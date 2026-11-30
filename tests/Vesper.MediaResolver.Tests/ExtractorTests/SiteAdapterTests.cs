@@ -1384,7 +1384,40 @@ public class SiteAdapterTests
         var h = new FakeHttpHandler().Add(TikTokUrl, body, headers: new() { ["Set-Cookie"] = setCookie }).AddMedia(media);
         var result = await Resolve(h, TikTokUrl);
         Assert.True(result.IsSuccess, result.Error?.Diagnostic);
-        Assert.Equal(expected, Assert.Single(result.Item!.Representations).Context.CookieHeader);
+        Assert.Equal(expected, Assert.Single(result.Item!.Representations).Context.CookieFor(new Uri(media)));
+    }
+
+    [Fact]
+    public async Task TikTok_ExactBrowserCdnCredentialsFollowOnlyTheirDeclaredPaths()
+    {
+        const string first = "https://v16.tiktokcdn.com/video/current";
+        const string second = "https://v19.tiktokcdn.com/video/final";
+        const string other = "https://v16.tiktokcdn.com/video/unrelated";
+        var handler = new FakeHttpHandler().Add(TikTokUrl,
+            TikTokState("{\"duration\":9,\"playAddr\":\"" + first + "\"}"))
+            .AddRedirect(first, second).AddMedia(second);
+        using var resolver = T.Resolver(handler);
+        var result = await resolver.ResolveAsync(new MediaDiscoveryRequest
+        {
+            Url = new Uri(TikTokUrl),
+            Browser = new BrowserDiscoveryMessage
+            {
+                Schema = BrowserDiscoveryMessage.CurrentSchema, PageUrl = TikTokUrl,
+                Authorization = new BrowserAuthorization
+                {
+                    Origin = "https://www.tiktok.com", ConsentGranted = true, CookieHeader = "page=fixture",
+                    HostCookies = new() { [first] = "first=fixture", [second] = "second=fixture" }
+                }
+            }
+        }, CancellationToken.None);
+        Assert.True(result.IsSuccess, result.Error?.Diagnostic);
+        Assert.Equal("first=fixture", Assert.Single(handler.Requests, r => r.Url.AbsoluteUri == first).Headers["Cookie"]);
+        Assert.Equal("second=fixture", Assert.Single(handler.Requests, r => r.Url.AbsoluteUri == second).Headers["Cookie"]);
+        var ctx = Assert.Single(result.Item!.Representations).Context;
+        Assert.Equal("first=fixture", ctx.CookieFor(new Uri(first)));
+        Assert.Equal("second=fixture", ctx.CookieFor(new Uri(second)));
+        Assert.Null(ctx.CookieFor(new Uri(other)));
+        Assert.Null(ctx.CookieFor(new Uri(TikTokUrl)));
     }
 
     // ---- acquisition rules reconciled against the reference extractor and observed CDN behaviour ----
@@ -1413,6 +1446,20 @@ public class SiteAdapterTests
         var result = await Resolve(handler, TikTokUrl);
         Assert.True(result.IsSuccess, result.Error?.Diagnostic);
         Assert.Equal(media, Assert.Single(result.Item!.Representations).Url.AbsoluteUri);
+    }
+
+    [Fact]
+    public async Task TikTok_PersistedStateWithAlternateAddressFieldsRemainsBoundToTheRequestedPost()
+    {
+        const string media = "https://v16.tiktokcdn.com/video/exact?sig=a%2Bb";
+        const string neighbor = "https://v16.tiktokcdn.com/video/neighbor";
+        var handler = new FakeHttpHandler().Add(TikTokUrl, """
+            <script id="sigi-persisted-data">{"ItemModule":{"7234567890123456789":{"id":"7234567890123456789","video":{"duration":9,"playAddr":{"url_list":[{"url":"//v16.tiktokcdn.com/video/exact?sig=a%2Bb"}]}}},"7234567890123456790":{"id":"7234567890123456790","video":{"playAddr":"https://v16.tiktokcdn.com/video/neighbor"}}}}</script>
+            """).AddMedia(media).AddMedia(neighbor);
+        var result = await Resolve(handler, TikTokUrl);
+        Assert.True(result.IsSuccess, result.Error?.Diagnostic);
+        Assert.Equal(media, Assert.Single(result.Item!.Representations).Url.AbsoluteUri);
+        Assert.Equal(0, handler.Count(neighbor));
     }
 
     [Fact]

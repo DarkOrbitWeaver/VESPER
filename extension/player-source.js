@@ -187,7 +187,7 @@ globalThis.VesperPlayerSource = (() => {
 
   // Exact already-loaded post declarations, not an arbitrary JSON/URL crawl.
   function tiktokMediaUrl(value) {
-    const url = http(value);
+    const url = http(typeof value === 'string' && value.startsWith('//') ? 'https:' + value : value);
     return url?.protocol === 'https:' && !url.port
       && /(?:^|\.)(?:tiktok\.com|tiktokcdn\.com|tiktokcdn-us\.com|tiktokv\.com)$/i.test(url.hostname)
       && !/\/(?:aweme\/v1\/play|embed\/v2|player\/v1)(?:\/|$)/i.test(url.pathname)
@@ -206,13 +206,14 @@ globalThis.VesperPlayerSource = (() => {
     const addresses = value => {
       if (typeof value === 'string') add(value);
       else if (Array.isArray(value)) {
-        for (const entry of value.slice(0, 8)) add(typeof entry === 'string' ? entry : entry?.src);
+        for (const entry of value.slice(0, 8)) add(typeof entry === 'string' ? entry : entry?.src || entry?.url);
       } else {
-        const list = value?.UrlList || value?.urlList;
-        if (Array.isArray(list)) for (const entry of list.slice(0, 8)) add(entry);
+        const list = value?.UrlList || value?.urlList || value?.url_list;
+        if (Array.isArray(list)) for (const entry of list.slice(0, 8)) add(typeof entry === 'string' ? entry : entry?.src || entry?.url);
+        else add(value?.src || value?.url);
       }
     };
-    for (const name of ['__UNIVERSAL_DATA_FOR_REHYDRATION__', 'SIGI_STATE', '__NEXT_DATA__']) {
+    for (const name of ['__UNIVERSAL_DATA_FOR_REHYDRATION__', 'SIGI_STATE', 'sigi-persisted-data', '__NEXT_DATA__']) {
       const raw = scripts(name);
       if (typeof raw !== 'string' || !raw || raw.length > 2 * 1024 * 1024) continue;
       let state;
@@ -221,7 +222,7 @@ globalThis.VesperPlayerSource = (() => {
         ? state?.__DEFAULT_SCOPE__?.['webapp.video-detail'] || state?.__DEFAULT_SCOPE__?.['webapp.reflow.video.detail']
         : name === '__NEXT_DATA__' ? state?.props?.pageProps : state?.VideoPage;
       if (detail?.statusCode != null && detail.statusCode !== 0) continue;
-      const item = name === 'SIGI_STATE' ? state?.ItemModule?.[id] : detail?.itemInfo?.itemStruct;
+      const item = name === 'SIGI_STATE' || name === 'sigi-persisted-data' ? state?.ItemModule?.[id] : detail?.itemInfo?.itemStruct;
       const video = item?.video;
       if (item?.id !== id || item.imagePost || !video || !Number.isFinite(video.duration)
           || video.duration <= 0 || Math.abs(video.duration - playbackDuration) > Math.max(1, playbackDuration * 0.03)) continue;

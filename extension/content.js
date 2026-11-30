@@ -2446,7 +2446,7 @@
       playerResourceFingerprints: playerWitness?.fingerprints, playerSampleFingerprints: playerWitness?.sampleFingerprints,
       playerPayloadFingerprints: playerWitness?.payloadFingerprints,
       playerPartialFingerprints: playerWitness?.partial, recentAppendFingerprints: playerWitness?.recent,
-      ...(current && onPlayerPage ? freshPostEvidence(player, targetPage) : {}),
+      ...(current && !isPreview ? freshPostEvidence(player, targetPage) : {}),
       manifestUrl: bestManifest, manifestOnPlayer: Boolean(bestManifest && attachedManifest),
       workerMediaSource: current && workerMediaSource(player), serviceWorkerPlayback: current && serviceWorkerPlayback(player) });
     if (!isCurrentRequest(request)) {
@@ -3216,11 +3216,16 @@
   function freshPostEvidence(player, page) {
     if (!player?.isConnected || player.readyState < 2 || player.mediaKeys || protectedVideos.has(player)
         || !VesperPlayerSource.identity(page)?.startsWith('tiktok:')
-        || hasOtherPlayer(player) || !serviceWorkerPlayback(player)
-        || VesperPlayerSource.identity(pageAddress()) !== VesperPlayerSource.identity(page)
+        || hasOtherPlayer(player)
         || VesperPlayerSource.identity(pageForPlayer(player)) !== VesperPlayerSource.identity(page)) return {};
+    const documentIdentity=VesperPlayerSource.identity(pageAddress());
+    const feed=documentIdentity!==VesperPlayerSource.identity(page);
+    const binding=playback.get(player);
+    if (feed && (!/^https?:/.test(documentIdentity||'') || !binding?.changedAt
+        || VesperPlayerSource.http(page)?.origin!==location.origin)) return {};
     const urls = VesperPlayerSource.tiktokPostMedia(page, id => document.getElementById?.(id)?.textContent, player.duration);
-    return urls.length ? { postResourceUrls: urls } : {};
+    return urls.length ? { postResourceUrls: urls, ...(feed ? {playerPageUrl:page,
+      mediaChangedAt:binding.changedAt,playerHasMedia:true} : {}) } : {};
   }
 
   function freshParentEvidence(player) {

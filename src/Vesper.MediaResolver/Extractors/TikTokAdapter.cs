@@ -94,13 +94,20 @@ internal sealed class TikTokAdapter : AdapterBase
                 // .tiktok.com sessions work on its media subdomains; host-only cookies stay host-only.
                 string issued = page.SessionCookies.GetCookieHeader(target);
                 var primary = auth.PrimaryCredentialsFor(target);
-                string? cookie = auth.CookieFor(target) ?? (issued.Length > 0 ? issued : null);
+                // Do not promote an exact-path CDN cookie to a host-wide Cookie
+                // header. Preserve other validated paths for legitimate redirects.
+                var scoped = new Dictionary<string, string>(auth.HostCookies, StringComparer.Ordinal);
+                string path = target.GetLeftPart(UriPartial.Path);
+                if (target.Scheme == "https" && !scoped.ContainsKey(path)
+                    && primary?.GetValueOrDefault("Cookie") is null && issued.Length is > 0 and <= 8192)
+                    scoped[path] = issued;
                 return new MediaRequestContext
                 {
                     Referer = page.FinalUrl.AbsoluteUri,
                     Origin = auth.Origin,
                     UserAgent = auth.UserAgent ?? Options.UserAgent,
-                    CookieHeader = cookie is { Length: <= 8192 } ? cookie : null,
+                    CookieHeader = primary?.GetValueOrDefault("Cookie"),
+                    HostCookies = scoped,
                     SensitiveHeaders = primary?.GetValueOrDefault("Authorization") is { } authorization
                         ? new Dictionary<string, string> { ["Authorization"] = authorization }
                         : MediaRequestContext.Empty.SensitiveHeaders,
@@ -297,7 +304,7 @@ internal sealed class TikTokAdapter : AdapterBase
         {
             if (tag.IsClosing || tag.Name != "script") continue;
             string? id = tag.Attr("id");
-            if (id is "__UNIVERSAL_DATA_FOR_REHYDRATION__" or "SIGI_STATE" or "__NEXT_DATA__")
+            if (id is "__UNIVERSAL_DATA_FOR_REHYDRATION__" or "SIGI_STATE" or "sigi-persisted-data" or "__NEXT_DATA__")
                 scripts.TryAdd(id, tag.Body ?? string.Empty);
         }
 
@@ -307,6 +314,7 @@ internal sealed class TikTokAdapter : AdapterBase
         {
             ("universal", "__UNIVERSAL_DATA_FOR_REHYDRATION__"),
             ("sigi", "SIGI_STATE"),
+            ("sigi", "sigi-persisted-data"),
             ("next", "__NEXT_DATA__")
         })
         {
@@ -393,16 +401,16 @@ internal sealed class TikTokAdapter : AdapterBase
 
     private static IEnumerable<Uri> Addresses(JsonElement? address)
     {
-        if (U(address.Str()) is { } direct) { yield return direct; yield break; }
-        // Current hydration lists the player address as [{ "src": "https://..." }].
-        if (address is { ValueKind: JsonValueKind.Array })
+        static Uri? ReadAddress(JsonElement? value)
         {
-            foreach (var entry in address.Items())
-                if (U(entry.Str() ?? entry.P("src").Str()) is { } listed) yield return listed;
-            yield break;
+            var text = value.Str() ?? value.P("src").Str() ?? value.P("url").Str();
+            return U(text?.StartsWith("//", StringComparison.Ordinal) == true ? "https:" + text : text);
         }
-        foreach (var entry in (address.P("UrlList") ?? address.P("urlList")).Items())
-            if (U(entry.Str()) is { } url) yield return url;
+        if (ReadAddress(address) is { } direct) { yield return direct; yield break; }
+        var entries = address is { ValueKind: JsonValueKind.Array } ? address
+            : address.P("UrlList") ?? address.P("urlList") ?? address.P("url_list");
+        foreach (var entry in entries.Items().Take(8))
+            if (ReadAddress(entry) is { } url) yield return url;
     }
 
     // TikTok lists https://www.tiktok.com/aweme/v1/play/ beside its CDN mirrors. It answers a

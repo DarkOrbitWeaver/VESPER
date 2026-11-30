@@ -125,7 +125,10 @@ public sealed class DiscoveryReliabilityTests
         using var resolver = new DefaultMediaResolver(handler: handler);
         var first = await resolver.ResolveAsync(new() { Url = new(url) }, CancellationToken.None);
         await resolver.ResolveAsync(new() { Url = new(url) }, CancellationToken.None);
-        Assert.Equal("tt_chain_token=secret", first.Item!.Representations[0].Context.CookieHeader);
+        var rep = first.Item!.Representations[0];
+        Assert.True(rep.Context.HasCredentials);
+        Assert.Equal("tt_chain_token=secret", rep.Context.CookieFor(rep.Url));
+        Assert.Null(rep.Context.CookieFor(new Uri(cdn + "unrelated.mp4")));
         Assert.Equal(2, handler.Count(url));
         Assert.Equal(2, handler.Count(cdn + "h264_540.mp4"));
     }
