@@ -930,6 +930,20 @@ public class BridgeProtocolTests
     }
 
     [Fact]
+    public void Playback_payload_fingerprints_are_bounded_and_exact_lookup_only()
+    {
+        string digest = new('a', 64);
+        string good = System.Text.Json.JsonSerializer.Serialize(new[] { digest, digest.ToUpperInvariant() });
+        const string lookup = "\"type\":\"media-source-options\",\"url\":\"https://example.com/watch\",\"candidates\":[{\"url\":\"https://cdn.example.com/a.mp4\"}],";
+        Assert.True(BridgeProtocol.TryParse(Msg(lookup + "\"playbackPayloadFingerprints\":" + good), out var parsed, out string why), why);
+        Assert.Equal(digest, Assert.Single(parsed.PlaybackPayloadFingerprints!));
+        foreach (string bad in new[] { "null", "[1]", "[\"not-a-digest\"]",
+            System.Text.Json.JsonSerializer.Serialize(Enumerable.Repeat(digest, 17)) })
+            Assert.False(BridgeProtocol.TryParse(Msg(lookup + "\"playbackPayloadFingerprints\":" + bad), out _, out _));
+        Assert.False(BridgeProtocol.TryParse(Msg("\"type\":\"media-options\",\"url\":\"https://example.com/watch\",\"playbackPayloadFingerprints\":" + good), out _, out _));
+    }
+
+    [Fact]
     public void Playback_fingerprints_are_bounded_deduplicated_and_media_only()
     {
         string digest = new('a', 64);

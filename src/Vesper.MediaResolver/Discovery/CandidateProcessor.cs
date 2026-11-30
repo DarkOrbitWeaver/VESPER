@@ -92,7 +92,7 @@ internal sealed class CandidateProcessor
                 if (result.Problem is not null) outcome.Problems.Add(result.Problem);
                 else if (!result.Manifest && result.Probe is { } probe)
                 {
-                    outcome.Representations.Add(BuildDirect(ordered[i], probe, ctx, directIndex++, result.Facts, result.Mp4LayoutUnverified, result.CompleteDigest));
+                    outcome.Representations.Add(BuildDirect(ordered[i], probe, ctx, directIndex++, result.Facts, result.Mp4LayoutUnverified, result.CompleteDigest, result.PayloadFingerprints));
                     if (result.Facts?.DurationSeconds is { } seconds) outcome.Duration ??= TimeSpan.FromSeconds(seconds);
                 }
             }
@@ -101,7 +101,7 @@ internal sealed class CandidateProcessor
     }
 
     private sealed record DirectProbe(ProbeResult? Probe, DirectMediaFacts? Facts, MediaError? Problem, bool Manifest = false,
-        bool Mp4LayoutUnverified = false, string? CompleteDigest = null);
+        bool Mp4LayoutUnverified = false, string? CompleteDigest = null, IReadOnlyList<string>? PayloadFingerprints = null);
 
     private async Task<DirectProbe> ProbeDirectAsync(MediaCandidate c, MediaRequestContext ctx,
         bool exactAssetGroup, bool headerSlot, CancellationToken headerToken, CancellationToken ct, double? expectedPlaybackDuration)
@@ -234,7 +234,11 @@ internal sealed class CandidateProcessor
                     : facts.DurationSeconds is not > 0 ? "duration-unavailable" : "track-or-codec-mismatch");
                 return new(null, null, MediaErrors.NoMedia("The ranged source could not be verified as a complete media file.", false));
             }
-            return new(probe, facts, null, Mp4LayoutUnverified: layoutUnverified, CompleteDigest: completeDigest);
+            var payload = facts is { CompleteFileCandidate: true, Encrypted: false }
+                && (binaryMp4 || IsMp4(probe, c)) && start is not null && probe.ContentLength is long length
+                && !layoutUnverified ? Mp4HeaderFacts.PayloadFingerprints(start, length) : [];
+            return new(probe, facts, null, Mp4LayoutUnverified: layoutUnverified, CompleteDigest: completeDigest,
+                PayloadFingerprints: payload);
         }
         catch (MediaResolverException ex) { return new(null, null, ex.Error); }
     }
@@ -334,7 +338,7 @@ internal sealed class CandidateProcessor
         return UrlUtil.Extension(p.FinalUrl) ?? UrlUtil.Extension(c.Url) ?? (string.IsNullOrEmpty(fromName) ? null : fromName);
     }
 
-    private static MediaRepresentation BuildDirect(MediaCandidate c, ProbeResult p, MediaRequestContext ctx, int index, DirectMediaFacts? facts, bool layoutUnverified, string? completeDigest)
+    private static MediaRepresentation BuildDirect(MediaCandidate c, ProbeResult p, MediaRequestContext ctx, int index, DirectMediaFacts? facts, bool layoutUnverified, string? completeDigest, IReadOnlyList<string>? payloadFingerprints)
     {
         string ctype = p.ContentType?.ToLowerInvariant() ?? "";
         string? ext = ExtensionOf(p, c);
@@ -363,6 +367,7 @@ internal sealed class CandidateProcessor
             BrowserRangeVerified = c.HasRangeEvidence,
             ResourceUrlSha256 = resourceHash,
             ContentIdentity = contentIdentity,
+            PlaybackPayloadFingerprints = payloadFingerprints ?? [],
             // An unreadable track table cannot establish equivalent quality.
             // Keep its endpoint distinct instead of discarding a potential file.
             DeliveryId = facts is null ? Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(

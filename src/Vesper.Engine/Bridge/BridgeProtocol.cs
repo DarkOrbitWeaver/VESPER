@@ -22,7 +22,7 @@ public sealed record BridgeRequest(string Id, string Type, string Mode, string? 
     bool EmbedSubtitles = false, BrowserCompletedFile? CompletedFile = null, BrowserBodyRequest? BrowserBody = null,
     IReadOnlyList<string>? PlaybackFingerprints = null, IReadOnlyList<BridgeHostCredential>? HostCredentials = null,
     IReadOnlyList<BrowserDiagnostic>? Diagnostics = null, Guid? CaseId = null, Guid? AttemptId = null,
-    double? ExpectedPlaybackDuration = null);
+    double? ExpectedPlaybackDuration = null, IReadOnlyList<string>? PlaybackPayloadFingerprints = null);
 
 public sealed record BrowserDiagnostic(Guid Id, DateTimeOffset Utc, string Build, string Kind, string Code,
     string? Page, string? Resource, JsonElement Facts);
@@ -148,6 +148,22 @@ public static class BridgeProtocol
                         || !digest.All(char.IsAsciiHexDigit))
                     { error = "Invalid playback fingerprint."; return false; }
                     if (!playbackFingerprints.Contains(digest, StringComparer.OrdinalIgnoreCase)) playbackFingerprints.Add(digest);
+                }
+            }
+            List<string>? playbackPayloadFingerprints = null;
+            if (root.TryGetProperty("playbackPayloadFingerprints", out var payload))
+            {
+                if (type is not ("media-source-options" or "media-range-options" or "media-group-options")
+                    || payload.ValueKind != JsonValueKind.Array || payload.GetArrayLength() > 16)
+                { error = "Invalid playback payload evidence."; return false; }
+                playbackPayloadFingerprints = [];
+                foreach (var entry in payload.EnumerateArray())
+                {
+                    if (entry.ValueKind != JsonValueKind.String || entry.GetString() is not { Length: 64 } digest
+                        || !digest.All(char.IsAsciiHexDigit))
+                    { error = "Invalid playback payload fingerprint."; return false; }
+                    if (!playbackPayloadFingerprints.Contains(digest, StringComparer.OrdinalIgnoreCase))
+                        playbackPayloadFingerprints.Add(digest.ToLowerInvariant());
                 }
             }
             bool browserSubmit = type is "browser-submit" or "browser-capture";
@@ -355,7 +371,7 @@ public static class BridgeProtocol
                 confirmTransfer, mediaSession, formatChoice, browserProof, transferId, operation, activity, clip, mediaAuth,
                 audioTrack, subtitleLanguages, autoSubtitles, embedSubtitles, completedFile, browserBody, playbackFingerprints,
                 hostCredentials.Count > 0 ? hostCredentials : null, CaseId: caseId, AttemptId: attemptId,
-                ExpectedPlaybackDuration: expectedPlaybackDuration);
+                ExpectedPlaybackDuration: expectedPlaybackDuration, PlaybackPayloadFingerprints: playbackPayloadFingerprints);
             return true;
         }
         catch (Exception ex) when (ex is JsonException or InvalidOperationException or FormatException)

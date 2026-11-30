@@ -189,6 +189,39 @@
     } catch { return null; }
   }
 
+  // Match the native verifier's bounded MP4 payload samples. Keep only
+  // digests of accepted appends, not the media bytes or a new body cache.
+  function rememberPayloadSamples(track, bytes) {
+    if (track.payloadSamples.length >= 4 || pendingDigests >= 24 || !globalThis.crypto?.subtle) return;
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    for (let i = 0, offset = 0; i < 64 && offset + 8 <= bytes.length
+        && track.payloadSamples.length < 4 && pendingDigests < 24; i++) {
+      let size = view.getUint32(offset), header = 8;
+      const type = view.getUint32(offset + 4);
+      if (size === 1) {
+        if (offset + 16 > bytes.length) break;
+        size = view.getUint32(offset + 8) * 4294967296 + view.getUint32(offset + 12);
+        header = 16;
+      } else if (size === 0) size = bytes.length - offset;
+      if (!Number.isSafeInteger(size) || size < header) break;
+      if (type === 0x6d646174 && size >= header + 512 && offset + header + 512 <= bytes.length) {
+        const sample = bytes.subarray(offset + header, offset + header + 512);
+        if (new Set(sample).size >= 32 && sample.subarray(0,32).some((v,j)=>v!==sample[480+j])) {
+          const record = {digest:null};
+          track.payloadSamples.push(record);
+          pendingDigests++;
+          try {
+            globalThis.crypto.subtle.digest('SHA-256', sample).then(hash => {
+              record.digest = Array.from(new Uint8Array(hash), b=>b.toString(16).padStart(2,'0')).join('');
+            }, () => {}).finally(()=>{pendingDigests--;});
+          } catch { pendingDigests--; }
+        }
+      }
+      if (size > bytes.length - offset) break;
+      offset += size;
+    }
+  }
+
   function distinctiveSample(bytes, start, end, kind) {
     if (end - start < 128) return null;
     const first = bytes.slice(start, start + 32), last = bytes.slice(end - 32, end);
@@ -420,6 +453,48 @@
           });
         } catch {}
       }
+    }
+
+    // A fetched immutable Blob may be converted back to bytes by a player.
+    // Carry its existing response provenance through that conversion, not
+    // through a new Blob assembled from arbitrary page-owned data.
+    if (typeof Blob === 'function') {
+      for (const method of ['arrayBuffer', 'bytes']) {
+        replace(Blob.prototype, method, original => function (...args) {
+          const promise = apply(original, this, args);
+          try {
+            const parent = bufferProvenance.get(this);
+            if (parent && now() - parent.at <= TTL) {
+              promise.then(value => {
+                if (now() - parent.at > TTL) return;
+                if (ArrayBuffer.isView(value)) {
+                  if (value.byteLength === parent.end - parent.start)
+                    rememberBuffer(value.buffer, { ...parent, fragmentOnly: undefined }, value, parent.at);
+                } else if (value instanceof ArrayBuffer && value.byteLength === parent.end - parent.start)
+                  rememberBuffer(value, { ...parent, fragmentOnly: undefined }, undefined, parent.at);
+              }, () => {}).catch(() => {});
+            }
+          } catch {}
+          return promise;
+        });
+      }
+      replace(Blob.prototype, 'slice', original => function (...args) {
+        const child = apply(original, this, args);
+        try {
+          const parent = bufferProvenance.get(this);
+          if (!parent || now() - parent.at > TTL || !child.size
+              || parent.start !== 0 || parent.end !== this.size
+              || args.slice(0, 2).some(value => value !== undefined && typeof value !== 'number')) return child;
+          const index = Math.trunc(args[0] || 0);
+          const start = index < 0 ? Math.max(0, this.size + index) : Math.min(this.size, index);
+          if (start + child.size > this.size) return child;
+          const slice = parent.slice ? { ...parent.slice, start: parent.slice.start + start,
+            end: parent.slice.start + start + child.size - 1 } : null;
+          rememberBuffer(child, { ...parent, slice, completeResponse: parent.completeResponse
+            && start === 0 && child.size === this.size }, undefined, parent.at);
+        } catch {}
+        return child;
+      });
     }
 
     // 3. XMLHttpRequest hook
@@ -705,6 +780,7 @@
           ownerRef: new WeakRef(this),
           bufferRef: new WeakRef(sb),
           paths: new Map(),
+          payloadSamples: [],
           initBytes: null,
           initEnd: 0,
           prefix: null,
@@ -722,6 +798,7 @@
         sourceOwners.set(sb, track);
         for (const event of ['error', 'abort']) sb.addEventListener?.(event, () => {
           track.paths.clear();
+          track.payloadSamples = [];
           discardTrack(track);
         });
         retainTrack(track);
@@ -742,7 +819,10 @@
       if (track) {
         discardTrack(track);
         track.awaitingEmpty = removesAll;
-        if (track.awaitingEmpty) track.paths.clear();
+        if (track.awaitingEmpty) {
+          track.paths.clear();
+          track.payloadSamples = [];
+        }
       }
       return result;
     });
@@ -752,6 +832,7 @@
       if (track) {
         discardTrack(track);
         track.paths.clear();
+        track.payloadSamples = [];
         track.awaitingEmpty = true;
         if (typeof mimeType === 'string') {
           track.mimeType = mimeType;
@@ -798,8 +879,10 @@
 
         // A new initialization after retained bytes were discarded cannot
         // establish continuity with the previous program.
-        if (inspected?.hasInit && track.totalAppendedBytes > 0 && !track.initBytes)
+        if (inspected?.hasInit && track.totalAppendedBytes > 0 && !track.initBytes) {
           track.paths.clear();
+          track.payloadSamples = [];
+        }
 
         if (empty && inspected?.hasInit) {
           track.awaitingEmpty = false;
@@ -824,11 +907,14 @@
               && track.initBytes.subarray(0, track.initEnd).every((byte, index) => byte === rawBytes[index]);
             if (!repeated) {
               track.paths.clear();
+              track.payloadSamples = [];
               discardTrack(track);
             }
           }
           else appendRetained(track, rawBytes);
         }
+        if (!track.awaitingEmpty && (inspected?.container === 'mp4' || track.container === 'mp4'))
+          rememberPayloadSamples(track, rawBytes);
         track.totalAppendedBytes += rawBytes.byteLength;
 
         if (prov && now() - prov.at <= TTL) {
@@ -1015,6 +1101,7 @@
             retainedBytes: track.retainedBytes,
             totalAppendedBytes: track.totalAppendedBytes,
             bufferedComplete,
+            payloadFingerprints: [...new Set(track.payloadSamples.map(sample=>sample.digest).filter(Boolean))],
             timelineAdjusted: track.timelineAdjusted,
             ended: track.ownerRef.deref()?.readyState === 'ended',
             ...(bufferedComplete && Number.isFinite(player.duration) ? {durationMs:Math.round(player.duration*1000)} : {})

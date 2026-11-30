@@ -13,6 +13,21 @@ namespace Vesper.MediaResolver.Tests.DiscoveryTests;
 public sealed class Mp4HeaderFactsTests
 {
     [Fact]
+    public void Payload_fingerprints_use_bounded_real_mdat_prefix_not_header_or_padding()
+    {
+        byte[] payload = Enumerable.Range(0, 1024).Select(i => (byte)((i * 29 + i / 7) % 251)).ToArray();
+        byte[] file = Join(Box("ftyp", Ascii("isom")), Box("mdat", payload));
+        string expected = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(payload.AsSpan(0, 512))).ToLowerInvariant();
+        Assert.Equal(expected, Assert.Single(Mp4HeaderFacts.PayloadFingerprints(file, file.Length)));
+        Assert.Equal(expected, Assert.Single(Mp4HeaderFacts.PayloadFingerprints(file.AsSpan(0, file.Length - 400), file.Length)));
+        Assert.Empty(Mp4HeaderFacts.PayloadFingerprints(file, file.Length - 1));
+        byte[] padding = Box("mdat", new byte[1024]);
+        Assert.Empty(Mp4HeaderFacts.PayloadFingerprints(padding, padding.Length));
+        byte[] nested = Box("free", file);
+        Assert.Empty(Mp4HeaderFacts.PayloadFingerprints(nested, nested.Length));
+    }
+
+    [Fact]
     public void A_web_optimised_file_reports_its_tracks_size_codecs_and_length()
     {
         byte[] file = Join(Box("ftyp", Ascii("isom")), Box("moov", Mvhd(1000, 93_500),

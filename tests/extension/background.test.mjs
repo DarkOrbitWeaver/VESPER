@@ -5237,3 +5237,80 @@ test('known archive links use their GET contract without retrying a refused requ
     }finally{app.stopWorker();}
   }
 });
+
+test('probe diversity and weak slices cannot displace independently witnessed resources', () => {
+  const app=load({});
+  try {
+    const rank=app.evaluate('rankObservedSources'), now=Date.now();
+    const direct=url=>({url,kind:'direct',wholeRepresentation:true,mime:'video/mp4',seen:now});
+    const first=direct('https://cdn.test/movie.mp4?sig=one');
+    const second=direct('https://cdn.test/movie.mp4?sig=two');
+    const range=direct('https://cdn.test/other.mp4');
+    range.sliceEvidence=[{url:range.url+'?bytestart=0&byteend=999'}];
+    const sample=direct('https://cdn.test/sample.mp4');
+    const weak=Array.from({length:8},(_,i)=>({url:'https://cdn.test/other'+i+'.mpd',kind:'dash',typedManifest:true,seen:now}));
+    const ranked=rank([range,...weak,first,second,sample],now,new Set([sample.url]),[],new Set([first.url,second.url]));
+    assert.deepEqual(Array.from(ranked.slice(0,3),item=>item.url),[first.url,second.url,sample.url]);
+    assert.equal(ranked.length,12);
+  }finally{app.stopWorker();}
+});
+
+test('payload samples rank native candidates but do not authorize automatic selection', async () => {
+  const page='https://video.example/watch',now=Date.now(),sender={url:page,tab:{id:227},frameId:0,documentId:'payload-ranking'};
+  const actual='https://cdn.example/current.mp4',other='https://cdn.example/neighbor.mp4';
+  const hash='a'.repeat(64);
+  for(const mode of ['matched','foreign','duplicate','audio-only']){
+    const app=load({'media-source-options':req=>{
+      const reply=checkedSource(61);
+      if(req.candidates[0].url===actual){
+        reply.data.playbackVideoSamples=mode==='matched'?[hash]:mode==='foreign'?['b'.repeat(64)]:mode==='duplicate'?[hash,hash]:[];
+        reply.data.playbackAudioSamples=mode==='audio-only'?[hash]:[];
+      }
+      return reply;
+    }});
+    try{
+      for(const url of [other,actual])await app.onMedia({url,tabId:227,frameId:0,documentId:sender.documentId,method:'GET',statusCode:200,type:'xmlhttprequest',
+        timeStamp:now,responseHeaders:responseHeaders({'Content-Type':'video/mp4','Content-Length':'500000'})});
+      const result=await app.message({type:'media-options',pageUrl:page,playerPageUrl:page,playerUrl:'blob:https://video.example/player',
+        playerKey:'player-1',generation:1,mediaChangedAt:now,playerHasMedia:true,multiplePlayers:false,serviceWorkerPlayback:true,
+        playerFacts:{durationSeconds:61,height:720,kind:'video'},playerPayloadFingerprints:[hash]},sender);
+      assert.equal(result.ok,true,JSON.stringify(result));
+      assert.equal(result.data.weakSourceChoices,true);
+      assert.ok(result.data.sourceChoices.every(choice=>choice.requiresConfirmation));
+      assert.equal(result.data.sourceChoices.filter(choice=>choice.payloadSampleMatch).length,mode==='matched'?1:0,mode);
+      if(mode==='matched')assert.equal(app.evaluate('sourceSelections.get('+JSON.stringify(result.data.sourceChoices[0].token)+').url'),actual);
+      assert.ok(app.sent.filter(req=>req.type==='media-source-options').every(req=>req.playbackPayloadFingerprints.length===1));
+    }finally{app.stopWorker();}
+  }
+});
+
+test('complete sample coverage stops weak probes but still requires current player evidence at submission',async()=>{
+  const page='https://video.example/watch',now=Date.now(),sender={url:page,tab:{id:228},frameId:0,documentId:'payload-guard'};
+  const actual='https://cdn.example/actual.mp4',other='https://cdn.example/other.mp4';
+  const hashes=['a'.repeat(64),'b'.repeat(64),'c'.repeat(64)];
+  const scope={pageUrl:page,playerPageUrl:page,playerUrl:'blob:https://video.example/player',playerKey:'player-1',generation:1,
+    mediaChangedAt:now,playerHasMedia:true,multiplePlayers:false,serviceWorkerPlayback:true,playerFacts:{durationSeconds:61,height:720,kind:'video'},playerPayloadFingerprints:hashes};
+  for(const mode of ['current','changed-at-choice','changed-at-submit']){
+    const app=load({'media-source-options':req=>{
+      const reply=checkedSource(61);
+      if(req.candidates[0].url===actual){reply.data.playbackVideoSamples=hashes.slice(0,2);reply.data.playbackAudioSamples=hashes.slice(2);}
+      return reply;
+    },'media-select':{ok:true},'media-selection-status':{ok:false,code:'unavailable'}});
+    try{
+      for(const url of [actual,other])await app.onMedia({url,tabId:228,frameId:0,documentId:sender.documentId,method:'GET',statusCode:200,type:'xmlhttprequest',
+        timeStamp:now,responseHeaders:responseHeaders({'Content-Type':'video/mp4','Content-Length':'500000'})});
+      const result=await app.message({...scope,type:'media-options'},sender);
+      assert.equal(result.ok,true,JSON.stringify(result));
+      assert.equal(app.sent.filter(req=>req.type==='media-source-options').length,1);
+      assert.equal(result.data.sourceChoices[0].requiresConfirmation,true);
+      const selected=await app.message({...scope,type:'media-source-select',sourceChoice:result.data.sourceChoices[0].token,
+        playerPayloadFingerprints:mode==='changed-at-choice'?[]:hashes},sender);
+      assert.equal(selected.ok,mode!=='changed-at-choice',mode);
+      if(!selected.ok)continue;
+      const submit=await app.message({...scope,type:'media-select',mediaSession:selected.data.mediaSession,formatChoice:0,mode:'download',
+        playerPayloadFingerprints:mode==='changed-at-submit'?[]:hashes},sender);
+      assert.equal(submit.ok,mode==='current',mode);
+      assert.equal(app.sent.some(req=>req.type==='media-select'),mode==='current',mode);
+    }finally{app.stopWorker();}
+  }
+});

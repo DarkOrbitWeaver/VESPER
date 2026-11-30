@@ -810,12 +810,14 @@
       const sampleFingerprints = [...new Set(valid.map(item=>item.sampleFingerprint)
         .filter(value=>typeof value==='string' && /^[a-f0-9]{64}$/.test(value)))];
       const tracks = Array.isArray(data.tracks) ? data.tracks.slice(0, 4) : [];
+      const payloadFingerprints = [...new Set(tracks.flatMap(track=>Array.isArray(track?.payloadFingerprints)
+        ? track.payloadFingerprints.slice(0,4) : []).filter(value=>typeof value==='string' && /^[a-f0-9]{64}$/.test(value)))];
       const cutoff = Math.max(now - 120_000, binding.changedAt - 2000);
       const recent = [...new Set(valid.filter(item=>item.seen>=cutoff).sort((a,b)=>b.seen-a.seen).map(item=>item.fingerprint)
         .filter(value=>typeof value==='string' && /^[a-f0-9]{64}$/.test(value)))].slice(0,12);
       const partial = [...new Set(valid.filter(item => item.fragmentOnly === true).map(item => item.fingerprint)
         .filter(value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)))];
-      return { paths, canonicalUrls, fingerprints, sampleFingerprints, recent, tracks, partial };
+      return { paths, canonicalUrls, fingerprints, sampleFingerprints, payloadFingerprints, recent, tracks, partial };
     } catch { return { paths: [], canonicalUrls: [], fingerprints: [], tracks: [] }; }
   }
   function watchMediaResources() {
@@ -1156,13 +1158,13 @@
       if (player === video && !player.paused && !player.ended && !document.hidden
           && !butterflyHidden() && !player.mediaKeys && !protectedVideos.has(player))
         announceVideoElement();
-      if (!feedPage) return;
-      // A feed can keep playing after its last layout/playing notification.
+      // Playback can continue after its last layout/playing notification.
       // Reconcile only while the companion is missing, on actual playback
       // progress, with a per-player throttle. No polling or network probes.
+      const actionable = host?.isConnected && button?.classList.contains('show') && !button.hidden && !button.disabled;
       if (butterflyHidden() || document.hidden || document.fullscreenElement || drag
           || player.tagName !== 'VIDEO' || player.paused || player.readyState < 2
-          || video === player && host?.isConnected && button?.classList.contains('show')) return;
+          || video === player && actionable) return;
       const now = Date.now();
       if (now - (placementRecoveryAt.get(player) ?? -Infinity) < 750) return;
       placementRecoveryAt.set(player, now);
@@ -1171,7 +1173,7 @@
       // screen. Preserve a live picker or playing incumbent only while visible.
       if (video !== player && video && visiblePlayer(video)
           && (panelMedia || !video.paused && !video.ended
-            && host?.isConnected && button?.classList.contains('show'))) return;
+            && actionable)) return;
       consider(player);
       schedule();
       return;
@@ -2279,6 +2281,7 @@
       playerFragmentUrls: playerWitness?.paths,
       playerCanonicalUrls: playerWitness?.canonicalUrls,
       playerResourceFingerprints: playerWitness?.fingerprints, playerSampleFingerprints: playerWitness?.sampleFingerprints,
+      playerPayloadFingerprints: playerWitness?.payloadFingerprints,
       playerPartialFingerprints: playerWitness?.partial, recentAppendFingerprints: playerWitness?.recent,
       ...(current && onPlayerPage ? freshPostEvidence(player, targetPage) : {}),
       manifestUrl: bestManifest, manifestOnPlayer: Boolean(bestManifest && attachedManifest),
@@ -2998,6 +3001,8 @@
       && Number.isFinite(source.durationSeconds) && Math.abs(source.durationSeconds - seconds) <= Math.max(1, seconds * 0.03);
     const hasMatch = formats.sourceChoices.some(matchesLength);
     const retained = formats.retainedAlternative;
+    const sampledNative = formats.sourceChoices.some(source=>source.payloadSampleMatch === true);
+    let copyOption = null;
     if (retained) {
       const request = panelRequest;
       const option = element('button', 'opt');
@@ -3009,7 +3014,8 @@
         if (option.isConnected && isCurrentRequest(request))
           renderChoices(title, poster, seconds, { ...retained, fromSourceChoice:true }, false);
       };
-      list.append(option);
+      copyOption = option;
+      if (!sampledNative) list.append(option);
     }
     const other = element('details', 'languages');
     other.append(element('summary', 'vesper-button more', 'Other detected sources'));
@@ -3025,9 +3031,11 @@
       option.onclick = () => { if (option.isConnected) void inspectSource(source, title, poster, seconds, formats.playerLive === true); };
       // Duration can rank alternatives, but never establishes identity. Keep
       // other videos accessible instead of silently replacing the user's video.
-      (retained || hasMatch && !matchesLength(source) ? alternateList : list).append(option);
+      (retained && !source.payloadSampleMatch || hasMatch && !matchesLength(source) ? alternateList : list).append(option);
     }
-    const prompt = retained ? 'The current playback is complete. Other detected sources have not been matched to this player.'
+    if (copyOption && sampledNative) list.append(copyOption);
+    const prompt = retained && sampledNative ? 'A native source matches sampled playback bytes. Confirm the source, or copy the complete playback.'
+      : retained ? 'The current playback is complete. Other detected sources have not been matched to this player.'
       : formats.sourceChoices.some(source => source.requiresConfirmation)
       ? 'Playback identity is unconfirmed. Choose a matching source before VESPER checks its formats.'
       : formats.sourceChoices.length === 1 ? 'Choose the source to see formats.'
@@ -3069,6 +3077,7 @@
       serviceWorkerPlayback: serviceWorkerPlayback(panelMedia.player),
       pageUrl: panelMedia.pageUrl, generation: panelMedia.generation, playerKey: panelMedia.playerKey, playerUrl: panelMedia.formatSrc,
       ...(source.requiresPlaybackWitness ? freshParentEvidence(player) : {}),
+      ...(source.payloadSampleMatch ? {playerPayloadFingerprints:playerFragmentWitness(player,playback.get(player)).payloadFingerprints||[]} : {}),
       ...(source.requiresPostWitness ? freshPostEvidence(player, lookup.pageUrl) : {}),
       ...(source.requiresConfirmation && !remembered ? {
         workerMediaSource: workerMediaSource(player), manifestUrl: lookup.workerManifest,
@@ -3090,6 +3099,7 @@
       if (fingerprint && !source.requiresConfirmation) chosenSources.set(player, { targetKey, fingerprint });
       else chosenSources.delete(player);
       formats.requiresPlaybackWitness = source.requiresPlaybackWitness;
+      formats.payloadSampleMatch = source.payloadSampleMatch;
       formats.requiresPostWitness = source.requiresPostWitness;
       formats.fromSourceChoice = true;
       formats.playerLive = playerLive || formats.isLive === true;
@@ -3132,6 +3142,7 @@
       : { type: 'media-select', caseId: lookup.caseId, attempt: lookup.submitAttempt, mediaSession: formats.mediaSession, formatChoice, mode, ...intent,
         pageUrl: panelMedia.pageUrl, generation: panelMedia.generation, playerKey: panelMedia.playerKey, playerUrl: panelMedia.formatSrc,
         ...(formats.requiresPlaybackWitness ? freshParentEvidence(lookup.player) : {}),
+        ...(formats.payloadSampleMatch ? {playerPayloadFingerprints:playerFragmentWitness(lookup.player,playback.get(lookup.player)).payloadFingerprints||[]} : {}),
         ...(formats.requiresPostWitness ? freshPostEvidence(lookup.player, lookup.pageUrl) : {}),
         workerMediaSource: worker, manifestUrl: workerManifest, multiplePlayers: hasOtherPlayer(lookup.player),
         serviceWorkerPlayback: serviceWorkerPlayback(lookup.player) });

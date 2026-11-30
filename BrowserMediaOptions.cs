@@ -118,10 +118,11 @@ internal sealed partial class BrowserBridgeHandler
             return failure with { Data = data };
         }
 
-        return CreateBrowserOptions(request.Id, item, page.AbsoluteUri, discovery.Token, request.PlaybackFingerprints);
+        return CreateBrowserOptions(request.Id, item, page.AbsoluteUri, discovery.Token, request.PlaybackFingerprints, request.PlaybackPayloadFingerprints);
     }
 
-    private BridgeResponse CreateBrowserOptions(string requestId, MediaItem item, string pageUrl, CancellationToken ct, IReadOnlyList<string>? playbackFingerprints = null)
+    private BridgeResponse CreateBrowserOptions(string requestId, MediaItem item, string pageUrl, CancellationToken ct, IReadOnlyList<string>? playbackFingerprints = null,
+        IReadOnlyList<string>? playbackPayloadFingerprints = null)
     {
         var playable = PlayableOnly(item);
         JobKind[] deliveries = playable.Representations.Where(r => r.Content == StreamContent.VideoAndAudio)
@@ -366,8 +367,14 @@ internal sealed partial class BrowserBridgeHandler
         var playbackWitnesses = ManifestPlaybackEvidence.MatchingWitnesses(playable.Representations, playbackFingerprints, ct);
         bool playbackCatalogueComplete = playbackFingerprints is { Count: > 0 and <= ManifestPlaybackEvidence.MaxWitnesses }
             && item.Representations.Count == 1 && ManifestPlaybackEvidence.IsWholeSegmentCatalogue(playable.Representations);
+        var payloadSet = new HashSet<string>(playbackPayloadFingerprints ?? [], StringComparer.OrdinalIgnoreCase);
+        string[] PayloadMatches(bool video) => payloadSet.Count == 0 ? [] : playable.Representations
+            .Where(rep => rep.Protocol == StreamProtocol.Http && rep.HasVideo == video)
+            .SelectMany(rep => rep.PlaybackPayloadFingerprints).Where(payloadSet.Contains)
+            .Distinct(StringComparer.OrdinalIgnoreCase).Take(16).ToArray();
         return BridgeResponse.Success(requestId, data: new
         {
+            playbackVideoSamples = PayloadMatches(true), playbackAudioSamples = PayloadMatches(false),
             playbackMatches = playbackWitnesses.Count, playbackCatalogueComplete,
             playbackWitnesses = playbackCatalogueComplete ? playbackWitnesses : [], wholeObjectResources,
             mediaSession = session.ToString("N"), formatsExpireAt = formatsExpire, deliveryFingerprint, deliveryRecipeFingerprints, deliveryTrackFingerprint, item.Title, item.Provider, item.MediaId, item.VerifiedPostId, duration = item.Duration?.TotalSeconds,

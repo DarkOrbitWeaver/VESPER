@@ -843,3 +843,14 @@ test('deep composited playback surfaces tolerate a center overlay but reject mos
     assert.equal(h.sentMessages.filter(m=>m.type==='media-options').length,0);
   }
 });
+
+test('ordinary video pages recover a butterfly after a prolonged layout fade', async () => {
+  const { h, v } = await playingWhileInvisible('https://video.example/watch');
+  await h.tick(1000); h.flushRaf();
+  assert.equal(h.flyVisible, false);
+  v._visible=true; v.currentTime=2;
+  h.doc.dispatch('timeupdate',{target:v});
+  h.flushRaf();
+  assert.ok(h.host && h.flyVisible);
+  assert.equal(h.sentMessages.filter(m=>m.type==='media-options').length,0);
+});

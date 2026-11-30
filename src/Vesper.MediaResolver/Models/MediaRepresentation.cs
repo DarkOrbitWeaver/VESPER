@@ -94,6 +94,9 @@ public sealed record MediaRepresentation
     public SegmentPlan? Segments { get; init; }
     // Bounded evidence from a parsed playlist, not a download plan or a byte-identity assertion.
     [JsonIgnore] public IReadOnlyList<Uri> PlaybackEvidenceUrls { get; init; } = [];
+    // Samples of already inspected encoded payload, never a complete-file hash.
+    // Do not persist this evidence in media plans, history or telemetry.
+    [JsonIgnore] public IReadOnlyList<string> PlaybackPayloadFingerprints { get; init; } = [];
     public ProcessingRequirement Requirements { get; init; } = ProcessingRequirement.None;
     public bool IsLive { get; init; }
 

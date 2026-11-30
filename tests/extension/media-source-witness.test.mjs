@@ -1,3 +1,4 @@
+import { webcrypto } from 'node:crypto';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -611,4 +612,41 @@ test('copied signed range payloads keep a separate response digest without repla
   assert.ok(rows.some(row=>row.fingerprint && !row.sampleFingerprint));
   assert.ok(rows.some(row=>row.sampleFingerprint && !row.fingerprint && !row.canonicalUrl));
   assert.equal(rows.find(row=>row.fingerprint).fingerprint,rows.find(row=>row.sampleFingerprint).sampleFingerprint);
+});
+
+test('immutable fetched Blob conversion and slicing preserve only their original scoped provenance', async () => {
+  const b=setup();
+  const data=fragment();
+  const url='https://cdn.test/media.mp4?sig=original';
+  const blob=new Blob([data],{type:'video/mp4'});
+  const response=new b.FetchResponse(url,'video/mp4',blob);
+  response.status=200;
+  await response.blob();
+  const a=b.player();
+  a.buffer.appendBuffer(await blob.arrayBuffer());
+  assert.ok(b.request(a.el).some(row=>row.path==='https://cdn.test/media.mp4'));
+  const child=blob.slice(0,blob.size,'video/mp4');
+  const other=b.player();
+  other.buffer.appendBuffer(await child.arrayBuffer());
+  assert.ok(b.request(other.el).some(row=>row.path==='https://cdn.test/media.mp4'));
+  const fabricated=b.player();
+  fabricated.buffer.appendBuffer(await new Blob([new Uint8Array(256)]).arrayBuffer());
+  assert.equal(b.request(fabricated.el).length,0);
+  b.advance(121000);
+  const expired=b.player();
+  expired.buffer.appendBuffer(await child.arrayBuffer());
+  assert.equal(b.request(expired.el).length,0);
+});
+
+test('accepted MP4 appends retain bounded payload hashes across incomplete playback and clear them on reset', async () => {
+  const b=setup(),a=b.player(),payload=Uint8Array.from({length:1024},(_,i)=>(i*29+Math.floor(i/7))%251);
+  b.context.crypto={subtle:{digest:async(_algo,data)=>webcrypto.subtle.digest('SHA-256',data)}};
+  const box=(type,bytes)=>{const result=new Uint8Array(8+bytes.length);new DataView(result.buffer).setUint32(0,result.length);result.set([...type].map(c=>c.charCodeAt(0)),4);result.set(bytes,8);return result;};
+  a.buffer.appendBuffer(box('mdat',payload));
+  const expected=Buffer.from(await webcrypto.subtle.digest('SHA-256',payload.slice(0,512))).toString('hex');
+  for(let i=0;i<20&&!b.provenance(a.el).tracks[0].payloadFingerprints.length;i++)await new Promise(r=>setTimeout(r,5));
+  assert.deepEqual(b.provenance(a.el).tracks[0].payloadFingerprints,[expected]);
+  assert.equal(b.provenance(a.el).tracks[0].bufferedComplete,false);
+  a.buffer.changeType('video/mp4');
+  assert.deepEqual(b.provenance(a.el).tracks[0].payloadFingerprints,[]);
 });

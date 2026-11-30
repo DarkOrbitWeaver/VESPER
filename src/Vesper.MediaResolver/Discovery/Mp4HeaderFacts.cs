@@ -72,6 +72,49 @@ internal static class Mp4HeaderFacts
         return null;
     }
 
+    // Same bounded mdat-prefix sampling as the browser witness. The payload
+    // may be shared or only a prefix of the real file: matching is a ranking
+    // hint, not a delivery validator. Never scan arbitrary bytes for "mdat".
+    internal static IReadOnlyList<string> PayloadFingerprints(ReadOnlySpan<byte> prefix, long total)
+    {
+        const int sampleBytes = 512;
+        if (total < prefix.Length || prefix.Length < 8) return [];
+        var result = new List<string>(4);
+        long offset = 0;
+        Span<bool> values = stackalloc bool[256];
+        for (int i = 0; i < 64 && offset <= prefix.Length - 8 && result.Count < 4; i++)
+        {
+            var box = prefix[(int)offset..];
+            ulong length = BinaryPrimitives.ReadUInt32BigEndian(box);
+            int header = 8;
+            if (length == 1)
+            {
+                if (box.Length < 16) break;
+                length = BinaryPrimitives.ReadUInt64BigEndian(box[8..]);
+                header = 16;
+            }
+            else if (length == 0) length = (ulong)(total - offset);
+            if (length < (ulong)header || length > (ulong)(total - offset)) break;
+            if (box.Slice(4, 4).SequenceEqual("mdat"u8) && length >= (ulong)(header + sampleBytes)
+                && box.Length >= header + sampleBytes)
+            {
+                var sample = box.Slice(header, sampleBytes);
+                values.Clear();
+                int distinct = 0;
+                foreach (byte value in sample)
+                    if (!values[value]) { values[value] = true; distinct++; }
+                if (distinct >= 32 && !sample[..32].SequenceEqual(sample[^32..]))
+                {
+                    string digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(sample)).ToLowerInvariant();
+                    if (!result.Contains(digest, StringComparer.Ordinal)) result.Add(digest);
+                }
+            }
+            if (length > (ulong)(prefix.Length - offset)) break;
+            offset += (long)length;
+        }
+        return result;
+    }
+
     internal static DirectMediaFacts? ReadTail(ReadOnlySpan<byte> tail)
     {
         while (TryBox(tail, out string type, out _, out int size))

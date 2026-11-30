@@ -498,7 +498,8 @@ async function pinnedObjectEvidence(selection) {
     independentObject:true, independentDirect:selection.independentDirect === true,
     independentControlled:selection.independentControlled !== false,
     independentSinglePlayer:selection.independentSinglePlayer === true,
-    independentWorker:selection.independentWorker === true};
+    independentWorker:selection.independentWorker === true,
+    ...(selection.payloadWitnesses?.length ? {payloadWitnesses:selection.payloadWitnesses} : {})};
 }
 
 function recentParents(sources, documentId, frame, changedAt, now) {
@@ -516,7 +517,8 @@ async function formatEvidence(selection, selectedEvidence) {
   if (selection.workerDeclaration) return { kind: 'worker-declaration', digest: await evidenceDigest(selection.url) };
   if (selection.workerObserved) return { kind: 'worker-observed', digest: await evidenceDigest(selection.workerEvidence),
     changedAt: selection.workerChangedAt, player: selection.workerPlayerFacts };
-  return { kind: 'observed', redirectDigest:selection.redirectDigest, ...(selection.parentWitnesses ? {parentWitnesses:selection.parentWitnesses,parentFacts:selection.playerFacts,
+  return { kind: 'observed', redirectDigest:selection.redirectDigest,
+    ...(selection.payloadWitnesses?.length ? {payloadWitnesses:selection.payloadWitnesses} : {}), ...(selection.parentWitnesses ? {parentWitnesses:selection.parentWitnesses,parentFacts:selection.playerFacts,
       parentSet:selection.parentSet,parentChangedAt:selection.parentChangedAt} : {}), ...(selection.independentObject ? {independentObject:true, independentDirect:selection.independentDirect === true, independentControlled:selection.independentControlled !== false, independentSinglePlayer:selection.independentSinglePlayer === true, independentWorker:selection.independentWorker === true} : {}), members: await Promise.all(selectedEvidence.map(async item => ({
     digest: await evidenceDigest(evidenceSignature(item)), seen: item.seen
   }))) };
@@ -524,6 +526,10 @@ async function formatEvidence(selection, selectedEvidence) {
 
 async function matchesFormatEvidence(guard, message, sender) {
   if (!guard || typeof guard.kind !== 'string') return false;
+  if (guard.payloadWitnesses?.length) {
+    const current=playbackWitnesses(message.playerPayloadFingerprints,16);
+    if (!guard.payloadWitnesses.every(value=>current.includes(value))) return false;
+  }
   if (message.serviceWorkerPlayback === true && guard.kind !== 'independent-post'
       && !(guard.independentObject && (!!VesperPlayerSource.http(message.playerUrl) === (guard.independentDirect === true)))) return false;
   if (guard.independentObject && ((message.serviceWorkerPlayback === true) !== (guard.independentControlled !== false) || sender.tab?.incognito
@@ -850,6 +856,12 @@ function sourceAffinity(source, fragments) {
 function rankObservedSources(sources, changedAt, resourceWitness = new Set(), fragments = [], exactResources = new Set(), playerUrl = '') {
   const proven = source => exactResources.has(source.url)
     || Boolean(source.sliceEvidence?.length && source.sliceEvidence.every(member => exactResources.has(member.url)));
+  const sampled = source => resourceWitness.has(source.url)
+    || Boolean(source.sliceEvidence?.some(member=>resourceWitness.has(member.url)));
+  // Keep evidence classes ahead of model preference and diversity. A large
+  // collection of unrelated families must not consume the budget before a
+  // second independently witnessed rendition can be verified.
+  const tier = source => source.url === playerUrl || proven(source) ? 2 : sampled(source) ? 1 : 0;
   // The model may prioritize a proven candidate for verification, not admit
   // new candidates or grant acquisition authority. On abstention retain the
   // deterministic evidence order and probe-family diversity.
@@ -863,19 +875,25 @@ function rankObservedSources(sources, changedAt, resourceWitness = new Set(), fr
   const model = globalThis.VesperInference?.rankSources(projection.rows.filter(row=>row.compatible).map(row=>row.features));
   const preferred = model?.decisive ? sources[Number(model.selected.slice('source-'.length))] : null;
   const ranked = sources.map(source => ({ source, score: evidenceStrength(source, changedAt)
-    + (exactResources.has(source.url) ? 24 : 0) + (source.sliceEvidence ? 24 : 0)
-    + (resourceWitness.has(source.url) ? 8 : 0) + (source.playerPathHint ? 10 : 0) + 4 * sourceAffinity(source, fragments),
+    + (proven(source) ? 24 : 0)
+    + (sampled(source) ? 8 : 0) + (source.playerPathHint ? 10 : 0) + 4 * sourceAffinity(source, fragments),
     distance: Math.abs(source.seen - changedAt) }))
-    .sort((a, b) => Number(b.source === preferred) - Number(a.source === preferred)
+    .sort((a, b) => tier(b.source) - tier(a.source)
+      || Number(b.source === preferred) - Number(a.source === preferred)
       || b.score - a.score || a.distance - b.distance)
     .map(entry => entry.source);
-  const first = [], alternatives = [], families = new Set();
-  for (const source of ranked) {
-    const family = sourceProbeFamily(source);
-    if (families.has(family)) alternatives.push(source);
-    else { families.add(family); first.push(source); }
+  const result = [];
+  for (const level of [2,1,0]) {
+    const first = [], alternatives = [], families = new Set();
+    for (const source of ranked) {
+      if (tier(source) !== level) continue;
+      const family = sourceProbeFamily(source);
+      if (families.has(family)) alternatives.push(source);
+      else { families.add(family); first.push(source); }
+    }
+    result.push(...first,...alternatives);
   }
-  return [...first, ...alternatives];
+  return result;
 }
 
 // Checks each candidate separately with the exact-source command, in parallel, under one deadline.
@@ -957,13 +975,14 @@ function groupObservedAssets(sources, identity, independentMeta = false) {
   return result.map(source => source.group?.length === 1 ? source.group[0] : source);
 }
 
-function exactSourceRequest(source, auth, pageUrl, title, playbackFingerprints, expectedPlaybackDuration) {
+function exactSourceRequest(source, auth, pageUrl, title, playbackFingerprints, expectedPlaybackDuration, playbackPayloadFingerprints) {
   const group = source.group || [source];
   const rangedItem = item => isRangedMediaCandidate(item) && !isWholeDirectSource(item);
   const ranged = group.length === 1 && rangedItem(group[0]);
   return envelope(ranged ? 'media-range-options' : group.length > 1 ? 'media-group-options' : 'media-source-options', {
     ...auth, url: pageUrl, pageTitle: title,
     ...(playbackFingerprints?.length ? { playbackFingerprints } : {}),
+    ...(playbackPayloadFingerprints?.length ? { playbackPayloadFingerprints } : {}),
     ...((ranged || group.length > 1) && Number.isFinite(expectedPlaybackDuration)
       && expectedPlaybackDuration > 0 && expectedPlaybackDuration <= 86400 ? {expectedPlaybackDuration} : {}),
     candidates: group.map(item => ({ url: item.url, kind: item.kind, mimeType: item.mime || undefined,
@@ -973,8 +992,8 @@ function exactSourceRequest(source, auth, pageUrl, title, playbackFingerprints, 
 }
 
 async function verifyObservedSource(source, { auth, pageUrl, title, playbackFingerprints, tab, verificationScope,
-  deadline = Date.now() + VERIFY_DEADLINE_MS, trace, expectedPlaybackDuration }) {
-  const request = exactSourceRequest(source, auth, pageUrl, title, playbackFingerprints, expectedPlaybackDuration);
+  deadline = Date.now() + VERIFY_DEADLINE_MS, trace, expectedPlaybackDuration, playbackPayloadFingerprints }) {
+  const request = exactSourceRequest(source, auth, pageUrl, title, playbackFingerprints, expectedPlaybackDuration, playbackPayloadFingerprints);
   const verify = async () => {
     trace?.('candidate-verification-started', { sourceKind:source.kind, bytes:source.bytes, groups:source.group?.length || 0,
       signedIn:auth.authorized === true }, source.url);
@@ -989,7 +1008,7 @@ async function verifyObservedSource(source, { auth, pageUrl, title, playbackFing
   };
   if (!verificationScope) return verify();
   const observed = (source.group || [source]).map(item => [item.validator, item.bytes, item.conflictingValidator]);
-  const key = `${verificationScope}|verified-source|${JSON.stringify([request.type, request.candidates, request.playbackFingerprints, request.expectedPlaybackDuration, observed, title])}`;
+  const key = `${verificationScope}|verified-source|${JSON.stringify([request.type, request.candidates, request.playbackFingerprints, request.playbackPayloadFingerprints, request.expectedPlaybackDuration, observed, title])}`;
   const cached = cachedMediaOptions(key);
   if (cached) { trace?.('candidate-cache-hit', { sourceKind:source.kind }, source.url); return cached; }
   const inFlight = formatLookups.get(key);
@@ -1016,7 +1035,10 @@ async function verifyObservedSerial(sources, options, budget) {
     }
     if (candidate.group?.length > 1 && !candidate.assetKey?.startsWith('meta:') && !reply?.ok && reply.code === 'invalid')
       queue.unshift(...candidate.group);
-    else checked.push({ source: candidate, reply });
+    else {
+      checked.push({ source: candidate, reply });
+      if (options.stopWhen?.(reply)) break;
+    }
   }
   return checked;
 }
@@ -1542,6 +1564,7 @@ function rememberSourceSelections(sources, context) {
       rangeResource: source.rangeResource, querySlice: source.querySlice, rangeStart: source.rangeStart, rangeEnd: source.rangeEnd,
       wholeRepresentation: source.wholeRepresentation, group: source.group,
       sliceEvidence: source.sliceEvidence, experienceCase: source.experienceCase, parentWitnesses:source.parentWitnesses,
+      payloadWitnesses:source.payloadWitnesses,
       postDeclaration:source.postDeclaration === true, postDigest:source.postDigest, postEvidence:source.postEvidence,
       redirectDigest:source.redirectDigest || source.group?.find(item=>item.redirectDigest)?.redirectDigest, missedPost:source.missedPost,
       workerDeclaration: source.workerDeclaration === true, workerObserved: source.workerObserved === true,
@@ -1564,7 +1587,9 @@ function rememberSourceSelections(sources, context) {
       if(source.postDeclaration)label.requiresPostWitness=true;
       delete label.fingerprint;
       label.requiresConfirmation = label.independentConfirmation = true;
-      label.displayDetail = [label.displayDetail, 'Unconfirmed player match'].filter(Boolean).join(' · ');
+      label.payloadSampleMatch = source.payloadSampleMatch === true;
+      label.displayDetail = [label.displayDetail, label.payloadSampleMatch
+        ? 'Sampled media bytes match · confirm source' : 'Unconfirmed player match'].filter(Boolean).join(' · ');
     }
     return label;
   });
@@ -1776,13 +1801,13 @@ const observeMediaResponse = (details) => {
     corsExposeWildcard: (header('access-control-expose-headers') || '').split(',').some(name => name.trim() === '*'),
     // This means headers describe the whole representation; VESPER still fetches and validates the URL itself.
     wholeRepresentation: !isPlaylist && !binaryRange && (details.statusCode === 200 && !range && !querySlice || fullRange),
-    ...(binaryRange ? {binaryRange:true} : {}),
+    binaryRange,
     rangeResource: !isPlaylist && !!validRange,
     querySlice,
     rangeStart: validRange ? rangeStart : querySlice ? slice.start : null,
     rangeEnd: validRange ? rangeEnd : querySlice ? slice.end : null,
     unexpectedRange: details.statusCode === 200 && !!range,
-    requestType: details.type, ...(details.typedManifest ? { typedManifest: true } : {}),
+    requestType: details.type, typedManifest: details.typedManifest === true,
     documentId: details.documentId, frameId: details.frameId, seen: details.timeStamp
   },redirect,mediaRedirectScope(details) ? details.requestId : null).catch(() => {});
  };
@@ -2177,6 +2202,12 @@ function declaredPostCandidate(url,sources,sender) {
   return whole || family.find(item=>item.url===url && isRangedMediaCandidate(item)) || null;
 }
 
+function verifiedPayloadSamples(reply, requested, kind) {
+  const values=kind==='audio' ? reply?.data?.playbackAudioSamples : reply?.data?.playbackVideoSamples;
+  return reply?.ok && Array.isArray(values) && values.length<=16 && new Set(values).size===values.length
+    && values.every(value=>requested.includes(value)) ? values : [];
+}
+
 async function independentObjectOptions(message, sender, page, player, missedPost = null, requireExact = false) {
   const trace = developmentDiagnosticsEnabled() && !sender.tab?.incognito && message.prefetch !== true
     ? (code, facts, resource) => developmentStep(message, sender, page, 'independent-object', code, facts, resource) : null;
@@ -2307,12 +2338,26 @@ async function independentObjectOptions(message, sender, page, player, missedPos
   const auth=await mediaAuthorization(page.href,sender,{userGesture:true,candidateUrls:options.flatMap(item=>(item.group||[item]).map(member=>member.url))});
   if((requireExact || options.some(item=>item.postDeclaration)) && !auth.authorized) return null;
   const fingerprints=playbackWitnesses(message.playerResourceFingerprints);
+  const payloadFingerprints=playbackWitnesses(message.playerPayloadFingerprints,16);
+  const matchedSamples = reply => verifiedPayloadSamples(reply,payloadFingerprints,player.kind);
+  const sampleCount = reply => matchedSamples(reply).length;
+  // An independently verified candidate matching every sampled track makes
+  // additional nearby, weak guesses unnecessary. Keep explicit confirmation,
+  // and never displace a known exact resource or catalogue with sample evidence.
+  const fullySampled = reply => {
+    const other=verifiedPayloadSamples(reply,payloadFingerprints,player.kind==='audio'?'video':'audio');
+    return weak && sampleCount(reply)>=2
+      && payloadFingerprints.every(value=>matchedSamples(reply).includes(value)||other.includes(value))
+      && independentMediaMatch(player,reply);
+  };
   const checked=await verifyObservedSerial(options,{auth,pageUrl:page.href,title:message.title,tab,
     deadline, trace, allowIndependentAlternatives:true,playbackFingerprints:fingerprints,
+    playbackPayloadFingerprints:payloadFingerprints,stopWhen:fullySampled,
     expectedPlaybackDuration:player.durationSeconds,
     verificationScope: !auth.authorized && message.refresh !== true ? await formatScope(message,sender) : null},budget);
   const usable=distinctVerifiedDeliveries(checked.filter(result=>independentMediaMatch(player,result.reply))
-    .sort((a,b)=>VesperMediaEvidence.manifestMatches(b.reply,fingerprints)-VesperMediaEvidence.manifestMatches(a.reply,fingerprints)),auth.authorized===true);
+    .sort((a,b)=>VesperMediaEvidence.manifestMatches(b.reply,fingerprints)-VesperMediaEvidence.manifestMatches(a.reply,fingerprints)
+      || sampleCount(b.reply)-sampleCount(a.reply)),auth.authorized===true);
   trace?.('object-verification-finished', { verified:checked.length, compatible:usable.length });
   // Compatible metadata does not establish the selected program. A stronger
   // parent catalogue deserves the reserved probes unless an existing delivery
@@ -2346,6 +2391,8 @@ async function independentObjectOptions(message, sender, page, player, missedPos
     playerUrl:message.playerUrl || '',playerFacts:player,title:message.title,signed:auth.authorized===true,independentObject:true,independentDirect:!!direct,independentControlled:message.serviceWorkerPlayback===true,independentSinglePlayer:weak||!!direct,independentWorker:worker && weak};
   return {ok:true,data:{title:message.title,weakSourceChoices:!corroborated && !direct && !checked.some(({reply})=>SOCIAL_LOOKUP_STOPS.has(reply?.code)),
     sourceChoices:rememberSourceSelections(usable.map(result=>({...result.source,verified:result.reply,
+      payloadSampleMatch:sampleCount(result.reply)>0,
+      payloadWitnesses:matchedSamples(result.reply),
     missedPost:!auth.authorized && (direct || (result.source.group || [result.source]).every(item=>exact.has(item.url))) ? missedPost : null})),context)}};
 }
 
@@ -3100,7 +3147,10 @@ async function selectMediaSource(message, sender) {
   if(selection.parentWitnesses&&!reusable)return refuse('parent-proof-expired');
   const reply = reusable
     ? selection.verified
-    : explainMediaProtocol(await nativeRequest(exactSourceRequest(selection, auth, page.href, selection.title, undefined, selection.playerFacts?.durationSeconds), 60000));
+    : explainMediaProtocol(await nativeRequest(exactSourceRequest(selection, auth, page.href, selection.title, undefined, selection.playerFacts?.durationSeconds, selection.payloadWitnesses), 60000));
+  if (selection.payloadWitnesses?.length
+      && verifiedPayloadSamples(reply,selection.payloadWitnesses,selection.playerFacts?.kind).length!==selection.payloadWitnesses.length)
+    return refuse('payload-match-changed');
   if (reply?.ok && reply.data?.choices?.length
       && (selection.independentObject ? !independentMediaMatch(selection.playerFacts,reply)
         : !VesperMediaEvidence.matchesPlayback(selection.playerFacts || {}, VesperMediaEvidence.mediaFacts(reply))))
