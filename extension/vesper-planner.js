@@ -25,9 +25,17 @@ globalThis.VesperPlanner = (() => {
   });
   const TERMINAL = new Set(['succeeded', 'unsupported', 'refused', 'accepted', 'uncertain', 'cancelled', 'blocked']);
 
+  function hasDiscoveryResult(reply) {
+    const data = reply?.data;
+    return reply?.ok === true && !!(data?.choices?.length || data?.sourceChoices?.length
+      || data?.hasRelatedCollection === true || data?.browserBodyAvailable === true);
+  }
+
   function lookupDisposition(reply) {
     const code = reply?.code;
-    if (reply?.ok) return { outcome: 'succeeded', stop: false, health: reply.data?.choices?.length ? 'usable' : null };
+    if (reply?.ok) return hasDiscoveryResult(reply)
+      ? { outcome: 'succeeded', stop: false, health: reply.data?.choices?.length ? 'usable' : null }
+      : { outcome: 'failed', stop: false, health: null };
     if (['protected', 'blocked', 'rate-limited', 'desktop-version-mismatch'].includes(code))
       return { outcome: 'blocked', stop: true, health: null };
     if (['no-media', 'no-reusable-source', 'source-changed', 'unsupported', 'no-choices'].includes(code))
@@ -39,7 +47,7 @@ globalThis.VesperPlanner = (() => {
   // A discovery miss is not an access refusal. A different independent source
   // may answer the same scoped request without retrying a refused resource.
   function discoveryCanContinue(reply) {
-    return !reply || !reply.ok && ['no-media','no-reusable-source','source-changed','source-expired',
+    return !reply || reply.ok === true && !hasDiscoveryResult(reply) || !reply.ok && ['no-media','no-reusable-source','source-changed','source-expired',
       'source-unavailable','unavailable','unsupported','no-choices','browser-context','network','timeout'].includes(reply.code);
   }
 
@@ -54,9 +62,9 @@ globalThis.VesperPlanner = (() => {
       if (!route || ROUTES[route]?.role !== 'evidence' || !handlers[route]) break;
       const reply = await handlers[route]();
       observe?.(route, reply?.code || (reply?.ok ? 'ok' : 'no-candidate'), step.reason);
-      if (reply?.ok) return reply;
+      if (hasDiscoveryResult(reply)) return reply;
       if (reply && !discoveryCanContinue(reply)) return reply;
-      firstFailure ??= reply;
+      firstFailure ??= reply?.ok ? {ok:false,code:'no-media'} : reply;
       run.report({route, outcome:lookupDisposition(reply).outcome});
     }
     return firstFailure;
@@ -254,5 +262,5 @@ globalThis.VesperPlanner = (() => {
       snapshot: () => ({ active: active.size, sites: siteUntil.size, tabs: tabAt.size, refusals: refusals.size }) });
   }
 
-  return Object.freeze({ ROUTES, MAX_ATTEMPTS, plan, createRun, ownershipRoute, sourceRoute, lookupDisposition, discoveryCanContinue, discover, createPrefetchGovernor });
+  return Object.freeze({ ROUTES, MAX_ATTEMPTS, plan, createRun, ownershipRoute, sourceRoute, hasDiscoveryResult, lookupDisposition, discoveryCanContinue, discover, createPrefetchGovernor });
 })();

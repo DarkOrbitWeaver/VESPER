@@ -652,7 +652,7 @@ test('format cache does not reuse collection metadata for another playlist conta
 });
 
 test('a blob player only receives its declared manifest from its current frame and page', async () => {
-  const app = load({ 'media-options': { ok: true } });
+  const app = load({ 'media-options': checkedSource() });
   const previous = 'https://example.com/first';
   const current = 'https://example.com/second';
   const sender = { url: previous, tab: { id: 5, url: previous }, documentId: 'main-document' };
@@ -1349,7 +1349,7 @@ test('a late same-frame playlist response is not correlated to the active Instag
 });
 
 test('a partial video range is not offered as a complete Instagram source', async () => {
-  const app = load({ 'media-options': { ok: true } });
+  const app = load({ 'media-options': checkedSource() });
   const page = 'https://www.instagram.com/reel/abc123/';
   const sender = { url: page, tab: { id: 20 }, frameId: 0, documentId: 'instagram-range-player' };
   const changedAt = Date.now();
@@ -1366,6 +1366,7 @@ test('a partial video range is not offered as a complete Instagram source', asyn
   assert.equal(result.ok, true);
   assert.equal(result.data?.sourceChoices, undefined);
   assert.equal(app.sent[0].candidates.length, 0);
+  assert.equal(app.sent.length, 1, 'partial media must not be probed as a complete file');
 
   const completeApp = load({ 'media-options': { ok: false, code: 'no-media' }, 'media-source-options': checkedSource(5) });
   const completeSender = { url: page, tab: { id: 21 }, frameId: 0, documentId: 'instagram-full-range-player' };
@@ -5042,4 +5043,105 @@ test('independent acquisition passes playback fingerprints into native catalogue
     assert.equal(app.evaluate('sourceSelections.get('+JSON.stringify(result.data.sourceChoices[0].token)+').url'),parent);
     assert.equal(result.data.sourceChoices[0].requiresConfirmation,true);
   }finally{app.stopWorker();}
+});
+
+test('a metadata-compatible but weakly attributed file does not suppress a corroborated parent stream',async()=>{
+  const direct='https://media.example/assets/observed.mp4';
+  const parent='https://catalog.example/video.mpd';
+  const digest=Buffer.from(await webcrypto.subtle.digest('SHA-256',new TextEncoder().encode(direct))).toString('hex');
+  for(const mode of ['weak','exact','no-membership','protected','duplicate-proof']){
+    const {app,scope,sender,add}=parentFixture({'media-source-options':req=>{
+      if(req.candidates[0].url!==parent)return checkedSource(61);
+      if(mode==='protected')return {ok:false,code:'protected'};
+      if(mode==='duplicate-proof')return parentReply(['1'.repeat(64),'1'.repeat(64)]);
+      return parentReply(mode==='no-membership'?[]:['1'.repeat(64)]);
+    }});
+    try{
+      await add(parent,'dash');
+      scope.playerFragmentUrls=[direct];
+      if(mode==='exact')scope.playerResourceFingerprints=[digest,'1'.repeat(64)];
+      scope.recentAppendFingerprints=['1'.repeat(64)];
+      await app.onMedia({url:direct,tabId:221,frameId:0,documentId:sender.documentId,method:'GET',statusCode:200,type:'xmlhttprequest',
+        timeStamp:Date.now(),responseHeaders:responseHeaders({'Content-Type':'video/mp4','Content-Length':'500000'})});
+      const reply=await app.message({...scope,type:'media-options'},sender);
+      const probes=app.sent.filter(req=>req.type==='media-source-options');
+      assert.deepEqual(probes.map(r=>r.candidates[0].url),mode==='exact'?[direct]:[direct,parent],mode);
+      if(mode==='protected'){assert.equal(reply.code,'protected');continue;}
+      assert.ok(reply.ok,mode);
+      const first=reply.data.sourceChoices[0];
+      assert.equal(!!first.requiresPlaybackWitness,mode==='weak',mode);
+      assert.equal(first.requiresConfirmation,true);
+    }finally{app.stopWorker();}
+  }
+});
+
+test('an empty successful page response is not a terminal discovery result',async()=>{
+  const page='https://www.instagram.com/reel/EmptyFixture/', manifest='https://cdn.example/program.m3u8';
+  const now=Date.now(),sender={url:page,tab:{id:222},frameId:0,documentId:'empty-options'};
+  const app=load({'media-options':{ok:true,data:{choices:[]}},'media-source-options':checkedSource(61)});
+  try{
+    await app.onMedia({url:manifest,tabId:222,frameId:0,documentId:sender.documentId,method:'GET',statusCode:200,type:'xmlhttprequest',
+      timeStamp:now,responseHeaders:responseHeaders({'Content-Type':'application/vnd.apple.mpegurl'})});
+    const reply=await app.message({type:'media-options',pageUrl:page,playerPageUrl:page,playerUrl:'blob:https://www.instagram.com/player',
+      generation:1,playerHasMedia:true,playerPlaying:true,mediaChangedAt:now,playerFacts:{durationSeconds:61,kind:'video'}},sender);
+    assert.equal(reply.ok,true,JSON.stringify(reply));
+    assert.ok(reply.data.sourceChoices?.length||reply.data.choices?.length);
+    assert.deepEqual(app.sent.map(x=>x.type),['media-options','media-source-options']);
+  }finally{app.stopWorker();}
+});
+
+test('signed-in range confirmation preserves the original verification constraints',async()=>{
+  const page='https://video.example/watch/private',url='https://video.example/media/opaque';
+  const now=Date.now(),sender={url:page,tab:{id:223},frameId:0,documentId:'signed-range-confirm'};
+  const scope={pageUrl:page,playerPageUrl:page,playerUrl:url,playerKey:'player-1',generation:1,
+    mediaChangedAt:now,playerHasMedia:true,multiplePlayers:false,serviceWorkerPlayback:true,
+    playerFacts:{durationSeconds:61,height:720,kind:'video'}};
+  for(const revoked of [false,true]){
+    const app=load({'media-range-options':req=>req.authorized?checkedSource(61):{ok:false,code:'sign-in'}},
+      {signInPermission:true,prefs:{useSignIn:true}});
+    try{
+      await app.onMedia({url,tabId:223,frameId:0,documentId:sender.documentId,method:'GET',statusCode:206,type:'media',
+        timeStamp:now,responseHeaders:responseHeaders({'Content-Type':'video/mp4','Content-Range':'bytes 0-99999/700000',
+          'Content-Length':'100000','ETag':'"fixture"'})});
+      const options=await app.message({...scope,type:'media-options'},sender);
+      assert.equal(options.ok,true,JSON.stringify(options));
+      if(revoked)await app.setPrefs({useSignIn:false});
+      const selected=await app.message({...scope,type:'media-source-select',sourceChoice:options.data.sourceChoices[0].token},sender);
+      assert.equal(selected.ok,!revoked,JSON.stringify(selected));
+      const requests=app.sent.filter(m=>m.type==='media-range-options');
+      assert.equal(requests.length,2);
+      for(const req of requests){
+        assert.equal(req.expectedPlaybackDuration,61);
+        assert.equal(req.candidates[0].url,url);
+        assert.equal(req.candidates[0].observedLength,700000);
+        assert.equal(req.candidates[0].observedETag,'"fixture"');
+      }
+      assert.equal(requests[0].authorized,true);
+      assert.equal(!!requests[1].authorized,!revoked);
+    }finally{app.stopWorker();}
+  }
+});
+
+test('path-limited sign-in stays on the current document path and never becomes origin-wide authorization',async()=>{
+  const page='https://video.example/watch/clip',sender={url:page,tab:{id:224},frameId:0,documentId:'path-auth'};
+  for(const mode of ['exact','other-document','no-document','incognito','disabled','passive','wrong-path']){
+    const app=load({'media-options':req=>req.hostCredentials?.some(x=>x.url===page)?checkedSource(61):{ok:false,code:'sign-in'}},
+      {signInPermission:true,prefs:{useSignIn:mode!=='disabled'},
+        cookies:[{name:'fixture',value:'path-only',path:mode==='wrong-path'?'/watcher':'/watch',sameSite:'strict'}]});
+    try{
+      const actual={...sender, ...(mode==='other-document'?{url:'https://video.example/other'}:{}),
+        ...(mode==='no-document'?{documentId:undefined}:{}),
+        ...(mode==='incognito'?{tab:{id:224,incognito:true}}:{})};
+      const auth=await app.evaluate('mediaAuthorization('+JSON.stringify(page)+','+JSON.stringify(actual)+','+JSON.stringify({userGesture:mode!=='passive'})+')');
+      assert.equal(!!auth.authorized,mode==='exact',mode);
+      assert.equal(auth.mediaAuth?.cookie,undefined,mode);
+      if(mode==='exact'){
+        assert.deepEqual(structuredClone(auth.hostCredentials),[{url:page,cookie:'fixture=path-only'}]);
+        const reply=await app.message(videoOptionsMessage(page),sender);
+        assert.equal(reply.ok,true,JSON.stringify(reply));
+        assert.equal(app.sent[0].mediaAuth.cookie,undefined);
+        assert.deepEqual(structuredClone(app.sent[0].hostCredentials),[{url:page,cookie:'fixture=path-only'}]);
+      }else assert.equal(auth.hostCredentials,undefined,mode);
+    }finally{app.stopWorker();}
+  }
 });

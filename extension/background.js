@@ -344,7 +344,7 @@ async function signInEnabled() {
 async function withSignIn(items, context = {}) {
   const safe = items.map(stripSecrets);
   if (context.incognito || !await signInEnabled()) return { items: safe, authorized: false };
-  const enriched = [];
+  const enriched = [], scopedCredentials = [];
   for (const item of safe) {
     let allowed = false;
     try {
@@ -363,10 +363,25 @@ async function withSignIn(items, context = {}) {
       const usable = context.mediaPicker ? matches.filter(cookie => cookie.path === '/') : matches;
       const header = usable.map(c => `${c.name}=${c.value}`).join('; ');
       if (header && header.length <= 8192 && !/[\r\n\0]/.test(header)) cookie = header;
+      // A path-limited page session must not become an origin-wide cookie.
+      // Reuse the same lookup only for the actual current document, through
+      // the existing native exact-path credential contract.
+      if (context.mediaPicker && context.frame?.documentId && context.pageScope
+          && VesperPlayerSource.http(item.url)?.href === VesperPlayerSource.http(context.pageScope)?.href
+          && matches.some(c=>typeof c.path==='string' && c.path!=='/')) {
+        const target = VesperPlayerSource.http(item.url);
+        const scoped = matches.filter(c=>typeof c.path==='string' && c.path.startsWith('/')
+          && (target.pathname===c.path || target.pathname.startsWith(c.path)
+            && (c.path.endsWith('/') || target.pathname[c.path.length]==='/')));
+        const exactHeader = scoped.map(c=>`${c.name}=${c.value}`).join('; ');
+        if (exactHeader && exactHeader!==cookie && exactHeader.length<=8192 && !/[\r\n\0]/.test(exactHeader))
+          scopedCredentials.push({url:target.origin+target.pathname,cookie:exactHeader});
+      }
     } catch {}
     enriched.push(cookie ? { ...item, cookie } : item);
   }
-  return { items: enriched, authorized: enriched.some(item => item.cookie !== undefined) };
+  return { items: enriched, authorized: enriched.some(item => item.cookie !== undefined),
+    ...(scopedCredentials.length ? {scopedCredentials} : {}) };
 }
 
 async function collectHostCredentials(urls, pageUrl, sender) {
@@ -1813,11 +1828,14 @@ async function mediaAuthorization(pageUrl, sender, { userGesture = false, candid
     tabId: sender.tab.id, frameId: sender.frameId ?? 0,
     ...(sender.documentId ? { documentId: sender.documentId } : {})
   } : undefined;
-  const [enriched, hostCredentials] = await Promise.all([
+  const [enriched, candidateCredentials] = await Promise.all([
     withSignIn([{ url: pageUrl, referer: sender?.url || pageUrl, userAgent: navigator.userAgent }],
-      { frame, userGesture, mediaPicker: true }),
+      { frame, userGesture, mediaPicker: true, pageScope:sender?.url }),
     collectHostCredentials(candidateUrls, pageUrl, sender)
   ]);
+  const pageCredentials = enriched.scopedCredentials || [];
+  const hostCredentials = [...new Map([...pageCredentials,...candidateCredentials.filter(item=>!pageCredentials.some(page=>page.url===item.url))]
+    .map(item=>[item.url,item])).values()].slice(0,12);
   if (!enriched.authorized && !hostCredentials.length) return {};
   return {
     authorized: true,
@@ -2109,7 +2127,12 @@ async function recoverObservedParent(message,sender,page,player,state,trace,dead
     retryAt:Date.parse(stop?.data?.retryAt||'')});}
   if(stop)return stop;
   if(checked.length!==parents.length||checked.some(({reply})=>!reply?.ok||reply.data?.playbackCatalogueComplete!==true))return bestRefusal(checked)||null;
-  const matched=checked.filter(({reply})=>reply.data.playbackMatches>0);
+  // An incomplete or malformed competing catalogue cannot establish uniqueness.
+  if(checked.some(({reply})=>!Number.isInteger(reply.data.playbackMatches) || reply.data.playbackMatches<0
+      || !Array.isArray(reply.data.playbackWitnesses)
+      || reply.data.playbackWitnesses.length!==reply.data.playbackMatches
+      || reply.data.playbackMatches>0 && !VesperMediaEvidence.manifestMatches(reply,witnesses)))return null;
+  const matched=checked.filter(({reply})=>VesperMediaEvidence.manifestMatches(reply,witnesses)>0);
   if(matched.length!==1)return null;
   const {source,reply}=matched[0], proof=reply.data.playbackWitnesses, choice=reply.data.choices?.[0];
   if(!independentMediaMatch(player,reply)||reply.data.isLive!==false||!(player.kind==='audio'?choice?.hasAudio===true:choice?.hasVideo===true)
@@ -2286,19 +2309,24 @@ async function independentObjectOptions(message, sender, page, player, missedPos
   const usable=distinctVerifiedDeliveries(checked.filter(result=>independentMediaMatch(player,result.reply))
     .sort((a,b)=>VesperMediaEvidence.manifestMatches(b.reply,fingerprints)-VesperMediaEvidence.manifestMatches(a.reply,fingerprints)),auth.authorized===true);
   trace?.('object-verification-finished', { verified:checked.length, compatible:usable.length });
-  if(!usable.length) {
-    const refusal=bestRefusal(checked);
-    if(reserve && checked.every(({reply})=>reply?.ok || VesperPlanner.discoveryCanContinue(reply))
-        && !checked.some(({reply})=>SOCIAL_LOOKUP_STOPS.has(reply?.code) || reply?.code==='expired-selection')) {
-      const latest=await tabState(tab);
-      // The reserved budget was for this exact set, not newly observed parents.
-      if(await parentSetDigest(recentParents(latest.sources,sender.documentId,frame,changedAt,Date.now()))===await parentSetDigest(parents)) {
-        const recovered=await recoverObservedParent(message,sender,page,player,latest,trace,deadline);
-        if(recovered)return recovered;
-      }
+  // Compatible metadata does not establish the selected program. A stronger
+  // parent catalogue deserves the reserved probes unless an existing delivery
+  // is already corroborated by a current resource or catalogue witness.
+  const corroborated = usable.some(({source,reply})=>
+    VesperMediaEvidence.manifestMatches(reply,fingerprints)>0
+    || (source.group||[source]).every(item=>exact.has(item.url) && !partial.has(item.url))
+    || source.sliceEvidence?.length && source.sliceEvidence.every(item=>exact.has(item.url)));
+  if(reserve && !corroborated && checked.every(({reply})=>VesperPlanner.discoveryCanContinue(reply) || reply?.ok)
+      && !checked.some(({reply})=>SOCIAL_LOOKUP_STOPS.has(reply?.code) || reply?.code==='expired-selection')) {
+    const latest=await tabState(tab);
+    // The reserved budget was for this exact set, not newly observed parents.
+    if(await parentSetDigest(recentParents(latest.sources,sender.documentId,frame,changedAt,Date.now()))===await parentSetDigest(parents)) {
+      const recovered=await recoverObservedParent(message,sender,page,player,latest,trace,deadline);
+      if(recovered && (recovered.ok || !usable.length
+          || SOCIAL_LOOKUP_STOPS.has(recovered.code) || recovered.code==='expired-selection'))return recovered;
     }
-    return refusal || null;
   }
+  if(!usable.length) return bestRefusal(checked) || null;
   // These are successful format probes, not correct-player or delivery labels.
   // Count each shape once per scope; access/expiry/timeout never teach failure.
   const receipt = await formatScope(message,sender);
@@ -2708,7 +2736,9 @@ async function playerOptions(message, sender) {
       const lookup = () => nativeRequest(envelope('media-options', { ...pageInput,
         ...(!prefetch && !sender.tab?.incognito && (auth.authorized || message.refresh === true) ? acquisitionCorrelation(message) : {}) }), 60000);
       const checkedPage = async result => {
-        const reply = forCurrentPlayer(result);
+        let reply = forCurrentPlayer(result);
+        if (!prefetch && reply?.ok && !VesperPlanner.hasDiscoveryResult(reply))
+          reply = {ok:false,code:'no-media',message:'The resolver returned no executable media choices.'};
         pageOutcome = mediaLookupTrace(reply);
         trace?.('page-lookup-returned', { native:pageOutcome, candidates:reply?.data?.choices?.length || 0 });
         return withFormatEvidence(reply, { kind: 'page', signed: auth.authorized === true,
@@ -3064,7 +3094,7 @@ async function selectMediaSource(message, sender) {
   if(selection.parentWitnesses&&!reusable)return refuse('parent-proof-expired');
   const reply = reusable
     ? selection.verified
-    : explainMediaProtocol(await nativeRequest(exactSourceRequest(selection, auth, page.href, selection.title), 60000));
+    : explainMediaProtocol(await nativeRequest(exactSourceRequest(selection, auth, page.href, selection.title, undefined, selection.playerFacts?.durationSeconds), 60000));
   if (reply?.ok && reply.data?.choices?.length
       && (selection.independentObject ? !independentMediaMatch(selection.playerFacts,reply)
         : !VesperMediaEvidence.matchesPlayback(selection.playerFacts || {}, VesperMediaEvidence.mediaFacts(reply))))
