@@ -388,7 +388,7 @@ export function validateReviewIds(partitions) {
 // Review is read-only. Label provenance remains the reviewer’s responsibility;
 // fixture results and predictions cannot be substituted for reviewed cases.
 export function reviewCoverage(schema, partitions) {
-  validateCases(schema, partitions);
+  validateCases(schema, partitions, { allowEmpty: true });
   validateReviewIds(partitions);
   const splits = {};
   for (const split of ['train', 'validation', 'holdout']) {

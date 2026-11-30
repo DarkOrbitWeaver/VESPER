@@ -53,7 +53,7 @@ function diagnosticFacts(facts) {
 }
 
 const FAILURE_EXPORT_ALARM = 'vesper-failure-export';
-let logWrites = Promise.resolve(), logTimer, logSending = false, logRetryAfter = 0, logAddedWhileSending = false, logPeerBuild;
+let logWrites = Promise.resolve(), pendingLogBatch = null, logTimer, logSending = false, logRetryAfter = 0, logAddedWhileSending = false, logPeerBuild;
 function armFailureRetry() {
   logRetryAfter = Date.now() + 60_000;
   // A timer alone disappears when Chrome suspends the MV3 worker.
@@ -104,29 +104,36 @@ function recordFailure(kind, code, page, resource, facts = {}) {
     id: crypto.randomUUID(), utc: Date.now(), build, kind, code: diagnosticToken(code) || 'unknown',
     page: diagnosticRoute(page), resource: diagnosticRoute(resource), facts: diagnosticFacts(facts)
   };
-  const write = logWrites.then(async () => {
-    const saved = await chrome.storage.local.get(failureLogKey);
-    const previous = Array.isArray(saved[failureLogKey]) ? saved[failureLogKey] : [];
-    if (!developmentDiagnosticsEnabled()) {
-      await chrome.storage.local.set({ [failureLogKey]: [...previous.slice(-191), entry] });
+  // Coalesce records already waiting for the serialized storage writer. No
+  // additional timer, and each caller still waits for durable persistence.
+  if (!pendingLogBatch || pendingLogBatch.entries.length >= 64) {
+    const batch = { entries: [], write: null };
+    pendingLogBatch = batch;
+    batch.write = logWrites.then(async () => {
+      if (pendingLogBatch === batch) pendingLogBatch = null;
+      const saved = await chrome.storage.local.get(failureLogKey);
+      const previous = Array.isArray(saved[failureLogKey]) ? saved[failureLogKey] : [];
+      const capacity = developmentDiagnosticsEnabled() ? 2048 : 192;
+      let keep;
+      if (capacity === 192) keep = [...previous, ...batch.entries].slice(-capacity);
+      else {
+        // Prefer unacknowledged evidence; report any bounded-queue loss.
+        const pending = [...previous.filter(item => !item.exported), ...batch.entries];
+        const lost = Math.max(0, pending.length - capacity);
+        if (lost) batch.entries.at(-1).facts.dropped = lost;
+        const room = Math.max(0, capacity - pending.length);
+        keep = [...(room ? previous.filter(item => item.exported).slice(-room) : []), ...pending.slice(-capacity)];
+      }
+      await chrome.storage.local.set({ [failureLogKey]: keep });
       if (logSending) logAddedWhileSending = true;
       scheduleFailureExport();
-      return entry;
-    }
-    const capacity = 2048;
-    // Prefer unacknowledged evidence over already exported entries.
-    const pending = previous.filter(item => !item.exported);
-    const keep = pending.length >= capacity - 1 ? pending.slice(-(capacity - 1))
-      : [...previous.filter(item => item.exported).slice(-(capacity - 1 - pending.length)), ...pending];
-    const lost = Math.max(0, pending.length - (capacity - 1));
-    if (lost && developmentDiagnosticsEnabled()) entry.facts.dropped = lost;
-    await chrome.storage.local.set({ [failureLogKey]: [...keep.slice(-(capacity - 1)), entry] });
-    if (logSending) logAddedWhileSending = true;
-    scheduleFailureExport();
-    return entry;
-  }).catch(() => null);
-  logWrites = write;
-  return write;
+      return true;
+    }).catch(() => false);
+    logWrites = batch.write;
+  }
+  const batch = pendingLogBatch;
+  batch.entries.push(entry);
+  return batch.write.then(ok => ok ? entry : null);
 }
 
 // Acceptance is not publication. These are observations, never training labels.

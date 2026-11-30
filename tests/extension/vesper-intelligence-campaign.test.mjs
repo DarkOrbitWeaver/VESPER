@@ -134,6 +134,17 @@ test('review coverage counts only independently labeled examples and reports mis
   assert.equal(reviewed.ready, false);
 });
 
+test('review reports missing partitions without qualifying incomplete data for training or promotion', () => {
+  const schema = 'vesper.player-intent/2';
+  const partitions = {train:[],validation:[],holdout:[]};
+  const report = reviewCoverage(schema, partitions);
+  assert.equal(report.ready,false);
+  assert.equal(report.training.ready,false);
+  assert.equal(report.splits.holdout.missingChosen,200);
+  assert.equal(report.splits.holdout.missingAmbiguous,30);
+  assert.equal(report.splits.holdout.missingFamilies,10);
+});
+
 test('reviewed fitting refuses singleton-only data even if evaluation coverage is large', () => {
   const make = (split, n, ambiguous = 0) => Array.from({length:n+ambiguous}, (_, i) => ({
     group: split+'-'+i%10, label:'verified', caseId:split+'_case_'+i, programId:split+'_program_'+i,

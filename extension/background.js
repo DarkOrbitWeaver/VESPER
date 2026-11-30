@@ -2119,6 +2119,28 @@ function independentMediaMatch(player, reply) {
 // Search only observed parent manifests. Native parsing must enumerate every
 // segment of each competing single-rendition catalogue and establish a unique
 // edge back to a recent append witness. Never authorize an opaque worker.
+// Both object discovery paths reserve the same bounded budget, and never
+// probe a catalogue already included in the first wave.
+function reservedParentCandidates(message,sender,state,ranked,now) {
+  if (!sender.documentId || !Number.isSafeInteger(sender.tab?.id) || message.workerMediaSource
+      || !diagnosticCaseId(message.attempt) || !playbackWitnesses(message.recentAppendFingerprints,12).length
+      || !Number.isFinite(message.mediaChangedAt) || message.mediaChangedAt <= 0 || message.mediaChangedAt > now+1000) return [];
+  const parents = recentParents(state.sources,sender.documentId,sender.frameId??0,message.mediaChangedAt,now);
+  return parents.length <= 2 && parents.every(parent=>!parent.conflictingValidator
+    && !matchesNeverCaptureHost({url:parent.url,referrer:sender.url})
+    && !ranked.some(item=>(item.group||[item]).some(member=>member.url===parent.url))) ? parents : [];
+}
+
+async function recoverReservedParent(parents,checked,message,sender,page,player,trace,deadline) {
+  if (!parents.length || Date.now() >= deadline
+      || checked.some(({reply})=>SOCIAL_LOOKUP_STOPS.has(reply?.code) || reply?.code==='expired-selection'
+        || !reply?.ok && !VesperPlanner.discoveryCanContinue(reply))) return null;
+  const latest = await tabState(sender.tab.id);
+  const current = recentParents(latest.sources,sender.documentId,sender.frameId??0,message.mediaChangedAt,Date.now());
+  if (await parentSetDigest(current) !== await parentSetDigest(parents)) return null;
+  return recoverObservedParent(message,sender,page,player,latest,trace,deadline);
+}
+
 async function recoverObservedParent(message,sender,page,player,state,trace,deadline=Date.now()+VERIFY_DEADLINE_MS) {
   if(message.workerMediaSource===true
       || VesperPlayerSource.http(message.playerUrl) || !player.kind || !diagnosticCaseId(message.attempt)
@@ -2343,14 +2365,9 @@ async function independentObjectOptions(message, sender, page, player, missedPos
   // Preserve room for a stronger catalogue investigation when standalone
   // candidates are structurally unusable. Never repeat a probed parent or
   // continue after a policy/authorization refusal.
-  const parents=!requireExact && !direct && !message.workerMediaSource && diagnosticCaseId(message.attempt)
-    && playbackWitnesses(message.recentAppendFingerprints,12).length
-    ? recentParents(state.sources,sender.documentId,frame,changedAt,now) : [];
-  const reserve=parents.length>0 && parents.length<=2
-    && parents.every(parent=>!parent.conflictingValidator && !matchesNeverCaptureHost({url:parent.url,referrer:sender.url})
-      && !ranked.some(item=>(item.group||[item]).some(member=>member.url===parent.url)))
-    ? parents.length : 0;
-  const budget=VERIFY_LIMIT-reserve;
+  const parents = !requireExact && !direct ? reservedParentCandidates(message,sender,state,ranked,now) : [];
+  const reserve = parents.length;
+  const budget = VERIFY_LIMIT-reserve;
   const options=ranked.filter(item=>!(item.group||[item]).some(member=>matchesNeverCaptureHost({url:member.url,referrer:sender.url}))).slice(0,budget);
   const auth=sampleOnly ? {} : await mediaAuthorization(page.href,sender,{userGesture:true,candidateUrls:options.flatMap(item=>(item.group||[item]).map(member=>member.url))});
   if((requireExact || options.some(item=>item.postDeclaration)) && !auth.authorized) return null;
@@ -2383,15 +2400,10 @@ async function independentObjectOptions(message, sender, page, player, missedPos
     VesperMediaEvidence.manifestMatches(reply,fingerprints)>0
     || (source.group||[source]).every(item=>exact.has(item.url) && !partial.has(item.url))
     || source.sliceEvidence?.length && source.sliceEvidence.every(item=>exact.has(item.url)));
-  if(reserve && !corroborated && checked.every(({reply})=>VesperPlanner.discoveryCanContinue(reply) || reply?.ok)
-      && !checked.some(({reply})=>SOCIAL_LOOKUP_STOPS.has(reply?.code) || reply?.code==='expired-selection')) {
-    const latest=await tabState(tab);
-    // The reserved budget was for this exact set, not newly observed parents.
-    if(await parentSetDigest(recentParents(latest.sources,sender.documentId,frame,changedAt,Date.now()))===await parentSetDigest(parents)) {
-      const recovered=await recoverObservedParent(message,sender,page,player,latest,trace,deadline);
-      if(recovered && (recovered.ok || !usable.length
-          || SOCIAL_LOOKUP_STOPS.has(recovered.code) || recovered.code==='expired-selection'))return recovered;
-    }
+  if (!corroborated) {
+    const recovered = await recoverReservedParent(parents,checked,message,sender,page,player,trace,deadline);
+    if(recovered && (recovered.ok || !usable.length
+        || SOCIAL_LOOKUP_STOPS.has(recovered.code) || recovered.code==='expired-selection'))return recovered;
   }
   if(!usable.length) return bestRefusal(checked) || null;
   // These are successful format probes, not correct-player or delivery labels.
@@ -2885,15 +2897,20 @@ async function playerOptions(message, sender) {
           // Resource witnesses must influence the verification budget, not only the display order.
           const ranked = groupObservedAssets(rankObservedSources(possibleSources, changedAt, resourceWitness, rankingFragments, exactResources, source?.href || '')
             .slice(0, VERIFY_LIMIT + 4), identity);
+          // Reserve the existing probe budget for a distinct corroborated parent
+          // rather than spending it entirely on standalone responses.
+          const parents = binding && !source ? reservedParentCandidates(message,sender,state,ranked,now) : [];
+          const reserve = parents.length;
+          const budget = VERIFY_LIMIT - reserve;
           const options = { auth, pageUrl: page.href, title: pickerTitle, playbackFingerprints: [...fingerprints], tab, verificationScope,
             expectedPlaybackDuration: player.durationSeconds, deadline: Date.now() + VERIFY_DEADLINE_MS, trace };
           const checked = [];
           if (serialLookups) {
             // Respect refusals and a single shared verification budget, even
             // when a grouped source falls back to its original observed members.
-            checked.push(...await verifyObservedSerial(ranked.slice(0, VERIFY_LIMIT), options, VERIFY_LIMIT));
-          } else checked.push(...await verifyObservedSources(ranked.slice(0, VERIFY_LIMIT), options));
-          return { pickerTitle, context, fingerprints, exactResources, ranked, options, checked };
+            checked.push(...await verifyObservedSerial(ranked.slice(0, budget), options, budget));
+          } else checked.push(...await verifyObservedSources(ranked.slice(0, budget), options, budget));
+          return { pickerTitle, context, fingerprints, exactResources, ranked, options, checked, parents, reserve };
         })();
         // A quick successful page answer may win before a speculative check finishes.
         // The speculative route only asks for formats; it never dispatches a download.
@@ -2937,7 +2954,7 @@ async function playerOptions(message, sender) {
       }
     }
     if (possibleSources.length > 0) {
-      const { pickerTitle, context, fingerprints, exactResources, ranked, options, checked } = await startTraffic();
+      const { pickerTitle, context, fingerprints, exactResources, ranked, options, checked, parents, reserve } = await startTraffic();
       const usableReply = result => result.reply?.ok && result.reply.data?.choices?.length;
       // A global failure is not a reason to ask the user to retry every URL.
       const incompatible = checked.find(result => result.reply?.code === 'desktop-version-mismatch');
@@ -2949,7 +2966,7 @@ async function playerOptions(message, sender) {
         || result.source.sliceEvidence?.every(member => exactResources.has(member.url))
         || VesperMediaEvidence.manifestMatches(result.reply,[...fingerprints])>0);
       const needsMore = !checked.some(usableReply) || fingerprints.size > 0 && !checked.some(boundMatch);
-      if (!socialSite && needsMore && ranked.length > VERIFY_LIMIT && options.deadline - Date.now() >= 1000
+      if (!reserve && !socialSite && needsMore && ranked.length > VERIFY_LIMIT && options.deadline - Date.now() >= 1000
           && !checked.some(result => SOCIAL_LOOKUP_STOPS.has(result.reply?.code)
             || ['host-missing', 'app-unavailable', 'host-error'].includes(result.reply?.code))) {
         const remaining = ranked.slice(VERIFY_LIMIT, VERIFY_LIMIT + 4);
@@ -2987,6 +3004,10 @@ async function playerOptions(message, sender) {
       // Timing found these, so the user confirms which one is this player, even when only one
       // verified. Each row shows checked facts, and choosing it reuses the verified reply at once.
       // A matching duration or label does not prove two URLs are the same source.
+      if (!usable.length) {
+        const recovered = await recoverReservedParent(parents,checked,message,sender,page,player,trace,options.deadline);
+        if (recovered) return recovered;
+      }
       if (usable.length > 0) {
         // A verified list may still describe a different program. Do not
         // reward traffic until an independently bound selection is confirmed.

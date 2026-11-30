@@ -510,6 +510,26 @@ test('one invalid diagnostic does not block valid entries and a new build retrie
   }finally{next.stopWorker()}
 });
 
+test('diagnostic bursts persist as one bounded batch without losing or exporting secrets', async () => {
+  const app=load({'browser-diagnostics':{ok:true}},{diagnosticBuild:'2.0.0-aaa.61'});
+  try {
+    const result=await app.evaluate(`(async()=>{
+      const save=chrome.storage.local.set; let writes=0;
+      chrome.storage.local.set=async values=>{if(Object.hasOwn(values,'vesperFailureLog'))writes++;return save(values)};
+      const records=await Promise.all(Array.from({length:40},(_,i)=>
+        recordFailure('development-step','candidate-checked','https://example.test/private?token=SECRET',undefined,{index:i})));
+      return {writes,ids:records.map(item=>item.id)};
+    })()`);
+    assert.equal(result.writes,1);
+    assert.deepEqual(app.localData.vesperFailureLog.map(item=>item.id),Array.from(result.ids));
+    assert.equal(app.localData.vesperFailureLog.length,40);
+    assert.doesNotMatch(JSON.stringify(app.localData.vesperFailureLog),/SECRET|private/);
+    await app.evaluate('exportPendingFailures()');
+    assert.equal(app.sent.filter(m=>m.type==='browser-diagnostics').flatMap(m=>m.entries).length,40);
+    assert.ok(app.localData.vesperFailureLog.every(item=>item.exported));
+  } finally {app.stopWorker();}
+});
+
 test('temporary diagnostic failure schedules a worker-surviving retry',async()=>{
   let available=false;
   const app=load({'browser-diagnostics':()=>available?{ok:true}:{ok:false,code:'host-error'}},{diagnosticBuild:'aaa.31'});
@@ -676,6 +696,26 @@ test('a blob player only receives its declared manifest from its current frame a
 const checkedSource = (seconds = 61, detail = '720p MP4') => ({ ok: true, data: { mediaSession: 'a'.repeat(32),
   duration: seconds, choices: [{ index: 0, label: 'Best quality', detail }] } });
 const onlyExactChecks = app => app.sent.every(message => message.type === 'media-source-options' && message.candidates.length === 1);
+
+test('development diagnostics cannot interrupt direct or observed media discovery', async () => {
+  const page = 'https://example.com/watch/42';
+  const sender = { url: page, tab: { id: 7 }, frameId: 2, documentId: 'active-player' };
+  const changedAt = Date.now();
+  for (const objectBacked of [false, true]) {
+    const app = load({ 'media-options': checkedSource(), 'media-source-options': checkedSource() },
+      { diagnosticBuild: '2.0.0-aaa.61' });
+    try {
+      const url = objectBacked ? 'https://cdn.example.com/video/playlist.m3u8' : 'https://cdn.example.com/video.mp4';
+      await app.onMedia({ url, tabId: 7, frameId: 2, documentId: sender.documentId,
+        method: 'GET', statusCode: 200, type: 'xmlhttprequest', timeStamp: changedAt });
+      const result = await app.message({ type: 'media-options', pageUrl: page, playerPageUrl: page,
+        playerUrl: objectBacked ? 'blob:https://example.com/player' : url,
+        playerKey: 'player-1', generation: 3, playerPlaying: true, mediaChangedAt: changedAt }, sender);
+      assert.equal(result.ok, true, JSON.stringify(result));
+      assert.ok(result.data.choices?.length || result.data.sourceChoices?.length);
+    } finally { app.stopWorker(); }
+  }
+});
 
 test('a blob player confirms even a single inferred manifest; VESPER checks only that exact source', async () => {
   const app = load({ 'media-options': { ok: true }, 'media-source-options': checkedSource() });
@@ -2122,6 +2162,28 @@ function parentReply(matches=['1'.repeat(64)]) {
   reply.data.choices[0].hasVideo=true;
   return reply;
 }
+
+test('ordinary object playback retains catalogue recovery after an observed direct source fails', async () => {
+  const direct='https://media.example/observed.mp4', parent='https://catalog.example/video.mpd';
+  const digest=Buffer.from(await webcrypto.subtle.digest('SHA-256',new TextEncoder().encode(direct))).toString('hex');
+  for(const code of ['no-media','protected','site-refused']) {
+    const {app,scope,sender,add}=parentFixture({'media-source-options':req=>req.candidates[0].url===parent
+      ? parentReply() : {ok:false,code},'media-options':{ok:false,code:'no-media'}});
+    try {
+      scope.serviceWorkerPlayback=false;
+      scope.pageUrl=scope.playerPageUrl=sender.url='https://x.com/home';
+      scope.playerUrl='blob:https://x.com/fixture';
+      scope.playerResourceFingerprints=[digest,'1'.repeat(64)];
+      scope.recentAppendFingerprints=['1'.repeat(64)];
+      await add(parent,'dash');
+      await app.onMedia({url:direct,tabId:221,frameId:0,documentId:sender.documentId,method:'GET',statusCode:200,type:'xmlhttprequest',
+        timeStamp:Date.now(),responseHeaders:responseHeaders({'Content-Type':'video/mp4','Content-Length':'500000'})});
+      const result=await app.message({...scope,type:'media-options'},sender);
+      assert.equal(!!result.data?.sourceChoices?.[0]?.requiresPlaybackWitness,code==='no-media',JSON.stringify(result));
+      assert.deepEqual(app.sent.filter(r=>r.type==='media-source-options').map(r=>r.candidates[0].url),code==='no-media'?[direct,parent]:[direct]);
+    } finally {app.stopWorker();}
+  }
+});
 
 test('investigate an observed parent across CDNs, compare both catalogues within two probes, and recheck the specific witness at submission',async()=>{
   const {app,scope,sender,add}=parentFixture({'media-source-options':req=>parentReply(req.candidates[0].kind==='dash'?['1'.repeat(64)]:[]),'media-select':{ok:true}});
