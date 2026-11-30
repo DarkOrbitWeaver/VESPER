@@ -4773,3 +4773,72 @@ test('controlled HTTP discovery retains a multi-hop redirect across intermediate
     }finally{last.stopWorker();}
   }
 });
+
+test('authorized controlled TikTok recovers a declared rendition without a browser redirect, and rechecks the post witness',async()=>{
+  const page='https://www.tiktok.com/@fixture/video/7712183433530871060';
+  const candidate='https://v16-webapp-prime.tiktok.com/video/tos/current/?sig=exact';
+  for(const mode of ['valid','sign-in','disabled','neighbor','foreign-page','changed','submit-changed','protected','refused','mismatch','partial','conflict']){
+    const sender={url:mode==='foreign-page'?'https://www.tiktok.com/@fixture/video/7712183433530871061':page,
+      tab:{id:199},frameId:0,documentId:'declared-post'};
+    const now=Date.now(),scope={pageUrl:page,playerPageUrl:page,playerUrl:'https://www.tiktok.com/video/opaque',
+      playerKey:'player-1',generation:1,mediaChangedAt:now,playerHasMedia:true,multiplePlayers:false,serviceWorkerPlayback:true,
+      playerFacts:{durationSeconds:15.1,height:3816,kind:'video'},
+      postResourceUrls:[mode==='partial'?candidate+'&bytestart=0&byteend=99':mode==='neighbor'?'https://unrelated.example/clip.mp4':candidate]};
+    const code=mode==='sign-in'?'sign-in':mode==='protected'?'protected':mode==='refused'?'site-refused':'source-changed';
+    const app=load({'media-options':{ok:false,code},'media-source-options':checkedSource(mode==='mismatch'?2.07:15.1),'media-select':{ok:true}},
+      {signInPermission:true,prefs:{useSignIn:mode!=='disabled'}});
+    try{
+      const response=(url,tag)=>app.onMedia({url,tabId:199,frameId:0,documentId:sender.documentId,method:'GET',
+        statusCode:200,type:'xmlhttprequest',timeStamp:now,responseHeaders:responseHeaders({'Content-Type':'video/mp4','Content-Length':'500000','ETag':tag})});
+      await response(candidate+'-neighbor','"neighbor"');
+      if(mode==='conflict'){await response(candidate,'"a"');await response(candidate,'"b"');}
+      const options=await app.message({type:'media-options',...scope},sender);
+      const allowed=['valid','sign-in','changed','submit-changed'].includes(mode);
+      assert.equal(options.ok,allowed,mode+': '+JSON.stringify(options));
+      const probes=app.sent.filter(m=>m.type==='media-source-options');
+      assert.deepEqual(probes.map(m=>m.candidates[0].url),allowed||mode==='mismatch'?[candidate]:[],mode);
+      if(!allowed)continue;
+      const source=options.data.sourceChoices[0];
+      assert.equal(source.requiresConfirmation,true);
+      assert.equal(source.requiresPostWitness,true);
+      assert.equal(source.fingerprint,undefined);
+      const selected=await app.message({type:'media-source-select',...scope,
+        ...(mode==='changed'?{postResourceUrls:[candidate+'-changed']}:{}),sourceChoice:source.token},sender);
+      assert.equal(selected.ok,mode!=='changed',mode);
+      if(!selected.ok)continue;
+      const submit=await app.message({type:'media-select',...scope,mediaSession:selected.data.mediaSession,
+        ...(mode==='submit-changed'?{postResourceUrls:[]}:{}),formatChoice:0,mode:'download'},sender);
+      assert.equal(submit.ok,mode!=='submit-changed',mode);
+    }finally{app.stopWorker();}
+  }
+});
+
+test('declared post recovery retains observed byte ranges and invalidates changed extents',async()=>{
+  const page='https://www.tiktok.com/@fixture/video/7712183433530871060';
+  const candidate='https://v16-webapp-prime.tiktok.com/video/tos/current/?sig=exact';
+  for(const changed of [false,true]){
+    const sender={url:page,tab:{id:199},frameId:0,documentId:'declared-range'};
+    const now=Date.now(),scope={pageUrl:page,playerPageUrl:page,playerUrl:'https://www.tiktok.com/video/opaque',
+      playerKey:'player-1',generation:1,mediaChangedAt:now,playerHasMedia:true,multiplePlayers:false,serviceWorkerPlayback:true,
+      playerFacts:{durationSeconds:15.1,height:3816,kind:'video'},postResourceUrls:[candidate]};
+    const app=load({'media-options':{ok:false,code:'source-changed'},'media-range-options':checkedSource(15.1),'media-select':{ok:true}},
+      {signInPermission:true,prefs:{useSignIn:true}});
+    try{
+      const observe=async(start,end)=>app.onMedia({url:candidate+'&bytestart='+start+'&byteend='+end,tabId:199,frameId:0,documentId:sender.documentId,
+        method:'GET',statusCode:200,type:'xmlhttprequest',timeStamp:now,
+        responseHeaders:responseHeaders({'Content-Type':'video/mp4','Content-Length':String(end-start+1)})});
+      await observe(0,99999); await observe(100000,199999);
+      const result=await app.message({type:'media-options',...scope},sender);
+      assert.equal(result.ok,true,JSON.stringify(result));
+      const probe=app.sent.find(m=>m.type==='media-range-options');
+      assert.equal(probe.candidates[0].url,candidate);
+      assert.equal(probe.candidates[0].observedMinimumLength,200000);
+      assert.equal(app.sent.some(m=>m.type==='media-source-options'),false);
+      const selected=await app.message({type:'media-source-select',...scope,sourceChoice:result.data.sourceChoices[0].token},sender);
+      assert.equal(selected.ok,true,JSON.stringify(selected));
+      if(changed)await observe(200000,299999);
+      const submitted=await app.message({type:'media-select',...scope,mediaSession:selected.data.mediaSession,formatChoice:0,mode:'download'},sender);
+      assert.equal(submitted.ok,!changed);
+    }finally{app.stopWorker();}
+  }
+});

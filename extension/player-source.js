@@ -185,5 +185,58 @@ globalThis.VesperPlayerSource = (() => {
       && player.videoWidth === 0 && player.videoHeight === 0 ? 'audio' : 'video';
   }
 
-  return { http, identity, cardPage, kind, playbackKind, isSocialFeedSite, blocksPassiveProbe, instagramPost, isFacebookHost };
+  // Exact already-loaded post declarations, not an arbitrary JSON/URL crawl.
+  function tiktokMediaUrl(value) {
+    const url = http(value);
+    return url?.protocol === 'https:' && !url.port
+      && /(?:^|\.)(?:tiktok\.com|tiktokcdn\.com|tiktokcdn-us\.com|tiktokv\.com)$/i.test(url.hostname)
+      && !/\/(?:aweme\/v1\/play|embed\/v2|player\/v1)(?:\/|$)/i.test(url.pathname)
+      ? url.href : null;
+  }
+
+  function tiktokPostMedia(page, scripts, playbackDuration) {
+    const match = /^tiktok:(\d{10,24})$/.exec(identity(page) || '');
+    if (!match || !Number.isFinite(playbackDuration) || playbackDuration <= 0) return [];
+    const id = match[1], urls = new Set();
+    const add = value => {
+      if (urls.size >= 12) return;
+      const url = tiktokMediaUrl(value);
+      if (url) urls.add(url);
+    };
+    const addresses = value => {
+      if (typeof value === 'string') add(value);
+      else if (Array.isArray(value)) {
+        for (const entry of value.slice(0, 8)) add(typeof entry === 'string' ? entry : entry?.src);
+      } else {
+        const list = value?.UrlList || value?.urlList;
+        if (Array.isArray(list)) for (const entry of list.slice(0, 8)) add(entry);
+      }
+    };
+    for (const name of ['__UNIVERSAL_DATA_FOR_REHYDRATION__', 'SIGI_STATE', '__NEXT_DATA__']) {
+      const raw = scripts(name);
+      if (typeof raw !== 'string' || !raw || raw.length > 2 * 1024 * 1024) continue;
+      let state;
+      try { state = JSON.parse(raw); } catch { continue; }
+      const detail = name === '__UNIVERSAL_DATA_FOR_REHYDRATION__'
+        ? state?.__DEFAULT_SCOPE__?.['webapp.video-detail'] || state?.__DEFAULT_SCOPE__?.['webapp.reflow.video.detail']
+        : name === '__NEXT_DATA__' ? state?.props?.pageProps : state?.VideoPage;
+      if (detail?.statusCode != null && detail.statusCode !== 0) continue;
+      const item = name === 'SIGI_STATE' ? state?.ItemModule?.[id] : detail?.itemInfo?.itemStruct;
+      const video = item?.video;
+      if (item?.id !== id || item.imagePost || !video || !Number.isFinite(video.duration)
+          || video.duration <= 0 || Math.abs(video.duration - playbackDuration) > Math.max(1, playbackDuration * 0.03)) continue;
+      addresses(video.playAddr);
+      addresses(video.downloadAddr);
+      addresses(video.download?.url);
+      if (Array.isArray(video.bitrateInfo)) for (const bitrate of video.bitrateInfo.slice(0, 6)) {
+        const address = bitrate?.PlayAddr || bitrate?.playAddr;
+        if (/bytevc2/i.test(String(bitrate?.CodecType || '') + ' ' + String(address?.UrlKey || ''))) continue;
+        addresses(address);
+      }
+    }
+    return [...urls];
+  }
+
+  return { http, identity, cardPage, kind, playbackKind, isSocialFeedSite, blocksPassiveProbe, instagramPost, isFacebookHost,
+    tiktokMediaUrl, tiktokPostMedia };
 })();

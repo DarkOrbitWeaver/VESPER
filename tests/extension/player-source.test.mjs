@@ -98,3 +98,21 @@ test('a site identity outranks a generic permalink, and malformed input is ignor
   'https://www.dailymotion.com/video/x8abcde');
   assert.equal(cardPage(undefined, origin), null);
 });
+
+test('TikTok browser state yields only the selected post’s legitimate media declarations', () => {
+  const id='7712183433530871060', page='https://www.tiktok.com/@fixture/video/'+id;
+  const url='https://v16-webapp-prime.tiktok.com/video/tos/exact/?sig=one';
+  const mirror='https://v16.tiktokcdn.com/video/mirror?sig=two';
+  const item={id,video:{duration:15,playAddr:[{src:url},{src:'https://evil.test/movie.mp4'}],
+    bitrateInfo:[{CodecType:'h264',PlayAddr:{UrlList:[mirror]}},
+      {CodecType:'bytevc2',PlayAddr:{UrlList:['https://v16.tiktokcdn.com/vvc']}}]}};
+  const script=(value,statusCode=0)=>JSON.stringify({__DEFAULT_SCOPE__:{'webapp.video-detail':{statusCode,itemInfo:{itemStruct:value}}}});
+  const read=(value,status)=>name=>name==='__UNIVERSAL_DATA_FOR_REHYDRATION__'?script(value,status):null;
+  const parse=context.VesperPlayerSource.tiktokPostMedia;
+  assert.deepEqual([...parse(page,read(item),15.1)],[url,mirror]);
+  assert.deepEqual([...parse(page,read({...item,id:'7712183433530871061'}),15.1)],[]);
+  assert.deepEqual([...parse(page,read(item),2.07)],[]);
+  assert.deepEqual([...parse(page,read(item,10216),15.1)],[]);
+  assert.deepEqual([...parse(page,read({...item,imagePost:{}}),15.1)],[]);
+  assert.deepEqual([...parse(page,name=>name==='SIGI_STATE'?JSON.stringify({ItemModule:{[id]:item,other:{...item,id:'other'}}}):null,15.1)],[url,mirror]);
+});

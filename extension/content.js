@@ -2215,6 +2215,7 @@
       playerFragmentUrls: playerWitness?.paths,
       playerCanonicalUrls: playerWitness?.canonicalUrls,
       playerResourceFingerprints: playerWitness?.fingerprints, recentAppendFingerprints: playerWitness?.recent,
+      ...(current && onPlayerPage ? freshPostEvidence(player, targetPage) : {}),
       manifestUrl: bestManifest, manifestOnPlayer: Boolean(bestManifest && attachedManifest),
       workerMediaSource: current && workerMediaSource(player), serviceWorkerPlayback: current && serviceWorkerPlayback(player) });
     if (!isCurrentRequest(request)) {
@@ -2947,6 +2948,17 @@
       ...(alternateList.childElementCount ? [other] : []));
   }
 
+  // Explicitly selected post metadata is an independent rendition hint.
+  function freshPostEvidence(player, page) {
+    if (!player?.isConnected || player.readyState < 2 || player.mediaKeys || protectedVideos.has(player)
+        || !VesperPlayerSource.identity(page)?.startsWith('tiktok:')
+        || hasOtherPlayer(player) || !serviceWorkerPlayback(player)
+        || VesperPlayerSource.identity(pageAddress()) !== VesperPlayerSource.identity(page)
+        || VesperPlayerSource.identity(pageForPlayer(player)) !== VesperPlayerSource.identity(page)) return {};
+    const urls = VesperPlayerSource.tiktokPostMedia(page, id => document.getElementById?.(id)?.textContent, player.duration);
+    return urls.length ? { postResourceUrls: urls } : {};
+  }
+
   function freshParentEvidence(player) {
     const fingerprints = !player.mediaKeys && !protectedVideos.has(player)
       ? playerFragmentWitness(player, playback.get(player)).recent || [] : [];
@@ -2969,6 +2981,7 @@
       serviceWorkerPlayback: serviceWorkerPlayback(panelMedia.player),
       pageUrl: panelMedia.pageUrl, generation: panelMedia.generation, playerKey: panelMedia.playerKey, playerUrl: panelMedia.formatSrc,
       ...(source.requiresPlaybackWitness ? freshParentEvidence(player) : {}),
+      ...(source.requiresPostWitness ? freshPostEvidence(player, lookup.pageUrl) : {}),
       ...(source.requiresConfirmation && !remembered ? {
         workerMediaSource: workerMediaSource(player), manifestUrl: lookup.workerManifest,
         multiplePlayers: hasOtherPlayer(player)
@@ -2989,6 +3002,7 @@
       if (fingerprint && !source.requiresConfirmation) chosenSources.set(player, { targetKey, fingerprint });
       else chosenSources.delete(player);
       formats.requiresPlaybackWitness = source.requiresPlaybackWitness;
+      formats.requiresPostWitness = source.requiresPostWitness;
       formats.fromSourceChoice = true;
       formats.playerLive = playerLive || formats.isLive === true;
       const restored = restorePickerDraft(formats, targetKey, player);
@@ -3030,6 +3044,7 @@
       : { type: 'media-select', caseId: lookup.caseId, attempt: lookup.submitAttempt, mediaSession: formats.mediaSession, formatChoice, mode, ...intent,
         pageUrl: panelMedia.pageUrl, generation: panelMedia.generation, playerKey: panelMedia.playerKey, playerUrl: panelMedia.formatSrc,
         ...(formats.requiresPlaybackWitness ? freshParentEvidence(lookup.player) : {}),
+        ...(formats.requiresPostWitness ? freshPostEvidence(lookup.player, lookup.pageUrl) : {}),
         workerMediaSource: worker, manifestUrl: workerManifest, multiplePlayers: hasOtherPlayer(lookup.player),
         serviceWorkerPlayback: serviceWorkerPlayback(lookup.player) });
     if (!isCurrentRequest(request)) {

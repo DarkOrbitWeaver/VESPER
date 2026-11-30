@@ -493,6 +493,9 @@ const parentSetDigest = sources => evidenceDigest(JSON.stringify(sources.map(ite
   [evidenceSignature(item),item.conflictingValidator===true]).sort()));
 
 async function formatEvidence(selection, selectedEvidence) {
+  if (selection.postDeclaration) return { kind:'post-declaration', postDigest:selection.postDigest,
+    independentObject:true, independentDirect:selection.independentDirect === true,
+    independentControlled:true, independentSinglePlayer:true, signed:true, postEvidence:selection.postEvidence };
   if (selection.workerDeclaration) return { kind: 'worker-declaration', digest: await evidenceDigest(selection.url) };
   if (selection.workerObserved) return { kind: 'worker-observed', digest: await evidenceDigest(selection.workerEvidence),
     changedAt: selection.workerChangedAt, player: selection.workerPlayerFacts };
@@ -525,6 +528,17 @@ async function matchesFormatEvidence(guard, message, sender) {
   if (guard.redirectDigest) {
     const redirect=await currentMediaRedirect(message,sender);
     if (!redirect || await evidenceDigest(redirect.target)!==guard.redirectDigest) return false;
+  }
+  if (guard.kind === 'post-declaration') {
+    const page = mediaPage(message, sender);
+    if (!page || !await signInEnabled()) return false;
+    const state = await tabState(sender.tab.id);
+    for (const url of postDeclarationUrls(message,sender,page)) {
+      if (matchesNeverCaptureHost({url,referrer:sender.url}) || await evidenceDigest(url)!==guard.postDigest) continue;
+      const candidate=declaredPostCandidate(url,state.sources,sender);
+      return !!candidate && await evidenceDigest(evidenceSignature(candidate))===guard.postEvidence;
+    }
+    return false;
   }
   if (guard.kind === 'independent-post')
     return message.serviceWorkerPlayback === true
@@ -1480,6 +1494,7 @@ function rememberSourceSelections(sources, context) {
       rangeResource: source.rangeResource, querySlice: source.querySlice, rangeStart: source.rangeStart, rangeEnd: source.rangeEnd,
       wholeRepresentation: source.wholeRepresentation, group: source.group,
       sliceEvidence: source.sliceEvidence, experienceCase: source.experienceCase, parentWitnesses:source.parentWitnesses,
+      postDeclaration:source.postDeclaration === true, postDigest:source.postDigest, postEvidence:source.postEvidence,
       redirectDigest:source.redirectDigest || source.group?.find(item=>item.redirectDigest)?.redirectDigest, missedPost:source.missedPost,
       workerDeclaration: source.workerDeclaration === true, workerObserved: source.workerObserved === true,
       expires: now + 60_000, verified: context.signed ? undefined : source.verified,
@@ -1498,6 +1513,7 @@ function rememberSourceSelections(sources, context) {
       : sourceLabel({ ...source, token });
     if (context.independentObject) {
       if(source.parentWitnesses)label.requiresPlaybackWitness=true;
+      if(source.postDeclaration)label.requiresPostWitness=true;
       delete label.fingerprint;
       label.requiresConfirmation = label.independentConfirmation = true;
       label.displayDetail = [label.displayDetail, 'Unconfirmed player match'].filter(Boolean).join(' · ');
@@ -2035,6 +2051,37 @@ async function recoverObservedParent(message,sender,page,player,state,trace) {
   })}};
 }
 
+// A site-declared independent rendition is not the service worker's bytes.
+function postDeclarationUrls(message,sender,page) {
+  if (message.prefetch === true || sender.tab?.incognito || message.serviceWorkerPlayback !== true
+      || message.multiplePlayers !== false || !/^tiktok:\d{10,24}$/.test(VesperPlayerSource.identity(page?.href)||'')
+      || VesperPlayerSource.identity(sender.url) !== VesperPlayerSource.identity(page.href)
+      || !Array.isArray(message.postResourceUrls)) return [];
+  return [...new Set(message.postResourceUrls.slice(0,12).map(VesperPlayerSource.tiktokMediaUrl)
+    .filter(url=>url && VesperBrowserBody.eligibleHttpMedia(url) && byteSliceFamily(url)===url
+      && (VesperEvidenceGraph.expiresAt(url)??Infinity)>Date.now()))];
+}
+
+// Preserve observed extent/validator constraints for a declared rendition.
+// An unusable or contradictory observed family must not become an unconstrained URL probe.
+function declaredPostCandidate(url,sources,sender) {
+  const now=Date.now();
+  const family=sources.filter(item=>item.documentId===sender.documentId && (item.frameId??0)===(sender.frameId??0)
+    && item.seen>=now-sourceLifetime(item) && item.seen<=now+1000 && byteSliceFamily(item.url)===url);
+  if (family.some(item=>item.conflictingValidator || item.unexpectedRange)) return null;
+  if (!family.length) return {url,kind:'direct',mime:'video/mp4',seen:now};
+  const whole=family.find(item=>item.url===url && isWholeDirectSource(item));
+  const ranges=family.filter(item=>item.rangeResource || item.querySlice);
+  if (ranges.length) {
+    const ranged=observedSliceCandidates(family,new Set(family.map(item=>item.url))).find(item=>item.url===url);
+    if (!ranged || whole && (ranged.bytes!=null && ranged.bytes!==whole.bytes
+        || ranged.validator && whole.validator && ranged.validator!==whole.validator
+        || ranged.minimumLength>whole.bytes)) return null;
+    return ranged;
+  }
+  return whole || family.find(item=>item.url===url && isRangedMediaCandidate(item)) || null;
+}
+
 async function independentObjectOptions(message, sender, page, player, missedPost = null, requireExact = false) {
   const trace = developmentDiagnosticsEnabled() && !sender.tab?.incognito && message.prefetch !== true
     ? (code, facts, resource) => developmentStep(message, sender, page, 'independent-object', code, facts, resource) : null;
@@ -2102,6 +2149,20 @@ async function independentObjectOptions(message, sender, page, player, missedPos
   }
   trace?.('object-candidates-filtered', { responses: state.sources.length, scoped: scoped.length, candidates: candidates.length,
     exactMatches: exact.size, paths: paths.size, directMatches: direct ? sliceWitnesses.size : 0, redirected:!!redirect, worker });
+  // Try already-loaded, exact-post declarations only after stronger evidence
+  // is absent, with signed-in permission and explicit source confirmation.
+  if (!candidates.length && direct && player.kind === 'video' && await signInEnabled()) {
+    const declared = postDeclarationUrls(message,sender,page).filter(url=>url!==direct.href
+      && !matchesNeverCaptureHost({url,referrer:sender.url}));
+    const observed = new Set(scoped.filter(recent).map(item=>byteSliceFamily(item.url)));
+    const ordered = [...declared.filter(url=>observed.has(url)),...declared.filter(url=>!observed.has(url))];
+    for (const url of ordered) {
+      if (candidates.length>=VERIFY_LIMIT) break;
+      const candidate=declaredPostCandidate(url,state.sources,sender);
+      if (candidate) candidates.push({...candidate,postDeclaration:true,postDigest:await evidenceDigest(url),
+        postEvidence:await evidenceDigest(evidenceSignature(candidate))});
+    }
+  }
   if(!candidates.length) return requireExact ? null : recoverObservedParent(message,sender,page,player,state,trace);
   if (redirect) {
     const digest=await evidenceDigest(redirect.target);
@@ -2110,7 +2171,7 @@ async function independentObjectOptions(message, sender, page, player, missedPos
         candidates[i]={...candidates[i],redirectDigest:digest};
   }
   const identity=VesperPlayerSource.identity(page.href);
-  let ranked=groupObservedAssets(rankObservedSources(candidates,changedAt,new Set(),fragments,exact),identity,message.multiplePlayers === false);
+  let ranked=candidates[0]?.postDeclaration ? candidates : groupObservedAssets(rankObservedSources(candidates,changedAt,new Set(),fragments,exact),identity,message.multiplePlayers === false);
   // Transfer learning at the transport-shape level: only weak candidates may
   // be reordered. The model cannot change admission or select an identity.
   const shape = item => item.group?.length > 1 ? 'group' : item.sliceEvidence ? 'slice'
@@ -2130,7 +2191,7 @@ async function independentObjectOptions(message, sender, page, player, missedPos
   trace?.('independent-probe-budget', { ranked:ranked.length, budget:VERIFY_LIMIT, eligible:Math.min(ranked.length,VERIFY_LIMIT) });
   const options=ranked.filter(item=>!(item.group||[item]).some(member=>matchesNeverCaptureHost({url:member.url,referrer:sender.url}))).slice(0,VERIFY_LIMIT);
   const auth=await mediaAuthorization(page.href,sender,{userGesture:true,candidateUrls:options.flatMap(item=>(item.group||[item]).map(member=>member.url))});
-  if(requireExact && !auth.authorized) return null;
+  if((requireExact || options.some(item=>item.postDeclaration)) && !auth.authorized) return null;
   const checked=await verifyObservedSerial(options,{auth,pageUrl:page.href,title:message.title,tab,
     deadline:Date.now()+VERIFY_DEADLINE_MS, trace, allowIndependentAlternatives:true,
     expectedPlaybackDuration:weak ? player.durationSeconds : undefined,
@@ -2856,8 +2917,8 @@ async function selectMediaSource(message, sender) {
       && source.validator === selected.validator && source.bytes === selected.bytes && source.mime === selected.mime));
   const selectedEvidence = (selection.group || [selection]).flatMap(item =>
     item.sliceEvidence?.map(source => ({...source, sliceWitness:true})) || [item]);
-  const pinned = await pinnedObjectEvidence(selection);
-  if (!pinned && !selectedEvidence.every(current)) return refuse('witness-changed');
+  const pinned = selection.postDeclaration ? null : await pinnedObjectEvidence(selection);
+  if (!selection.postDeclaration && !pinned && !selectedEvidence.every(current)) return refuse('witness-changed');
   if (selection.workerObserved) {
     const stillEligible = workerObservedCandidates(state.sources, selection.documentId, selection.frame,
       selection.workerChangedAt, now, selection.workerPlayerFacts);
@@ -2885,6 +2946,7 @@ async function selectMediaSource(message, sender) {
   if (!await matchesFormatEvidence(guard, message, sender)) return refuse('guard-changed');
   const auth = selection.parentWitnesses ? {} : await mediaAuthorization(page.href, sender, { userGesture: true,
     candidateUrls: (selection.group || [selection]).map(source => source.url) });
+  if (selection.postDeclaration && !auth.authorized) return refuse('sign-in-changed');
   // Signed choices get a fresh check so changing sign-in permissions cannot reuse the earlier session.
   const expiry = Date.parse(selection.verified?.data?.formatsExpireAt || '');
   const reusable = !selection.signed && !auth.authorized && selection.verified?.ok && (!Number.isFinite(expiry) || expiry > now);
