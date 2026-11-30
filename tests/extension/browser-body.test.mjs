@@ -419,7 +419,34 @@ test('local media inspection distinguishes readable finite files from MediaSourc
   assert.equal(await body.inspectLocalMedia('https://media.test/file.mp4', origin, async () => assert.fail('No speculative HTTP request')), null);
 });
 
- test('same-origin media replay omits cookies unless the proof explicitly allows sign-in', async () => {
+test('an untyped finite playback Blob is admitted by a bounded container prefix and pinned for copy',async()=>{
+  const bytes=source.slice();
+  bytes.set([0,0,0,24,102,116,121,112,105,115,111,109,0,0,0,0],0);
+  const fetcher=async(url,opts)=>{
+    assert.equal(url,blobUrl);
+    if(opts.headers?.Range){
+      assert.equal(opts.headers.Range,'bytes=0-127');
+      return new Response(bytes.slice(0,128),{status:206,headers:{'Content-Range':'bytes 0-127/'+bytes.length,'Content-Length':'128','Content-Type':'application/octet-stream'}});
+    }
+    return response(bytes,bytes.length,'application/octet-stream');
+  };
+  assert.equal(await body.inspectLocalMedia(blobUrl,origin,fetcher),null);
+  const proof=await body.inspectLocalMedia(blobUrl,origin,fetcher,'video');
+  assert.equal(proof.mime,'video/mp4');
+  assert.equal(proof.sniffed,true);
+  const b=bridge();
+  await copy(b,{fetcher,localMediaProof:proof});
+  assert.equal(b.messages[0].mediaCheck,'mp4');
+  assert.deepEqual(Buffer.concat(b.chunks),Buffer.from(bytes));
+  const changed=bridge();
+  await assert.rejects(copy(changed,{fetcher,localMediaProof:{...proof,sizeBytes:bytes.length-1}}),/changed/);
+  assert.equal(changed.launched,false);
+  assert.equal(await body.inspectLocalMedia(blobUrl,origin,async(_url,opts)=>opts.headers?.Range
+    ? new Response(source.slice(0,128),{status:206,headers:{'Content-Range':'bytes 0-127/'+bytes.length,'Content-Length':'128'}})
+    :response(bytes,bytes.length,'application/octet-stream'),'video'),null);
+});
+
+test('same-origin media replay omits cookies unless the proof explicitly allows sign-in', async () => {
   const url=origin+'/movie.mp4';
   for (const credentials of [undefined,'omit','same-origin']) {
     const b=bridge();

@@ -2182,11 +2182,13 @@
         && current && !activeBrowserCopy && !player.mediaKeys && !protectedVideos.has(player)
         && playerFacts?.live !== true) {
       let original = formats?.browserBodyAvailable === true ? formats.browserBodyFormat : null;
-      let mseExportTracks = null;
+      let mseExportTracks = null, localMediaProof = null;
       if (!original && missingFormats && ['no-media', 'no-reusable-source', 'browser-context', 'unavailable',
           'site-refused', 'source-changed', 'source-expired', 'source-unavailable', 'sign-in', 'unsupported', 'network'].includes(result?.code)) {
         attemptedBody = true;
-        original = await globalThis.VesperBrowserBody?.inspectLocalMedia(src, location.origin);
+        original = await globalThis.VesperBrowserBody?.inspectLocalMedia(src, location.origin,undefined,
+          player.readyState>=1 && playerFacts?.durationSeconds>0 ? playerFacts.kind : null);
+        localMediaProof = original;
         if (!isCurrentRequest(request)) {
           void reportMediaFailure('binding', result?.code || 'source-changed', lookup, { refresh, quick, attemptedBody }, currentWitness);
           return;
@@ -2211,7 +2213,7 @@
         formats = {
           browserBody: true,
           browserBodyProof: formats?.browserBodyProof || null,
-          mseExportTracks,
+          mseExportTracks, localMediaProof,
           title: formats?.title || title,
           choices: [{
             index: 0, label: mseExportTracks ? 'Playback copy' : audio ? 'Original audio' : 'Original quality',
@@ -2333,7 +2335,8 @@
             throw Object.assign(new Error('No verified browser file is available.'), { code: reply?.code || 'proof-unavailable' });
           mediaProof = reply.data;
         }
-        receipt = await VesperBrowserBody.copyBlob({ ...options, url: src, origin: location.origin, mediaProof });
+        receipt = await VesperBrowserBody.copyBlob({ ...options, url: src, origin: location.origin, mediaProof,
+          localMediaProof:formats.localMediaProof });
       }
       noteBrowserCopy(copy.panelMedia.caseId, copy.panelMedia.copyAttempt, 'browser-copy', receipt);
       if (copy.request === panelRequest && isCurrentRequest(copy.request))

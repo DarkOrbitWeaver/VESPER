@@ -5,17 +5,13 @@ using System.Text.Json;
 namespace Vesper.Intelligence;
 
 /// <summary>
-/// Calibrated online Bayesian Bandit (Beta-Bernoulli UCB/Thompson posterior with exponential half-life decay)
-/// combined with L2-regularized sign-constrained online logistic weight adaptation over verified outcomes.
-/// Learns route reliability, CDN header/cookie policies, and source-association weights locally without cloud telemetry.
+/// Bounded local route-health estimates with a decaying Beta-Bernoulli UCB posterior.
 /// </summary>
 public sealed class OnlineLearner
 {
     private const int MaxArms = 512;
     private const double HalfLifeHours = 168.0; // 7-day exponential half-life so site changes heal automatically
     private const double MaxEffectiveObservations = 32.0;
-    private const double LearningRate = 0.06;
-    private const double L2Regularization = 0.02;
 
     public sealed record ArmPosterior(double Alpha, double Beta, double AvgThroughputBps, long UpdatedUnixMs)
     {
@@ -29,7 +25,6 @@ public sealed class OnlineLearner
         public string Salt { get; set; } = Guid.NewGuid().ToString("N");
         public Dictionary<string, ArmPosterior> Arms { get; set; } = new(StringComparer.Ordinal);
         public Dictionary<string, long> Receipts { get; set; } = new(StringComparer.Ordinal);
-        public Dictionary<string, double> SourceWeightDeltas { get; set; } = new(StringComparer.Ordinal);
     }
 
     private readonly object _gate = new();
@@ -104,53 +99,6 @@ public sealed class OnlineLearner
         }
     }
 
-    /// <summary>Pairwise online logistic update from a verified source outcome vs rejected competitors.</summary>
-    public void UpdateSourceWeights(RankingModel baseModel, RankingCandidate verifiedWinner, IReadOnlyList<RankingCandidate> competitors)
-    {
-        if (competitors.Count == 0) return;
-        lock (_gate)
-        {
-            RankingModel active = baseModel.WithOnlineAdjustments(_state.SourceWeightDeltas);
-            foreach (RankingCandidate other in competitors)
-            {
-                if (other.Id == verifiedWinner.Id) continue;
-                double diffDot = 0;
-                foreach (string feature in FeatureSchema.SourceAssociation.Features)
-                {
-                    double w = active.Weights[feature];
-                    double xWin = Val(verifiedWinner, feature);
-                    double xLose = Val(other, feature);
-                    diffDot += w * (xWin - xLose);
-                }
-                double prob = 1.0 / (1.0 + Math.Exp(-Math.Clamp(diffDot, -20, 20)));
-                double err = 1.0 - prob;
-                foreach (string feature in FeatureSchema.SourceAssociation.Features)
-                {
-                    double diff = Val(verifiedWinner, feature) - Val(other, feature);
-                    if (Math.Abs(diff) < 1e-9) continue;
-                    double currentDelta = _state.SourceWeightDeltas.GetValueOrDefault(feature, 0.0);
-                    double nextDelta = currentDelta + LearningRate * (err * diff - L2Regularization * currentDelta);
-                    nextDelta = Math.Clamp(nextDelta, -4.0, 4.0);
-                    double effective = baseModel.Weights[feature] + nextDelta;
-                    if (FeatureSchema.SourceAssociation.Negative.Contains(feature) && effective > 0)
-                        nextDelta = -baseModel.Weights[feature];
-                    else if (!FeatureSchema.SourceAssociation.Negative.Contains(feature) && effective < 0)
-                        nextDelta = -baseModel.Weights[feature];
-                    _state.SourceWeightDeltas[feature] = Math.Round(nextDelta, 5);
-                }
-            }
-            SaveToDiskLocked();
-        }
-    }
-
-    public IReadOnlyDictionary<string, double> GetSourceWeightDeltas()
-    {
-        lock (_gate) return new Dictionary<string, double>(_state.SourceWeightDeltas, StringComparer.Ordinal);
-    }
-
-    private static double Val(RankingCandidate c, string feature) =>
-        c.Facts.TryGetValue(feature, out double? v) && v is { } d && double.IsFinite(d) ? Math.Clamp(d, 0, 1) : 0;
-
     private ArmPosterior GetDecayedLocked(string key, long nowMs)
     {
         if (!_state.Arms.TryGetValue(key, out ArmPosterior? prior))
@@ -183,7 +131,7 @@ public sealed class OnlineLearner
             FileInfo info = new(_persistencePath);
             if (info.Length is <= 0 or > 1024 * 1024) return;
             var loaded = JsonSerializer.Deserialize<PersistedState>(File.ReadAllText(_persistencePath, Encoding.UTF8));
-            if (loaded is not { Salt.Length: >= 8 and <= 64 } || loaded.Arms is null || loaded.SourceWeightDeltas is null)
+            if (loaded is not { Salt.Length: >= 8 and <= 64 } || loaded.Arms is null)
                 return;
             // A corrupt or edited local file must not inject arbitrary keys,
             // non-finite weights, or an unbounded number of outcomes.
@@ -198,10 +146,6 @@ public sealed class OnlineLearner
             loaded.Receipts = (loaded.Receipts ?? new()).Where(pair => pair.Key.Length == 24 && pair.Key.All(Uri.IsHexDigit)
                 && pair.Value >= 0 && pair.Value <= DateTimeOffset.MaxValue.ToUnixTimeMilliseconds())
                 .OrderByDescending(pair => pair.Value).Take(1024).ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal);
-            loaded.SourceWeightDeltas = loaded.SourceWeightDeltas.Where(pair =>
-                FeatureSchema.SourceAssociation.Features.Contains(pair.Key)
-                && double.IsFinite(pair.Value) && Math.Abs(pair.Value) <= 4)
-                .ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal);
             _state = loaded;
         }
         catch { }

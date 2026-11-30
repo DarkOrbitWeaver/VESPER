@@ -493,6 +493,7 @@ public sealed class BrowserBridgeTests
         Directory.CreateDirectory(downloads);
         using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(4));
         CancellationToken ct = deadline.Token;
+        string? draftReference = Environment.GetEnvironmentVariable("VESPER_QA_LOCAL_DRAFT");
         bool generatedReference = Environment.GetEnvironmentVariable("VESPER_QA_GENERATED_REFERENCE") == "1";
         string? generatedPath = generatedReference ? Path.Combine(root, "generated-source.zip") : null;
         bool socialReference = Environment.GetEnvironmentVariable("VESPER_QA_SOCIAL_REFERENCE") == "1";
@@ -547,7 +548,15 @@ public sealed class BrowserBridgeTests
                 while ((snapshot = engine.Snapshot(job))?.State is not (JobState.Completed or JobState.NeedsAttention or JobState.Failed or JobState.NeedsLink))
                     await Task.Delay(50, ct);
                 Assert.True(snapshot.State == JobState.Completed, snapshot.Message);
-                if (generatedPath is not null)
+                if (draftReference is not null)
+                {
+                    byte[] expected = await File.ReadAllBytesAsync(draftReference, ct);
+                    Assert.Equal(JobKind.BrowserStream, snapshot.Kind);
+                    Assert.Equal(expected, await File.ReadAllBytesAsync(snapshot.FinalPath!, ct));
+                    Assert.Equal(".mp4", Path.GetExtension(snapshot.FinalPath));
+                    Console.WriteLine($"Local draft: {expected.Length} exact media bytes published by VESPER.");
+                }
+                else if (generatedPath is not null)
                 {
                     byte[] expected = await File.ReadAllBytesAsync(generatedPath, ct);
                     Assert.Equal(expected, await File.ReadAllBytesAsync(snapshot.FinalPath!, ct));

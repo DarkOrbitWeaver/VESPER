@@ -264,7 +264,8 @@ public sealed class DefaultMediaResolver : IMediaResolver, IDisposable
         string receiptKey = request.Url.GetComponents(UriComponents.HttpRequestUrl, UriFormat.UriEscaped);
         var matches = _descriptors.Where(descriptor => descriptor.Matches(request.Url)).ToArray();
         bool hasAlternative = matches.Length >= 2 && matches[0].Id == "declarative-pack";
-        if (hasAlternative)
+        bool learnRoutes = hasAlternative && !request.AuthContext.HasCredentials && request.Browser is null;
+        if (learnRoutes)
         {
             string? preferred = _routeLearner.Value.SelectBestRoute(healthScope,
                 [matches[1].Id, matches[0].Id], svc.Now);
@@ -318,10 +319,11 @@ public sealed class DefaultMediaResolver : IMediaResolver, IDisposable
         }
 
         // Health measures usable discovery, not player identity. Count structural misses only when another route works.
-        if (winner is not null && result.IsSuccess && result.Item?.Representations.Count > 0)
+        if (learnRoutes && winner is not null && (winner == matches[0].Id || winner == matches[1].Id)
+            && result.IsSuccess && result.Item?.Representations.Count > 0)
         {
             _routeLearner.Value.RecordRouteOutcome(healthScope, winner, true, now: svc.Now, receiptKey: receiptKey);
-            foreach (string missed in structuralMisses.Where(route => route != winner))
+            foreach (string missed in structuralMisses.Where(route => route != winner && (route == matches[0].Id || route == matches[1].Id)))
                 _routeLearner.Value.RecordRouteOutcome(healthScope, missed, false, now: svc.Now, receiptKey: receiptKey);
         }
         if (cacheable && result.IsSuccess) _cache!.Set(cacheKey, result, svc.Now, _options.CacheTtl);

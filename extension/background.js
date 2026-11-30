@@ -523,7 +523,7 @@ async function matchesFormatEvidence(guard, message, sender) {
   if (sender.tab?.incognito && guard.kind.startsWith('worker-')) return false;
   if (!await refreshNeverCaptureHosts() || matchesNeverCaptureHost({url:mediaPage(message, sender)?.href,referrer:sender.url})) return false;
   if (guard.redirectDigest) {
-    const redirect=currentMediaRedirect(message,sender);
+    const redirect=await currentMediaRedirect(message,sender);
     if (!redirect || await evidenceDigest(redirect.target)!==guard.redirectDigest) return false;
   }
   if (guard.kind === 'independent-post')
@@ -1172,17 +1172,20 @@ async function pruneObservedSources() {
     if (!key.startsWith('tab:') || !/^tab:\d+$/.test(key)) continue;
     const tabId = Number(key.slice(4));
     await inTabOrder(tabId, async () => {
-      const state = (await chrome.storage.session.get(key))[key];
+      const state = tabStates.get(tabId) || (await chrome.storage.session.get(key))[key];
       if (!state || typeof state !== 'object') return;
       state.sources = pruneSourceList(state.sources, now);
+      state.redirects = pruneRedirects(state.redirects,now);
       tabStates.set(tabId, state);
       await chrome.storage.session.set({ [key]: state });
     });
   }
   await enforceSourceBudget();
   let nextExpiry = Infinity;
-  for (const state of tabStates.values())
+  for (const state of tabStates.values()) {
     for (const source of state.sources || []) nextExpiry = Math.min(nextExpiry, source.seen + sourceLifetime(source));
+    for (const row of state.redirects || []) nextExpiry=Math.min(nextExpiry,row.seen+120000);
+  }
   if (Number.isFinite(nextExpiry)) {
     await chrome.alarms.create(SOURCE_EXPIRY_ALARM, { when: Math.max(Date.now() + 30_000, nextExpiry) });
     sourceExpiryScheduled = true;
@@ -1356,6 +1359,7 @@ async function tabState(tabId, { skipSourceLoad = false } = {}) {
 
 async function saveTabState(tabId, state, { force = false } = {}) {
   state.sources = pruneSourceList(state.sources);
+  if(state.redirects)state.redirects=pruneRedirects(state.redirects);
   tabStates.set(tabId, state);
   const now = Date.now();
   const lastWrite = tabStateWrites.get(tabId) || 0;
@@ -1388,7 +1392,7 @@ function isYouTubePage(page) {
   return /(?:^|\.)(?:youtube\.com|youtube-nocookie\.com|youtu\.be)$/i.test(page.hostname);
 }
 
-async function addSource(tabId, source) {
+async function addSource(tabId, source, redirect = null) {
   const url = VesperPlayerSource.http(source.url);
   if (!Number.isSafeInteger(tabId) || tabId < 0 || !source.documentId || !url
       || isMediaSegment(url.pathname) || !Number.isFinite(source.seen ?? Date.now())) return;
@@ -1411,7 +1415,8 @@ async function addSource(tabId, source) {
     const latest = previous && previous.seen > seen ? previous : { ...previous, ...source, seen };
     state.sources.push({ ...latest, conflictingValidator });
     state.sources.sort((a, b) => a.seen - b.seen);
-    await saveTabState(tabId, state);
+    if(redirect)await recordRedirect(state,redirect);
+    await saveTabState(tabId, state,{force:!!redirect});
     await scheduleSourceExpiry();
   });
   await enforceSourceBudget();
@@ -1494,7 +1499,8 @@ function rememberSourceSelections(sources, context) {
 
 // Redirect association is a candidate hint, not proof of playback bytes.
 // Only actual GET redirect events and their final successful media response
-// may create a binding. It stays in memory and is scoped to one document.
+// may create a binding. Completed associations survive worker suspension in
+// session storage as digests; no additional signed resource URLs are retained.
 function mediaRedirectScope(details) {
   return !details.incognito && Number.isSafeInteger(details.tabId) && details.tabId >= 0
     && typeof details.documentId === 'string' && details.documentId
@@ -1508,6 +1514,30 @@ function rememberMediaRedirect(map,key,row,ttl) {
   map.delete(key);
   while (map.size >= 128) map.delete(map.keys().next().value);
   map.set(key,row);
+}
+function pruneRedirects(rows, now=Date.now()) {
+  return (Array.isArray(rows)?rows:[]).filter(row=>Number.isFinite(row.seen)
+    && row.seen>=now-120000 && row.seen<=now+1000).slice(-16);
+}
+async function recordRedirect(state,row) {
+    const origin=await evidenceDigest(row.origin), target=await evidenceDigest(row.target);
+    const rows=pruneRedirects(state.redirects);
+    const match=item=>item.document===row.document && item.frame===row.frame && item.origin===origin;
+    const previous=rows.find(match);
+    // A completion after restart must not resurrect an invalidated chain.
+    if(previous && previous.seen>row.seen || row.complete &&
+      (!previous || previous.requestId!==row.requestId || previous.target!==target))return;
+    state.redirects=[...rows.filter(item=>!match(item)),{origin,target,document:row.document,
+      frame:row.frame,requestId:row.requestId,seen:row.seen,complete:row.complete}].slice(-16);
+}
+async function saveRedirect(row) {
+  await ensureObservedSourcesLoaded();
+  return inTabOrder(row.tab,async()=>{
+    const state=await tabState(row.tab,{skipSourceLoad:true});
+    await recordRedirect(state,row);
+    await saveTabState(row.tab,state,{force:true});
+    await scheduleSourceExpiry();
+  });
 }
 function observeMediaRedirect(details) {
   if (!mediaRedirectScope(details) || capturePaused === true
@@ -1527,9 +1557,11 @@ function observeMediaRedirect(details) {
     mediaRedirectRequests.delete(details.requestId);return;
   }
   mediaRedirectBindings.delete(key);
-  if (hops>5) { mediaRedirectRequests.delete(details.requestId); return; }
   const chain={tab:details.tabId,document:details.documentId,frame:details.frameId??0,origin,
     target:to.href,seen:details.timeStamp,hops,requestId:details.requestId,complete:false};
+  // Persist invalidation as well as completion, including rejected overlong chains.
+  void saveRedirect(chain).catch(()=>{});
+  if (hops>5) { mediaRedirectRequests.delete(details.requestId); return; }
   rememberMediaRedirect(mediaRedirectRequests,details.requestId,chain,30000);
   rememberMediaRedirect(mediaRedirectBindings,key,chain,120000);
 }
@@ -1544,16 +1576,37 @@ function finishMediaRedirect(details) {
   const key=redirectBindingKey(chain.tab,chain.document,chain.frame,chain.origin);
   const active=mediaRedirectBindings.get(key);
   if(active?.requestId!==details.requestId || active.target!==chain.target)return;
-  rememberMediaRedirect(mediaRedirectBindings,key,{...chain,seen:details.timeStamp,complete:true},120000);
+  const completed={...chain,seen:details.timeStamp,complete:true};
+  rememberMediaRedirect(mediaRedirectBindings,key,completed,120000);
+  return completed;
 }
-function currentMediaRedirect(message,sender) {
-  const original=VesperPlayerSource.http(message.playerUrl);
-  if (!original || !sender.documentId) return null;
-  const row=mediaRedirectBindings.get(redirectBindingKey(sender.tab?.id,sender.documentId,sender.frameId,original.href));
-  const now=Date.now();
-  return row?.complete===true && row.seen>=Math.max(now-120000,Number.isFinite(message.mediaChangedAt)?message.mediaChangedAt-15000:0) && row.seen<=now+1000
-    && !matchesNeverCaptureHost({url:original.href,referrer:sender.url})
-    && !matchesNeverCaptureHost({url:row.target,referrer:sender.url}) ? row : null;
+async function currentMediaRedirect(message,sender) {
+  const original=VesperPlayerSource.http(message.playerUrl),tab=sender.tab?.id;
+  if (!original || !sender.documentId || !Number.isSafeInteger(tab) || sender.tab?.incognito
+      || !Number.isFinite(message.mediaChangedAt) || message.mediaChangedAt<=0
+      || matchesNeverCaptureHost({url:original.href,referrer:sender.url})) return null;
+  await ensureObservedSourcesLoaded();
+  await sourceWrites.get(tab)?.catch(()=>{});
+  const state=await tabState(tab),now=Date.now(),origin=await evidenceDigest(original.href);
+  const live=mediaRedirectBindings.get(redirectBindingKey(tab,sender.documentId,sender.frameId,original.href));
+  const row=pruneRedirects(state.redirects,now).find(item=>item.document===sender.documentId
+    && item.frame===(sender.frameId??0) && item.origin===origin);
+  if(!row?.complete || live && (!live.complete || live.requestId!==row.requestId)
+      || row.seen<message.mediaChangedAt-15000)return null;
+  // Require the actual final response to remain in the ordinary scoped source
+  // ledger. A digest alone never grants permission to replay a URL.
+  for(const item of state.sources) {
+    if(item.documentId!==sender.documentId || (item.frameId??0)!==(sender.frameId??0)
+        || item.seen<row.seen || item.conflictingValidator
+        || matchesNeverCaptureHost({url:item.url,referrer:sender.url}))continue;
+    if(await evidenceDigest(item.url)===row.target){
+      const latest=mediaRedirectBindings.get(redirectBindingKey(tab,sender.documentId,sender.frameId,original.href));
+      if(latest && (!latest.complete || latest.requestId!==row.requestId))return null;
+      if(!state.redirects?.includes(row) || !state.sources.includes(item))return null;
+      return {...row,target:item.url};
+    }
+  }
+  return null;
 }
 chrome.webRequest.onBeforeRedirect.addListener(observeMediaRedirect,
   {urls:['http://*/*','https://*/*'],types:['media']});
@@ -1597,7 +1650,7 @@ const observeMediaResponse = (details) => {
   const querySlice = !!slice && (contentLength === null || contentLength === slice.end - slice.start + 1);
   const binaryRange = binary && !!(validRange || querySlice);
   if (!isPlaylist && !(details.type === 'media' || DIRECT.test(details.url) || /^(?:audio|video)\//i.test(type) || binaryRange)) return;
-  finishMediaRedirect(details);
+  const redirect=finishMediaRedirect(details);
   return addSource(details.tabId, {
     url: details.url,
     kind: VesperPlayerSource.kind(details.url, type), mime, bytes, validator,
@@ -1620,7 +1673,7 @@ const observeMediaResponse = (details) => {
     unexpectedRange: details.statusCode === 200 && !!range,
     requestType: details.type, ...(details.typedManifest ? { typedManifest: true } : {}),
     documentId: details.documentId, frameId: details.frameId, seen: details.timeStamp
-  }).catch(() => {});
+  },redirect).catch(() => {});
  };
 chrome.webRequest.onResponseStarted.addListener(observeMediaResponse,
   { urls: ['http://*/*', 'https://*/*'], types: ['media'] }, ['responseHeaders']);
@@ -1977,7 +2030,7 @@ async function independentObjectOptions(message, sender, page, player, missedPos
   // Never substitute another source when a current observation actually matches.
   const weak = !requireExact && !direct && message.multiplePlayers === false && !exact.size && !scoped.some(bound);
   const directFamily = direct && byteSliceFamily(direct.href);
-  const redirect = direct && currentMediaRedirect(message,sender);
+  const redirect = direct && await currentMediaRedirect(message,sender);
   const redirectedFamily = redirect && byteSliceFamily(redirect.target);
   const directMatch = item => item.url === direct.href || !!directFamily && byteSliceFamily(item.url) === directFamily;
   const redirectMatch = item => !!redirect && (item.url===redirect.target || !!redirectedFamily&&byteSliceFamily(item.url)===redirectedFamily);

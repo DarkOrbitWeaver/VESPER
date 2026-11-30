@@ -107,8 +107,8 @@ globalThis.VesperBrowserBody = (() => {
     return stem + '.' + extension;
   }
 
-  function fileFacts(response, title, generated = null, verifiedPart = null, allowUnknownLength = false) {
-    const mime = (response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+  function fileFacts(response, title, generated = null, verifiedPart = null, allowUnknownLength = false, localMime = null) {
+    const mime = localMime || (response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
     const lengthText = response.headers.get('content-length');
     const length = lengthText === null && allowUnknownLength ? null
       : /^\d+$/.test(lengthText || '') ? Number(lengthText) : NaN;
@@ -157,7 +157,23 @@ globalThis.VesperBrowserBody = (() => {
   // A MediaSource object URL has the same syntax as a file Blob, but cannot
   // be fetched as a finite file. Only offer a format after inspecting the
   // local object's response metadata; never consume or buffer the body here.
-  async function inspectLocalMedia(url, origin, fetcher = globalThis.fetch) {
+  const unspecifiedMime = mime => !mime || mime === 'application/octet-stream' || mime === 'binary/octet-stream';
+  const responseMime = response => (response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+  function localMediaMime(bytes, kind, total) {
+    if (!['audio','video'].includes(kind)) return null;
+    const text=(start,end)=>String.fromCharCode(...bytes.subarray(start,end));
+    if(bytes.length>=16 && text(4,8)==='ftyp'){
+      const size=bytes[0]*0x1000000+bytes[1]*0x10000+bytes[2]*256+bytes[3];
+      if(size<16 || size>total || !/^(?:isom|iso[2-9]|mp4[12]|avc1|dash|M4[AV] |qt  )$/.test(text(8,12)))return null;
+      return text(8,12)==='qt  ' ? 'video/quicktime' : kind+'/mp4';
+    }
+    if(bytes.length>=8 && bytes[0]===0x1a&&bytes[1]===0x45&&bytes[2]===0xdf&&bytes[3]===0xa3)
+      for(let i=4;i+6<bytes.length;i++)
+        if(bytes[i]===0x42&&bytes[i+1]===0x82&&bytes[i+2]===0x84&&text(i+3,i+7)==='webm')return kind+'/webm';
+    return null;
+  }
+
+  async function inspectLocalMedia(url, origin, fetcher = globalThis.fetch, playbackKind = null) {
     if (!localBlob(url, origin)) return null;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 3000);
@@ -165,9 +181,29 @@ globalThis.VesperBrowserBody = (() => {
     try {
       response = await fetcher(url, { signal: controller.signal, credentials: 'same-origin', redirect: 'error' });
       if (response.url && response.url !== url) return null;
-      const facts = fileFacts(response, 'Media');
-      const mime = response.headers.get('content-type').split(';')[0].trim().toLowerCase();
-      return { mime, sizeBytes: facts.length, container: EXTENSIONS[mime].toUpperCase() };
+      let mime=responseMime(response),sniffed=false;
+      if(unspecifiedMime(mime)&&['audio','video'].includes(playbackKind)){
+        // Blob URLs are immutable browser-local objects. Inspect a tiny range
+        // only when the selected, loaded player already proves it is media.
+        const length=Number(response.headers.get('content-length'));
+        if(response.status!==200||!response.body||response.redirected||response.type==='opaque'
+            ||response.headers.has('content-range')||response.headers.get('content-encoding')
+            ||!Number.isSafeInteger(length)||length<16||length>MAX_BYTES)return null;
+        await response.body.cancel().catch(()=>{});
+        const end=Math.min(127,length-1);
+        response=await fetcher(url,{signal:controller.signal,credentials:'same-origin',redirect:'error',
+          headers:{Range:'bytes=0-'+end}});
+        if(response.status!==206||!response.body||response.redirected||response.type==='opaque'
+            ||response.url&&response.url!==url||response.headers.get('content-range')!=='bytes 0-'+end+'/'+length
+            ||Number(response.headers.get('content-length'))!==end+1||!unspecifiedMime(responseMime(response))
+            ||response.headers.get('content-encoding'))return null;
+        const bytes=new Uint8Array(await response.arrayBuffer());
+        mime=bytes.length===end+1?localMediaMime(bytes,playbackKind,length):null;
+        if(!mime)return null;
+        return {url,mime,sizeBytes:length,container:EXTENSIONS[mime].toUpperCase(),sniffed:true};
+      }
+      const facts=fileFacts(response,'Media');
+      return {url,mime,sizeBytes:facts.length,container:EXTENSIONS[mime].toUpperCase(),sniffed};
     } catch { return null; }
     finally {
       clearTimeout(timer);
@@ -283,7 +319,7 @@ globalThis.VesperBrowserBody = (() => {
     return EXTENSIONS[mime] === 'webm' ? 'webm' : ['mp4', 'm4a', 'mov'].includes(EXTENSIONS[mime]) ? 'mp4' : undefined;
   }
 
-  async function copyBlob({ url, origin, title, generated = null, mediaProof = null, signal, onProgress = () => {}, correlation,
+  async function copyBlob({ url, origin, title, generated = null, mediaProof = null, localMediaProof = null, signal, onProgress = () => {}, correlation,
     fetcher = globalThis.fetch, connect = options => chrome.runtime.connect(options),
     queryReceipt = transferId => chrome.runtime.sendMessage({ type: 'browser-body-status', transferId }) }) {
     const generatedData = Boolean(generated && dataUrl(url));
@@ -318,7 +354,12 @@ globalThis.VesperBrowserBody = (() => {
     try {
       if (response.url && response.url !== url) throw new Error('Browser file identity changed.');
       if (httpMedia) part = verifiedHttpPart(response, mediaProof, 0);
-      facts = fileFacts(response, title, generated, part, generatedData);
+      const localMime=localMediaProof?.sniffed === true && !generated && localBlob(url,origin)
+        && unspecifiedMime(responseMime(response)) && mediaCheckFor(localMediaProof.mime) ? localMediaProof.mime : null;
+      facts = fileFacts(response, title, generated, part, generatedData,localMime);
+      if(localMediaProof && (!localBlob(url,origin)||generated||localMediaProof.url!==url
+          ||localMediaProof.sizeBytes!==facts.length||localMediaProof.mime!==(localMime||responseMime(response))))
+        throw new Error('The selected browser object changed. Refresh the formats.');
       if (generated?.automatic && (!generatedData || generated.expectedLength != null)
           && facts.length !== generated.expectedLength)
         throw new Error('The generated file length changed.');
@@ -338,7 +379,7 @@ globalThis.VesperBrowserBody = (() => {
     let sent = 0;
     try {
       channel = openChannel(connect, signal);
-      const mime = mediaProof?.mime ?? (response.headers.get('content-type') || '').split(';')[0].trim().toLowerCase();
+      const mime = mediaProof?.mime ?? localMediaProof?.mime ?? responseMime(response);
       const mediaCheck = generated ? undefined : mediaCheckFor(mime);
       const begin = await channel.send({ operation: 'begin', ...correlationFields(correlation), ...facts, ...(generated?.automatic ? { automatic: true } : {}), ...(mediaCheck ? { mediaCheck } : {}) });
       transferId = begin.transferId;
