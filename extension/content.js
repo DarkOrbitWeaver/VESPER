@@ -188,7 +188,7 @@
     playerInteraction = null;
     pointerTarget = null;
     if (panelMedia || receiptTimer) closePanel();
-    if (video && !video.isConnected) detach();
+    if (video && !video.isConnected) losePlayer();
   }
   window.navigation?.addEventListener('currententrychange', refreshNavigation, { signal });
   window.addEventListener('popstate', refreshNavigation, { signal });
@@ -678,8 +678,7 @@
     }
     if (holdMissingPreview()) { place(); return; }
     const fullscreen = fullscreenTarget();
-    if (manualPlayer && (!manualPlayer.isConnected || !visiblePlayer(manualPlayer, 110, 70)
-        && [...nearby].some(el => el !== manualPlayer && visiblePlayer(el)))) {
+    if (manualPlayer && (!manualPlayer.isConnected || !visiblePlayer(manualPlayer, 110, 70))) {
       manualPlayer = null;
       movedPerch = null;
     }
@@ -761,8 +760,9 @@
       attach(best, continuous);
       if (same && !previouslyCertain && intentCertain) schedulePrefetch(best);
     }
-    else if (video && !video.isConnected && !(scrollSettleTimer && perch)) detach();
+    else if (video && !video.isConnected && !(scrollSettleTimer && perch)) losePlayer();
     else if (video) place(continuous);
+    else if (host) restButterfly();
   }
 
   // Lets the background briefly watch this tab for manifests named only by Content-Type.
@@ -1520,6 +1520,10 @@
         suppressDragClickTimer = 0;
         return;
       }
+      if (!video) {
+        rediscoverMedia();
+        return;
+      }
       if (e.shiftKey) void quickDownload();
       else void togglePanel();
     }, { signal });
@@ -1613,6 +1617,8 @@
       try { build(chrome.runtime.getURL('icons/vesper-companion-atlas.png')); }
       catch (error) { if (!VesperTheme.contextGone(error)) throw error; retire(); return; }
     }
+    button.title = 'Find media with VESPER (Alt+Shift+V · Shift+Click for quick download)';
+    button.setAttribute('aria-label', button.title);
     resize.observe(playerAnchor(el) || el);
     companion?.scheduleIdle(idleContext);
     if (!listening) {
@@ -1625,7 +1631,39 @@
     schedulePrefetch(el);
   }
 
-  function detach(preservePickerDraft = false) {
+  function losePlayer() {
+    detach(false, Boolean(host && companion && !butterflyHidden() && !fullscreenTarget()));
+  }
+
+  // A resting companion has no player or executable selection. The page can
+  // replace its entire media subtree without destroying the recovery control.
+  function restButterfly() {
+    if (!host || !companion || video) return;
+    if (fullscreenTarget()) { button.hidden = true; updateFlyVisibility(); return; }
+    mount();
+    perch = { x: Math.max(8, innerWidth - FLY_SIZE - 12), y: Math.max(8, innerHeight - FLY_SIZE - 12), faceLeft: true };
+    button.title = 'Find media again with VESPER';
+    button.setAttribute('aria-label', button.title);
+    button.hidden = false;
+    button.disabled = false;
+    companion.setPerch(perch.x, perch.y, perch.faceLeft, false, { immediate: true });
+    updateFlyVisibility();
+  }
+
+  function rediscoverMedia() {
+    if (!alive() || butterflyHidden()) return;
+    refreshPlayers();
+    recoverFeedPlayer();
+    selectPlayer();
+    if (video) { if (!button?.hidden) void loadFormats(); return; }
+    // Explicit user action can restart the bounded document walk, including
+    // media that was missed while the site's DOM was being recycled.
+    if (document.documentElement) discoveryNodes.add(document.documentElement);
+    scheduleDiscovery();
+    showContextNotice({ message: 'Looking for media. The butterfly will return to the next visible player.' });
+  }
+
+  function detach(preservePickerDraft = false, keepCompanion = false) {
     cancelPrefetch();
     if (!preservePickerDraft) retainedPickerDraft = null;
     manualPlayer = null;
@@ -1640,17 +1678,19 @@
     previewExitTimer = previewRemovedAt = 0;
     closePanel();
     resize.disconnect();
-    unwatchTheme?.();
-    unwatchTheme = null;
+    if (!keepCompanion) { unwatchTheme?.(); unwatchTheme = null; }
     document.removeEventListener('pointermove', onPointer, true);
     document.removeEventListener('pointerleave', clearPointer);
 
     cancelAnimationFrame(frame);
     frame = 0;
     perch = null;
+    video = null;
+    movedPerch = null;
+    if (keepCompanion) { restButterfly(); return; }
     companion?.dispose();
     companion = null;
-    host?.remove(); host = root = button = panel = receipt = null; video = null;
+    host?.remove(); host = root = button = panel = receipt = null;
   }
 
   function pickerTransitionRect(player) {
@@ -1672,7 +1712,7 @@
 
   function place(continuous = false, switching = false) {
     if (!alive()) return;
-    if (!video) return detach();
+    if (!video) return restButterfly();
     if (host?.isConnected === false) mount();
     const fullscreen = fullscreenTarget();
     const held = holdMissingPreview();
@@ -1699,12 +1739,13 @@
         && !VesperPlayerSource.isSocialFeedSite(pageAddress()) && holdPlayerLayout())) {
       button.hidden = false;
     } else if (!video.isConnected) {
-      if (!perch || !panelMedia || !panel?.classList.contains('show')) return detach();
+      if (!perch || !panelMedia || !panel?.classList.contains('show')) return losePlayer();
       button.hidden = true;
     } else {
       button.hidden = !rect || !!fullscreen && (fullscreen instanceof HTMLVideoElement
         || fullscreen instanceof HTMLIFrameElement || !containsPlayer(fullscreen, video));
       if (button.hidden) {
+        if (!rect && !fullscreen && !fullscreenPlayer && !butterflyHidden()) return losePlayer();
         fullscreenPlayer = false;
         stopFullscreenIdle();
         perch = null;
@@ -1727,7 +1768,7 @@
       }
       companion.setPerch(perch.x, perch.y, perch.faceLeft, fullscreenPlayer, { continuous, immediate: switching || !!drag?.moved });
     }
-    if (!perch) return detach();
+    if (!perch) return losePlayer();
     const { x, y, faceLeft } = perch;
     updateFlyVisibility();
     if (panel.classList.contains('show')) {
@@ -2129,7 +2170,7 @@
           return;
         }
         activePreview = null;
-        detach();
+        losePlayer();
         selectPlayer();
       }, delay);
     }
@@ -3632,7 +3673,7 @@
     if (e.persisted) companion?.setVisible(false); else retire();
   }, { signal });
   window.addEventListener('pageshow', refreshPlayers, { signal });
-  const geometryChanged = () => { if ((!butterflyHidden() || panelMedia) && (nearby.size || video)) schedule(); };
+  const geometryChanged = () => { if ((!butterflyHidden() || panelMedia) && (nearby.size || video || host)) schedule(); };
   window.addEventListener('scroll', () => {
     if (butterflyHidden() && !panelMedia) return;
     if (!feedPage) return geometryChanged();

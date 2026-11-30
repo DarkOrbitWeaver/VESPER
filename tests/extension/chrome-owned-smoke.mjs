@@ -1049,7 +1049,9 @@ async function main() {
         if (node.nodeName !== 'BUTTON') continue;
         const index = node.attributes?.indexOf('class') ?? -1;
         const classes = index < 0 ? [] : node.attributes[index + 1].split(' ');
-        if (classes.includes('fly')) return { nodeId: node.nodeId, shown: classes.includes('show') && !node.attributes.includes('hidden') };
+        if (classes.includes('fly')) return { nodeId: node.nodeId, shown: classes.includes('show') && !node.attributes.includes('hidden'),
+          resting: node.attributes[node.attributes.indexOf('title') + 1] === 'Find media again with VESPER' };
+
       }
       return null;
     }
@@ -1496,6 +1498,31 @@ async function main() {
         }, 1500, 'Butterfly did not follow the visible post after scrolling to ' + post);
         scrollHandoffs.push({ post, elapsedMs: Date.now() - started });
       }
+      // A virtualized feed can remove both its player and the extension's host.
+      // The same companion must survive the gap, have no stale selection, and
+      // reconnect to the next player without navigation or another injection.
+      await browser.send('Runtime.evaluate', { expression: `(() => {
+        const host=document.querySelector('[data-vesper-player]');
+        host.dataset.qaResting='same';
+        document.querySelectorAll('video').forEach(v=>v.remove());
+        host.remove();
+      })()` }, tab);
+      await waitFor(async()=>{const fly=await findButterfly();return fly?.shown&&fly.resting;},3000,'Butterfly did not rest after player removal.');
+      await clickButton('fly');
+      assert.equal((await findButterfly())?.resting,true,'Resting click must not reopen a stale picker.');
+      await browser.send('Runtime.evaluate', { expression: `(() => {
+        const post=document.createElement('video');post.id='replacement';post.width=480;post.height=360;
+        post.src='/player.webm?replacement';post.muted=true;post.autoplay=true;post.controls=true;
+        const feed=document.getElementById('feed');feed.replaceChildren(post);feed.scrollTop=0;
+      })()` }, tab);
+      await waitFor(async()=>{const fly=await findButterfly();return fly?.shown&&!fly.resting;},3000,'Butterfly did not recover on a replacement player.');
+      const reused=await browser.send('Runtime.evaluate',{expression:`document.querySelector('[data-vesper-player]')?.dataset.qaResting`,returnByValue:true},tab);
+      assert.equal(reused.result.value,'same','A player replacement must reuse the companion.');
+      await clickButton('fly');
+      await findButton('primary');
+      scrollHandoffs.push({restingRecovery:true,hostReused:true});
+
+
       for (const kind of ['declarative-open', 'declarative-closed', 'dynamic-open', 'dynamic-closed']) {
         await browser.send('Page.navigate', { url: 'http://127.0.0.1:' + port + '/shadow-player?' + kind }, tab);
         if (kind.startsWith('dynamic')) {

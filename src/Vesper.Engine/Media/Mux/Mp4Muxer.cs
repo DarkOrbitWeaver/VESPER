@@ -209,7 +209,13 @@ internal static class Mp4Muxer
     internal static ulong MoviePresentationDuration(DemuxedTrack track, uint movieTimescale)
     {
         if (track.EditList is { } edits)
-            return ConvertEditDuration(edits[0].SegmentDuration, track.EditMovieTimescale, movieTimescale);
+        {
+            UInt128 total = 0;
+            foreach (var edit in edits)
+                total += ConvertEditDuration(edit.SegmentDuration, track.EditMovieTimescale, movieTimescale);
+            if (total > ulong.MaxValue) throw new MediaContainerException("The MP4 edit timeline is too long.");
+            return (ulong)total;
+        }
         return ConvertEditDuration(ToMovie(PresentationDuration(track), track.Timescale), MovieTimescale, movieTimescale);
     }
 
@@ -221,11 +227,14 @@ internal static class Mp4Muxer
         {
             if (track.EditList is not { } edits) continue;
             uint source = track.EditMovieTimescale;
-            uint denominator = source / Gcd(source, (uint)(edits[0].SegmentDuration % source));
-            ulong next = (ulong)(scale / Gcd(scale, denominator)) * denominator;
-            if (next > uint.MaxValue)
-                throw new MediaContainerException("The MP4 edits need a movie timescale too large for the container.");
-            scale = (uint)next;
+            foreach (var edit in edits)
+            {
+                uint denominator = source / Gcd(source, (uint)(edit.SegmentDuration % source));
+                ulong next = (ulong)(scale / Gcd(scale, denominator)) * denominator;
+                if (next > uint.MaxValue)
+                    throw new MediaContainerException("The MP4 edits need a movie timescale too large for the container.");
+                scale = (uint)next;
+            }
         }
         return scale;
     }
@@ -254,10 +263,11 @@ internal static class Mp4Muxer
     private static void ValidateEditListForMp4(DemuxedTrack track)
     {
         if (track.EditList is not { } edits) return;
-        if (edits.Count != 1)
-            throw new MediaContainerException("MP4 output supports one media edit per track; empty or multiple edit lists are not supported.");
+        if (edits.Count is not (1 or 2) || edits.Count == 2 && edits[0] is not
+            { SegmentDuration: > 0, MediaTime: -1, MediaRateInteger: 1, MediaRateFraction: 0 })
+            throw new MediaContainerException("MP4 output supports one media edit, optionally preceded by a positive empty edit.");
 
-        Mp4EditListEntry edit = edits[0];
+        Mp4EditListEntry edit = edits[^1];
         if (edit.MediaTime < 0 || edit.MediaRateInteger != 1 || edit.MediaRateFraction != 0)
             throw new MediaContainerException("MP4 output supports only a rate-1 media edit with a nonnegative start time.");
         if (edit.SegmentDuration == 0)

@@ -55,7 +55,11 @@ internal sealed partial class VimeoAdapter : AdapterBase
         if (!TryParse(request.Url, out var id, out var hash))
             return Fail(MediaErrors.NotThisSite("Not a Vimeo video URL"));
 
-        var ctx = new MediaRequestContext { Referer = "https://vimeo.com/" };
+        // Retain validated exact-origin/path credentials; transport scopes every hop.
+        var ctx = request.AuthContext with
+        {
+            Referer = request.AuthContext.Referer ?? "https://vimeo.com/"
+        };
         var cfgUrl = new Uri($"https://player.vimeo.com/video/{id}/config" + (hash is null ? "" : $"?h={Uri.EscapeDataString(hash)}"));
         var resp = await Http.GetStringAsync(cfgUrl, ctx, ct, Options.MaxJsonBytes, "application/json").ConfigureAwait(false);
         if (resp.StatusCode is 401 or 403)
@@ -72,6 +76,8 @@ internal sealed partial class VimeoAdapter : AdapterBase
             string? msg = root.P("message").Str();
             return Fail(msg is null ? MediaErrors.SourceChanged("Vimeo config has no video/files section") : MediaErrors.Unavailable($"Vimeo: {msg}"));
         }
+        if (video.P("id").Str() is { } returnedId && returnedId != id)
+            return Fail(MediaErrors.SourceChanged("Vimeo config describes a different video"));
 
         var reps = new List<MediaRepresentation>();
         var audio = new List<AudioTrack>();

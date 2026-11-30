@@ -50,7 +50,7 @@ internal sealed class BilibiliAdapter : AdapterBase
         var id = UrlUtil.HostIs(pageUrl, "bilibili.com") ? ParseVideo(pageUrl) : null;
         if (id is null) return Fail(MediaErrors.NotThisSite("Not a Bilibili video URL"));
 
-        var ctx = new MediaRequestContext
+        var ctx = request.AuthContext with
         {
             Referer = "https://www.bilibili.com/",
             Origin = "https://www.bilibili.com",
@@ -58,17 +58,48 @@ internal sealed class BilibiliAdapter : AdapterBase
         };
         string idQuery = id.Value.Bvid is { } bv ? $"bvid={bv}" : $"aid={id.Value.Aid}";
 
-        using var viewDoc = await GetJsonAsync(new Uri($"https://api.bilibili.com/x/web-interface/view?{idQuery}"), ctx, ct).ConfigureAwait(false);
-        var view = viewDoc.RootElement;
-        int code = view.P("code").Int() ?? -1;
-        if (code != 0) return Fail(MapCode(code, view.P("message").Str(), "view"));
-        var data = view.P("data");
-        if (data is null) return Fail(MediaErrors.SourceChanged("Bilibili view response has no data"));
+        // Prefer the watch document's declared program when available. Read JSON
+        // as data, never execute page scripts or manufacture access tokens.
+        var page = await Http.GetStringAsync(pageUrl, ctx, ct, Options.MaxPageBytes, "text/html,application/xhtml+xml;q=0.9").ConfigureAwait(false);
+        if (page.StatusCode is 401 or 403 or 412 or 429)
+        {
+            request.GenericPageExhausted = true;
+            return Fail(page.StatusCode == 412 ? MediaErrors.BrowserContext("Bilibili requires a valid browser session") with { HttpStatus = 412 } : MediaErrors.FromHttpStatus(page.StatusCode, page.FinalUrl));
+        }
+        if (page.IsSuccess && page.IsText) request.PageResponse = page;
+        using var stateDoc = page.IsSuccess && page.IsText ? JsonBalanced.ExtractAfter(page.Content, "window.__INITIAL_STATE__") : null;
+        var declared = stateDoc?.RootElement.P("videoData");
+        bool MatchesVideo(JsonElement? value) => id.Value.Bvid is { } expected
+            ? value.P("bvid").Str() == expected
+            : value.P("aid").Long() == id.Value.Aid;
+        if (declared is not null && !MatchesVideo(declared))
+            return Fail(MediaErrors.SourceChanged("Bilibili watch state describes another video"));
+        using var viewDoc = declared is null
+            ? await GetJsonAsync(new Uri($"https://api.bilibili.com/x/web-interface/view?{idQuery}"), ctx, ct).ConfigureAwait(false) : null;
+        var view = viewDoc?.RootElement;
+        if (view is not null)
+        {
+            int code = view.P("code").Int() ?? -1;
+            if (code != 0) return Fail(MapCode(code, view.P("message").Str(), "view"));
+        }
+        var data = declared ?? view.P("data");
+        if (data is null || !MatchesVideo(data))
+            return Fail(MediaErrors.SourceChanged("Bilibili metadata does not identify the requested video"));
+        if (declared is not null && (ParseVideo(page.FinalUrl) is not { } finalId
+            || !UrlUtil.HostIs(page.FinalUrl, "bilibili.com")
+            || (finalId.Bvid is not null && finalId.Bvid != data.P("bvid").Str())
+            || (finalId.Aid is not null && finalId.Aid != data.P("aid").Long())))
+            return Fail(MediaErrors.SourceChanged("Bilibili watch document changed identity"));
 
         string bvid = data.P("bvid").Str() ?? id.Value.Bvid ?? "";
+        if (bvid.Length != 12 || !bvid.StartsWith("BV", StringComparison.Ordinal) || !bvid.All(char.IsAsciiLetterOrDigit))
+            return Fail(MediaErrors.SourceChanged("Bilibili metadata has no valid bvid"));
         string title = data.P("title").Str() ?? bvid;
         var pages = data.P("pages").Items().ToList();
-        int pageNo = int.TryParse(UrlUtil.QueryValue(pageUrl, "p"), out var pn) && pn >= 1 && pn <= Math.Max(1, pages.Count) ? pn : 1;
+        string? partNumber = UrlUtil.QueryValue(pageUrl, "p");
+        int pageNo = 1;
+        if (partNumber is not null && (!int.TryParse(partNumber, out pageNo) || pageNo < 1 || pageNo > Math.Max(1, pages.Count)))
+            return Fail(MediaErrors.Unavailable("Requested Bilibili part does not exist"));
         long? cid = pages.Count >= pageNo ? pages[pageNo - 1].P("cid").Long() : data.P("cid").Long();
         if (cid is null) return Fail(MediaErrors.SourceChanged("Bilibili view response has no cid"));
 
@@ -90,8 +121,24 @@ internal sealed class BilibiliAdapter : AdapterBase
             });
         }
 
-        using var playDoc = await GetJsonAsync(new Uri($"https://api.bilibili.com/x/player/playurl?bvid={bvid}&cid={cid}&fnval=4048&fourk=1"), ctx, ct).ConfigureAwait(false);
-        var play = playDoc.RootElement;
+        using var embeddedDoc = declared is not null ? JsonBalanced.ExtractAfter(page.Content, "window.__playinfo__") : null;
+        var embedded = embeddedDoc?.RootElement;
+        var embeddedData = embedded.P("data");
+        var embeddedCid = embeddedData.P("cid").Long() ?? embedded.P("cid").Long();
+        // The first part is named by videoData.cid; later parts need an
+        // explicit selected CID. Never reuse the first part's playinfo for p=2.
+        bool embeddedPart = embeddedCid is { } actualCid ? actualCid == cid
+            : pageNo == 1 && data.P("cid").Long() == cid;
+        bool useEmbedded = embedded.P("code").Int() == 0 && embeddedPart
+            && (embeddedData.P("dash") is not null || embeddedData.P("durl") is not null)
+            && (embeddedData.P("bvid").Str() is not { } playBvid || playBvid == bvid)
+            && (embeddedData.P("aid").Long() is not { } playAid || playAid == data.P("aid").Long());
+        // A declared player failure is not permission to override its access decision.
+        if (embedded.P("code").Int() is { } embeddedCode && embeddedCode != 0)
+            return Fail(MapCode(embeddedCode, embedded.P("message").Str(), "playinfo"));
+        using var playDoc = useEmbedded ? null
+            : await GetJsonAsync(new Uri($"https://api.bilibili.com/x/player/playurl?bvid={bvid}&cid={cid}&fnval=4048&fourk=1"), ctx, ct).ConfigureAwait(false);
+        var play = playDoc?.RootElement ?? embedded!.Value;
         int pcode = play.P("code").Int() ?? -1;
         if (pcode != 0) return Fail(MapCode(pcode, play.P("message").Str(), "playurl"));
         var pdata = play.P("data");

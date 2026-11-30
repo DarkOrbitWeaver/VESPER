@@ -229,15 +229,36 @@ internal static class Mp4Demuxer
 
     internal static void ResolveOpenEndedFragmentEdit(DemuxedTrack track)
     {
-        if (track.EditList is not
-            [{ SegmentDuration: 0, MediaTime: >= 0, MediaRateInteger: 1, MediaRateFraction: 0 } edit]) return;
-        // An open-ended fragment edit ends at the last presentation sample.
+        if (track.EditList is not { Count: 1 or 2 } edits) return;
+        var edit = edits[^1];
+        if (edit is not { SegmentDuration: 0, MediaTime: >= 0, MediaRateInteger: 1, MediaRateFraction: 0 }) return;
+        if (edits.Count == 2 && edits[0] is not
+            { SegmentDuration: > 0, MediaTime: -1, MediaRateInteger: 1, MediaRateFraction: 0 }) return;
+        // An open-ended fragmented edit ends at the last presentation sample.
         long end = 0;
         foreach (TrackSample sample in track.Samples)
             end = Math.Max(end, checked(sample.Dts + sample.CtsOffset + sample.Duration));
         if (end <= edit.MediaTime) throw Bad("a media edit starts beyond the captured samples");
-        track.EditList[0] = edit with { SegmentDuration = (ulong)(end - edit.MediaTime) };
-        track.EditMovieTimescale = track.Timescale;
+        uint scale = track.Timescale;
+        if (edits.Count == 2)
+        {
+            // Preserve an initial empty edit exactly, including when its movie
+            // time base differs from the track time base.
+            uint original = track.EditMovieTimescale;
+            if (original == 0 || scale == 0) throw Bad("an edit has no timescale");
+            uint left = original, right = scale;
+            while (right != 0) (left, right) = (right, left % right);
+            ulong common = (ulong)(original / left) * scale;
+            if (common > uint.MaxValue) throw Bad("the edit time bases are too large to combine");
+            scale = (uint)common;
+            UInt128 leading = (UInt128)edits[0].SegmentDuration * scale / original;
+            if (leading > ulong.MaxValue) throw Bad("an empty edit duration is too large");
+            edits[0] = edits[0] with { SegmentDuration = (ulong)leading };
+        }
+        UInt128 duration = (UInt128)(end - edit.MediaTime) * scale / track.Timescale;
+        if (duration > ulong.MaxValue) throw Bad("a media edit duration is too large");
+        edits[^1] = edit with { SegmentDuration = (ulong)duration };
+        track.EditMovieTimescale = scale;
     }
 
     private static bool HasExplicitDecodeTimes(byte[] moof)

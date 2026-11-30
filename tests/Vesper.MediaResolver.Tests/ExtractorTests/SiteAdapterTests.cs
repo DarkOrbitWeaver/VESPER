@@ -375,6 +375,41 @@ public class SiteAdapterTests
         Assert.Equal(MediaErrorCode.VideoUnavailable, r2.Error!.Code);
     }
 
+    [Fact]
+    public async Task Vimeo_UsesOnlyScopedBrowserCredentialsAndRejectsWrongConfigIdentity()
+    {
+        const string page = "https://player.vimeo.com/video/76979871";
+        const string config = page + "/config";
+        const string cdn = "https://vod.vimeo-fixture.example/720.mp4";
+        var handler = WithHls(new FakeHttpHandler(), "adaptive.vimeo-fixture.example")
+            .AddFile(config, "vimeo_config.json");
+        using var resolver = T.Resolver(handler);
+        var result = await resolver.ResolveAsync(new MediaDiscoveryRequest
+        {
+            Url = new Uri(page),
+            Browser = new BrowserDiscoveryMessage
+            {
+                Schema = BrowserDiscoveryMessage.CurrentSchema, PageUrl = page,
+                Authorization = new BrowserAuthorization
+                {
+                    Origin = "https://player.vimeo.com", ConsentGranted = true, CookieHeader = "session=fixture",
+                    HostCookies = new() { [cdn] = "media=fixture" }
+                }
+            }
+        }, CancellationToken.None);
+        Assert.True(result.IsSuccess, result.Error?.Diagnostic);
+        Assert.Equal("session=fixture", Assert.Single(handler.Requests, req => req.Url.AbsoluteUri == config).Headers["Cookie"]);
+        Assert.All(handler.Requests.Where(req => req.Url.Host == "adaptive.vimeo-fixture.example"), req => Assert.False(req.Headers.ContainsKey("Cookie")));
+        var track = Assert.Single(result.Item!.Representations, r => r.Protocol == StreamProtocol.Http && r.Height == 720);
+        Assert.Equal("media=fixture", track.Context.CookieFor(track.Url));
+        Assert.Null(track.Context.CookieFor(new Uri("https://vod.vimeo-fixture.example/other.mp4")));
+
+        var wrong = new FakeHttpHandler().Add(config, Fixture.Load("vimeo_config.json").Replace("76979871", "76979872"), "application/json");
+        var mismatch = await Resolve(wrong, page);
+        Assert.Equal(MediaErrorCode.SourceChanged, mismatch.Error!.Code);
+        Assert.Single(wrong.Requests);
+    }
+
     // ---------------------------------------------------------------------------------------------- Dailymotion
 
     [Fact]
@@ -771,6 +806,74 @@ public class SiteAdapterTests
         var blocked = new FakeHttpHandler().Add("https://api.bilibili.com/x/web-interface/view?bvid=BV1xx411c7mD",
             "{\"code\":-352,\"message\":\"risk control\"}", "application/json");
         Assert.Equal(MediaErrorCode.RateLimited, (await Resolve(blocked, "https://www.bilibili.com/video/BV1xx411c7mD")).Error!.Code);
+    }
+
+    [Theory]
+    [InlineData(1, false)]
+    [InlineData(2, false)]
+    [InlineData(2, true)]
+    public async Task Bilibili_UsesExactWatchStateAndNeverReusesTheWrongPart(int part, bool exactPart)
+    {
+        const string page = "https://www.bilibili.com/video/BV1xx411c7mD";
+        string url = part == 1 ? page : page + "?p=2";
+        using var view = JsonDocument.Parse(Fixture.Load("bilibili_view.json"));
+        string state = JsonSerializer.Serialize(new { videoData = view.RootElement.GetProperty("data") });
+        string play = Fixture.Load("bilibili_playurl.json");
+        if (exactPart) play = play.Replace("\"data\": {", "\"data\": { \"cid\": 279787,");
+        var handler = BiliServer().Add(url, "<script>window.__INITIAL_STATE__=" + state
+            + ";window.__playinfo__=" + play + ";</script>");
+        var result = await Resolve(handler, url);
+        Assert.True(result.IsSuccess, result.Error?.Diagnostic);
+        Assert.Equal("BV1xx411c7mD_p" + part, result.Item!.MediaId);
+        Assert.Equal(0, handler.Count("/x/web-interface/view"));
+        Assert.Equal(part == 2 && !exactPart ? 1 : 0, handler.Count("/x/player/playurl"));
+        if (part == 2 && !exactPart)
+            Assert.Equal(1, handler.Count("cid=279787"));
+    }
+
+    [Fact]
+    public async Task Bilibili_WatchAccessRefusalStopsAndWrongProgramIsNotPublished()
+    {
+        const string page = "https://www.bilibili.com/video/BV1xx411c7mD";
+        var blocked = BiliServer().Add(page, "browser verification required", status: 412);
+        var denied = await Resolve(blocked, page);
+        Assert.Equal(MediaErrorCode.BrowserContextRequired, denied.Error!.Code);
+        Assert.Single(blocked.Requests);
+
+        var wrong = BiliServer().Add(page, "<script>window.__INITIAL_STATE__={\"videoData\":{\"bvid\":\"BV1xx411c7mE\"}};</script>");
+        var result = await Resolve(wrong, page);
+        Assert.False(result.IsSuccess);
+        Assert.Equal(0, wrong.Count("/x/player/playurl"));
+    }
+
+    [Fact]
+    public async Task Bilibili_KeepsExactBrowserApiAndMediaCredentials()
+    {
+        const string page = "https://www.bilibili.com/video/BV1xx411c7mD";
+        const string api = "https://api.bilibili.com/x/web-interface/view";
+        const string media = "https://upos.bilivideo-fixture.example/v80.m4s";
+        var handler = BiliServer().Add(page, "<html>public watch document</html>");
+        using var resolver = T.Resolver(handler);
+        var result = await resolver.ResolveAsync(new MediaDiscoveryRequest
+        {
+            Url = new Uri(page),
+            Browser = new BrowserDiscoveryMessage
+            {
+                Schema = BrowserDiscoveryMessage.CurrentSchema, PageUrl = page,
+                Authorization = new BrowserAuthorization
+                {
+                    Origin = "https://www.bilibili.com", ConsentGranted = true, CookieHeader = "page=fixture",
+                    HostCookies = new() { [api] = "api=fixture", [media] = "media=fixture" }
+                }
+            }
+        }, CancellationToken.None);
+        Assert.True(result.IsSuccess, result.Error?.Diagnostic);
+        Assert.Equal("page=fixture", Assert.Single(handler.Requests, req => req.Url.AbsoluteUri == page).Headers["Cookie"]);
+        Assert.Equal("api=fixture", Assert.Single(handler.Requests, req => req.Url.AbsolutePath == "/x/web-interface/view").Headers["Cookie"]);
+        Assert.False(Assert.Single(handler.Requests, req => req.Url.AbsolutePath == "/x/player/playurl").Headers.ContainsKey("Cookie"));
+        var track = Assert.Single(result.Item!.Representations, r => r.Url.GetLeftPart(UriPartial.Path) == media);
+        Assert.Equal("media=fixture", track.Context.CookieFor(track.Url));
+        Assert.Null(track.Context.CookieFor(new Uri("https://upos.bilivideo-fixture.example/other.m4s")));
     }
 
     [Fact]

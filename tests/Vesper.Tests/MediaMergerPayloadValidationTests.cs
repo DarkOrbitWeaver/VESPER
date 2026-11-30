@@ -168,6 +168,37 @@ public sealed class MediaMergerPayloadValidationTests
         AssertEditEndsBeforeMedia(remuxed, outputEdit);
     }
 
+    [Fact]
+    public void Mp4_remux_preserves_a_leading_empty_edit_and_open_ended_fragment_media_edit()
+    {
+        using var source = new MemoryStream(Fixture("video-only.mp4"));
+        DemuxedTrack track = Assert.Single(MediaMerger.Demux(source, source.Length, CancellationToken.None));
+        long mediaTime = Math.Max(1, track.Timescale / 10);
+        long end = track.Samples.Max(s => checked(s.Dts + s.CtsOffset + s.Duration));
+        track.EditMediaTime = mediaTime;
+        track.EditMovieTimescale = 1000;
+        track.EditList = [new Mp4EditListEntry(33, -1, 1, 0),
+            new Mp4EditListEntry(0, mediaTime, 1, 0)];
+
+        Mp4Demuxer.ResolveOpenEndedFragmentEdit(track);
+        Assert.Equal(2, track.EditList.Count);
+        Assert.Equal((Int128)33 * track.EditMovieTimescale, (Int128)track.EditList[0].SegmentDuration * 1000);
+        Assert.Equal((Int128)(end - mediaTime) * track.EditMovieTimescale,
+            (Int128)track.EditList[1].SegmentDuration * track.Timescale);
+
+        var inputs = new[] { (track, (Stream)source) };
+        using var output = new MemoryStream();
+        MediaMerger.Merge(inputs, "mp4", output, CancellationToken.None);
+        MediaMerger.ValidateRemux(output, output.Length, inputs, CancellationToken.None);
+        DemuxedTrack written = Assert.Single(MediaMerger.Demux(output, output.Length, CancellationToken.None));
+        Assert.Equal(2, written.EditList!.Count);
+        Assert.Equal(-1, written.EditList[0].MediaTime);
+        Assert.Equal(mediaTime, written.EditList[1].MediaTime);
+        Assert.True(Mp4Muxer.EditListsMatch(track, written));
+        Assert.Equal(written.EditList[0].SegmentDuration + written.EditList[1].SegmentDuration, written.TrackHeaderDurationMovieTicks);
+        Assert.Equal(written.TrackHeaderDurationMovieTicks, written.MovieHeaderDurationMovieTicks);
+    }
+
     [Theory]
     [InlineData("tkhd")]
     [InlineData("mvhd")]

@@ -622,6 +622,7 @@ test('a temporary layout gap keeps the live overlay and rearms only after the pl
     PLAYER_LAYOUT_GRACE: 180, layoutLostAt: null, layoutGraceTimer: 0, scrollSettleTimer: 0,
     Date: { now: () => now }, setTimeout: (handler, delay) => timers.push({ handler, delay }), clearTimeout() {},
     schedule() {}, stopFullscreenIdle() {}, detach() {}, updateFlyVisibility() {}, closePanel: () => closed++,
+    butterflyHidden: () => false, losePlayer() { context.button.hidden=true; closed++; },
     fillsFullscreen: () => false, playerPerch: () => ({ x: 10, y: 10 }), companion: { setPerch() {} },
     panel: { classList: { contains: () => false } }, button: {}, receiptTimer: 0, drag: null, perch: { x: 10, y: 10 }
   });
@@ -634,7 +635,7 @@ test('a temporary layout gap keeps the live overlay and rearms only after the pl
   assert.equal(timers[0].delay, 180);
   now += 181;
   place();
-  assert.equal(context.button.hidden, true, 'a still-hidden player loses the overlay at the deadline');
+  assert.equal(context.button.hidden, true, 'a still-hidden player loses its old perch at the deadline');
   assert.equal(closed, 1);
   assert.equal(timers.length, 1);
   rendered = true;
