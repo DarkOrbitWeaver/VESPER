@@ -3533,6 +3533,30 @@ test('revoked media policy allows only a prior receipt, never a new submission',
   assert.equal(app.sent.filter(r => r.type === 'media-selection-status').length, 2);
 });
 
+test('lost media acceptance is reconciled by receipt without replaying the enqueue',async()=>{
+  const token='e'.repeat(32);
+  for(const mode of ['accepted','unknown','refused']){
+    const app=load({
+      'media-options':{ok:true,data:{mediaSession:token,choices:[{index:0}]}},
+      'media-select':{ok:false,code:mode==='refused'?'site-capture-disabled':'timeout'},
+      'media-selection-status':{ok:mode==='accepted',results:[{status:'already-submitted'}]}
+    });
+    try{
+      const scope={pageUrl:videoPage,playerPageUrl:videoPage,playerKey:'player-1',generation:1,playerUrl:''};
+      assert.equal((await app.message({type:'media-options',...scope},videoSender)).ok,true);
+      const reply=await app.message({type:'media-select',mediaSession:token,formatChoice:0,mode:'download',...scope},videoSender);
+      const submitted=app.sent.filter(r=>r.type==='media-select');
+      const receipts=app.sent.filter(r=>r.type==='media-selection-status');
+      assert.equal(submitted.length,1,mode);
+      assert.equal(receipts.length,mode==='refused'?0:1,mode);
+      if(receipts.length)assert.equal(receipts[0].id,submitted[0].id);
+      assert.equal(reply.ok,mode==='accepted',mode);
+      if(mode==='accepted')assert.equal(reply.recoveredReceipt,true);
+      if(mode==='unknown')assert.equal(reply.code,'timeout');
+    }finally{app.stopWorker();}
+  }
+});
+
 
 test('Smart Select from a content script cannot bypass native review or choose a destination', async () => {
   const app = load({ 'batch-review': { ok: true, results: [] } });

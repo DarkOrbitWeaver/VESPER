@@ -1288,7 +1288,8 @@ async function main() {
         playerOptions = async message => {
           if (message.prefetch) return { ok: true, data: { prefetchSkipped: true } };
           const token = crypto.randomUUID().replaceAll('-', '');
-          __recycled.lookedUp.push({ page: new URL(message.pageUrl).pathname, token });
+          __recycled.lookedUp.push({ page: new URL(message.pageUrl).pathname, token, refresh:!!message.refresh });
+          if (__recycled.failNext) { __recycled.failNext=false; return {ok:false,code:'host-error'}; }
           // This stub replaces playerOptions, including its production provenance binding.
           return withFormatEvidence({ ok: true, data: { mediaSession: token, title: 'Reused player',
             choices: [{ index: 0, label: 'Original quality', detail: 'Fixture', container: 'WEBM' }] } },
@@ -1338,7 +1339,20 @@ async function main() {
         assert.equal((await identity())[1], beforeRecycle[1]);
         arrowPages.push(observed);
       }
-      recycledPlayer = { unchangedDocumentUrl: true, unchangedCurrentSrc: true, staleSubmissions: 0, currentSubmissions: 1, arrowPages };
+      await findButton('primary');
+      await clickWith('fly');
+      const beforeRetry = await evaluate('Arm one transient failure', '(__recycled.failNext=true,__recycled.lookedUp.length)');
+      await clickWith('fly');
+      const recovered = await waitFor(async () => {
+        const state=await evaluate('Read automatic recovery', '__recycled');
+        return state.lookedUp.length>=beforeRetry+2?state:null;
+      },5000,'A transient picker failure required another click.');
+      await findButton('primary');
+      assert.equal(recovered.lookedUp.length,beforeRetry+2);
+      assert.equal(recovered.lookedUp.at(-1).refresh,true);
+      assert.equal(recovered.lookedUp.at(-1).page,recovered.lookedUp.at(-2).page);
+      assert.equal(recovered.submitted.length,1);
+      recycledPlayer = { unchangedDocumentUrl: true, unchangedCurrentSrc: true, staleSubmissions: 0, currentSubmissions: 1, arrowPages, automaticRetry:true };
 
       await browser.send('Page.navigate', { url: 'http://127.0.0.1:' + port + '/scroll-feed' }, tab);
       await waitFor(() => playerBounds('post-1'), 3000, 'The scroll feed did not load.');

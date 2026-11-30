@@ -134,7 +134,7 @@ test('only an explicit current picker survives a video opacity transition', () =
 
 test('initial metadata refreshes a provisional picker once but a replacement invalidates it', async () => {
   const content = source('content');
-  const start = content.indexOf('  function canAdoptInitialBinding(');
+  const start = content.indexOf('  function sameRecoveryTarget(');
   const end = content.indexOf('  function refreshPlayers(', start);
   assert.ok(start >= 0 && end > start);
   class Media {
@@ -152,7 +152,8 @@ test('initial metadata refreshes a provisional picker once but a replacement inv
     location: { origin: 'https://example.test' }, VesperPlayerSource: { identity: v => v },
     cardPage: () => null, pageForPlayer: () => page, pageAddress: () => page, playback: new Map(),
     isCurrentEndedPlayer: () => false, endedPlayer: null, activePreview: null,
-    generation: 0, mediaChangedAt: 0, retainedPickerDraft: null, panelRequest: 3,
+    generation: 0, mediaChangedAt: 0, retainedPickerDraft: null, panelRequest: 3, retryTimer: 0, clearTimeout,
+    protectedVideos: new WeakSet(),
     panel: { classList: { contains: () => true } },
     panelMedia: { player, generation: 0, src: player.src, pageUrl: page, documentIdentity: page },
     isCurrentRequest: n => n === context.panelRequest && !!context.panelMedia,

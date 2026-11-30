@@ -7,7 +7,7 @@ import vm from 'node:vm';
 
 const src = name => readFileSync(new URL(`../../extension/${name}.js`, import.meta.url), 'utf8');
 
-function makeContentHarness({ href = 'https://www.tiktok.com/', videos = [] } = {}) {
+function makeContentHarness({ href = 'https://www.tiktok.com/', videos = [], respond = () => ({ok:true}) } = {}) {
   const docListeners = new Map();
   const winListeners = new Map();
   let rafQueue = [];
@@ -75,6 +75,7 @@ function makeContentHarness({ href = 'https://www.tiktok.com/', videos = [] } = 
     }
     append(...nodes) { for (const n of nodes) this.appendChild(n); }
     appendChild(n) {
+      if (typeof n === 'string') n = {textContent:n, nodeType:3};
       n.parentElement = this;
       n.isConnected = true;
       this.children.push(n);
@@ -227,7 +228,7 @@ function makeContentHarness({ href = 'https://www.tiktok.com/', videos = [] } = 
         id: 'test-ext',
         getURL: p => 'chrome-extension://test-ext/' + p,
         getManifest: () => ({ version: '2.0.0' }),
-        sendMessage: async msg => { sentMessages.push(msg); return { ok: true }; },
+        sendMessage: async msg => { sentMessages.push(msg); return respond(msg); },
         onMessage: { addListener() {} }
       },
       storage: {
@@ -248,7 +249,7 @@ function makeContentHarness({ href = 'https://www.tiktok.com/', videos = [] } = 
   vm.runInContext(src('vesper-inference'), context);
   vm.runInContext(src('browser-preferences'), context);
   vm.runInContext(src('browser-body'), context);
-  vm.runInContext(src('content').replace(/\}\)\(\);\s*$/, 'globalThis.testWitness = playerFragmentWitness; globalThis.testCurrentVideo = () => video; globalThis.testButtonDisabled = () => !!button?.disabled; globalThis.testRecordPlacementMiss = () => { lastPlacementFailure = Date.now(); }; globalThis.testErrorMessage = errorMessage; })();'), context);
+  vm.runInContext(src('content').replace(/\}\)\(\);\s*$/, 'globalThis.testWitness = playerFragmentWitness; globalThis.testCurrentVideo = () => video; globalThis.testButtonDisabled = () => !!button?.disabled; globalThis.testRecordPlacementMiss = () => { lastPlacementFailure = Date.now(); }; globalThis.testErrorMessage = errorMessage; globalThis.testLoad = loadFormats; globalThis.testClose = closePanel; globalThis.testPanel = () => panel; globalThis.testLookup = () => panelMedia; })();'), context);
 
   const flushRaf = () => {
     for (let i = 0; i < 10 && rafQueue.length; i++) {
@@ -853,4 +854,75 @@ test('ordinary video pages recover a butterfly after a prolonged layout fade', a
   h.flushRaf();
   assert.ok(h.host && h.flyVisible);
   assert.equal(h.sentMessages.filter(m=>m.type==='media-options').length,0);
+});
+
+const recoveredSource = label => ({ok:true,data:{sourceChoices:[{token:'fixture',label,durationSeconds:15,requiresConfirmation:true,independentConfirmation:true}]}});
+async function recoveryFixture(respond, href = 'https://www.tiktok.com/@fixture/video/7400000000000000001') {
+  const h = makeContentHarness({href, respond: message => message.type === 'media-options' && !message.prefetch
+    ? respond(message) : {ok:true}});
+  const v = new h.Video({src:'blob:'+new URL(href).origin+'/first',currentSrc:'blob:'+new URL(href).origin+'/first',readyState:4,paused:false});
+  h.doc.body.appendChild(v);
+  h.triggerMO([{type:'childList',target:h.doc.body,addedNodes:[v],removedNodes:[]}]);
+  h.flushRaf(); await h.tick(); h.flushRaf();
+  assert.equal(h.context.testCurrentVideo(),v);
+  return {h,v,requests:()=>h.sentMessages.filter(m=>m.type==='media-options'&&!m.prefetch)};
+}
+const pickerText = node => [node?.textContent,...(node?.children||[]).map(pickerText)].filter(Boolean).join(' ');
+
+test('a transient discovery failure is refreshed once without a second click or submission',async()=>{
+  for(const mode of ['recovered','exhausted','refused','rate-limited','closed']){
+    let calls=0;
+    const {h,requests}=await recoveryFixture(()=>{
+      calls++;
+      if(mode==='refused')return {ok:false,code:'source-unavailable',data:{status:403}};
+      if(mode==='rate-limited')return {ok:false,code:'network',data:{retryAt:new Date(Date.now()+60000).toISOString()}};
+      return calls===2&&mode==='recovered'?recoveredSource('Recovered fixture'):{ok:false,code:'host-error'};
+    });
+    const pending=h.context.testLoad();
+    if(mode==='closed'){await h.tick(30);h.context.testClose();}
+    await pending;
+    assert.equal(requests().length, ['recovered','exhausted'].includes(mode)?2:1,mode);
+    if(mode==='recovered'){
+      assert.equal(requests()[1].refresh,true);
+      assert.match(pickerText(h.context.testPanel()),/Recovered fixture/);
+      assert.doesNotMatch(pickerText(h.context.testPanel()),/Try again/);
+    }
+    if(mode==='closed')assert.equal(h.context.testLookup(),null);
+    assert.equal(h.sentMessages.filter(m=>m.type==='media-select').length,0,mode);
+    h.context.testClose();
+  }
+});
+
+test('a same-post source reload refreshes discovery but a recycled post invalidates it',async()=>{
+  for(const mode of ['same','silent','recycled']){
+    let finish;
+    const {h,v,requests}=await recoveryFixture(message=>message.refresh?recoveredSource('New source'):new Promise(r=>{finish=r}));
+    const pending=h.context.testLoad();
+    await h.tick(10);
+    assert.equal(requests().length,1);
+    if(mode==='silent'){
+      v.src=v.currentSrc='blob:https://www.tiktok.com/second';
+      h.doc.dispatch('timeupdate',{target:v});
+    }else{
+      v.readyState=0;
+      h.doc.dispatch('emptied',{target:v});
+      if(mode==='recycled')h.context.location.href='https://www.tiktok.com/@fixture/video/7400000000000000002';
+      v.src=v.currentSrc='blob:https://www.tiktok.com/second';
+      h.doc.dispatch('loadstart',{target:v});
+      v.readyState=4;
+      h.doc.dispatch('loadedmetadata',{target:v});
+    }
+    h.flushRaf();await h.tick();h.flushRaf();
+    finish(recoveredSource('Stale source'));
+    await pending;
+    assert.equal(requests().length,mode!=='recycled'?2:1,mode);
+    if(mode!=='recycled'){
+      assert.notEqual(requests()[0].generation,requests()[1].generation);
+      assert.equal(requests()[1].playerUrl,v.currentSrc);
+      assert.match(pickerText(h.context.testPanel()),/New source/);
+      assert.doesNotMatch(pickerText(h.context.testPanel()),/Stale source/);
+    }else assert.equal(h.context.testLookup(),null);
+    assert.equal(h.sentMessages.filter(m=>m.type==='media-select').length,0);
+    h.context.testClose();
+  }
 });

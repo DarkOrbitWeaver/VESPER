@@ -3419,11 +3419,18 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
             ...(!sender.tab?.incognito ? acquisitionCorrelation(message) : {}) }), 5000);
           return receipt?.ok ? receipt : expiredFormats();
         }
-        return nativeRequest(envelope('media-select', {
+        const reply = await nativeRequest(envelope('media-select', {
           id,
           ...(!sender.tab?.incognito ? acquisitionCorrelation(message) : {}),
           mediaSession, formatChoice, mode, range, audioTrack, subtitles, includeAutoSubtitles, embedSubtitles
         }), 25000);
+        // A lost acknowledgement is not permission to enqueue again.
+        if (!reply?.ok && ['timeout','host-error'].includes(reply?.code)) {
+          const receipt = await nativeRequest(envelope('media-selection-status', { id,
+            ...(!sender.tab?.incognito ? acquisitionCorrelation(message) : {}) }), 5000);
+          if (receipt?.ok) return { ...receipt, recoveredReceipt: true };
+        }
+        return reply;
       }
       case 'native-picker': {
         const tabId = sender.tab?.id ?? message.tabId;

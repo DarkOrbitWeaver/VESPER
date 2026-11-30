@@ -260,6 +260,11 @@
     const previewMatches = !activePreview || activePreview.key === panelMedia.targetKey;
     const binding = panelMedia.player && playback.get(panelMedia.player);
     const sourceMatches = !panelMedia.generation || binding?.generation === panelMedia.generation;
+    if (panelMedia.awaitingBinding) {
+      if (!pageMatches || !sameRecoveryTarget(panelMedia, panelMedia.player,
+          playerSource(panelMedia.player), pageForPlayer(panelMedia.player))) closePanel();
+      return false;
+    }
     if (pageMatches && previewMatches && (panelMedia.preview
       ? watchPreviewCurrent(panelMedia.preview) && !panelMedia.player.mediaKeys && !protectedVideos.has(panelMedia.player)
       : sourceMatches && matchesPickerPlayer(panelMedia))) return true;
@@ -857,13 +862,42 @@
     send({ type: 'media-element', watching: true }).catch(() => {});   // a hint only; never surfaces errors
   }
 
+  function sameRecoveryTarget(lookup, player, src, page) {
+    if (!lookup || lookup.player !== player || lookup.preview || activePreview
+        || !player.isConnected || player.mediaKeys || protectedVideos.has(player)
+        || lookup.documentIdentity !== VesperPlayerSource.identity(pageAddress())) return false;
+    const identity = VesperPlayerSource.identity(page);
+    return !!identity && identity === VesperPlayerSource.identity(lookup.pageUrl)
+      && (!/^https?:/.test(identity) || !!src && src === lookup.src);
+  }
+
+  function holdDiscoveryReload(player, page) {
+    const lookup = panelMedia;
+    if (lookup?.phase !== 'discover' || !sameRecoveryTarget(lookup, player, playerSource(player), page)
+        || !panel?.classList.contains('show')) return false;
+    if (lookup.awaitingBinding) return true;
+    if (lookup.recovery) return false;
+    // Invalidate the old lookup before metadata arrives. No selected
+    // format or submission survives this generation change.
+    const request = ++panelRequest;
+    lookup.awaitingBinding = true;
+    lookup.recovery = 1;
+    lookup.generation = 0;
+    clearTimeout(retryTimer);
+    retryTimer = setTimeout(() => {
+      if (panelRequest === request && panelMedia === lookup && lookup.awaitingBinding) closePanel();
+    }, 2500);
+    return true;
+  }
+
   function canAdoptInitialBinding(player, previous, src, page) {
     if (previous || !panelMedia || panelMedia.preview || panelMedia.player !== player || panelMedia.generation !== 0
         || !panel?.classList.contains('show') || !player.isConnected
         || panelMedia.documentIdentity !== VesperPlayerSource.identity(pageAddress())) return false;
     const identity = VesperPlayerSource.identity(page);
     return !!identity && identity === VesperPlayerSource.identity(panelMedia.pageUrl)
-      && (!panelMedia.src || panelMedia.src === src);
+      && (panelMedia.awaitingBinding ? sameRecoveryTarget(panelMedia, player, src, page)
+        : !panelMedia.src || panelMedia.src === src);
   }
 
   function consider(el) {
@@ -893,6 +927,8 @@
     if (el.readyState >= 1 && (previous?.src !== src || previous?.srcObject !== el.srcObject || !samePage)
         && !(isCurrentEndedPlayer(el) && !src)) {
       const adoptInitial = canAdoptInitialBinding(el, previous, src, page);
+      const recoverDiscovery = !adoptInitial && panelMedia?.phase === 'discover' && !panelMedia.recovery
+        && sameRecoveryTarget(panelMedia, el, src, page);
       const changedAt = Date.now();
       const binding = { src, srcObject: el.srcObject, page, generation: ++generation, changedAt };
       playback.set(el, binding);
@@ -908,16 +944,18 @@
       if (el === video) mediaChangedAt = changedAt;
       if (el === video && panelMedia?.player === el && !panelMedia.preview) {
         retainedPickerDraft = null;
-        if (adoptInitial) {
-          // Invalidate the provisional lookup immediately; the first metadata
-          // event is not a replacement of an already bound media source.
+        if (adoptInitial || recoverDiscovery) {
+          // Reverify against the newly established generation.
           const request = ++panelRequest;
-          panelMedia = { ...panelMedia, pageUrl: page, src, formatSrc: src, generation: binding.generation,
+          clearTimeout(retryTimer);
+          retryTimer = 0;
+          panelMedia = { ...panelMedia, awaitingBinding:false, pageUrl: page, src, formatSrc: src, generation: binding.generation,
             playerState: pickerPlayerState(el),
             targetKey: activePreview?.player === el ? activePreview.key
               : `${VesperPlayerSource.identity(page)}|${page}|${src}|${binding.generation}` };
           Promise.resolve().then(() => {
-            if (isCurrentRequest(request) && video === el) void loadFormats(true);
+            if (isCurrentRequest(request) && video === el)
+              void loadFormats(true, false, false, recoverDiscovery || panelMedia.recovery ? 1 : 0);
           });
         } else closePanel();
       }
@@ -1159,15 +1197,25 @@
           && !butterflyHidden() && !player.mediaKeys && !protectedVideos.has(player))
         announceVideoElement();
       // Playback can continue after its last layout/playing notification.
-      // Reconcile only while the companion is missing, on actual playback
-      // progress, with a per-player throttle. No polling or network probes.
+      // Reconcile on actual playback progress, not polling. For a visible
+      // incumbent only inspect cheap source changes, plus an open picker's
+      // identity (recycled DOM can change it without emitting a media event).
       const actionable = host?.isConnected && button?.classList.contains('show') && !button.hidden && !button.disabled;
       if (butterflyHidden() || document.hidden || document.fullscreenElement || drag
-          || player.tagName !== 'VIDEO' || player.paused || player.readyState < 2
-          || video === player && actionable) return;
+          || player.tagName !== 'VIDEO' || player.paused || player.readyState < 2) return;
       const now = Date.now();
       if (now - (placementRecoveryAt.get(player) ?? -Infinity) < 750) return;
       placementRecoveryAt.set(player, now);
+      if (video === player && actionable) {
+        if (pageAddress() !== pageUrl) syncPage();
+        const binding = playback.get(player);
+        if (!binding || binding.src !== playerSource(player) || binding.srcObject !== player.srcObject
+            || panelMedia && VesperPlayerSource.identity(binding.page) !== VesperPlayerSource.identity(pageForPlayer(player))) {
+          consider(player);
+          schedule();
+        }
+        return;
+      }
       if (!visiblePlayer(player) || advertisementContext(player)) return;
       // A stale visible flag is not evidence that an old player is still on
       // screen. Preserve a live picker or playing incumbent only while visible.
@@ -1267,7 +1315,7 @@
       }
       if (panelMedia?.player === player && !(keepPreview && panelMedia.preview)) {
         retainedPickerDraft = null;
-        closePanel();
+        if (!holdDiscoveryReload(player, page)) closePanel();
       }
       if (endedPlayer?.player === player) {
         endedPlayer = null;
@@ -1283,7 +1331,7 @@
       playback.delete(player);
       if (panelMedia?.player === player && !(keepPreview && panelMedia.preview)) {
         retainedPickerDraft = null;
-        closePanel();
+        if (!holdDiscoveryReload(player, page)) closePanel();
       }
     }
     if (player !== video) return;
@@ -2173,7 +2221,38 @@
     await loadFormats();
   }
 
-  async function loadFormats(refresh = false, keepSource = true, quick = false) {
+  // One bounded refresh for discovery; never replay access refusals or
+  // uncertain submissions. Recovery returns to explicit source choices.
+  async function recoverPicker(reply, lookup, request, stage, witness) {
+    if (!lookup || lookup.recovery || !isCurrentRequest(request) || document.hidden
+        || butterflyHidden() || Date.parse(reply?.data?.retryAt) > Date.now()
+        || [401,403,404,429].includes(reply?.data?.status)) return false;
+    const code = reply?.ok ? 'no-choices' : reply?.code;
+    const transient = ['extension-error','host-error','network','unavailable','resolver-error'].includes(code);
+    const stale = ['source-changed','source-expired','expired-selection','source-unavailable'].includes(code);
+    const missing = ['no-media','no-reusable-source','no-choices','browser-context'].includes(code);
+    if (stage === 'submit' ? !stale : !transient && !stale && !missing) return false;
+    lookup.recovery = 1;
+    await new Promise(resolve => setTimeout(resolve, 350));
+    if (!isCurrentRequest(request)) return true;
+    if (document.hidden || butterflyHidden()) { closePanel(); return true; }
+    if (stage === 'formats' && missing) {
+      const binding = playback.get(lookup.player);
+      const current = playerFragmentWitness(lookup.player, binding);
+      const evidence = value => JSON.stringify([value?.fingerprints, value?.sampleFingerprints,
+        value?.payloadFingerprints, value?.recent, value?.tracks?.map(t=>[t.retainedBytes,t.bufferedComplete])]);
+      // Structural misses warrant another lookup only when evidence changes
+      // or the original request started during initial playback.
+      if (evidence(current) === evidence(witness) && lookup.started - (binding?.changedAt ?? 0) > 2000
+          && lookup.initialReady >= 2) return false;
+    }
+    retainedPickerDraft = null;
+    chosenSources.delete(lookup.player);
+    await loadFormats(true, false, false, 1);
+    return true;
+  }
+
+  async function loadFormats(refresh = false, keepSource = true, quick = false, recovery = 0) {
     if (button?.disabled) return;
     syncPage();
     const started = Date.now(), attempt = globalThis.crypto?.randomUUID?.();
@@ -2228,7 +2307,7 @@
     panelMedia = { documentIdentity: VesperPlayerSource.identity(pageAddress()), documentPage: pageAddress(), targetKey,
       player, pageUrl: targetPage, src, formatSrc: current ? src : '', playerKey: evidenceKey(player),
       preview: watchPreview, playerState: watchPreview ? null : pickerPlayerState(player), generation: current ? binding.generation : 0,
-      attempt, started, caseId };
+      attempt, started, caseId, recovery, phase:'discover', initialReady:player.readyState };
     const lookup = panelMedia;
     panel.classList.add('show');
     button.setAttribute('aria-expanded', 'true');
@@ -2294,6 +2373,7 @@
     }
     if (result?.ok && result.data?.hasRelatedCollection
         && !result.data?.choices?.length && !result.data?.sourceChoices?.length) {
+      lookup.phase = 'choices';
       const name = collectionName(result.data.collectionKind);
       const note = result.data.collectionIsDynamic
         ? `This is a changing ${name} snapshot. Choose its entries and one quality in VESPER.`
@@ -2363,6 +2443,9 @@
       }
     }
     if (!formats?.browserBody && missingFormats) {
+      if (await recoverPicker(result, lookup, request, 'formats', playerWitness)) return;
+      if (!isCurrentRequest(request)) return;
+      lookup.phase = 'choices';
       const message = errorMessage(result, current && player.readyState >= 1);
       if (!['protected', 'blocked'].includes(result?.code))
         appendRetry(message, () => loadFormats(true), result?.data?.retryAt);
@@ -2371,6 +2454,7 @@
           status: result?.data?.status, native: result?.data?.resolver }, currentWitness));
       return renderShell(title, poster, duration, message);
     }
+    lookup.phase = 'choices';
     formats.playerLive = playerFacts?.live === true || formats.isLive === true;
     const pickerDuration = formats.playerLive ? null : formats.duration ?? duration;
     if (formats.sourceChoices?.length) {
@@ -3109,6 +3193,8 @@
         formats.playerLive ? null : formats.duration ?? seconds, formats, false, restored.useOriginal, restored.useM4a);
     }
     if (remembered) chosenSources.delete(player);
+    if (await recoverPicker(result, lookup, request, 'source')) return;
+    if (!isCurrentRequest(request)) return;
     const message = result?.code === 'unavailable'
       ? element('div', 'msg bad', 'This source couldn’t be opened.')
       : errorMessage(result);
@@ -3157,6 +3243,12 @@
       if (acceptedMediaResult(main)) {
         const status = main.status === 'queued' ? 'Queued in VESPER' :
           main.status === 'already-submitted' ? 'Already in VESPER' : 'Sent to VESPER';
+        if (reply.recoveredReceipt && intent.subtitles?.length) {
+          const summary = element('div', 'msg', status + '. Check the requested subtitle jobs in VESPER.');
+          summary.setAttribute('role', 'status');
+          renderShell(title, poster, seconds, summary);
+          return;
+        }
         if (!failed) return confirmSend(status, request);
         void reportMediaFailure('submit', 'subtitles-failed', lookup, { subtitleFailures: failed, job: main.jobId });
         const summary = element('div', 'msg', `${status}. ${failed} ${failed === 1 ? 'subtitle' : 'subtitles'} couldn’t be added.`);
@@ -3174,6 +3266,8 @@
         return;
       }
     }
+    if (await recoverPicker(reply, lookup, request, 'submit')) return;
+    if (!isCurrentRequest(request)) return;
     const error = errorMessage(reply);
     appendMediaFailureDetails(error, reportMediaFailure('submit', reply?.ok ? 'rejected' : reply?.code, lookup));
     const refresh = ['expired-selection', 'source-expired', 'source-changed'].includes(reply?.code);
