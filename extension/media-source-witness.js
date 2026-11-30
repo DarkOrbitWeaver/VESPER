@@ -192,33 +192,63 @@
   // Match the native verifier's bounded MP4 payload samples. Keep only
   // digests of accepted appends, not the media bytes or a new body cache.
   function rememberPayloadSamples(track, bytes) {
-    if (track.payloadSamples.length >= 4 || pendingDigests >= 24 || !globalThis.crypto?.subtle) return;
-    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    for (let i = 0, offset = 0; i < 64 && offset + 8 <= bytes.length
-        && track.payloadSamples.length < 4 && pendingDigests < 24; i++) {
-      let size = view.getUint32(offset), header = 8;
-      const type = view.getUint32(offset + 4);
-      if (size === 1) {
-        if (offset + 16 > bytes.length) break;
-        size = view.getUint32(offset + 8) * 4294967296 + view.getUint32(offset + 12);
-        header = 16;
-      } else if (size === 0) size = bytes.length - offset;
-      if (!Number.isSafeInteger(size) || size < header) break;
-      if (type === 0x6d646174 && size >= header + 512 && offset + header + 512 <= bytes.length) {
-        const sample = bytes.subarray(offset + header, offset + header + 512);
-        if (new Set(sample).size >= 32 && sample.subarray(0,32).some((v,j)=>v!==sample[480+j])) {
-          const record = {digest:null};
-          track.payloadSamples.push(record);
-          pendingDigests++;
-          try {
-            globalThis.crypto.subtle.digest('SHA-256', sample).then(hash => {
-              record.digest = Array.from(new Uint8Array(hash), b=>b.toString(16).padStart(2,'0')).join('');
-            }, () => {}).finally(()=>{pendingDigests--;});
-          } catch { pendingDigests--; }
+    if (track.payloadSamples.length >= 4 || !globalThis.crypto?.subtle) return;
+    // SourceBuffer appends are byte partitions, not MP4 box boundaries.
+    // Retain only a header and one sample, never a whole unfinished box.
+    let state = track.payloadParser;
+    if (state?.samples !== track.payloadSamples) {
+      state = track.payloadParser = { samples:track.payloadSamples, header:new Uint8Array(16),
+        used:0, needed:8, remaining:0, sample:null, sampled:0, stopped:false };
+    }
+    if (state.stopped) return;
+    const hash = sample => {
+      if (pendingDigests >= 24 || new Set(sample).size < 32
+          || !sample.subarray(0,32).some((v,j)=>v!==sample[480+j])) return;
+      const record = {digest:null};
+      track.payloadSamples.push(record);
+      pendingDigests++;
+      try {
+        globalThis.crypto.subtle.digest('SHA-256', sample).then(value => {
+          record.digest = Array.from(new Uint8Array(value), b=>b.toString(16).padStart(2,'0')).join('');
+        }, () => {}).finally(()=>{pendingDigests--;});
+      } catch { pendingDigests--; }
+    };
+    let offset = 0, boxes = 0;
+    while (offset < bytes.length && track.payloadSamples.length < 4) {
+      if (state.remaining > 0) {
+        const count = Math.min(state.remaining, bytes.length-offset);
+        if (state.sample) {
+          const take = Math.min(count,512-state.sampled);
+          state.sample.set(bytes.subarray(offset,offset+take),state.sampled);
+          state.sampled += take;
+          if (state.sampled === 512) {
+            hash(state.sample);
+            state.sample = null;
+          }
         }
+        state.remaining -= count;
+        offset += count;
+        continue;
       }
-      if (size > bytes.length - offset) break;
-      offset += size;
+      if (++boxes > 64) { state.stopped = true; break; }
+      const count = Math.min(state.needed-state.used,bytes.length-offset);
+      state.header.set(bytes.subarray(offset,offset+count),state.used);
+      state.used += count;
+      offset += count;
+      if (state.used < state.needed) break;
+      const view = new DataView(state.header.buffer);
+      let size = view.getUint32(0);
+      if (size === 1 && state.needed === 8) { state.needed = 16; continue; }
+      if (size === 1) size = view.getUint32(8)*4294967296+view.getUint32(12);
+      // A zero-size box extends to EOF. Its prefix can be sampled, but
+      // never interpret any following bytes as another top-level box.
+      if (size === 0 ? state.needed !== 8 : !Number.isSafeInteger(size) || size < state.needed) {
+        state.stopped = true; break; }
+      state.remaining = size === 0 ? Infinity : size-state.needed;
+      state.sample = view.getUint32(4) === 0x6d646174 && state.remaining >= 512 ? new Uint8Array(512) : null;
+      state.sampled = 0;
+      state.used = 0;
+      state.needed = 8;
     }
   }
 
@@ -913,7 +943,8 @@
           }
           else appendRetained(track, rawBytes);
         }
-        if (!track.awaitingEmpty && (inspected?.container === 'mp4' || track.container === 'mp4'))
+        if (!track.awaitingEmpty && (inspected?.container === 'mp4' || track.container === 'mp4'
+            || /^(?:video|audio)\/mp4(?:\s*;|$)/i.test(track.mimeType)))
           rememberPayloadSamples(track, rawBytes);
         track.totalAppendedBytes += rawBytes.byteLength;
 

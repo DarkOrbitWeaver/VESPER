@@ -2208,17 +2208,25 @@ function verifiedPayloadSamples(reply, requested, kind) {
     && values.every(value=>requested.includes(value)) ? values : [];
 }
 
+// A window MediaSource can be attached via srcObject rather than a Blob URL.
+function attachedObjectEvidence(message) {
+  return !message.playerUrl && message.workerMediaSource !== true && message.playerHasMedia === true
+    && (playbackWitnesses(message.playerResourceFingerprints).length > 0
+      || playbackWitnesses(message.playerPayloadFingerprints,16).length >= 2);
+}
+
 async function independentObjectOptions(message, sender, page, player, missedPost = null, requireExact = false) {
   const trace = developmentDiagnosticsEnabled() && !sender.tab?.incognito && message.prefetch !== true
     ? (code, facts, resource) => developmentStep(message, sender, page, 'independent-object', code, facts, resource) : null;
   const direct = message.serviceWorkerPlayback === true && message.multiplePlayers === false && VesperPlayerSource.http(message.playerUrl);
+  const attached = attachedObjectEvidence(message);
   trace?.('object-route-entered', { worker: message.workerMediaSource === true, multiplePlayers: message.multiplePlayers === true,
     expectedDurationMs: Math.round((player.durationSeconds || 0) * 1000), generation: message.generation });
   if (message.prefetch === true || sender.tab?.incognito || !sender.documentId || !Number.isSafeInteger(sender.tab?.id)
       || VesperPlayerSource.identity(message.playerPageUrl) !== VesperPlayerSource.identity(page.href)
       || !/^player-\d{1,12}$/.test(message.playerKey || '') || !Number.isSafeInteger(message.generation)
       || message.generation < 1 || !player.durationSeconds || player.live === true || !playerActiveForWatch(message)
-      || (!direct && !/^blob:/i.test(message.playerUrl || '') && message.workerMediaSource !== true)) return null;
+      || (!direct && !attached && !/^blob:/i.test(message.playerUrl || '') && message.workerMediaSource !== true)) return null;
   const now = Date.now(), frame = sender.frameId ?? 0, tab = sender.tab.id;
   const changedAt = message.mediaChangedAt;
   if (!Number.isFinite(changedAt) || changedAt <= 0 || changedAt > now + 1000) return null;
@@ -2252,12 +2260,20 @@ async function independentObjectOptions(message, sender, page, player, missedPos
   }
   const bound = item => {
     const u=VesperPlayerSource.http(item.url), key=u && u.origin+u.pathname;
-    return exact.has(item.url) || recent(item) && (sampled.has(item.url) || paths.has(key) && variants.get(key)===1
+    return exact.has(item.url) || !attached && recent(item) && (sampled.has(item.url) || paths.has(key) && variants.get(key)===1
       || ['hls','dash'].includes(item.kind) && fragmentAffinity(item.url,fragments)>0);
   };
   // Unmatched append paths are not evidence against fresh scoped observations.
   // Never substitute another source when a current observation actually matches.
-  const weak = !requireExact && !direct && message.multiplePlayers === false && !exact.size && !scoped.some(bound);
+  const unbound = !requireExact && !direct && !exact.size && !scoped.some(bound);
+  const weak = unbound && !attached && message.multiplePlayers === false;
+  const payloadFingerprints=playbackWitnesses(message.playerPayloadFingerprints,16);
+  // Multiple visible players rule out timing-only guesses. They do not rule
+  // out independently verified public objects matching the selected player's
+  // actual samples. Never attach browser credentials to these weak probes.
+  const sampleOnly = unbound && (attached || message.multiplePlayers === true)
+    && message.workerMediaSource !== true && payloadFingerprints.length >= 2;
+  const nearbyProbe = weak || sampleOnly;
   const directFamily = direct && byteSliceFamily(direct.href);
   const redirect = direct && await currentMediaRedirect(message,sender);
   const redirectedFamily = redirect && byteSliceFamily(redirect.target);
@@ -2267,17 +2283,17 @@ async function independentObjectOptions(message, sender, page, player, missedPos
   // A login-only recovery must be based on a fresh exact player association,
   // never nearby network traffic or duration similarity.
   const matches = item => requireExact ? recent(item) && (direct ? matchesDirect(item) : exact.has(item.url))
-    : direct ? matchesDirect(item) : bound(item) || weak && recent(item);
-  const candidates = scoped.filter(item=>eligible(item) && matches(item));
+    : direct ? matchesDirect(item) : bound(item) || nearbyProbe && recent(item);
+  const candidates = scoped.filter(item=>eligible(item) && matches(item) && (!sampleOnly || item.kind==='direct'));
   if (trace) for (const item of scoped) trace('object-candidate-checked', {
     sourceKind:item.kind, mime:item.mime, bytes:item.bytes, eligible:eligible(item),
     conflict:!!item.conflictingValidator, routeMatch:!!matches(item), reason:item.querySlice ? 'query-slice' : item.rangeResource ? 'range' : item.wholeRepresentation ? 'whole' : 'other'
   },item.url);
   const sliceWitnesses = new Set(scoped.filter(requireExact ? matches : direct ? matchesDirect : bound).map(item=>item.url));
-  if(sliceWitnesses.size || weak){
+  if(sliceWitnesses.size || nearbyProbe){
     // Byte-sliced CDN responses may be the only network evidence in a feed.
     // The canonical object is independently probed and remains a confirmation choice.
-    const slices=observedSliceCandidates(requireExact ? scoped.filter(matches) : weak ? scoped.filter(recent) : scoped,sliceWitnesses,weak ? player.durationSeconds : undefined);
+    const slices=observedSliceCandidates(requireExact ? scoped.filter(matches) : nearbyProbe ? scoped.filter(recent) : scoped,sliceWitnesses,nearbyProbe ? player.durationSeconds : undefined);
     for(const item of slices) if(!candidates.some(other=>other.url===item.url)) candidates.push(item);
   }
   trace?.('object-candidates-filtered', { responses: state.sources.length, scoped: scoped.length, candidates: candidates.length,
@@ -2304,7 +2320,8 @@ async function independentObjectOptions(message, sender, page, player, missedPos
         candidates[i]={...candidates[i],redirectDigest:digest};
   }
   const identity=VesperPlayerSource.identity(page.href);
-  let ranked=candidates[0]?.postDeclaration ? candidates : groupObservedAssets(rankObservedSources(candidates,changedAt,sampled,fragments,exact),identity,message.multiplePlayers === false);
+  let ranked=candidates[0]?.postDeclaration ? candidates : rankObservedSources(candidates,changedAt,sampled,fragments,exact);
+  if (!sampleOnly) ranked=groupObservedAssets(ranked,identity,message.multiplePlayers === false);
   // Transfer learning at the transport-shape level: only weak candidates may
   // be reordered. The model cannot change admission or select an identity.
   const shape = item => item.group?.length > 1 ? 'group' : item.sliceEvidence ? 'slice'
@@ -2335,10 +2352,9 @@ async function independentObjectOptions(message, sender, page, player, missedPos
     ? parents.length : 0;
   const budget=VERIFY_LIMIT-reserve;
   const options=ranked.filter(item=>!(item.group||[item]).some(member=>matchesNeverCaptureHost({url:member.url,referrer:sender.url}))).slice(0,budget);
-  const auth=await mediaAuthorization(page.href,sender,{userGesture:true,candidateUrls:options.flatMap(item=>(item.group||[item]).map(member=>member.url))});
+  const auth=sampleOnly ? {} : await mediaAuthorization(page.href,sender,{userGesture:true,candidateUrls:options.flatMap(item=>(item.group||[item]).map(member=>member.url))});
   if((requireExact || options.some(item=>item.postDeclaration)) && !auth.authorized) return null;
   const fingerprints=playbackWitnesses(message.playerResourceFingerprints);
-  const payloadFingerprints=playbackWitnesses(message.playerPayloadFingerprints,16);
   const matchedSamples = reply => verifiedPayloadSamples(reply,payloadFingerprints,player.kind);
   const sampleCount = reply => matchedSamples(reply).length;
   // An independently verified candidate matching every sampled track makes
@@ -2346,7 +2362,7 @@ async function independentObjectOptions(message, sender, page, player, missedPos
   // and never displace a known exact resource or catalogue with sample evidence.
   const fullySampled = reply => {
     const other=verifiedPayloadSamples(reply,payloadFingerprints,player.kind==='audio'?'video':'audio');
-    return weak && sampleCount(reply)>=2
+    return nearbyProbe && sampleCount(reply)>=2
       && payloadFingerprints.every(value=>matchedSamples(reply).includes(value)||other.includes(value))
       && independentMediaMatch(player,reply);
   };
@@ -2355,7 +2371,8 @@ async function independentObjectOptions(message, sender, page, player, missedPos
     playbackPayloadFingerprints:payloadFingerprints,stopWhen:fullySampled,
     expectedPlaybackDuration:player.durationSeconds,
     verificationScope: !auth.authorized && message.refresh !== true ? await formatScope(message,sender) : null},budget);
-  const usable=distinctVerifiedDeliveries(checked.filter(result=>independentMediaMatch(player,result.reply))
+  const usable=distinctVerifiedDeliveries(checked.filter(result=>independentMediaMatch(player,result.reply)
+    && (!sampleOnly || sampleCount(result.reply)>=2))
     .sort((a,b)=>VesperMediaEvidence.manifestMatches(b.reply,fingerprints)-VesperMediaEvidence.manifestMatches(a.reply,fingerprints)
       || sampleCount(b.reply)-sampleCount(a.reply)),auth.authorized===true);
   trace?.('object-verification-finished', { verified:checked.length, compatible:usable.length });
@@ -2380,7 +2397,7 @@ async function independentObjectOptions(message, sender, page, player, missedPos
   // These are successful format probes, not correct-player or delivery labels.
   // Count each shape once per scope; access/expiry/timeout never teach failure.
   const receipt = await formatScope(message,sender);
-  if (receipt && !auth.authorized && !await signInEnabled()) {
+  if (receipt && !sampleOnly && !auth.authorized && !await signInEnabled()) {
     const successful = new Set(usable.map(result=>shape(result.source)));
     const missed = new Set(checked.filter(result=>['no-media','unsupported','no-choices'].includes(result.reply?.code))
       .map(result=>shape(result.source)).filter(key=>!successful.has(key)));
@@ -2388,7 +2405,8 @@ async function independentObjectOptions(message, sender, page, player, missedPos
       .concat([...missed].map(key=>VesperExperience.note('shape:'+key,strategy,'refused',Date.now(),receipt)))).catch(()=>{});
   }
   const context={identity,tab,frame,documentId:sender.documentId,generation:message.generation,playerKey:message.playerKey,
-    playerUrl:message.playerUrl || '',playerFacts:player,title:message.title,signed:auth.authorized===true,independentObject:true,independentDirect:!!direct,independentControlled:message.serviceWorkerPlayback===true,independentSinglePlayer:weak||!!direct,independentWorker:worker && weak};
+    playerUrl:message.playerUrl || '',playerFacts:player,title:message.title,signed:auth.authorized===true,independentObject:true,independentDirect:!!direct,independentControlled:message.serviceWorkerPlayback===true,independentSinglePlayer:weak||!!direct,independentWorker:worker && weak,
+    anonymousSampleOnly:sampleOnly};
   return {ok:true,data:{title:message.title,weakSourceChoices:!corroborated && !direct && !checked.some(({reply})=>SOCIAL_LOOKUP_STOPS.has(reply?.code)),
     sourceChoices:rememberSourceSelections(usable.map(result=>({...result.source,verified:result.reply,
       payloadSampleMatch:sampleCount(result.reply)>0,
@@ -2459,7 +2477,8 @@ async function playerOptions(message, sender) {
     trace?.('service-worker-route', { boundPost:!!post, boundPlayer:binding, worker:message.workerMediaSource === true, direct:!!source });
     const canPost = (!source || message.multiplePlayers === false) && !!post && !!sender.documentId && message.generation > 0
       && playerActiveForWatch(message) && !!player.durationSeconds && player.live !== true;
-    const canObserve = !sender.tab?.incognito && (source ? message.multiplePlayers === false : message.workerMediaSource === true || /^blob:/i.test(message.playerUrl || ''));
+    const canObserve = !sender.tab?.incognito && (source ? message.multiplePlayers === false
+      : message.workerMediaSource === true || /^blob:/i.test(message.playerUrl || '') || attachedObjectEvidence(message));
     const witnessed = !!message.playerResourceFingerprints?.length || !!message.playerFragmentUrls?.length;
     // Only anonymous, distinct post observations inform persistent route
     // health. A transient failure or an unconfirmed choice teaches nothing.
@@ -3138,7 +3157,7 @@ async function selectMediaSource(message, sender) {
   }
   const guard = pinned || await formatEvidence(selection, selectedEvidence);
   if (!await matchesFormatEvidence(guard, message, sender)) return refuse('guard-changed');
-  const auth = selection.parentWitnesses ? {} : await mediaAuthorization(page.href, sender, { userGesture: true,
+  const auth = selection.parentWitnesses || selection.anonymousSampleOnly ? {} : await mediaAuthorization(page.href, sender, { userGesture: true,
     candidateUrls: (selection.group || [selection]).map(source => source.url) });
   if (selection.postDeclaration && !auth.authorized) return refuse('sign-in-changed');
   // Signed choices get a fresh check so changing sign-in permissions cannot reuse the earlier session.

@@ -5338,3 +5338,46 @@ test('complete sample coverage stops weak probes but still requires current play
     }finally{app.stopWorker();}
   }
 });
+
+test('multi-player pages and attached objects admit only anonymously verified current payload matches, not nearby lookalikes',async()=>{
+  const page='https://video.example/watch',now=Date.now(),sender={url:page,tab:{id:229},frameId:0,documentId:'multi-payload'};
+  const actual='https://cdn.example/actual.mp4',other='https://cdn.example/other.mp4';
+  const hashes=['a'.repeat(64),'b'.repeat(64),'c'.repeat(64)];
+  for(const mode of ['current','changed','one-sample','wrong-track','no-witness','attached','attached-empty']){
+    const app=load({'media-source-options':req=>{
+      const reply=checkedSource(61);
+      if(req.candidates[0].url===actual){
+        reply.data.playbackVideoSamples=mode==='wrong-track'?[]:mode==='one-sample'?hashes.slice(0,1):hashes.slice(0,2);
+        reply.data.playbackAudioSamples=mode==='wrong-track'?hashes:hashes.slice(2);
+      }
+      return reply;
+    },'media-select':{ok:true},'media-selection-status':{ok:false,code:'unavailable'}},
+      {prefs:{useSignIn:true},signInPermission:true});
+    try{
+      for(const url of [other,actual])await app.onMedia({url,tabId:229,frameId:0,documentId:sender.documentId,method:'GET',statusCode:200,type:'xmlhttprequest',
+        timeStamp:now,responseHeaders:responseHeaders({'Content-Type':'video/mp4','Content-Length':'500000'})});
+      const attached=mode.startsWith('attached'), missing=mode==='no-witness'||mode==='attached-empty';
+      const scope={pageUrl:page,playerPageUrl:page,playerUrl:attached?'':'blob:https://video.example/player',playerKey:'player-1',generation:1,
+        mediaChangedAt:now,playerHasMedia:true,multiplePlayers:!attached,serviceWorkerPlayback:true,
+        playerFacts:{durationSeconds:61,height:720,kind:'video'},playerPayloadFingerprints:missing?[]:hashes};
+      const result=await app.message({...scope,type:'media-options'},sender);
+      const expected=['current','changed','attached'].includes(mode);
+      assert.equal(result.ok,expected,mode+': '+JSON.stringify(result));
+      assert.ok(app.sent.filter(req=>req.type==='media-source-options').every(req=>!req.authorized&&!req.mediaAuth&&!req.hostCredentials));
+      if(missing)assert.equal(app.sent.filter(req=>req.type==='media-source-options').length,0);
+      if(!expected)continue;
+      assert.equal(result.data.sourceChoices.length,1);
+      const choice=result.data.sourceChoices[0];
+      assert.equal(choice.requiresConfirmation,true);
+      assert.equal(choice.payloadSampleMatch,true);
+      assert.equal(app.evaluate('sourceSelections.get('+JSON.stringify(choice.token)+').url'),actual);
+      const selected=await app.message({...scope,type:'media-source-select',sourceChoice:choice.token},sender);
+      assert.equal(selected.ok,true,mode);
+      const submit=await app.message({...scope,type:'media-select',mediaSession:selected.data.mediaSession,formatChoice:0,mode:'download',
+        playerPayloadFingerprints:mode==='changed'?[]:hashes},sender);
+      assert.equal(submit.ok,mode!=='changed',mode);
+      assert.equal(app.sent.filter(req=>req.type==='media-select').length,mode!=='changed'?1:0);
+      assert.ok(app.sent.filter(req=>req.type==='media-source-options').every(req=>!req.authorized&&!req.mediaAuth&&!req.hostCredentials));
+    }finally{app.stopWorker();}
+  }
+});

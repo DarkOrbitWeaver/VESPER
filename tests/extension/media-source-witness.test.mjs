@@ -650,3 +650,39 @@ test('accepted MP4 appends retain bounded payload hashes across incomplete playb
   a.buffer.changeType('video/mp4');
   assert.deepEqual(b.provenance(a.el).tracks[0].payloadFingerprints,[]);
 });
+
+test('MP4 samples survive split headers and payloads without scanning nested box contents', async () => {
+  const b=setup(),payload=Uint8Array.from({length:1024},(_,i)=>(i*29+Math.floor(i/7))%251);
+  b.context.crypto={subtle:{digest:(_algo,data)=>webcrypto.subtle.digest('SHA-256',data)}};
+  const box=(type,bytes,extended=false)=>{
+    const header=extended?16:8,result=new Uint8Array(header+bytes.length),view=new DataView(result.buffer);
+    view.setUint32(0,extended?1:result.length);
+    result.set([...type].map(c=>c.charCodeAt(0)),4);
+    if(extended)view.setUint32(12,result.length);
+    result.set(bytes,header);return result;
+  };
+  const expected=Buffer.from(await webcrypto.subtle.digest('SHA-256',payload.slice(0,512))).toString('hex');
+  for(const kind of ['ordinary','extended','to-eof']){
+    const a=b.player(),bytes=box('mdat',payload,kind==='extended');
+    if(kind==='to-eof')new DataView(bytes.buffer).setUint32(0,0);
+    let at=0;
+    for(const end of [3,7,10,19,210,410,610,bytes.length]){
+      a.buffer.appendBuffer(bytes.subarray(at,end));at=end;
+    }
+    for(let i=0;i<20&&!b.provenance(a.el).tracks[0].payloadFingerprints.length;i++)
+      await new Promise(r=>setTimeout(r,5));
+    assert.deepEqual(b.provenance(a.el).tracks[0].payloadFingerprints,[expected]);
+    assert.equal(b.provenance(a.el).tracks[0].bufferedComplete,false);
+  }
+  const nested=b.player(),inner=box('mdat',payload),outer=box('free',inner);
+  nested.buffer.appendBuffer(outer.subarray(0,8));
+  nested.buffer.appendBuffer(inner);
+  await new Promise(r=>setTimeout(r,10));
+  assert.deepEqual(b.provenance(nested.el).tracks[0].payloadFingerprints,[]);
+  const reset=b.player();
+  reset.buffer.appendBuffer(inner.subarray(0,100));
+  reset.buffer.changeType('video/mp4');
+  reset.buffer.appendBuffer(inner.subarray(100));
+  await new Promise(r=>setTimeout(r,10));
+  assert.deepEqual(b.provenance(reset.el).tracks[0].payloadFingerprints,[]);
+});
