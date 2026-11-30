@@ -97,7 +97,7 @@ globalThis.VesperBrowserBody = (() => {
   // evidence, but cannot silently replace the approved delivery or credentials.
   function sameMediaProof(expected, current) {
     return !!expected && !!current && typeof expected.url === 'string'
-      && ['url','etag','length','minimumLength','mime','credentials','corsOrigin','workerFetch']
+      && ['url','etag','length','minimumLength','mime','credentials','corsOrigin','workerFetch','controlledRedirect','redirectReceipt']
         .every(key => (expected[key] ?? null) === (current[key] ?? null));
   }
 

@@ -23,6 +23,8 @@
   let activePreview = null;
   let endedPlayer = null;
   const pageAddress = () => location.href.split('#', 1)[0];
+  const feedPage = VesperPlayerSource.isSocialFeedSite(pageAddress())
+    || /(?:^|\.)(?:x|twitter)\.com$/i.test(location.hostname || '');
   let pageUrl = pageAddress(), mediaChangedAt = 0, panelMedia = null;
   let motionMode = 'animate', unwatchMotion = null;
   let extensionPaused = true, unwatchPause = null, contextPicker = false;
@@ -34,6 +36,7 @@
   let generatedCopy = null;
   let generatedIntentAt = 0;
   let placementTimer = 0, lastPlacementFailure = 0, navigationSettleTimer = 0;
+  const placementRecoveryAt = new WeakMap();
   const still = () => motionMode === 'still';
   const butterflyHidden = () => extensionPaused || !hiddenButterflyHosts || hiddenButterflyHosts.has((location.hostname || '').toLowerCase());
   function setHiddenButterflyHosts(hosts) {
@@ -1108,10 +1111,31 @@
       'seeking', 'ended', 'emptied', 'loadstart', 'encrypted']) {
       target.addEventListener(type, onMediaEvent, { capture: true, passive: true, signal });
     }
+    if (feedPage) target.addEventListener('timeupdate', onMediaEvent, { capture: true, passive: true, signal });
   }
 
   function onMediaEvent({ type, target: player }) {
     if (!alive() || !(player instanceof HTMLMediaElement)) return;
+    if (type === 'timeupdate') {
+      // A feed can keep playing after its last layout/playing notification.
+      // Reconcile only while the companion is missing, on actual playback
+      // progress, with a per-player throttle. No polling or network probes.
+      if (butterflyHidden() || document.hidden || document.fullscreenElement || drag
+          || player.tagName !== 'VIDEO' || player.paused || player.readyState < 2
+          || video === player && host?.isConnected && button?.classList.contains('show')) return;
+      const now = Date.now();
+      if (now - (placementRecoveryAt.get(player) ?? -Infinity) < 750) return;
+      placementRecoveryAt.set(player, now);
+      if (!visiblePlayer(player) || advertisementContext(player)) return;
+      // A stale visible flag is not evidence that an old player is still on
+      // screen. Preserve a live picker or playing incumbent only while visible.
+      if (video !== player && video && visiblePlayer(video)
+          && (panelMedia || !video.paused && !video.ended
+            && host?.isConnected && button?.classList.contains('show'))) return;
+      consider(player);
+      schedule();
+      return;
+    }
     if (type === 'seeking') {
       if (player === video) announceVideoElement();
       return;
@@ -2279,9 +2303,12 @@
           browserBodyProof: formats?.browserBodyProof || null,
           mseExportTracks, localMediaProof,
           title: formats?.title || title,
+          selectionNeedsChoice: formats?.browserBodyProof?.controlledRedirect === true,
+          selectionNotice: formats?.browserBodyProof?.controlledRedirect === true
+            ? 'Select the detected browser file to confirm this independent source.' : undefined,
           choices: [{
-            index: 0, label: mseExportTracks ? 'Playback copy' : audio ? 'Original audio' : 'Original quality',
-            detail: height || (audio ? 'Audio' : 'Video'), container: original.container,
+            index: 0, label: mseExportTracks ? 'Playback copy' : formats?.browserBodyProof?.controlledRedirect ? 'Detected browser file' : audio ? 'Original audio' : 'Original quality',
+            detail: formats?.browserBodyProof?.controlledRedirect ? 'Unconfirmed playback match' : height || (audio ? 'Audio' : 'Video'), container: original.container,
             sizeBytes: original.sizeBytes, canClip: false
           }]
         };
@@ -2384,6 +2411,7 @@
         receipt = await VesperBrowserBody.copyWorkerMedia({ ...options, proof: formats.browserBodyProof, player: {
           playerKey: copy.panelMedia.playerKey, playerUrl: src, pageUrl: copy.panelMedia.pageUrl, playerPageUrl: copy.panelMedia.pageUrl,
           generation: binding.generation, mediaChangedAt: binding.changedAt, playerCanonicalUrls: witness.canonicalUrls,
+          multiplePlayers: hasOtherPlayer(player),
           playerResourceFingerprints: witness.fingerprints, workerMediaSource: workerMediaSource(player),
           serviceWorkerPlayback: serviceWorkerPlayback(player)
         } });
@@ -3405,8 +3433,6 @@
   }, { signal });
   window.addEventListener('pageshow', refreshPlayers, { signal });
   const geometryChanged = () => { if (nearby.size || video) schedule(); };
-  const feedPage = VesperPlayerSource.isSocialFeedSite(pageAddress())
-    || /(?:^|\.)(?:x|twitter)\.com$/i.test(location.hostname || '');
   window.addEventListener('scroll', () => {
     if (!feedPage) return geometryChanged();
     scrolled = true;

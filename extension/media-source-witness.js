@@ -501,6 +501,7 @@
     track.revision++;
     totalRetainedBytes -= track.retainedBytes;
     track.initBytes = null;
+    track.initEnd = 0;
     track.prefix = null;
     track.prefixLength = 0;
     track.tail = null;
@@ -556,6 +557,7 @@
 
   function rememberInit(track, bytes, inspected) {
     track.initBytes = bytes;
+    track.initEnd = inspected.container === 'mp4' ? inspected.initEnd : bytes.byteLength;
     track.initHasMedia = inspected.hasMedia;
     track.container = inspected.container;
     if (track.container === 'mp4') track.role = mp4Role(bytes.subarray(0, inspected.initEnd)) || inferRole(track.mimeType);
@@ -689,6 +691,7 @@
           bufferRef: new WeakRef(sb),
           paths: new Map(),
           initBytes: null,
+          initEnd: 0,
           prefix: null,
           prefixLength: 0,
           tail: null,
@@ -712,11 +715,18 @@
     });
 
     replace(SourceBuffer.prototype, 'remove', original => function (start, end, ...rest) {
-      const result = apply(original, this, [start, end, ...rest]);
       const track = sourceOwners.get(this);
+      // A finite remove(0, duration) can reset a representation just as
+      // completely as remove(0, Infinity). Recovery still requires an
+      // actually empty SourceBuffer and a new initialization on append.
+      let removesAll = start === 0 && end === Infinity;
+      if (track && start === 0 && Number.isFinite(end)) {
+        try { removesAll = this.buffered.length > 0 && end >= this.buffered.end(this.buffered.length - 1); } catch {}
+      }
+      const result = apply(original, this, [start, end, ...rest]);
       if (track) {
         discardTrack(track);
-        track.awaitingEmpty = start === 0 && end === Infinity;
+        track.awaitingEmpty = removesAll;
         if (track.awaitingEmpty) track.paths.clear();
       }
       return result;
@@ -793,8 +803,10 @@
           appendInitial(track, rawBytes, inspected);
         } else if (!track.evicted && track.initBytes) {
           if (inspected?.hasInit) {
-            const repeated = !inspected.hasMedia && track.initBytes.byteLength === rawBytes.byteLength
-              && track.initBytes.every((byte, index) => byte === rawBytes[index]);
+            // The first append can contain init plus media. An identical
+            // later init-only append does not invalidate already retained frames.
+            const repeated = !inspected.hasMedia && track.initEnd === rawBytes.byteLength
+              && track.initBytes.subarray(0, track.initEnd).every((byte, index) => byte === rawBytes[index]);
             if (!repeated) {
               track.paths.clear();
               discardTrack(track);

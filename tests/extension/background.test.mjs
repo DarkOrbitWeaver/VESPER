@@ -4842,3 +4842,35 @@ test('declared post recovery retains observed byte ranges and invalidates change
     }finally{app.stopWorker();}
   }
 });
+
+test('controlled playback can offer only a scoped independently identified validated browser representation after native refusal', async()=>{
+  const page='https://www.tiktok.com/@fixture/video/1234567890123456789';
+  const origin='https://www.tiktok.com/video/opaque',target='https://v16.tiktokcdn.com/video/current.mp4';
+  for(const mode of ['valid','no-etag','foreign','new-chain','disabled','protected','multiple']){
+    const now=Date.now(),sender={url:page,tab:{id:198},frameId:0,documentId:'redirect-body'};
+    const scope={pageUrl:page,playerPageUrl:page,playerUrl:origin,playerKey:'player-1',generation:1,
+      mediaChangedAt:now,playerHasMedia:true,multiplePlayers:mode==='multiple',serviceWorkerPlayback:true,
+      playerFacts:{durationSeconds:15.1,height:720,kind:'video'}};
+    const refusal={ok:false,code:mode==='protected'?'protected':'site-refused'};
+    const app=load({'media-options':{ok:false,code:'source-changed'},'media-range-options':refusal,'media-source-options':refusal},
+      {signInPermission:true,prefs:{useSignIn:mode!=='disabled'}});
+    try{
+      const redirect=(id,url,doc=sender.documentId)=>app.onRedirect({url:origin,redirectUrl:url,requestId:id,tabId:198,
+        documentId:doc,frameId:0,method:'GET',type:'media',statusCode:302,timeStamp:id==='replacement'?now+2:now});
+      redirect('original',target,mode==='foreign'?'foreign-document':sender.documentId);
+      await app.onMedia({url:target,requestId:'original',tabId:198,documentId:sender.documentId,frameId:0,
+        method:'GET',type:'media',statusCode:206,timeStamp:now+1,responseHeaders:responseHeaders({
+          'Content-Type':'video/mp4','Content-Length':'100000','Content-Range':'bytes 0-99999/500000',
+          ...(mode==='no-etag'?{}:{ETag:'"exact"'})})});
+      if(mode==='new-chain')redirect('replacement',target+'?changed=1');
+      const result=await app.message({type:'media-options',...scope},sender);
+      assert.equal(result.data?.browserBodyAvailable===true,mode==='valid',mode+': '+JSON.stringify(result));
+      if(mode==='valid'){
+        assert.equal(result.data.browserBodyProof.url,target);
+        assert.equal(result.data.browserBodyProof.etag,'"exact"');
+        assert.equal(result.data.browserBodyProof.controlledRedirect,true);
+        assert.equal(result.data.browserBodyProof.length,500000);
+      }
+    }finally{app.stopWorker();}
+  }
+});

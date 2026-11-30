@@ -1828,7 +1828,31 @@ function frameBrowserBodyProof(state, message, sender, useSignIn = false) {
 }
 
 async function observedBrowserBodyProof(state, message, sender, useSignIn) {
-  if (!message || message.workerMediaSource === true || message.serviceWorkerPlayback === true) return null;
+  if (!message || message.workerMediaSource === true) return null;
+  if (message.serviceWorkerPlayback === true) {
+    // Never replay the opaque player URL: a service worker may serve different
+    // bytes for a fetch. Only a completed browser-observed redirect to a
+    // separately identifiable representation may be offered for confirmation.
+    const page = mediaPage(message, sender);
+    const original = VesperPlayerSource.http(message.playerUrl);
+    if (!page || !original || !bodyScope(sender) || !useSignIn || !await signInEnabled()
+        || message.prefetch === true || message.multiplePlayers !== false
+        || !Number.isSafeInteger(message.generation) || message.generation < 1
+        || !/^player-\d{1,12}$/.test(message.playerKey || '')
+        || VesperPlayerSource.identity(message.playerPageUrl) !== VesperPlayerSource.identity(page.href)) return null;
+    const redirect = await currentMediaRedirect(message,sender);
+    if (!redirect || redirect.target===original.href || !VesperBrowserBody.eligibleHttpMedia(redirect.target)) return null;
+    const current = await tabState(sender.tab.id);
+    const candidate = declaredPostCandidate(redirect.target,current.sources,sender);
+    if (!candidate || candidate.querySlice || !candidate.validator
+        || !Number.isSafeInteger(candidate.bytes) || candidate.bytes <= 0 || candidate.bytes > MAX_MEDIA_RANGE_LENGTH
+        || !/^(?:audio|video)\/(?:mp4|webm)$/.test(candidate.mime || '')
+        || (VesperEvidenceGraph.expiresAt(candidate.url)??Infinity)<=Date.now()
+        || !(isWholeDirectSource(candidate) || isRangedMediaCandidate(candidate))) return null;
+    return {url:candidate.url,etag:candidate.validator,length:candidate.bytes,mime:candidate.mime,
+      workerFetch:true,credentials:'include',controlledRedirect:true,
+      redirectReceipt:await evidenceDigest(JSON.stringify([redirect.requestId,redirect.target]))};
+  }
   const frameProof = frameBrowserBodyProof(state, message, sender, useSignIn);
   if (frameProof && (frameProof.credentials !== 'include' || useSignIn))
     return frameProof;
@@ -2329,6 +2353,15 @@ async function playerOptions(message, sender) {
       },
       'verify-observed': () => observed()
     }, (route,code,reason)=>trace?.('discovery-route-result',{route,native:code,reason}));
+    // A failed native transfer probe does not establish whether the current
+    // browser can read the same authorized representation. Reuse the ordinary
+    // browser-copy transport, with a confirmation requirement for this route.
+    if (observedAttempted && source && (!discovery || !discovery.ok && MEDIA_BODY_REFUSALS.includes(discovery.code))) {
+      const proof = await browserBodyMediaProof(message,sender,{worker:true});
+      trace?.('browser-body-checked',{bodyProof:proof.ok,redirected:true,bytes:proof.data?.length});
+      if (proof.ok) return {ok:true,code:'ok',data:{browserBodyAvailable:true,browserBodyProof:proof.data,
+        browserBodyFormat:{mime:proof.data.mime,sizeBytes:proof.data.length,container:typeName(proof.data.mime)}}};
+    }
     if (discovery) return discovery;
     trace?.('service-worker-route-exhausted', { reason:'no-independent-source', boundPost:!!post });
     return { ok:false, code:'no-reusable-source', message:'The browser service worker may transform the playback bytes. Only an independently identified post or a complete retained playback copy can be verified.',

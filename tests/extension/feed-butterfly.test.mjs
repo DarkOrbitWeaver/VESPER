@@ -248,7 +248,7 @@ function makeContentHarness({ href = 'https://www.tiktok.com/', videos = [] } = 
   vm.runInContext(src('vesper-inference'), context);
   vm.runInContext(src('browser-preferences'), context);
   vm.runInContext(src('browser-body'), context);
-  vm.runInContext(src('content').replace(/\}\)\(\);\s*$/, 'globalThis.testWitness = playerFragmentWitness; globalThis.testButtonDisabled = () => !!button?.disabled; globalThis.testRecordPlacementMiss = () => { lastPlacementFailure = Date.now(); }; globalThis.testErrorMessage = errorMessage; })();'), context);
+  vm.runInContext(src('content').replace(/\}\)\(\);\s*$/, 'globalThis.testWitness = playerFragmentWitness; globalThis.testCurrentVideo = () => video; globalThis.testButtonDisabled = () => !!button?.disabled; globalThis.testRecordPlacementMiss = () => { lastPlacementFailure = Date.now(); }; globalThis.testErrorMessage = errorMessage; })();'), context);
 
   const flushRaf = () => {
     for (let i = 0; i < 10 && rafQueue.length; i++) {
@@ -759,4 +759,35 @@ test('an elevated desktop is explained instead of reported as a failed connectio
   assert.equal(shown({ ok: false, code: 'app-unavailable', message: declared }), declared);
   assert.equal(shown({ ok: false, code: 'app-unavailable', message: 'The desktop connection is unavailable.' }),
     'Could not connect to the desktop helper.');
+});
+
+test('a long fade that outlasts both placement checks recovers on playback progress', async () => {
+  const { h, v } = await playingWhileInvisible('https://www.tiktok.com/');
+  await h.tick(1000); h.flushRaf();
+  assert.equal(h.flyVisible, false);
+  v._visible=true; v.currentTime=2;
+  h.doc.dispatch('timeupdate',{target:v});
+  h.flushRaf();
+  assert.ok(h.host && h.flyVisible);
+  assert.equal(h.sentMessages.filter(m=>m.type==='media-options').length,0);
+});
+
+test('a recycled playing incumbent does not hide a newly visible active feed video',async()=>{
+  const h=makeContentHarness();
+  await h.tick();h.flushRaf();
+  const old=new h.Video({src:'https://cdn.test/old.mp4',currentSrc:'https://cdn.test/old.mp4',readyState:4,paused:false});
+  const next=new h.Video({src:'https://cdn.test/new.mp4',currentSrc:'https://cdn.test/new.mp4',readyState:4,paused:false,_visible:false});
+  h.doc.body.appendChild(old);h.doc.body.appendChild(next);
+  h.triggerMO([{type:'childList',target:h.doc.body,addedNodes:[old,next],removedNodes:[]}]);
+  h.flushRaf();await h.tick();h.flushRaf();
+  assert.ok(h.flyVisible);
+  assert.equal(h.context.testCurrentVideo(),old);
+  // Recycled incumbent still playing but no longer rendered. No scroll, IO,
+  // layout or new playing notification accompanies the replacement.
+  old._visible=false;
+  next._visible=true;next.currentTime=2;
+  h.doc.dispatch('timeupdate',{target:next});h.flushRaf();
+  assert.ok(h.flyVisible);
+  assert.equal(h.context.testCurrentVideo(),next);
+  assert.equal(h.sentMessages.filter(m=>m.type==='media-options').length,0);
 });

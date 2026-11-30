@@ -552,3 +552,27 @@ test('streaming ReadableStream reader chunks associate with the SourceBuffer tha
     [{ path: 'https://cdninstagram.com/v/clip.mp4', seen: 100_000, canonicalUrl: 'https://cdninstagram.com/v/clip.mp4' }]);
   assert.ok(a && neighbour && b);
 });
+
+test('a finite complete reset allows an independently complete replacement track',()=>{
+  const b=setup(),{el,buffer}=b.player();
+  const bytes=new Uint8Array(readFileSync(new URL('../Vesper.Tests/Fixtures/Media/instinct-mse.mp4',import.meta.url)));
+  el.duration=10;el.buffered=buffer.buffered;
+  buffer.appendBuffer(bytes);
+  assert.equal(b.provenance(el).tracks[0].bufferedComplete,true);
+  buffer.remove(0,10);
+  buffer.buffered={length:0};
+  buffer.appendBuffer(bytes);
+  buffer.buffered=el.buffered;
+  assert.equal(b.provenance(el).tracks[0].bufferedComplete,true);
+});
+test('an identical init-only append after init and media preserves the original retained artifact',()=>{
+  const b=setup(),{el,buffer}=b.player();
+  el.duration=10;el.buffered=buffer.buffered;
+  const box=type=>Uint8Array.of(0,0,0,8,...[...type].map(c=>c.charCodeAt(0)));
+  const init=Uint8Array.of(...box('ftyp'),...box('moov'));
+  const bytes=Uint8Array.of(...init,...box('mdat'));
+  buffer.appendBuffer(bytes);buffer.appendBuffer(init);
+  const track=b.provenance(el).tracks[0];
+  assert.equal(track.bufferedComplete,true);
+  assert.equal(track.retainedBytes,bytes.length);
+});
