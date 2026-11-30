@@ -181,6 +181,8 @@ function makeContentHarness({ href = 'https://www.tiktok.com/', videos = [], res
     window: null,
     document: doc,
     Element: Elem,
+    Node: class { static [Symbol.hasInstance](value) { return value instanceof Elem || value instanceof Media; } },
+    ShadowRoot: class {},
     HTMLMediaElement: Media,
     HTMLVideoElement: Video,
     HTMLIFrameElement: class {},
@@ -794,7 +796,7 @@ test('a recycled playing incumbent does not hide a newly visible active feed vid
 });
 
 test('transparent active video on a visible composited feed card retains its Butterfly', async () => {
-  for (const scenario of ['active', 'hidden-container', 'unplayed', 'covered', 'tiny']) {
+  for (const scenario of ['active', 'wide-stage', 'wide-paused', 'hidden-container', 'unplayed', 'covered', 'tiny']) {
     const h = makeContentHarness();
     const card = new h.Elem('article');
     const surface = new h.Elem('div');
@@ -806,6 +808,8 @@ test('transparent active video on a visible composited feed card retains its But
     card.append(v, surface);
     h.doc.body.appendChild(card);
     h.doc.elementFromPoint = () => surface;
+    if (scenario.startsWith('wide-')) card._rect = {left:40,top:40,right:950,bottom:740,width:910,height:700};
+    if (scenario === 'wide-paused') v.paused = true;
     if (scenario === 'hidden-container') card._computedStyle = { opacity: '0' };
     if (scenario === 'unplayed') { v.paused = true; v.currentTime = 0; }
     if (scenario === 'covered') h.doc.elementFromPoint = () => h.doc.body;
@@ -813,8 +817,9 @@ test('transparent active video on a visible composited feed card retains its But
     h.triggerMO([{ type: 'childList', target: h.doc.body, addedNodes: [card], removedNodes: [] }]);
     h.doc.dispatch('playing', { target: v });
     h.flushRaf(); await h.tick(); h.flushRaf();
-    assert.equal(h.flyVisible, scenario === 'active', scenario);
-    if (scenario === 'active') assert.equal(h.context.testCurrentVideo(), v);
+    const expected = ['active','wide-stage','wide-paused'].includes(scenario);
+    assert.equal(h.flyVisible, expected, scenario);
+    if (expected) assert.equal(h.context.testCurrentVideo(), v);
     assert.equal(h.sentMessages.filter(m => m.type === 'media-options').length, 0, 'presentation must not initiate acquisition');
   }
 });

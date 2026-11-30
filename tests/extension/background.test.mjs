@@ -5518,3 +5518,98 @@ test('ordinary multi-player object discovery prefers anonymous sample matches ov
     }finally{app.stopWorker();}
   }
 });
+
+test('named social object playback tries independently matching public bytes before a login-gated page', async()=>{
+  const page='https://www.instagram.com/reels/DgYHJYnixZa/', now=Date.now();
+  const sender={url:page,tab:{id:232},frameId:0,documentId:'social-sample-preflight'};
+  const actual='https://cdn.example/actual.mp4',other='https://cdn.example/other.mp4';
+  const hashes=['a'.repeat(64),'b'.repeat(64)];
+  for(const mode of ['matched','mismatch','changed','foreign']){
+    const app=load({'media-options':{ok:false,code:'sign-in'},'media-source-options':req=>{
+      const reply=checkedSource(61);
+      if(req.candidates[0].url===actual&&mode!=='mismatch')reply.data.playbackVideoSamples=hashes;
+      return reply;
+    },'media-select':{ok:true}}, {prefs:{useSignIn:true},signInPermission:true});
+    try{
+      for(const url of [other,actual])await app.onMedia({url,tabId:232,frameId:0,
+        documentId:mode==='foreign'?'previous-document':sender.documentId,method:'GET',statusCode:200,type:'xmlhttprequest',
+        timeStamp:now,responseHeaders:responseHeaders({'Content-Type':'video/mp4','Content-Length':'500000'})});
+      const scope={pageUrl:page,playerPageUrl:page,playerUrl:'blob:https://www.instagram.com/player',playerKey:'player-1',generation:1,
+        mediaChangedAt:now,playerHasMedia:true,multiplePlayers:false,playerFacts:{durationSeconds:61,height:720,kind:'video'},playerPayloadFingerprints:hashes};
+      const result=await app.message({...scope,type:'media-options'},sender);
+      const matched=mode==='matched'||mode==='changed';
+      assert.equal(result.ok,matched,mode+': '+JSON.stringify(result));
+      const probes=app.sent.filter(req=>req.type==='media-source-options');
+      assert.ok(probes.every(req=>!req.authorized&&!req.mediaAuth&&!req.hostCredentials));
+      if(mode==='foreign')assert.equal(probes.length,0);
+      assert.equal(app.sent.some(req=>req.type==='media-options'),!matched,mode);
+      if(!matched)continue;
+      assert.equal(result.data.sourceChoices.length,1);
+      const choice=result.data.sourceChoices[0];
+      assert.equal(choice.payloadSampleMatch,true);
+      assert.equal(choice.requiresConfirmation,true);
+      const selected=await app.message({...scope,type:'media-source-select',sourceChoice:choice.token},sender);
+      assert.equal(selected.ok,true,JSON.stringify(selected));
+      const submitted=await app.message({...scope,type:'media-select',mediaSession:selected.data.mediaSession,formatChoice:0,mode:'download',
+        playerPayloadFingerprints:mode==='changed'?[]:hashes},sender);
+      assert.equal(submitted.ok,mode!=='changed',mode);
+    }finally{app.stopWorker();}
+  }
+});
+
+test('ordinary observed source verification carries playback sample evidence through explicit selection',async()=>{
+  const page='https://www.facebook.com/reel/4558256667773386', now=Date.now(),sender={url:page,tab:{id:233},frameId:0,documentId:'ordinary-observed-samples'};
+  const actual='https://cdn.example/current.mp4',other='https://cdn.example/neighbor.mp4';
+  const hashes=['a'.repeat(64),'b'.repeat(64)];
+  const digest=async value=>Buffer.from(await webcrypto.subtle.digest('SHA-256',new TextEncoder().encode(value))).toString('hex');
+  const witnesses=await Promise.all([actual,other].map(digest));
+  for(const changed of [false,true]){
+    const app=load({'media-source-options':req=>{
+      const reply=checkedSource(61);
+      if(req.candidates[0].url===actual&&req.playbackPayloadFingerprints?.length===2)reply.data.playbackVideoSamples=hashes;
+      return reply;
+    },'media-select':{ok:true}});
+    try{
+      for(const url of [other,actual])await app.onMedia({url,tabId:233,frameId:0,documentId:sender.documentId,
+        method:'GET',statusCode:200,type:'xmlhttprequest',timeStamp:now,responseHeaders:responseHeaders({'Content-Type':'video/mp4','Content-Length':'500000'})});
+      const scope={pageUrl:page,playerPageUrl:page,playerUrl:'blob:https://www.facebook.com/player',playerKey:'player-1',generation:1,
+        mediaChangedAt:now,playerHasMedia:true,multiplePlayers:true,playerFacts:{durationSeconds:61,height:720,kind:'video'},
+        playerResourceFingerprints:witnesses,playerPayloadFingerprints:hashes};
+      const result=await app.message({...scope,type:'media-options'},sender);
+      assert.equal(result.ok,true,JSON.stringify(result));
+      assert.equal(result.data.sourceChoices.length,1);
+      const choice=result.data.sourceChoices[0];
+      assert.equal(choice.payloadSampleMatch,true);
+      assert.equal(choice.requiresConfirmation,true);
+      assert.equal(app.evaluate('sourceSelections.get('+JSON.stringify(choice.token)+').url'),actual);
+      const selected=await app.message({...scope,type:'media-source-select',sourceChoice:choice.token},sender);
+      assert.equal(selected.ok,true,JSON.stringify(selected));
+      const submitted=await app.message({...scope,type:'media-select',mediaSession:selected.data.mediaSession,formatChoice:0,mode:'download',
+        playerPayloadFingerprints:changed?[]:hashes},sender);
+      assert.equal(submitted.ok,!changed);
+    }finally{app.stopWorker();}
+  }
+});
+
+test('sample-only Meta verification groups same-asset ranges without authenticating neighbors', async()=>{
+  const page='https://www.instagram.com/reel/FixtureCode/', now=Date.now();
+  const sender={url:page,tab:{id:234},frameId:0,documentId:'sample-group'};
+  const id=Buffer.from('{"xpv_asset_id":"1234567890123456789"}').toString('base64url');
+  const first='https://video.fbcdn.net/video.mp4?efg='+id, second='https://video.fbcdn.net/audio.mp4?efg='+id;
+  const hashes=['a'.repeat(64),'b'.repeat(64)];
+  const app=load({'media-options':{ok:false,code:'sign-in'},'media-range-options':{ok:false,code:'no-media'},
+    'media-group-options':req=>{const reply=checkedSource(61);reply.data.playbackVideoSamples=hashes;return reply;}}, {prefs:{useSignIn:true},signInPermission:true});
+  try {
+    for(const url of [first,second])await app.onMedia({url:url+'&bytestart=0&byteend=199999',tabId:234,frameId:0,documentId:sender.documentId,method:'GET',statusCode:200,type:'xmlhttprequest',
+      timeStamp:now,responseHeaders:responseHeaders({'Content-Type':'video/mp4','Content-Length':'200000'})});
+    const result=await app.message({type:'media-options',pageUrl:page,playerPageUrl:page,playerUrl:'blob:https://www.instagram.com/player',playerKey:'player-1',generation:1,
+      mediaChangedAt:now,playerHasMedia:true,multiplePlayers:true,playerFacts:{durationSeconds:61,height:720,kind:'video'},playerPayloadFingerprints:hashes},sender);
+    const groups=app.sent.filter(req=>req.type==='media-group-options');
+    assert.equal(groups.length,1);
+    assert.deepEqual(Array.from(groups[0].candidates,c=>c.url).sort(),[first,second].sort());
+    assert.ok(!groups[0].authorized&&!groups[0].mediaAuth&&!groups[0].hostCredentials);
+    assert.equal(result.ok,true,JSON.stringify(result));
+    assert.equal(result.data.sourceChoices[0].payloadSampleMatch,true);
+    assert.equal(result.data.sourceChoices[0].requiresConfirmation,true);
+  } finally {app.stopWorker();}
+});

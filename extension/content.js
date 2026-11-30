@@ -91,7 +91,7 @@
   let discoveryTrail = null, discoveryResumes = 0;
   let scrolled = false, scrollSettleTimer = 0;
   const discoveryOptions = { childList: true, subtree: true, attributes: true,
-    attributeFilter: ['src', 'href', 'controls', 'poster', 'id', 'data-permalink', 'data-vesper-shadow-host'] };
+    attributeFilter: ['src', 'href', 'controls', 'poster', 'id', 'data-permalink', 'data-video-id', 'data-item-id', 'data-aweme-id', 'data-vesper-shadow-host'] };
   const observedRoots = new WeakSet();
   const intersecting = new WeakMap();
   const resize = new ResizeObserver(schedule);
@@ -341,7 +341,10 @@
         && parent !== document.documentElement && depth < 12; parent = parent.parentElement, depth++) {
       if (hits.filter(hit=>hit && parent.contains(hit)).length < 3 || !renderedPlayerBox(parent)) continue;
       const p = parent.getBoundingClientRect();
-      if (p.width < box.width * 0.8 || p.width > box.width * 1.5
+      // Portrait video can be composited in a full-width feed stage with
+      // controls and captions beside it. Vertical fit and sampled overlap
+      // still exclude the feed shell, unrelated overlays and offscreen cards.
+      if (p.width < box.width * 0.8 || p.width > Math.max(box.width * 1.5, innerWidth + 2)
           || p.height < box.height * 0.8 || p.height > box.height * 1.5) continue;
       const overlap = Math.max(0, Math.min(p.right, rect.right) - Math.max(p.left, rect.left))
         * Math.max(0, Math.min(p.bottom, rect.bottom) - Math.max(p.top, rect.top));
@@ -545,12 +548,19 @@
   }
 
   function composedParent(node) {
-    return node.parentElement || node.getRootNode?.().host || null;
+    if (!(node instanceof Node)) return null;
+    const tree = node.getRootNode?.();
+    // Document can expose named page elements as properties (including host).
+    // Only a real shadow root may supply a composed-tree parent.
+    return node.parentElement || (tree instanceof ShadowRoot ? tree.host : null);
   }
 
   function containsPlayer(container, player) {
-    for (let node = player; node; node = node.getRootNode?.().host) {
-      if (container === node || container.contains?.(node)) return true;
+    if (!(container instanceof Node)) return false;
+    for (let node = player; node instanceof Node;) {
+      if (container === node || container.contains(node)) return true;
+      const tree = node.getRootNode?.();
+      node = tree instanceof ShadowRoot ? tree.host : null;
     }
     return false;
   }
@@ -634,16 +644,20 @@
     if (!/(?:^|\.)tiktok\.com$/i.test(location.hostname || '') || el?.tagName !== 'VIDEO') return null;
     // The feed keeps its address at /, but its player wrapper carries the
     // actual post ID. Only use the nearest wrapper enclosing this exact video.
-    for (let node = el.parentElement, depth = 0; node && depth < 12; node = node.parentElement, depth++) {
-      const match = /^xgwrapper-\d+-(\d{10,24})$/.exec(node.id || '');
-      if (!match) continue;
-      const videos = [...node.querySelectorAll('video')].filter(player => player === el || visiblePlayer(player, 110, 70));
+    for (let node = el, depth = 0; node && depth < 12; node = node.parentElement, depth++) {
+      const wrapperId = /^xgwrapper-(?:\d+-)?(\d{10,24})$/.exec(node.id || '')?.[1];
+      const values = [wrapperId, ...['data-video-id','data-item-id','data-aweme-id'].map(name => node.getAttribute?.(name))]
+        .filter(value => /^\d{10,24}$/.test(value || ''));
+      const ids = new Set(values);
+      if (!ids.size) continue;
+      if (ids.size !== 1) return null;
+      const videos = node === el ? [el] : [...node.querySelectorAll('video')].filter(player => player === el || visiblePlayer(player, 110, 70));
       if (videos.length !== 1 || videos[0] !== el) return null;
-      const id = 'tiktok:' + match[1];
+      const id = 'tiktok:' + values[0];
       if (VesperPlayerSource.identity(contextPage) === id) return contextPage;
       // A DOM hint is not permission or proof of bytes. The native adapter
       // requires its returned item ID to match this explicit ID.
-      return new URL('/embed/v2/' + match[1], location.origin).href;
+      return new URL('/embed/v2/' + values[0], location.origin).href;
     }
     return null;
   }
@@ -983,7 +997,7 @@
         } else if (target instanceof HTMLMediaElement || target.tagName === 'SOURCE') {
           consider(target.tagName === 'SOURCE' ? target.parentElement : target);
           schedule();
-        } else if ((attributeName === 'data-permalink' || attributeName === 'id' || target.tagName === 'A')
+        } else if ((['data-permalink','id','data-video-id','data-item-id','data-aweme-id'].includes(attributeName) || target.tagName === 'A')
             && touchesCurrentCard(target)) {
           // Post identity can change while the site reuses the same video element and URL.
           refreshAfterDiscovery = true;
@@ -1654,6 +1668,13 @@
     if (!alive() || butterflyHidden()) return;
     refreshPlayers();
     recoverFeedPlayer();
+    // A user explicitly asking to rediscover should not have to wait for an
+    // old tree walker or intersection notification to find the current video.
+    const visible = document.querySelectorAll('video');
+    for (let i = 0; i < Math.min(visible.length, 128); i++) {
+      const player = visible[i];
+      if (visiblePlayer(player)) consider(player);
+    }
     selectPlayer();
     if (video) { if (!button?.hidden) void loadFormats(); return; }
     // Explicit user action can restart the bounded document walk, including

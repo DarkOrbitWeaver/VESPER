@@ -12,6 +12,8 @@ function cardWalker(card) {
 
 function runContent(context, content = source('content')) {
   context.requestAnimationFrame ??= () => 1;
+  context.Node ??= context.Element ?? class {};
+  context.ShadowRoot ??= class {};
   context.location.origin ??= new URL(context.location.href).origin;
   const storage = context.chrome.storage ??= {};
   const local = storage.local ??= { get: async () => ({}) };
@@ -505,7 +507,7 @@ test('dragging can perch outside the player and fullscreen modes wake again afte
   const calls = [];
   await new Promise(resolve => setImmediate(resolve));
   const classList = { add() {}, remove() {}, toggle() {}, contains: () => false };
-  const player = { isConnected: true, getBoundingClientRect: () => ({ left: 160, top: 120, right: 640, bottom: 420 }) };
+  const player = Object.assign(new context.Node(), { isConnected: true, getBoundingClientRect: () => ({ left: 160, top: 120, right: 640, bottom: 420 }) });
   let focused = false;
   const button = {
     classList, matches: selector => focused && selector === ':focus-visible',
@@ -534,7 +536,7 @@ test('dragging can perch outside the player and fullscreen modes wake again afte
     'a feed with a sidebar is not fullscreen even inside a fixed app shell');
   delete player.parentElement;
   for (const mode of ['native', 'fullscreen frame', 'expanded player']) {
-    document.fullscreenElement = mode === 'native' ? { contains: () => true } : null;
+    document.fullscreenElement = mode === 'native' ? Object.assign(new context.Node(), { contains: () => true }) : null;
     window.screen = mode === 'fullscreen frame' ? { width: 800, height: 600 } : { width: 1200, height: 900 };
     player.position = mode === 'expanded player' ? 'fixed' : 'static';
     player.getBoundingClientRect = fullBox;
@@ -1151,7 +1153,7 @@ test('a butterfly left behind by an ended hover preview never leaves from under 
   assert.equal(page.activePreview(), null);
 
   // On the homepage, the watch card still identifies the video after a replay/reset.
-  watchLink = { tagName: 'A', href: item, isConnected: true, parentElement: card, hasAttribute: () => false };
+  watchLink = Object.assign(new FakeElement(), { tagName: 'A', href: item, isConnected: true, parentElement: card, hasAttribute: () => false });
   video.readyState = 1;
   hoverTarget = card;
   page.onPointer({ target: card, clientX: 220, clientY: 100 });
@@ -1294,6 +1296,32 @@ test('a feed player can become visible before its intersection notification arri
   assert.equal(visible(player), null);
 });
 
+test('composed ancestry never treats Document named host properties or event targets as nodes', () => {
+  const content=source('content'), start=content.indexOf('  function composedParent('), end=content.indexOf('  function shadowRoot(',start);
+  class FakeNode {
+    contains(node) {
+      if (!(node instanceof FakeNode)) throw new TypeError('parameter 1 is not of type Node');
+      return node===this || node.parentElement===this;
+    }
+    getRootNode(){return this.tree;}
+  }
+  class Shadow extends FakeNode {}
+  const container=new FakeNode(), unrelated=new FakeNode(), child=new FakeNode(), host=new FakeNode();
+  const documentRoot=new FakeNode();documentRoot.host={length:2};
+  child.tree=documentRoot;unrelated.tree=documentRoot;host.tree=documentRoot;
+  host.parentElement=container;
+  const tree=new Shadow();tree.host=host;
+  const context=vm.createContext({Node:FakeNode,ShadowRoot:Shadow});
+  const {contains, parent}=vm.runInContext(content.slice(start,end)+'\n({contains:containsPlayer,parent:composedParent});',context);
+  assert.equal(contains(container,child),false);
+  assert.equal(parent(child),null);
+  assert.equal(contains(container,{}),false);
+  child.tree=tree;
+  assert.equal(contains(container,child),true);
+  assert.equal(parent(child),host);
+  assert.equal(contains(unrelated,child),false);
+});
+
 test('TikTok feed identity comes from the exact live player wrapper, not the home page or adjacent card', () => {
   const content = source('content');
   const start = content.indexOf('  function activeTikTokPage(');
@@ -1318,6 +1346,15 @@ test('TikTok feed identity comes from the exact live player wrapper, not the hom
   wrapper.querySelectorAll = ()=>[player];
   wrapper.id = 'xgwrapper-0-invalid';
   assert.equal(identify(player,root),null);
+  wrapper.getAttribute = name => name==='data-video-id'?'7608248907960814880':null;
+  assert.equal(identify(player,root),location.origin+'/embed/v2/7608248907960814880');
+  wrapper.getAttribute = name => name==='data-aweme-id'?'7608248907960814881':null;
+  assert.equal(identify(player,root),location.origin+'/embed/v2/7608248907960814881');
+  wrapper.id = 'xgwrapper-0-7608248907960814880';
+  assert.equal(identify(player,root),null,'conflicting IDs cannot pick a post');
+  wrapper.getAttribute = () => null;
+  wrapper.id = 'xgwrapper-7608248907960814880';
+  assert.equal(identify(player,root),location.origin+'/embed/v2/7608248907960814880');
   location.hostname='not-tiktok.com';
   wrapper.id='xgwrapper-0-7608248907960814879';
   assert.equal(identify(player,root),null);
