@@ -42,6 +42,7 @@
   function setHiddenButterflyHosts(hosts) {
     hiddenButterflyHosts = new Set(Array.isArray(hosts)
       ? hosts.filter(host => typeof host === 'string').map(host => host.toLowerCase()) : []);
+    watchLayoutAgain = true;
     refreshPlayers();
   }
   function onExtensionPreferencesChanged(changes, areaName) {
@@ -980,7 +981,14 @@
         }
         continue;
       }
-      for (const node of addedNodes) if (node.nodeType === 1 && node !== host) discoveryNodes.add(node);
+      for (const node of addedNodes) {
+        if (node.nodeType !== 1 || node === host) continue;
+        // An unstarted ancestor walk will already see its descendants.
+        // Do not skip descendants of the active walker: it may have passed them.
+        let pending = node;
+        while (pending && !discoveryNodes.has(pending)) pending = pending.parentNode;
+        if (!pending) discoveryNodes.add(node);
+      }
       if (Array.from(removedNodes).some(node => node.nodeType === 1)) {
         prunePlayers = true;
         if (touchesCurrentCard(target)) refreshAfterDiscovery = true;
@@ -1954,6 +1962,7 @@
     if (!layout || !watchLayoutAgain) return;
     watchLayoutAgain = false;
     layout.disconnect();
+    if (butterflyHidden() && !panelMedia) return;
     const targets = new Set();
     const options = { attributes: true, attributeFilter: ['class', 'style', 'hidden', 'aria-hidden', 'inert'] };
     const players = new Set(recentPlayers(nearby, VesperIntelligence.PLAYER_POLICY.limit));
@@ -2202,6 +2211,10 @@
     if (invisibleTransition && button) button.hidden = true;
     updateFlyVisibility();
     holdMissingPreview();
+    if (wasContextPicker && butterflyHidden()) {
+      layout?.disconnect();
+      watchLayoutAgain = true;
+    }
     if ((wasContextPicker || activeBrowserCopy) && butterflyHidden()) queueMicrotask(() => {
       if (host && !panelMedia && !receiptTimer && butterflyHidden() && alive()) detach(true);
     });
@@ -3569,7 +3582,9 @@
     }
     if (!panel || button?.hidden || (!video?.isConnected && activePreview?.player !== video)) return false;
     contextPicker = true;
+    watchLayoutAgain = true;
     void loadFormats();
+    schedule();
     return true;
   }
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
@@ -3608,8 +3623,9 @@
     if (e.persisted) companion?.setVisible(false); else retire();
   }, { signal });
   window.addEventListener('pageshow', refreshPlayers, { signal });
-  const geometryChanged = () => { if (nearby.size || video) schedule(); };
+  const geometryChanged = () => { if ((!butterflyHidden() || panelMedia) && (nearby.size || video)) schedule(); };
   window.addEventListener('scroll', () => {
+    if (butterflyHidden() && !panelMedia) return;
     if (!feedPage) return geometryChanged();
     scrolled = true;
     schedule();
@@ -3648,6 +3664,7 @@
   unwatchPause = VesperBrowserPreferences.watchPause(({ paused }) => {
     if (!alive() || extensionPaused === paused) return;
     extensionPaused = paused;
+    watchLayoutAgain = true;
     if (paused) {
       generatedIntentAt = 0;
       cancelPrefetch();

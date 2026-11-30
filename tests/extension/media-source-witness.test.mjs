@@ -120,6 +120,25 @@ test('MSE keeps an identical init and refuses incomplete, inactive or edited tra
   assert.equal(fixture.provenance(el).tracks.length, 0);
 });
 
+test('timeline-edited MSE releases unusable playback bytes but preserves source evidence', async () => {
+  const b = setup(), { el, buffer } = b.player();
+  const bytes = new Uint8Array(readFileSync(new URL('../Vesper.Tests/Fixtures/Media/instinct-mse.mp4', import.meta.url)));
+  el.duration = 10;
+  el.buffered = buffer.buffered;
+  buffer.appendBuffer(bytes);
+  assert.ok(b.provenance(el).tracks[0].retainedBytes > 0);
+  buffer.timestampOffset = 2;
+  const segment = fragment();
+  await new b.FetchResponse('https://cdn.test/edited.m4s', 'video/mp4', segment.buffer).arrayBuffer();
+  buffer.appendBuffer(segment);
+  const track = b.provenance(el).tracks[0];
+  assert.equal(track.bufferedComplete, false);
+  assert.equal(track.retainedBytes, 0);
+  assert.equal(b.request(el)[0].path, 'https://cdn.test/edited.m4s');
+  buffer.appendBuffer(segment);
+  assert.equal(b.provenance(el).tracks[0].retainedBytes, 0);
+});
+
 test('finite open MSE snapshots require full current playback duration and immutable track revision', () => {
   const b=setup(),{el,source,buffer}=b.player();
   el.duration=10; el.buffered=buffer.buffered; source.readyState='open'; source.duration=10;

@@ -21,6 +21,8 @@ const chromeExe = process.env.CHROME_PATH;
 const nativeHostTest = process.env.VESPER_NATIVE_HOST_TEST === '1';
 const captureRaceTest = process.env.VESPER_CAPTURE_RACE_TEST === '1';
 const playerRaceTest = process.env.VESPER_PLAYER_RACE_TEST === '1';
+// Opt-in matched renderer workload; run independently of capture/native tests.
+const feedPerformanceTest = process.env.VESPER_FEED_PERFORMANCE_TEST === '1';
 const nativeDownloadFolder = process.env.VESPER_TEST_DOWNLOAD_FOLDER
   ? resolve(process.env.VESPER_TEST_DOWNLOAD_FOLDER) : null;
 const nativeDataDirectory = process.env.VESPER_TEST_DATA_DIRECTORY
@@ -179,6 +181,43 @@ async function main() {
       cookiePresent: typeof request.headers.cookie === 'string',
       authorizationPresent: typeof request.headers.authorization === 'string'
     });
+    if (feedPerformanceTest && request.url === '/perf-feed') {
+      response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      response.end(`<!doctype html><title>VESPER feed performance fixture</title>
+        <style>article{height:420px;width:660px;margin:8px} video{width:480px;height:270px}</style><main></main>
+        <script>
+          const feed = document.querySelector('main');
+          for (let i=0;i<12;i++) {
+            const card = document.createElement('article');
+            card.innerHTML = i < 2 ? '<video src="/player.webm" autoplay muted loop></video><section></section>' : '<section></section>';
+            feed.append(card);
+          }
+          window.runFeed = async () => {
+            const gaps=[], longTasks=[];
+            const observer = new PerformanceObserver(list => longTasks.push(...list.getEntries().map(e=>e.duration)));
+            observer.observe({type:'longtask'});
+            let previous=performance.now();
+            const started=previous;
+            for (let i=0;i<120;i++) {
+              await new Promise(requestAnimationFrame);
+              const t=performance.now(); gaps.push(t-previous); previous=t;
+              const section=feed.children[i%12].querySelector('section');
+              const parent=document.createElement('div'); section.replaceChildren(parent);
+              for(let j=0;j<8;j++){
+                const child=document.createElement('div');parent.append(child);
+                child.innerHTML='<span><a href="/post/'+i+'">post</a></span>'.repeat(8);
+              }
+              scrollTo(0, (i%24)*120);
+            }
+            await new Promise(resolve=>setTimeout(resolve,100));
+            observer.disconnect();
+            gaps.sort((a,b)=>a-b);
+            return {elapsedMs:performance.now()-started,frames:gaps.length,p95FrameMs:gaps[Math.floor(gaps.length*.95)],
+              maxFrameMs:gaps.at(-1),longTasks:longTasks.length,longTaskMs:longTasks.reduce((a,b)=>a+b,0)};
+          };
+        </script>`);
+      return;
+    }
     if (request.url === '/page') {
       response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       response.end('<!doctype html><title>VESPER smoke fixture</title><body></body>');
@@ -593,6 +632,7 @@ async function main() {
       '--no-default-browser-check',
       '--disable-background-networking',
       '--disable-default-apps',
+      ...(feedPerformanceTest ? ['--autoplay-policy=no-user-gesture-required'] : []),
       '--user-data-dir=' + profile,
       '--remote-debugging-port=0',
       '--remote-allow-origins=*',
@@ -606,6 +646,54 @@ async function main() {
     const [debugPort, path] = activePort.split(/\r?\n/);
     browser = await Connection.open('ws://127.0.0.1:' + debugPort + path);
 
+    const perfResults = [];
+    async function profileFeed(mode) {
+      const targetId = (await browser.send('Target.createTarget', { url: 'about:blank' })).targetId;
+      const session = (await browser.send('Target.attachToTarget', { targetId, flatten: true })).sessionId;
+      const metrics = async () => Object.fromEntries((await browser.send('Performance.getMetrics', {}, session)).metrics.map(m=>[m.name,m.value]));
+      try {
+        await browser.send('Target.activateTarget', { targetId });
+        await browser.send('Page.navigate', { url: 'http://127.0.0.1:' + port + '/perf-feed' }, session);
+        let playback;
+        try {
+          await waitFor(async () => {
+            playback = (await browser.send('Runtime.evaluate', {
+              expression: "({ready:typeof runFeed==='function',videos:[...document.querySelectorAll('video')].map(v=>({state:v.readyState,paused:v.paused,time:v.currentTime,error:v.error?.code??null}))})",
+              returnByValue:true }, session)).result.value;
+            return playback?.ready && playback.videos.length===2 && playback.videos.every(v=>v.state>=2&&!v.paused&&v.time>0);
+          }, 8000, 'Feed fixture did not load.');
+        } catch (error) {
+          throw new Error(`${mode}: ${error.message}; playback=${JSON.stringify(playback)}`);
+        }
+        await delay(500);
+        await browser.send('Performance.enable', {}, session);
+        const before = await metrics();
+        const cpuBefore = (await browser.send('SystemInfo.getProcessInfo')).processInfo;
+        const run = await browser.send('Runtime.evaluate', { expression: 'runFeed()', awaitPromise:true,returnByValue:true }, session);
+        assert.ok(!run.exceptionDetails, 'Feed workload failed.');
+        const after = await metrics();
+        const cpuAfter = (await browser.send('SystemInfo.getProcessInfo')).processInfo;
+        const cpuSeconds = {};
+        for (const p of cpuAfter) {
+          const start=cpuBefore.find(q=>q.id===p.id);
+          if(start) cpuSeconds[p.type]=(cpuSeconds[p.type]||0)+Math.max(0,p.cpuTime-start.cpuTime);
+        }
+        const counters=await browser.send('Memory.getDOMCounters',{},session);
+        const heapBeforeNavigation=after.JSHeapUsedSize;
+        await browser.send('Page.navigate',{url:'about:blank'},session);
+        await delay(300);
+        const afterNavigation=await metrics();
+        perfResults.push({mode,...run.result.value,cpuSeconds,
+          taskMs:(after.TaskDuration-before.TaskDuration)*1000,
+          scriptMs:(after.ScriptDuration-before.ScriptDuration)*1000,
+          layoutMs:(after.LayoutDuration-before.LayoutDuration)*1000,
+          layoutCount:after.LayoutCount-before.LayoutCount,
+          heapBeforeNavigation,heapAfterNavigation:afterNavigation.JSHeapUsedSize,counters});
+      } finally {
+        await browser.send('Target.closeTarget',{targetId});
+      }
+    }
+    if (feedPerformanceTest) await profileFeed('disabled');
     const loadedExtension = await browser.send('Extensions.loadUnpacked', { path: extension });
     assert.equal(loadedExtension.id, extensionId, 'Chrome loaded a different extension than the registered VESPER origin.');
 
@@ -690,6 +778,15 @@ async function main() {
       + "chrome.downloads.onChanged.addListener(d => __ownershipSmoke.changed.push("
       + "{ id:d.id, state:d.state?.current, bytesReceived:d.bytesReceived?.current }));"
       + "return true; })()");
+
+    if (feedPerformanceTest) {
+      assert.ok(!nativeHostTest && !captureRaceTest && !playerRaceTest, 'Run feed profiling separately.');
+      await profileFeed('paused');
+      await evaluate('Enable integration for feed profile', 'chrome.storage.local.set({vesperPaused:false})');
+      await profileFeed('enabled');
+      process.stdout.write(JSON.stringify({ok:true,workload:'loopback dynamic feed with two playing videos',results:perfResults})+'\n');
+      return;
+    }
 
     await browser.send('Browser.setDownloadBehavior', {
       behavior: 'allow', downloadPath: downloadFolder, eventsEnabled: true

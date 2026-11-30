@@ -925,8 +925,11 @@
         // applies sequence mode, offsets, or clipping. Keep attribution but
         // do not advertise an unedited reconstruction.
         if (this.mode !== 'segments' || this.timestampOffset !== 0
-            || this.appendWindowStart !== 0 || this.appendWindowEnd !== Infinity)
+            || this.appendWindowStart !== 0 || this.appendWindowEnd !== Infinity) {
           track.timelineAdjusted = true;
+          // Raw bytes cannot reproduce an edited timeline. Release them now, not on eviction.
+          if (!track.evicted) discardTrack(track);
+        }
         if (!track.evicted && !track.initBytes) {
           appendInitial(track, rawBytes, inspected);
         } else if (!track.evicted && track.initBytes) {

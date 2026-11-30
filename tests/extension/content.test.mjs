@@ -1200,6 +1200,21 @@ test('feed DOM discovery queues only added subtrees and marks removed players fo
   assert.equal(context.refreshAfterDiscovery, false);
 });
 
+test('nested feed mutations do not queue subtrees already covered by pending discovery', () => {
+  const content = source('content');
+  const start = content.indexOf('  function mediaTreeChanged(');
+  const end = content.indexOf('  function touchesCurrentCard(', start);
+  const root = { nodeType: 1 }, child = { nodeType: 1, parentNode: root };
+  const grandchild = { nodeType: 1, parentNode: child };
+  const context = vm.createContext({ alive: () => true, host: null, HTMLMediaElement: class {},
+    discoveryNodes: new Set(), prunePlayers: false, refreshAfterDiscovery: false,
+    touchesCurrentCard: () => false, scheduleDiscovery() {} });
+  const changed = vm.runInContext(content.slice(start, end) + '\nmediaTreeChanged;', context);
+  for (const node of [root, child, grandchild])
+    changed([{ type: 'childList', target: node.parentNode || {}, addedNodes: [node], removedNodes: [] }]);
+  assert.deepEqual([...context.discoveryNodes], [root]);
+});
+
 test('scroll re-ranks a competing visible feed player instead of merely moving the old overlay', () => {
   const content = source('content');
   const start = content.indexOf('  function schedule()');
@@ -1211,6 +1226,26 @@ test('scroll re-ranks a competing visible feed player instead of merely moving t
   const schedule = vm.runInContext(content.slice(start,end)+'\nschedule;', context);
   schedule(); schedule(); callback();
   assert.equal(ranked,1);
+});
+
+test('a hidden butterfly has no layout watchers unless an explicit picker is open', () => {
+  const content = source('content');
+  const start = content.indexOf('  function refreshPlayerLayout(');
+  const end = content.indexOf('  function stopFullscreenIdle(', start);
+  let observed = 0, disconnected = 0;
+  const player = {};
+  const context = vm.createContext({ layout: { observe: () => observed++, disconnect: () => disconnected++ },
+    watchLayoutAgain: true, butterflyHidden: () => true, panelMedia: null,
+    nearby: new Set([player]), recentPlayers: players => players, VesperIntelligence: { PLAYER_POLICY: { limit: 24 } },
+    feedPage: false, playerAnchor: value => value, composedParent: () => null });
+  const refresh = vm.runInContext(content.slice(start, end) + '\nrefreshPlayerLayout;', context);
+  refresh();
+  assert.equal(disconnected, 1);
+  assert.equal(observed, 0);
+  context.watchLayoutAgain = true;
+  context.panelMedia = {player};
+  refresh();
+  assert.equal(observed, 1);
 });
 
 test('a feed player can become visible before its intersection notification arrives', () => {
