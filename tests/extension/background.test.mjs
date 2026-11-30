@@ -4731,3 +4731,45 @@ test('an Instagram picker can use the current Chrome file after a source-changed
     assert.equal((await app.message(request, { ...sender, documentId: 'other-document' })).data?.browserBodyAvailable, undefined);
   } finally { app.stopWorker(); }
 });
+
+test('controlled HTTP discovery retains a multi-hop redirect across intermediate worker restarts',async()=>{
+  const page='https://www.tiktok.com/@fixture/video/1234567890123456789';
+  const origin='https://www.tiktok.com/video/opaque?secret=origin-token';
+  const target='https://v16.tiktokcdn.com/video/current.mp4?secret=cdn-token';
+  for(const mode of ['exact','overlong','foreign-frame','wrong-request','superseded']){
+    const now=Date.now(),sender={url:page,tab:{id:198},frameId:0,documentId:'multi-hop-restart'};
+    const scope={pageUrl:page,playerPageUrl:page,playerUrl:origin,playerKey:'player-1',generation:1,
+      mediaChangedAt:now,playerHasMedia:true,multiplePlayers:false,serviceWorkerPlayback:true,
+      playerFacts:{durationSeconds:15.1,height:3816,kind:'video'}};
+    const replies={'media-options':{ok:false,code:'source-changed'},'media-source-options':checkedSource(15.1)};
+    const sessionData={};
+    const hops=mode==='overlong'?6:3;
+    let from=origin;
+    for(let i=1;i<=hops;i++){
+      const app=load(replies,{sessionData});
+      try{
+        const to=i===hops?target:target+'&hop='+i;
+        const details={url:from,redirectUrl:to,requestId:'chain',tabId:198,documentId:sender.documentId,
+          frameId:mode==='foreign-frame'&&i===2?1:0,method:'GET',type:'media',statusCode:302,timeStamp:now+i/10};
+        if(mode==='superseded'&&i===2)app.onRedirect({...details,url:origin,redirectUrl:target+'&new=1',requestId:'new'});
+        app.onRedirect(details);app.onRedirect(details);
+        await app.evaluate('sourceStorageReady');await app.evaluate('sourceWrites.get(198)');
+        from=to;
+      }finally{app.stopWorker();}
+    }
+    const last=load(replies,{sessionData});
+    try{
+      await last.onMedia({url:target,requestId:mode==='wrong-request'?'other':'chain',tabId:198,
+        documentId:sender.documentId,frameId:0,method:'GET',type:'media',statusCode:200,timeStamp:now+10,
+        responseHeaders:responseHeaders({'Content-Type':'video/mp4','Content-Length':'500000'})});
+      await last.onMedia({url:target+'&neighbor=1',requestId:'neighbor',tabId:198,
+        documentId:sender.documentId,frameId:0,method:'GET',type:'media',statusCode:200,timeStamp:now+11,
+        responseHeaders:responseHeaders({'Content-Type':'video/mp4','Content-Length':'500000'})});
+      const result=await last.message({type:'media-options',...scope},sender);
+      assert.equal(result.ok,mode==='exact',mode);
+      const probes=last.sent.filter(m=>m.type==='media-source-options');
+      assert.deepEqual(probes.map(m=>m.candidates[0].url),mode==='exact'?[target]:[],mode);
+      if(mode==='exact')assert.equal(result.data.sourceChoices[0].independentConfirmation,true);
+    }finally{last.stopWorker();}
+  }
+});

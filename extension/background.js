@@ -1423,8 +1423,8 @@ async function addSource(tabId, source, redirect = null, requestId = null) {
     const latest = previous && previous.seen > seen ? previous : { ...previous, ...source, seen };
     state.sources.push({ ...latest, conflictingValidator });
     state.sources.sort((a, b) => a.seen - b.seen);
-    if(redirect)await recordRedirect(state,redirect);
-    const recovered = !redirect && requestId && await completeStoredRedirect(state, source, requestId);
+    // The serialized ledger owns completion, including chains continued after restart.
+    const recovered = requestId && await completeStoredRedirect(state, { ...source, seen }, requestId);
     await saveTabState(tabId, state,{force:!!redirect || !!recovered});
     await scheduleSourceExpiry();
   });
@@ -1529,15 +1529,37 @@ function pruneRedirects(rows, now=Date.now()) {
     && row.seen>=now-120000 && row.seen<=now+1000).slice(-16);
 }
 async function recordRedirect(state,row) {
-    const origin=await evidenceDigest(row.origin), target=await evidenceDigest(row.target);
-    const rows=pruneRedirects(state.redirects);
-    const match=item=>item.document===row.document && item.frame===row.frame && item.origin===origin;
-    const previous=rows.find(match);
-    // A completion after restart must not resurrect an invalidated chain.
-    if(previous && previous.seen>row.seen || row.complete &&
-      (!previous || previous.requestId!==row.requestId || previous.target!==target))return;
-    state.redirects=[...rows.filter(item=>!match(item)),{origin,target,document:row.document,
-      frame:row.frame,requestId:row.requestId,seen:row.seen,hops:row.hops,complete:row.complete}].slice(-16);
+  const declaredOrigin = await evidenceDigest(row.origin), from = await evidenceDigest(row.from);
+  const target = await evidenceDigest(row.target), rows = pruneRedirects(state.redirects);
+  const scoped = item => item.document === row.document && item.frame === row.frame;
+  const requests = rows.filter(item => scoped(item) && item.requestId === row.requestId);
+  if (requests.length > 1) return;
+  const pending = requests[0];
+  let origin = declaredOrigin, hops = 1;
+  if (pending) {
+    // Static and tab-scoped listeners can report the same hop, even after restart.
+    if (pending.seen === row.seen && pending.target === target
+        && (!pending.from || pending.from === from)) return;
+    // A request can continue only from its last destination. The persisted
+    // root and hop count, not the restarted worker's globals, own continuity.
+    if (pending.complete || row.seen < pending.seen) return;
+    if (pending.target !== from || row.seen - pending.seen > 30000
+        || !Number.isSafeInteger(pending.hops) || pending.hops < 1) {
+      // A newer discontinuity cannot certify either the old or the new target.
+      state.redirects = rows.map(item => item === pending ? {...item, seen:row.seen, hops:6} : item);
+      return;
+    }
+    origin = pending.origin;
+    hops = Math.min(6, pending.hops + 1);
+  } else if (declaredOrigin !== from || row.hops !== 1) {
+    // A known continuation whose root was superseded/evicted is not a new chain.
+    return;
+  }
+  const match = item => scoped(item) && item.origin === origin;
+  const previous = rows.find(match);
+  if (previous && (previous.seen > row.seen || pending && previous !== pending)) return;
+  state.redirects = [...rows.filter(item => !match(item)), {origin,from,target,document:row.document,
+    frame:row.frame,requestId:row.requestId,seen:row.seen,hops,complete:false}].slice(-16);
 }
 // MV3 may suspend between redirect and response events. The pending
 // record already contains the exact request and destination digest.

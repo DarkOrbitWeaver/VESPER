@@ -568,7 +568,9 @@ public sealed class BrowserBridgeTests
                     // Live identity remains an explicit source confirmation, not
                     // a claim that equal duration proves the same content.
                     var row = Assert.Single(result.RootElement.GetProperty("rows").EnumerateArray(), r => r.GetProperty("name").GetString() == "reference");
-                    var player = Assert.Single(row.GetProperty("players").EnumerateArray(), p => !p.GetProperty("paused").GetBoolean());
+                    // A user may open the picker on a paused but fully loaded player.
+                    var player = Assert.Single(row.GetProperty("players").EnumerateArray(), p =>
+                        p.GetProperty("ready").GetInt32() >= 2 && p.GetProperty("duration").GetDouble() > 0 && p.GetProperty("height").GetInt32() > 0);
                     double duration = player.GetProperty("duration").GetDouble();
                     using var inspect = new Process();
                     inspect.StartInfo = new ProcessStartInfo("ffprobe")

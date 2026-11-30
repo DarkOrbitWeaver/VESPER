@@ -644,7 +644,7 @@ globalThis.VesperBrowserBody = (() => {
     }
 
     let native, reader, sent = 0, finishing = false;
-    const pending = new Map();
+    const pending = new Map(), unanswered = [];
     const close = () => {
       for (const call of pending.values()) call.reject(Object.assign(new Error('The native VESPER connection closed.'),
         {code:signal.aborted?'cancelled':'host-error'}));
@@ -691,16 +691,28 @@ globalThis.VesperBrowserBody = (() => {
       reader = response.body.getReader();
       const buffer = new Uint8Array(CHUNK);
       let used = 0;
+      // The native body session processes frames in order. Use the same bounded
+      // window as the page relay; distinguish queued bytes from acknowledged bytes.
+      async function drain() {
+        const next = await unanswered.shift();
+        onProgress(next, expected || 0);
+      }
       async function flush() {
         if (!used) return;
+        if (signal.aborted) throw new Error('Browser copy cancelled.');
         const bytes = buffer.subarray(0, used);
         const digest = hex(await crypto.subtle.digest('SHA-256', bytes));
-        const next = sent + used;
-        const reply = await sendNative('append', { offset: sent, chunk: encode(bytes), digest });
-        if (reply.offset !== next || reply.accepted) throw new Error('Native copy offset mismatch.');
+        const offset = sent, next = offset + used;
+        const chunk = encode(bytes);
         sent = next;
         used = 0;
-        onProgress(sent, expected || 0);
+        const call = sendNative('append', { offset, chunk, digest }).then(reply => {
+          if (reply.offset !== next || reply.accepted) throw new Error('Native copy offset mismatch.');
+          return next;
+        });
+        call.catch(() => {}); // Always observe later failures while draining in order.
+        unanswered.push(call);
+        while (unanswered.length >= WINDOW) await drain();
       }
       let parts = 1;
       while (!signal.aborted) {
@@ -731,6 +743,8 @@ globalThis.VesperBrowserBody = (() => {
       await flush();
       if (sent <= 0 || expected && sent !== expected || minimumLength && sent < minimumLength)
         throw new Error('Browser file ended before the selected media was complete.');
+      while (unanswered.length) await drain();
+      if (signal.aborted) throw new Error('Browser copy cancelled.');
       onFinalizing(sent);
       finishing = true;
       const done = await sendNative('finish');
@@ -740,6 +754,7 @@ globalThis.VesperBrowserBody = (() => {
       if (finishing && error.code !== 'invalid-media') throw uncertainFinish();
       throw error;
     } finally {
+      for (const call of unanswered) call.catch(() => {});
       signal.removeEventListener('abort', close);
       if (reader) await reader.cancel().catch(() => {});
       else await response.body.cancel().catch(() => {});
