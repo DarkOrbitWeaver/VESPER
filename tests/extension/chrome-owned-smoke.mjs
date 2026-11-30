@@ -803,9 +803,15 @@ async function main() {
       }
       const createdBefore = await evaluate('Count Chrome download entries', '__ownershipSmoke.created.length');
       await clickDownloadLink('/race-delayed', 'vesper-race-delayed.bin');
+      const notices = () => browser.send('Runtime.evaluate', { expression:
+        "Array.from(document.querySelectorAll('[role=status]')).map(x=>x.textContent)", returnByValue:true }, tab)
+        .then(reply=>reply.result.value || []);
+      assert.ok((await notices()).includes('Checking download…'), 'The trusted click must show pending feedback before native acceptance.');
       await waitFor(() => evaluate('Find native acceptance',
         "__ownershipSmoke.raceCalls.some(call => call.operation === 'accept')"), 8000,
         'The trusted download click was not accepted by the simulated helper.');
+      await waitFor(async () => (await notices()).includes('Sent to VESPER'), 5000,
+        'Native acceptance must immediately show accepted feedback, without a completion event.');
       assert.equal(await evaluate('Count Chrome entries after acceptance', '__ownershipSmoke.created.length'), createdBefore);
     }
     let nativeCapture = null;

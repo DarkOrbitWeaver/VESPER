@@ -324,13 +324,13 @@ async function earlyDirectDownload(message, sender) {
   const key = sender.tab.id + ':' + (sender.frameId ?? 0);
   if (earlyDirectInFlight.get(key) === url) {
     if (captureAllowed()) void recordFailure('handoff', 'repeat-suppressed', page.href, url, facts);
-    return { ok: true };
+    return { ok: true, pending: true };
   }
   if (earlyDirectInFlight.has(key) || earlyDirectInFlight.size >= 8) return fallback('early-busy');
   earlyDirectInFlight.set(key, url);
   const generation = captureGeneration;
   let transferId, accepting = false;
-  const accepted = () => {
+  const accepted = state => {
     rememberDownloadFact(nativeAttempts, url, { caseId, attempt, job: facts.job, state: 'accepted' });
     const chrome = recentDownloadFact(chromeStarts, url);
     if (chrome?.seen >= started && captureAllowed(generation))
@@ -347,7 +347,7 @@ async function earlyDirectDownload(message, sender) {
       void recordAcquisitionEvent('native-accepted', page.href, url,
         { ...facts, stage: 'native-accept', state: 'accepted', elapsedMs: Date.now() - started });
     }
-    return { ok: true, timing };
+    return { ok: true, state, timing };
   };
   try {
     try {
@@ -373,8 +373,9 @@ async function earlyDirectDownload(message, sender) {
       facts.stage = 'probe';
       const probeStarted = Date.now();
       try {
-        // Presigned file links can be valid only for GET.
-        if (!VesperEarlyDownload.signedDownload(address)) {
+        // Generated archive endpoints and presigned links have a GET contract.
+        // Probe using that method first, not a different identity after refusal.
+        if (!archiveTarget && !VesperEarlyDownload.signedDownload(address)) {
           facts.method = 'HEAD';
           response = await fetch(url, { method: 'HEAD', credentials: credMode, redirect,
             cache: 'no-store', signal: controller.signal });
@@ -428,10 +429,10 @@ async function earlyDirectDownload(message, sender) {
           : lastModified ? 'last-modified' : useAttachmentLength ? 'attachment-length' : 'none'
       });
       trace?.('probe-evaluated');
+      if (!statusOk) return fallback('probe-status');
       if (archiveTarget && (final?.href !== archiveTarget.href || !attachment
           || !['application/zip', 'application/x-zip-compressed', 'application/gzip', 'application/x-gzip'].includes(mime)))
         return fallback('archive-response');
-      if (!statusOk) return fallback('probe-status');
       if (!final || credMode === 'include' && (response.redirected || final.origin !== page.origin)
           || final.protocol !== 'https:' && final.origin !== page.origin) return fallback('redirect-unverified');
       if (semanticOnly && !attachment || html && !namedHtml || !attachment && explicitName === null && !binary) return fallback('file-intent-unverified');
@@ -491,7 +492,7 @@ async function earlyDirectDownload(message, sender) {
       facts.acceptMs = Math.max(0, Date.now() - acceptStarted);
       trace?.('native-accept-returned', { native:result.code, state:result.data?.state });
       if (result.ok && ['active', 'complete'].includes(result.data?.state))
-        return accepted();
+        return accepted(result.data.state);
     } catch { /* ambiguous acceptance must be reconciled below */ }
     if (!transferId) return fallback('probe-failed');
     if (!accepting) {
@@ -502,9 +503,9 @@ async function earlyDirectDownload(message, sender) {
     try {
       const status = await transferCommand(transferId, 'status', 5000, facts);
       trace?.('ownership-reconciled', { native:status.code, state:status.data?.state });
-      if (status.ok && ['active', 'complete'].includes(status.data?.state)) return accepted();
+      if (status.ok && ['active', 'complete'].includes(status.data?.state)) return accepted(status.data.state);
       const stopped = await transferCommand(transferId, 'abandon', 5000, facts);
-      if (stopped.ok && stopped.data?.state === 'complete') return accepted();
+      if (stopped.ok && stopped.data?.state === 'complete') return accepted('complete');
       if (stopped.ok && stopped.data?.state === 'failed') return fallback('native-accept-failed');
     } catch {}
     void recordFailure('download-failed', 'ownership-uncertain', page.href, url, { ...facts, elapsedMs: Date.now() - started });

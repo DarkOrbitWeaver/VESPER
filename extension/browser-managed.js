@@ -5,6 +5,7 @@ const MAX_MANAGED_DOWNLOADS = 128;
 const manualManagedDownloads = new Set();
 let managedWrites = Promise.resolve();
 let managedRefresh;
+let managedRefreshAgain = false;
 let managedPort;
 let managedWatchPending = false;
 let managedWatchHasFiles = false;
@@ -137,8 +138,18 @@ async function continueManagedDownload(id, startTime) {
 
 function refreshManagedDownloads() {
   if (!managesChromeDownloads()) return Promise.resolve();
-  if (managedRefresh) return managedRefresh;
-  managedRefresh = refreshManaged().catch(() => {}).finally(() => { managedRefresh = null; });
+  if (managedRefresh) {
+    managedRefreshAgain = true;
+    return managedRefresh;
+  }
+  // An enrollment can arrive while the old snapshot is being read. Preserve
+  // one trailing refresh instead of dropping the event (including empty snapshots).
+  managedRefresh = (async () => {
+    do {
+      managedRefreshAgain = false;
+      await refreshManaged().catch(() => {});
+    } while (managedRefreshAgain);
+  })().finally(() => { managedRefresh = null; });
   return managedRefresh;
 }
 

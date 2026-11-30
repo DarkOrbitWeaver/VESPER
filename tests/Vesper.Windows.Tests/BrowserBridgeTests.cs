@@ -209,7 +209,10 @@ public sealed class BrowserBridgeTests
             new Random(4821).NextBytes(payload);
             using var server = new TcpListener(IPAddress.Loopback, 0);
             server.Start();
-            Task response = ServeNativeFixtureAsync(server, payload, length, mismatch, ct);
+            // Hold the entire body back until the acceptance receipt arrives.
+            // A fast file must not accidentally make this test pass on completion.
+            var releaseBody = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            Task response = ServeNativeFixtureAsync(server, payload, length, mismatch, releaseBody.Task, ct);
             string url = $"http://127.0.0.1:{((IPEndPoint)server.LocalEndpoint).Port}/fixture";
             using var engine = DownloadEngine.Start(new EngineOptions
             {
@@ -265,6 +268,13 @@ public sealed class BrowserBridgeTests
             BridgeResponse accepted = await Send(
                 new { v = BridgeProtocol.Version, id = "native-accept-0001", type = "browser-transfer", transferId, operation = "accept" });
             Assert.True(accepted.Ok, accepted.Message);
+            Assert.Equal("active", Assert.IsType<JsonElement>(accepted.Data).GetProperty("state").GetString());
+            JobSnapshot active = Assert.IsType<JobSnapshot>(engine.Snapshot(Guid.Parse(result.JobId!)));
+            Assert.False(active.IsUnacceptedBrowserCapture);
+            Assert.Equal(0, active.CommittedBytes);
+            Assert.Null(active.FinalPath);
+            Assert.False(response.IsCompleted);
+            releaseBody.TrySetResult();
             BridgeResponse watched = await Send(
                 new { v = BridgeProtocol.Version, id = "native-watch-0001", type = "browser-transfer", transferId, operation = "watch" });
             Assert.True(watched.Ok, watched.Message);
@@ -787,7 +797,7 @@ public sealed class BrowserBridgeTests
         finally { if (!process.HasExited) process.Kill(); }
     }
 
-    private static async Task ServeNativeFixtureAsync(TcpListener server, byte[] payload, int length, bool mismatch, CancellationToken ct)
+    private static async Task ServeNativeFixtureAsync(TcpListener server, byte[] payload, int length, bool mismatch, Task releaseBody, CancellationToken ct)
     {
         using TcpClient client = await server.AcceptTcpClientAsync(ct);
         using NetworkStream stream = client.GetStream();
@@ -799,6 +809,7 @@ public sealed class BrowserBridgeTests
         try
         {
             await stream.WriteAsync(headers, ct);
+            if (!mismatch) await releaseBody.WaitAsync(ct);
             for (int offset = 0; offset < length; offset += payload.Length)
                 await stream.WriteAsync(payload.AsMemory(0, Math.Min(payload.Length, length - offset)), ct);
         }

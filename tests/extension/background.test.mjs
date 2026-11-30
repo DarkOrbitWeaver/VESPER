@@ -5186,3 +5186,54 @@ test('a policy refusal does not promote retained playback above unconfirmed nati
     assert.equal(result.data.sourceChoices[0].requiresConfirmation,true);
   }finally{app.stopWorker();}
 });
+
+test('an enrollment arriving during a managed snapshot schedules a trailing refresh',async()=>{
+  const app=load({}, {activity:true});
+  try {
+    await app.recover();
+    await app.evaluate('refreshManagedDownloads()');
+    app.evaluate(`globalThis.qaRefreshCount=0; globalThis.qaRelease=null;
+      refreshManaged=async()=>{if(++qaRefreshCount===1)await new Promise(resolve=>{qaRelease=resolve})};`);
+    const first=app.evaluate('refreshManagedDownloads()');
+    const second=app.evaluate('refreshManagedDownloads()');
+    const third=app.evaluate('refreshManagedDownloads()');
+    assert.equal(app.evaluate('qaRefreshCount'),1);
+    app.evaluate('qaRelease()');
+    await Promise.all([first,second,third]);
+    assert.equal(app.evaluate('qaRefreshCount'),2);
+  }finally{app.stopWorker();}
+});
+
+test('archive HTTP 404 remains a refused probe and does not start an unverified transfer',async()=>{
+  const page='https://github.com/owner/project',url=page+'/archive/refs/heads/main.zip';
+  const app=load({}, {diagnosticBuild:'handoff-test',earlyFetch:async()=>({status:404,url,headers:new Headers({'Content-Type':'text/plain','Content-Length':'29'})})});
+  try {
+    const result=await app.message({type:'early-download',url},{...earlySender,url:page});
+    assert.equal(result.fallback,true);
+    assert.equal(app.sent.some(x=>x.type==='browser-capture'||x.type==='browser-submit'),false);
+    assert.equal(app.evaluate('earlyFailures.get('+JSON.stringify(url)+').reason'),'probe-status');
+  }finally{app.stopWorker();}
+});
+
+test('known archive links use their GET contract without retrying a refused request',async()=>{
+  const page='https://github.com/owner/project',url=page+'/archive/refs/heads/main.zip';
+  const target='https://codeload.github.com/owner/project/zip/refs/heads/main';
+  for(const denied of [false,true]){
+    const calls=[];
+    const app=load({'browser-capture':started,'browser-transfer':transfer('active')},{
+      prefs:{useSignIn:true},signInPermission:true,earlyFetch:async(address,options)=>{
+        calls.push([address,options.method,options.credentials,options.redirect]);
+        if(options.method!=='GET'||denied)return {status:404,url,headers:new Headers()};
+        return {status:200,url:target,redirected:true,headers:new Headers({'Content-Type':'application/zip',
+          'Content-Disposition':'attachment; filename="project-main.zip"',ETag:'W/"commit"'})};
+      }
+    });
+    try{
+      const result=await app.message({type:'early-download',url},{...earlySender,url:page});
+      assert.deepEqual(calls,[[url,'GET','omit','follow']]);
+      assert.equal(result.ok,!denied);
+      if(denied)assert.equal(app.sent.some(x=>x.type==='browser-capture'||x.type==='browser-submit'),false);
+      else {assert.equal(result.state,'active');assert.equal(app.sent[0].items[0].url,target);}
+    }finally{app.stopWorker();}
+  }
+});

@@ -3286,7 +3286,7 @@
     return element('div', 'msg bad', text);
   }
 
-  function showContextNotice(reply) {
+  function showContextNotice(reply, persistent = false) {
     clearTimeout(contextNoticeTimer);
     contextNotice?.remove();
     contextNotice = element('div');
@@ -3303,7 +3303,7 @@
     const fullscreen = document.fullscreenElement;
     (fullscreen?.tagName === 'DIV' ? fullscreen : document.documentElement).append(contextNotice);
     contextNotice.dataset.vesperTheme = host?.dataset.vesperTheme || 'system';
-    contextNoticeTimer = setTimeout(() => { contextNotice?.remove(); contextNotice = null; }, 5000);
+    if (!persistent) contextNoticeTimer = setTimeout(() => { contextNotice?.remove(); contextNotice = null; }, 5000);
   }
 
   // The MAIN-world hook owns the short-lived object URL; only this isolated
@@ -3331,14 +3331,23 @@
     generatedCopy = copy;
     generatedIntentAt = 0;
     event.preventDefault();
-    const notify = message => {
-      try { if (!signal.aborted) showContextNotice({ message }); } catch { /* UI is not transfer authority. */ }
+    const notify = (message, persistent = false) => {
+      try { if (!signal.aborted) showContextNotice({ message }, persistent); } catch { /* UI is not transfer authority. */ }
     };
+    let last = 0;
+    notify('Opening browser file…', true);
     void (async () => {
       let outcome = 'failed';
       try {
         const receipt = await VesperBrowserBody.copyBlob({ url: link.url, origin: location.origin,
-          generated: link, signal: controller.signal, correlation: copy });
+          generated: link, signal: controller.signal, correlation: copy,
+          onProgress(received, total) {
+            const now = Date.now();
+            if (received !== 0 && received !== total && now - last < 1000) return;
+            last = now;
+            notify(received === total ? 'Checking and accepting browser file…'
+              : 'Copying browser file · ' + Math.floor(received * 100 / total) + '%', true);
+          } });
         noteBrowserCopy(copy.caseId, copy.attempt, 'generated-copy', receipt);
         outcome = 'accepted';
         notify('Browser file accepted by VESPER.');
@@ -3354,6 +3363,7 @@
           // No native publication was attempted. Retry the retained immutable
           // object URL once through Chrome; do not recapture this alias.
           try {
+            notify('Continuing in Chrome…');
             const anchor = document.createElement('a');
             anchor.href = link.url;
             anchor.download = link.fileName;
@@ -3381,14 +3391,14 @@
     const copy = { controller, caseId: globalThis.crypto?.randomUUID?.(), attempt: globalThis.crypto?.randomUUID?.() };
     generatedCopy = copy;
     let last = 0;
-    showContextNotice({ message: 'Opening browser file…' });
+    showContextNotice({ message: 'Opening browser file…' }, true);
     void VesperBrowserBody.copyBlob({ url: link.url, origin: location.origin, generated: link, signal: controller.signal, correlation: copy,
       onProgress(received, total) {
         const now = Date.now();
         if (received !== total && now - last < 1000) return;
         last = now;
         showContextNotice({ message: received === total ? 'Checking and accepting browser file…'
-          : 'Copying browser file · ' + Math.floor(received * 100 / total) + '%' });
+          : 'Copying browser file · ' + Math.floor(received * 100 / total) + '%' }, true);
       } }).then(receipt => {
       noteBrowserCopy(copy.caseId, copy.attempt, 'generated-copy', receipt);
       showContextNotice({ message: 'Browser file accepted by VESPER.' });

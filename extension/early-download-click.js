@@ -65,6 +65,7 @@
     pendingUrl = url;
     const clickAt = intentAt || Date.now();
     intentAt = 0;
+    const update = announce('Checking download…');
     void (async () => {
       try {
         const referrerPolicy = original.getAttribute('referrerpolicy')
@@ -74,15 +75,21 @@
         const reply = await chrome.runtime.sendMessage({type:'early-download', url, clickAt,
           downloadName:original.getAttribute('download'), explicitIntent, referrerPolicy:referrerPolicy.slice(0,64),
           ...(omitReferrer ? { omitReferrer: true } : {})});
-        if (reply?.ok) return;
+        if (reply?.ok) {
+          update(reply.browserOwned ? 'Downloading in Chrome'
+            : reply.pending ? 'Download already being checked'
+            : reply.state === 'complete' ? 'Download completed in VESPER' : 'Sent to VESPER', true);
+          return;
+        }
         if (reply?.fallback === true) {
+          update('Continuing in Chrome…', true);
           original.click();
           return;
         }
         // A lost reply may mean native accepted. Never silently start a second copy.
-        announce(reply?.message || 'VESPER could not confirm this download. Check VESPER before retrying.');
+        update(reply?.message || 'VESPER could not confirm this download. Check VESPER before retrying.', true);
       } catch {
-        announce('VESPER could not confirm this download. Check VESPER before retrying.');
+        update('VESPER could not confirm this download. Check VESPER before retrying.', true);
       } finally { pendingUrl = null; }
     })();
   }
@@ -90,8 +97,11 @@
     const node = document.createElement('div');
     node.setAttribute('role','status');
     node.textContent = message;
-    node.style.cssText='position:fixed;top:16px;right:16px;z-index:2147483647;max-width:320px;padding:12px;background:#202b23;color:white;border:1px solid #536c57;border-radius:8px;font:13px/1.4 Segoe UI,sans-serif';
-    document.documentElement.append(node);
-    setTimeout(() => node.remove(),5000);
+    node.style.cssText='all:initial;position:fixed;top:16px;right:16px;z-index:2147483647;pointer-events:none;max-width:320px;padding:12px;background:#202b23;color:white;border:1px solid #536c57;border-radius:8px;font:13px/1.4 Segoe UI,sans-serif';
+    try { document.documentElement.append(node); } catch {}
+    return (text, done = false) => {
+      node.textContent = text;
+      if (done) setTimeout(() => node.remove(),5000);
+    };
   }
 })();
