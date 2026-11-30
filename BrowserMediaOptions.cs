@@ -121,7 +121,7 @@ internal sealed partial class BrowserBridgeHandler
         return CreateBrowserOptions(request.Id, item, page.AbsoluteUri, discovery.Token, request.PlaybackFingerprints, request.PlaybackPayloadFingerprints);
     }
 
-    private BridgeResponse CreateBrowserOptions(string requestId, MediaItem item, string pageUrl, CancellationToken ct, IReadOnlyList<string>? playbackFingerprints = null,
+    internal BridgeResponse CreateBrowserOptions(string requestId, MediaItem item, string pageUrl, CancellationToken ct, IReadOnlyList<string>? playbackFingerprints = null,
         IReadOnlyList<string>? playbackPayloadFingerprints = null)
     {
         var playable = PlayableOnly(item);

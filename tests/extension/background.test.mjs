@@ -192,7 +192,7 @@ function load(nativeReplies = {}, { download, downloadHistory = [], signInPermis
       local, session: storage(sessionData)
     },
     permissions: { contains: async () => signInPermission },
-    cookies: { getAll: async ({ url }) => { cookieLookups.push(url); return cookies.map(cookie => ({ ...cookie })); } }
+    cookies: { getAll: async ({ url }) => { cookieLookups.push(url); return (typeof cookies === 'function' ? cookies(url) : cookies).map(cookie => ({ ...cookie })); } }
   };
   if (activity) chrome.runtime.connectNative = () => {
     const port = {
@@ -2023,24 +2023,62 @@ test('a pending redirect can finish after worker suspension only with its exact 
 test('controlled login-required page can recover only fresh exact authorized media', async () => {
   const page='https://www.tiktok.com/@fixture/video/7431234567890123456';
   const url='https://cdn.test/current.mp4';
-  for(const mode of ['exact','neighbor','stale','foreign','disabled','refused','protected','rate-limit']){
+  for(const mode of ['exact','cdn-only','no-cookie','neighbor','stale','foreign','disabled','refused','protected','rate-limit']){
     const now=Date.now(),sender={url:page,tab:{id:198},frameId:0,documentId:'controlled-login'};
     const scope={pageUrl:page,playerPageUrl:page,playerUrl:url,playerKey:'player-1',generation:1,
       mediaChangedAt:now,playerHasMedia:true,multiplePlayers:false,serviceWorkerPlayback:true,
       playerFacts:{durationSeconds:61,height:720,kind:'video'}};
     const code=mode==='refused'?'site-refused':mode==='protected'?'protected':mode==='rate-limit'?'rate-limited':'sign-in';
     const app=load({'media-options':{ok:false,code},'media-source-options':checkedSource(61)},
-      {signInPermission:true,prefs:{useSignIn:mode!=='disabled'}});
+      {signInPermission:true,prefs:{useSignIn:mode!=='disabled'},cookies:target=>
+        mode==='no-cookie'||mode==='cdn-only'&&target!==url?[]:
+        [{name:'session',value:'test-value',path:'/',sameSite:'no_restriction'}]});
     try {
       await app.onMedia({url:mode==='neighbor'?url+'?other=1':url,tabId:198,frameId:0,
         documentId:mode==='foreign'?'old-document':sender.documentId,method:'GET',statusCode:200,
         type:'media',timeStamp:mode==='stale'?now-30000:now,
         responseHeaders:responseHeaders({'Content-Type':'video/mp4','Content-Length':'1900000','ETag':'"media"'})});
       const result=await app.message({type:'media-options',...scope},sender);
-      assert.equal(result.ok,mode==='exact',mode+': '+JSON.stringify(result));
+      const expected=mode==='exact'||mode==='cdn-only';
+      assert.equal(result.ok,expected,mode+': '+JSON.stringify(result));
+      const probes=app.sent.filter(m=>m.type==='media-source-options');
+      assert.deepEqual(probes.map(m=>m.candidates[0].url),expected?[url]:[],mode);
+      if(expected)assert.equal(result.data.sourceChoices[0].independentConfirmation,true);
+      if(mode==='cdn-only'){
+        assert.equal(probes[0].mediaAuth.cookie,undefined);
+        assert.equal(probes[0].hostCredentials[0].url,url);
+      }
+    }finally{app.stopWorker();}
+  }
+});
+
+test('ordinary signed-in post recovers its exact current resource after a login-required page response', async () => {
+  const page='https://www.tiktok.com/@fixture/video/7431234567890123456',url='https://cdn.test/current.mp4';
+  for(const mode of ['exact','neighbor','stale','foreign','disabled','refused','protected','rate-limit','multiple']){
+    const now=Date.now(),sender={url:page,tab:{id:231},frameId:0,documentId:'ordinary-login'};
+    const scope={pageUrl:page,playerPageUrl:page,playerUrl:url,playerKey:'player-1',generation:1,
+      mediaChangedAt:now,playerHasMedia:true,multiplePlayers:mode==='multiple',serviceWorkerPlayback:false,
+      playerFacts:{durationSeconds:61,height:720,kind:'video'}};
+    const code=mode==='refused'?'site-refused':mode==='protected'?'protected':mode==='rate-limit'?'rate-limited':'sign-in';
+    const app=load({'media-options':{ok:false,code},'media-source-options':checkedSource(61),'media-select':{ok:true}},
+      {signInPermission:true,prefs:{useSignIn:mode!=='disabled'}});
+    try {
+      await app.onMedia({url:mode==='neighbor'?url+'?other=1':url,tabId:231,frameId:0,
+        documentId:mode==='foreign'?'old-document':sender.documentId,method:'GET',statusCode:200,
+        type:'media',timeStamp:mode==='stale'?now-30000:now,
+        responseHeaders:responseHeaders({'Content-Type':'video/mp4','Content-Length':'1900000','ETag':'"media"'})});
+      const result=await app.message({type:'media-options',...scope},sender);
       const probes=app.sent.filter(m=>m.type==='media-source-options');
       assert.deepEqual(probes.map(m=>m.candidates[0].url),mode==='exact'?[url]:[],mode);
-      if(mode==='exact')assert.equal(result.data.sourceChoices[0].independentConfirmation,true);
+      if(mode!=='exact')continue;
+      assert.equal(result.ok,true,JSON.stringify(result));
+      assert.equal(result.data.browserBodyAvailable,undefined);
+      assert.equal(result.data.sourceChoices[0].independentConfirmation,true);
+      assert.equal(probes[0].authorized,true);
+      const selected=await app.message({...scope,type:'media-source-select',sourceChoice:result.data.sourceChoices[0].token},sender);
+      assert.equal(selected.ok,true,JSON.stringify(selected));
+      const submitted=await app.message({...scope,type:'media-select',mediaSession:selected.data.mediaSession,formatChoice:0,mode:'download'},sender);
+      assert.equal(submitted.ok,true,JSON.stringify(submitted));
     }finally{app.stopWorker();}
   }
 });

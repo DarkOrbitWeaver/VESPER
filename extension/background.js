@@ -2240,7 +2240,8 @@ function attachedObjectEvidence(message) {
 async function independentObjectOptions(message, sender, page, player, missedPost = null, requireExact = false) {
   const trace = developmentDiagnosticsEnabled() && !sender.tab?.incognito && message.prefetch !== true
     ? (code, facts, resource) => developmentStep(message, sender, page, 'independent-object', code, facts, resource) : null;
-  const direct = message.serviceWorkerPlayback === true && message.multiplePlayers === false && VesperPlayerSource.http(message.playerUrl);
+  const direct = (message.serviceWorkerPlayback === true || requireExact)
+    && message.multiplePlayers === false && VesperPlayerSource.http(message.playerUrl);
   const attached = attachedObjectEvidence(message);
   trace?.('object-route-entered', { worker: message.workerMediaSource === true, multiplePlayers: message.multiplePlayers === true,
     expectedDurationMs: Math.round((player.durationSeconds || 0) * 1000), generation: message.generation });
@@ -2322,7 +2323,7 @@ async function independentObjectOptions(message, sender, page, player, missedPos
     exactMatches: exact.size, paths: paths.size, directMatches: direct ? sliceWitnesses.size : 0, redirected:!!redirect, worker });
   // Try already-loaded, exact-post declarations only after stronger evidence
   // is absent, with signed-in permission and explicit source confirmation.
-  if (!candidates.length && direct && player.kind === 'video' && await signInEnabled()) {
+  if (!candidates.length && direct && message.serviceWorkerPlayback === true && player.kind === 'video' && await signInEnabled()) {
     const declared = postDeclarationUrls(message,sender,page).filter(url=>url!==direct.href
       && !matchesNeverCaptureHost({url,referrer:sender.url}));
     const observed = new Set(scoped.filter(recent).map(item=>byteSliceFamily(item.url)));
@@ -2535,7 +2536,7 @@ async function playerOptions(message, sender) {
       // LoginRequired is distinct from a resource refusal, geographic block,
       // challenge, or protection verdict. Only a current authenticated browser
       // and independently observed exact media resource can answer it.
-      if (reply?.code === 'sign-in' && auth.authorized && canObserve && !observedAttempted)
+      if (reply?.code === 'sign-in' && canObserve && !observedAttempted && await signInEnabled())
         return await observed(true) || reply;
       return reply;
       },
@@ -2943,6 +2944,15 @@ async function playerOptions(message, sender) {
       try { reply = await pageLookup(); }
       finally { if (hedge !== null) clearTimeout(hedge); }
       await learnLookup(reply);
+      // The page endpoint may require login even while the current browser
+      // has access to its media. Only fresh exact observed resources may
+      // answer that failure, not timing-only candidates or another post.
+      if (reply.code === 'sign-in' && serialLookups && !prefetch && auth.authorized
+          && binding && !independentAttempted && !trafficWork) {
+        independentAttempted = true;
+        const recovered = await independentObjectOptions(message,sender,page,player,null,true);
+        if (recovered) return recovered;
+      }
       // Page-only access/rate refusals on non-social sites do not invalidate a distinct,
       // already observed resource. Its own native verification remains mandatory.
       if (VesperPlanner.lookupDisposition(reply).stop && (serialLookups

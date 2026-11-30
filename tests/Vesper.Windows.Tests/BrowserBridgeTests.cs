@@ -89,13 +89,8 @@ public sealed class BrowserBridgeTests
         };
         using var fixture = new PickerEngineFixture();
         var bridge = new BrowserBridgeHandler(null!, fixture.Engine, () => new VesperPreferences());
-        var createOptions = typeof(BrowserBridgeHandler).GetMethod("CreateBrowserOptions",
-            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
-
-        var response = (BridgeResponse)createOptions.Invoke(bridge,
-            ["test-options", item, item.SourceUrl.AbsoluteUri, CancellationToken.None, new[] {
-                Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes("https://cdn.example.test/part.m4s")))
-            }])!;
+        var response = bridge.CreateBrowserOptions("test-options", item, item.SourceUrl.AbsoluteUri, CancellationToken.None,
+            [Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(Encoding.UTF8.GetBytes("https://cdn.example.test/part.m4s")))]);
         using var json = JsonDocument.Parse(JsonSerializer.Serialize(response.Data, BridgeProtocol.Json));
         JsonElement best = json.RootElement.GetProperty("choices")[0];
 
@@ -123,11 +118,7 @@ public sealed class BrowserBridgeTests
             Title = "Video", Duration = TimeSpan.FromSeconds(60), Representations = [direct]
         };
         var bridge = new BrowserBridgeHandler(null!, null!, () => new VesperPreferences());
-        var createOptions = typeof(BrowserBridgeHandler).GetMethod("CreateBrowserOptions",
-            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
-
-        var response = (BridgeResponse)createOptions.Invoke(bridge,
-            ["test-options", item, item.SourceUrl.AbsoluteUri, CancellationToken.None, null])!;
+        var response = bridge.CreateBrowserOptions("test-options", item, item.SourceUrl.AbsoluteUri, CancellationToken.None);
         using var json = JsonDocument.Parse(JsonSerializer.Serialize(response.Data, BridgeProtocol.Json));
         JsonElement best = json.RootElement.GetProperty("choices")[0];
 
@@ -558,6 +549,10 @@ public sealed class BrowserBridgeTests
                 while ((snapshot = engine.Snapshot(job))?.State is not (JobState.Completed or JobState.NeedsAttention or JobState.Failed or JobState.NeedsLink))
                     await Task.Delay(50, ct);
                 Assert.True(snapshot.State == JobState.Completed, snapshot.Message);
+                if (Environment.GetEnvironmentVariable("VESPER_QA_NATIVE_ONLY") == "1")
+                    Assert.True(snapshot.Kind is JobKind.Http or JobKind.Hls or JobKind.Dash or JobKind.Merge,
+                        $"Native acquisition failed: {snapshot.Kind} is a browser fallback, not a native delivery.");
+                Console.WriteLine($"Completed delivery kind: {snapshot.Kind}");
                 if (draftReference is not null)
                 {
                     byte[] expected = await File.ReadAllBytesAsync(draftReference, ct);
@@ -861,10 +856,7 @@ public sealed class BrowserBridgeTests
                 Content = StreamContent.VideoAndAudio, Container = "mp4", VideoCodec = "h264", AudioCodec = "aac"
             }]
         };
-        var createOptions = typeof(BrowserBridgeHandler).GetMethod("CreateBrowserOptions",
-            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
-        var options = (BridgeResponse)createOptions.Invoke(bridge,
-            ["test-options", item, item.SourceUrl.AbsoluteUri, CancellationToken.None, null])!;
+        var options = bridge.CreateBrowserOptions("test-options", item, item.SourceUrl.AbsoluteUri, CancellationToken.None);
         using var json = JsonDocument.Parse(JsonSerializer.Serialize(options.Data, BridgeProtocol.Json));
         var token = Guid.Parse(json.RootElement.GetProperty("mediaSession").GetString()!);
         var request = new BridgeRequest("media-receipt-test", "media-select", "queue", null, [], MediaSession: token, FormatChoice: 0);
@@ -1094,11 +1086,7 @@ public sealed class BrowserBridgeTests
             Duration = TimeSpan.FromSeconds(29), Representations = [standalone]
         };
         var bridge = new BrowserBridgeHandler(null!, null!, () => new VesperPreferences());
-        var createOptions = typeof(BrowserBridgeHandler).GetMethod("CreateBrowserOptions",
-            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
-
-        var soloResponse = (BridgeResponse)createOptions.Invoke(bridge,
-            ["solo", item, item.SourceUrl.AbsoluteUri, CancellationToken.None, null])!;
+        var soloResponse = bridge.CreateBrowserOptions("solo", item, item.SourceUrl.AbsoluteUri, CancellationToken.None);
         using var soloJson = JsonDocument.Parse(JsonSerializer.Serialize(soloResponse.Data, BridgeProtocol.Json));
         var soloChoices = soloJson.RootElement.GetProperty("choices");
         Assert.Equal(1, soloChoices.GetArrayLength());
@@ -1121,8 +1109,7 @@ public sealed class BrowserBridgeTests
             SourceUrl = new Uri("https://video.example.test/watch/rich"), Provider = "youtube", Title = "Rich",
             Duration = TimeSpan.FromMinutes(117), Representations = [h264, aac]
         };
-        var richResponse = (BridgeResponse)createOptions.Invoke(bridge,
-            ["rich", richItem, richItem.SourceUrl.AbsoluteUri, CancellationToken.None, null])!;
+        var richResponse = bridge.CreateBrowserOptions("rich", richItem, richItem.SourceUrl.AbsoluteUri, CancellationToken.None);
         using var richJson = JsonDocument.Parse(JsonSerializer.Serialize(richResponse.Data, BridgeProtocol.Json));
         var richChoices = richJson.RootElement.GetProperty("choices");
         Assert.Equal("1080p", richChoices[0].GetProperty("detail").GetString());
