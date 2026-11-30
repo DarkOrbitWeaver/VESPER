@@ -5145,3 +5145,44 @@ test('path-limited sign-in stays on the current document path and never becomes 
     }finally{app.stopWorker();}
   }
 });
+
+test('copied append hints distinguish scoped signed range families without granting exact source authority',async()=>{
+  const page='https://video.example/watch',now=Date.now(),sender={url:page,tab:{id:225},frameId:0,documentId:'sample-family'};
+  const scope={pageUrl:page,playerPageUrl:page,playerUrl:'blob:https://video.example/player',playerKey:'player-1',generation:1,
+    mediaChangedAt:now,playerHasMedia:true,multiplePlayers:false,serviceWorkerPlayback:true,playerFacts:{durationSeconds:61,height:720,kind:'video'}};
+  const actual='https://cdn.example/media.mp4?sig=actual',other='https://cdn.example/media.mp4?sig=neighbor';
+  const slice=url=>url+'&bytestart=0&byteend=199999';
+  const digest=async url=>Buffer.from(await webcrypto.subtle.digest('SHA-256',new TextEncoder().encode(url))).toString('hex');
+  for(const mode of ['sample','exact','foreign','expired']){
+    const app=load({'media-range-options':checkedSource(61)});
+    try{
+      for(const url of [other,actual])await app.onMedia({url:slice(url),tabId:225,frameId:0,
+        documentId:mode==='foreign'&&url===actual?'other-document':sender.documentId,
+        method:'GET',statusCode:200,type:'xmlhttprequest',timeStamp:mode==='expired'&&url===actual?now-31*60000:now,
+        responseHeaders:responseHeaders({'Content-Type':'video/mp4','Content-Length':'200000'})});
+      const evidence=mode==='exact'?{playerResourceFingerprints:[await digest(slice(actual))]}:{playerSampleFingerprints:[await digest(slice(actual))]};
+      const result=await app.message({...scope,...evidence,type:'media-options'},sender);
+      const probes=app.sent.filter(m=>m.type==='media-range-options');
+      assert.deepEqual(probes.map(m=>m.candidates[0].url),mode==='sample'||mode==='exact'?[actual]:[other],mode);
+      assert.equal(result.data.weakSourceChoices,mode!=='exact',mode);
+      assert.ok(result.data.sourceChoices.every(choice=>choice.requiresConfirmation===true),mode);
+    }finally{app.stopWorker();}
+  }
+});
+
+test('a policy refusal does not promote retained playback above unconfirmed native alternatives',async()=>{
+  const page='https://video.example/watch',now=Date.now(),sender={url:page,tab:{id:226},frameId:0,documentId:'refusal-alternative'};
+  const scope={pageUrl:page,playerPageUrl:page,playerUrl:'blob:https://video.example/player',playerKey:'player-1',generation:1,
+    mediaChangedAt:now,playerHasMedia:true,multiplePlayers:false,serviceWorkerPlayback:true,playerFacts:{durationSeconds:61,height:720,kind:'video'}};
+  const app=load({'media-source-options':req=>req.candidates[0].url.includes('blocked')?{ok:false,code:'protected'}:checkedSource(61)});
+  try{
+    for(const url of ['https://cdn.example/allowed.mp4','https://cdn.example/blocked.mp4'])
+      await app.onMedia({url,tabId:226,frameId:0,documentId:sender.documentId,method:'GET',statusCode:200,type:'xmlhttprequest',
+        timeStamp:now,responseHeaders:responseHeaders({'Content-Type':'video/mp4','Content-Length':'500000'})});
+    const result=await app.message({...scope,type:'media-options'},sender);
+    assert.equal(result.ok,true,JSON.stringify(result));
+    assert.equal(result.data.weakSourceChoices,false);
+    assert.equal(result.data.sourceChoices.length,1);
+    assert.equal(result.data.sourceChoices[0].requiresConfirmation,true);
+  }finally{app.stopWorker();}
+});

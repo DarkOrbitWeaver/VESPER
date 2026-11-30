@@ -807,13 +807,15 @@
       const paths = [...new Set(valid.map(item => VesperPlayerSource.http(item.path)?.href).filter(Boolean))];
       const canonicalUrls = [...new Set(valid.map(item => VesperPlayerSource.http(item.canonicalUrl || item.url)?.href).filter(Boolean))];
       const fingerprints = [...new Set(valid.map(item => item.fingerprint).filter(v => typeof v === 'string' && /^[a-f0-9]{64}$/.test(v)))];
+      const sampleFingerprints = [...new Set(valid.map(item=>item.sampleFingerprint)
+        .filter(value=>typeof value==='string' && /^[a-f0-9]{64}$/.test(value)))];
       const tracks = Array.isArray(data.tracks) ? data.tracks.slice(0, 4) : [];
       const cutoff = Math.max(now - 120_000, binding.changedAt - 2000);
       const recent = [...new Set(valid.filter(item=>item.seen>=cutoff).sort((a,b)=>b.seen-a.seen).map(item=>item.fingerprint)
         .filter(value=>typeof value==='string' && /^[a-f0-9]{64}$/.test(value)))].slice(0,12);
       const partial = [...new Set(valid.filter(item => item.fragmentOnly === true).map(item => item.fingerprint)
         .filter(value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)))];
-      return { paths, canonicalUrls, fingerprints, recent, tracks, partial };
+      return { paths, canonicalUrls, fingerprints, sampleFingerprints, recent, tracks, partial };
     } catch { return { paths: [], canonicalUrls: [], fingerprints: [], tracks: [] }; }
   }
   function watchMediaResources() {
@@ -2276,7 +2278,8 @@
       fragmentUrls: current ? recentFragments(binding.changedAt) : undefined,
       playerFragmentUrls: playerWitness?.paths,
       playerCanonicalUrls: playerWitness?.canonicalUrls,
-      playerResourceFingerprints: playerWitness?.fingerprints, playerPartialFingerprints: playerWitness?.partial, recentAppendFingerprints: playerWitness?.recent,
+      playerResourceFingerprints: playerWitness?.fingerprints, playerSampleFingerprints: playerWitness?.sampleFingerprints,
+      playerPartialFingerprints: playerWitness?.partial, recentAppendFingerprints: playerWitness?.recent,
       ...(current && onPlayerPage ? freshPostEvidence(player, targetPage) : {}),
       manifestUrl: bestManifest, manifestOnPlayer: Boolean(bestManifest && attachedManifest),
       workerMediaSource: current && workerMediaSource(player), serviceWorkerPlayback: current && serviceWorkerPlayback(player) });
@@ -2302,17 +2305,19 @@
     let currentWitness = playerWitness;
     let attemptedBody = false;
     const missingFormats = !result?.ok || (!formats?.choices?.length && !formats?.sourceChoices?.length);
+    const weakSources = result?.ok === true && formats?.weakSourceChoices === true
+      && formats.sourceChoices?.length > 0 && formats.sourceChoices.every(source=>source.requiresConfirmation === true);
     // Acquisition is a delivery recipe, not a second download UI. Only fall
     // back to the exact current player and never offer a speculative Blob URL.
-    if ((missingFormats || formats?.browserChoice || formats?.browserBodyAvailable)
+    if ((missingFormats || weakSources || formats?.browserChoice || formats?.browserBodyAvailable)
         && current && !activeBrowserCopy && !player.mediaKeys && !protectedVideos.has(player)
         && playerFacts?.live !== true) {
       let original = formats?.browserBodyAvailable === true ? formats.browserBodyFormat : null;
       let mseExportTracks = null, localMediaProof = null;
-      if (!original && missingFormats && ['no-media', 'no-reusable-source', 'browser-context', 'unavailable',
-          'site-refused', 'source-changed', 'source-expired', 'source-unavailable', 'sign-in', 'unsupported', 'network'].includes(result?.code)) {
+      if (!original && (weakSources || missingFormats && ['no-media', 'no-reusable-source', 'browser-context', 'unavailable',
+          'site-refused', 'source-changed', 'source-expired', 'source-unavailable', 'sign-in', 'unsupported', 'network'].includes(result?.code))) {
         attemptedBody = true;
-        original = await globalThis.VesperBrowserBody?.inspectLocalMedia(src, location.origin,undefined,
+        if (!weakSources) original = await globalThis.VesperBrowserBody?.inspectLocalMedia(src, location.origin,undefined,
           player.readyState>=1 && playerFacts?.durationSeconds>0 ? playerFacts.kind : null);
         localMediaProof = original;
         if (!isCurrentRequest(request)) {
@@ -2336,7 +2341,7 @@
           && player.srcObject === binding.srcObject && !player.mediaKeys && !protectedVideos.has(player)) {
         const audio = original.mime.startsWith('audio/');
         const height = !audio && player.videoHeight > 0 ? player.videoHeight + 'p' : '';
-        formats = {
+        const copyFormats = {
           browserBody: true,
           browserBodyProof: formats?.browserBodyProof || null,
           mseExportTracks, localMediaProof,
@@ -2350,6 +2355,8 @@
             sizeBytes: original.sizeBytes, canClip: false
           }]
         };
+        if (weakSources) formats = { ...formats, retainedAlternative: copyFormats };
+        else formats = copyFormats;
       }
     }
     if (!formats?.browserBody && missingFormats) {
@@ -2990,6 +2997,20 @@
     const matchesLength = source => Number.isFinite(seconds) && seconds > 0
       && Number.isFinite(source.durationSeconds) && Math.abs(source.durationSeconds - seconds) <= Math.max(1, seconds * 0.03);
     const hasMatch = formats.sourceChoices.some(matchesLength);
+    const retained = formats.retainedAlternative;
+    if (retained) {
+      const request = panelRequest;
+      const option = element('button', 'opt');
+      const labels = element('span');
+      labels.append(element('b', '', 'Playback copy'),
+        element('small', '', 'Complete retained playback · no source guessing'));
+      option.append(element('span', 'icon balanced', '›'), labels);
+      option.onclick = () => {
+        if (option.isConnected && isCurrentRequest(request))
+          renderChoices(title, poster, seconds, { ...retained, fromSourceChoice:true }, false);
+      };
+      list.append(option);
+    }
     const other = element('details', 'languages');
     other.append(element('summary', 'vesper-button more', 'Other detected sources'));
     const alternateList = element('div', 'list');
@@ -3004,9 +3025,10 @@
       option.onclick = () => { if (option.isConnected) void inspectSource(source, title, poster, seconds, formats.playerLive === true); };
       // Duration can rank alternatives, but never establishes identity. Keep
       // other videos accessible instead of silently replacing the user's video.
-      (hasMatch && !matchesLength(source) ? alternateList : list).append(option);
+      (retained || hasMatch && !matchesLength(source) ? alternateList : list).append(option);
     }
-    const prompt = formats.sourceChoices.some(source => source.requiresConfirmation)
+    const prompt = retained ? 'The current playback is complete. Other detected sources have not been matched to this player.'
+      : formats.sourceChoices.some(source => source.requiresConfirmation)
       ? 'Playback identity is unconfirmed. Choose a matching source before VESPER checks its formats.'
       : formats.sourceChoices.length === 1 ? 'Choose the source to see formats.'
         : 'Choose the source that matches your player.';

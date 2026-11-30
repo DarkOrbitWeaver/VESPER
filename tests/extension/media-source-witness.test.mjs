@@ -597,3 +597,18 @@ test('only a complete non-range response identifies an initialization or media f
     assert.equal(row.fragmentOnly===true,mode==='fragment'||mode==='init',mode);
   }
 });
+
+test('copied signed range payloads keep a separate response digest without replacing exact evidence',async()=>{
+  const b=setup(),a=b.player(),bytes=fragment();
+  b.context.TextEncoder=TextEncoder;
+  b.context.crypto={subtle:{digest:async(_algorithm,input)=>new Uint8Array(32).fill(input.length%251).buffer}};
+  const address='https://cdn.test/clip.mp4?sig=1&bytestart=0&byteend=263';
+  await new b.FetchResponse(address,'video/mp4',bytes.buffer).arrayBuffer();
+  await new Promise(resolve=>setImmediate(resolve));
+  a.buffer.appendBuffer(bytes);
+  a.buffer.appendBuffer(bytes.slice());
+  const rows=b.request(a.el);
+  assert.ok(rows.some(row=>row.fingerprint && !row.sampleFingerprint));
+  assert.ok(rows.some(row=>row.sampleFingerprint && !row.fingerprint && !row.canonicalUrl));
+  assert.equal(rows.find(row=>row.fingerprint).fingerprint,rows.find(row=>row.sampleFingerprint).sampleFingerprint);
+});

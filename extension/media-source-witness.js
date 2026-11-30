@@ -657,7 +657,11 @@
       if (match && match.address !== record.address) return null;
       match = record;
     }
-    return match && { path: match.path, at: match.at, address: match.path, sampleOnly: true };
+    // A copied payload is only a ranking hint. Preserve the original
+    // response digest separately from exact object provenance, including
+    // when its digest completes after the append.
+    return match && { path: match.path, at: match.at, address: 'sample:' + match.address,
+      sampleOnly: true, sampleRecord: match };
   }
 
   if (typeof MediaSource === 'function' && typeof SourceBuffer === 'function') {
@@ -991,7 +995,9 @@
           seen,
           ...(evidence.canonicalUrl ? { canonicalUrl: evidence.canonicalUrl } : {}),
           ...(evidence.fragmentOnly ? { fragmentOnly: true } : {}),
-          ...(evidence.fingerprint ? { fingerprint: evidence.fingerprint } : {})
+          ...(evidence.fingerprint ? { fingerprint: evidence.fingerprint } : {}),
+          ...(evidence.sampleOnly && evidence.sampleRecord?.fingerprint
+            ? { sampleFingerprint: evidence.sampleRecord.fingerprint } : {})
         }));
 
       const tracks = [];

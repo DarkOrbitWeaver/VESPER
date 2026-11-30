@@ -2198,6 +2198,11 @@ async function independentObjectOptions(message, sender, page, player, missedPos
     && item.seen >= now - sourceLifetime(item) && item.seen <= now + 1000
     && !item.conflictingValidator && (VesperEvidenceGraph.expiresAt(item.url) ?? Infinity) > now);
   const exact = await matchPlaybackFingerprints(scoped, message.playerResourceFingerprints);
+  // Sample hints cannot authorize a replay or enter an exact/login-only
+  // route. They can distinguish existing observed range families for
+  // explicit confirmation, without removing stronger evidence.
+  const sampled = !direct && !requireExact && message.workerMediaSource !== true
+    ? await matchPlaybackFingerprints(scoped, message.playerSampleFingerprints) : new Set();
   const partial = !direct ? await partialPlaybackResources(scoped, message) : new Set();
   const paths = new Set((Array.isArray(message.playerFragmentUrls) ? message.playerFragmentUrls : []).slice(0,MAX_PLAYBACK_WITNESSES)
     .map(VesperPlayerSource.http).filter(url=>url && !url.search).map(url=>url.origin+url.pathname));
@@ -2216,7 +2221,7 @@ async function independentObjectOptions(message, sender, page, player, missedPos
   }
   const bound = item => {
     const u=VesperPlayerSource.http(item.url), key=u && u.origin+u.pathname;
-    return exact.has(item.url) || recent(item) && (paths.has(key) && variants.get(key)===1
+    return exact.has(item.url) || recent(item) && (sampled.has(item.url) || paths.has(key) && variants.get(key)===1
       || ['hls','dash'].includes(item.kind) && fragmentAffinity(item.url,fragments)>0);
   };
   // Unmatched append paths are not evidence against fresh scoped observations.
@@ -2268,7 +2273,7 @@ async function independentObjectOptions(message, sender, page, player, missedPos
         candidates[i]={...candidates[i],redirectDigest:digest};
   }
   const identity=VesperPlayerSource.identity(page.href);
-  let ranked=candidates[0]?.postDeclaration ? candidates : groupObservedAssets(rankObservedSources(candidates,changedAt,new Set(),fragments,exact),identity,message.multiplePlayers === false);
+  let ranked=candidates[0]?.postDeclaration ? candidates : groupObservedAssets(rankObservedSources(candidates,changedAt,sampled,fragments,exact),identity,message.multiplePlayers === false);
   // Transfer learning at the transport-shape level: only weak candidates may
   // be reordered. The model cannot change admission or select an identity.
   const shape = item => item.group?.length > 1 ? 'group' : item.sliceEvidence ? 'slice'
@@ -2339,7 +2344,8 @@ async function independentObjectOptions(message, sender, page, player, missedPos
   }
   const context={identity,tab,frame,documentId:sender.documentId,generation:message.generation,playerKey:message.playerKey,
     playerUrl:message.playerUrl || '',playerFacts:player,title:message.title,signed:auth.authorized===true,independentObject:true,independentDirect:!!direct,independentControlled:message.serviceWorkerPlayback===true,independentSinglePlayer:weak||!!direct,independentWorker:worker && weak};
-  return {ok:true,data:{title:message.title,sourceChoices:rememberSourceSelections(usable.map(result=>({...result.source,verified:result.reply,
+  return {ok:true,data:{title:message.title,weakSourceChoices:!corroborated && !direct && !checked.some(({reply})=>SOCIAL_LOOKUP_STOPS.has(reply?.code)),
+    sourceChoices:rememberSourceSelections(usable.map(result=>({...result.source,verified:result.reply,
     missedPost:!auth.authorized && (direct || (result.source.group || [result.source]).every(item=>exact.has(item.url))) ? missedPost : null})),context)}};
 }
 
