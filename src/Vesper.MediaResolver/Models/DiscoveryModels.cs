@@ -14,6 +14,8 @@ public sealed class DiscoveryOptions
     public bool ExactBrowserAssetGroup { get; init; }
     /// <summary>Optional rejection-only hint for expensive independent range probes; never establishes identity.</summary>
     public double? ExpectedPlaybackDuration { get; init; }
+    /// <summary>Request bounded identity samples from a stable direct resource, not browser-buffer copying.</summary>
+    public bool CollectPlaybackSamples { get; init; }
 
     /// <summary>Internal recursion guard for embedded players.</summary>
     public int EmbedDepth { get; init; }

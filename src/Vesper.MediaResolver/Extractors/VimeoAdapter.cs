@@ -6,7 +6,7 @@ using Vesper.MediaResolver.Utilities;
 
 namespace Vesper.MediaResolver.Extractors;
 
-/// <summary>Vimeo via the public player configuration document (progressive MP4 + HLS). Private/domain-locked videos fail honestly.</summary>
+/// <summary>Vimeo via the player configuration document (progressive MP4 + declared HLS/DASH). Access restrictions fail honestly.</summary>
 internal sealed partial class VimeoAdapter : AdapterBase
 {
     public static readonly AdapterDescriptor Descriptor = new(
@@ -15,7 +15,7 @@ internal sealed partial class VimeoAdapter : AdapterBase
             Domains: ["vimeo.com", "player.vimeo.com"],
             UrlPatterns: ["vimeo.com/{id}", "vimeo.com/{id}/{hash}", "vimeo.com/channels/*/{id}", "vimeo.com/groups/*/videos/{id}", "player.vimeo.com/video/{id}?h={hash}"],
             SingleItem: true, Playlist: false, AudioOnly: false, Subtitles: true,
-            Authentication: "None (public and unlisted-with-hash videos only)",
+            Authentication: "Public/unlisted or explicitly authorized browser context",
             KnownUnsupported: ["private/password/domain-restricted videos", "showcases and channels", "DRM / Vimeo OTT"],
             Notes: "Reads player.vimeo.com/video/{id}/config."));
 
@@ -105,17 +105,36 @@ internal sealed partial class VimeoAdapter : AdapterBase
         }
 
         TimeSpan? manifestDuration = null;
-        var hls = files.P("hls");
-        var cdns = hls.P("cdns");
-        string? defCdn = hls.P("default_cdn").Str();
-        JsonElement? cdn = defCdn is not null ? cdns.P(defCdn) : null;
-        cdn ??= cdns.Props().Select(p => (JsonElement?)p.Value).FirstOrDefault();
-        var hlsUrl = U(cdn.P("url").Str() ?? cdn.P("avc_url").Str());
-        if (hlsUrl is not null)
-            await TryAddManifestAsync(hlsUrl, ctx, "vimeo-", reps, audio, subs, problems, ct, d => manifestDuration = d).ConfigureAwait(false);
+        var seen = new HashSet<Uri>();
+        bool refused = false;
+        foreach (string protocol in new[] { "hls", "dash" })
+        {
+            if (refused) break;
+            var delivery = files.P(protocol);
+            var cdns = delivery.P("cdns");
+            string? preferred = delivery.P("default_cdn").Str();
+            var alternatives = new List<JsonElement?>();
+            if (preferred is not null && cdns.P(preferred) is { } primary) alternatives.Add(primary);
+            alternatives.AddRange(cdns.Props().Take(8).Where(p => p.Name != preferred).Select(p => (JsonElement?)p.Value));
+            // Only addresses declared for this program. Never synthesize CDN URLs
+            // or translate an opaque proprietary playlist into a guessed MPD.
+            foreach (var manifest in alternatives.Select(c => U(c.P("url").Str() ?? c.P("avc_url").Str()))
+                .OfType<Uri>().Where(seen.Add).Take(2))
+            {
+                int before = reps.Count;
+                int errorsBefore = problems.Count;
+                await TryAddManifestAsync(manifest, ctx, protocol == "hls" ? "vimeo-" : "vimeo-dash-", reps, audio, subs, problems, ct,
+                    d => manifestDuration ??= d).ConfigureAwait(false);
+                if (reps.Count > before) break;
+                if (problems.Skip(errorsBefore).Any(p => p.Code is MediaErrorCode.DrmProtected or MediaErrorCode.AuthorizationRequired
+                    or MediaErrorCode.LoginRequired or MediaErrorCode.RateLimited or MediaErrorCode.RegionRestricted
+                    or MediaErrorCode.BlockedBySecurityPolicy))
+                { refused = true; break; }
+            }
+        }
 
         if (reps.Count == 0)
-            return Fail(PickProblem(problems, "Vimeo config contained no progressive or HLS sources"));
+            return Fail(refused ? problems[^1] : PickProblem(problems, "Vimeo config contained no progressive or supported HLS/DASH sources"));
 
         var tracksBase = new Uri("https://player.vimeo.com/");
         foreach (var t in root.P("request").P("text_tracks").Items())

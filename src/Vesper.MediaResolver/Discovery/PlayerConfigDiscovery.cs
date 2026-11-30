@@ -22,7 +22,7 @@ internal sealed class PlayerConfigDiscovery
 
     internal PlayerConfigDiscovery(string? requiredProgram = null) => _requiredProgram = requiredProgram;
 
-    private sealed record ScoredGroup(List<MediaCandidate> Candidates, int Affinity, string? Title, double? DurationSeconds, Uri? Thumbnail, List<SubtitleTrack> Subtitles, double Strength = 0);
+    private sealed record ScoredGroup(List<MediaCandidate> Candidates, int Affinity, string? Title, double? DurationSeconds, Uri? Thumbnail, List<SubtitleTrack> Subtitles, double Strength = 0, IReadOnlyList<MediaCandidate>? Recovery = null);
     private const int MaxProposalGroups = 8;
     // Structural proposals for unfamiliar spellings. Separate from _groups so they can never create a tie with,
     // or outrank, a vocabulary group; they are consulted only when the vocabulary found nothing.
@@ -38,6 +38,7 @@ internal sealed class PlayerConfigDiscovery
     internal IReadOnlyList<SubtitleTrack> BestSubtitles => PickBestGroup()?.Subtitles ?? [];
 
     internal IReadOnlyList<MediaCandidate> BestCandidates => PickBestGroup()?.Candidates ?? [];
+    internal IReadOnlyList<MediaCandidate> ExactRecoveryCandidates => _requiredProgram is null ? [] : PickBestGroup()?.Recovery ?? [];
     internal IReadOnlyList<MediaCandidate> UniqueGroup => BestCandidates;
 
     private ScoredGroup? PickBestGroup()
@@ -276,9 +277,19 @@ internal sealed class PlayerConfigDiscovery
 
         // An explicitly matched program with an unusable declared source must
         // not silently fall back to an unrelated neighbouring program.
-        if (group.Count == 0 && addresses is { Count: > 0 })
-            ProposeStructural(addresses, props, baseUri, declaredMime, objWidth, objHeight, objLabel, duration,
-                mediaContext, localAffinity, title, thumbnail, subs);
+        ScoredGroup? alternative = null;
+        if ((group.Count == 0 || _requiredProgram is not null && exact) && addresses is { Count: > 0 })
+            alternative = ProposeStructural(addresses, props, baseUri, declaredMime, objWidth, objHeight, objLabel, duration,
+                mediaContext, localAffinity, title, thumbnail, subs, group);
+        if (group.Count == 0 && alternative is not null)
+        {
+            var urls = alternative.Candidates.Select(c => c.Url.AbsoluteUri).ToHashSet(StringComparer.Ordinal);
+            if (!_proposals.Any(g => g.Candidates.Count == urls.Count && g.Candidates.All(c => urls.Contains(c.Url.AbsoluteUri))))
+            {
+                if (_proposals.Count >= MaxProposalGroups) _proposalOverflow = true;
+                else _proposals.Add(alternative);
+            }
+        }
         if (_requiredProgram is null && group.Count == 0 && localAffinity > inheritedAffinity
             && (DirectMediaKeys.Any(props.ContainsKey) || StreamArrayKeys.Any(props.ContainsKey)
                 || mediaContext && ContextualMediaKeys.Any(props.ContainsKey)
@@ -292,12 +303,17 @@ internal sealed class PlayerConfigDiscovery
             int existingIdx = _groups.FindIndex(g => g.Candidates.Count == urlSet.Count && g.Candidates.All(c => urlSet.Contains(c.Url.AbsoluteUri)));
             if (existingIdx >= 0)
             {
-                if (score > _groups[existingIdx].Affinity)
-                    _groups[existingIdx] = new ScoredGroup(group, score, title ?? _groups[existingIdx].Title, duration ?? _groups[existingIdx].DurationSeconds, thumbnail ?? _groups[existingIdx].Thumbnail, subs);
+                // Repeated declarations of the same primary source do not establish
+                // that their unfamiliar sibling addresses are interchangeable.
+                var existing = _groups[existingIdx];
+                var common = existing.Recovery?.Where(c => alternative?.Candidates.Any(a => a.Url == c.Url) == true).ToArray();
+                _groups[existingIdx] = score > existing.Affinity
+                    ? new ScoredGroup(group, score, title ?? existing.Title, duration ?? existing.DurationSeconds, thumbnail ?? existing.Thumbnail, subs, Recovery: common)
+                    : existing with { Recovery = common };
             }
             else
             {
-                _groups.Add(new ScoredGroup(group, score, title, duration, thumbnail, subs));
+                _groups.Add(new ScoredGroup(group, score, title, duration, thumbnail, subs, Recovery: alternative?.Candidates));
             }
         }
 
@@ -318,9 +334,9 @@ internal sealed class PlayerConfigDiscovery
     // representation roles. Arbitrary program-keyed maps are not an asset group.
     // Investigative fallback for unfamiliar spellings: bounded proposals scored from structure. Each still needs
     // CandidateProcessor verification; nothing here establishes a source or a program identity.
-    private void ProposeStructural(List<(string Name, JsonElement Value)> fields, Dictionary<string, JsonElement> props,
+    private ScoredGroup? ProposeStructural(List<(string Name, JsonElement Value)> fields, Dictionary<string, JsonElement> props,
         Uri baseUri, string? declaredMime, int? width, int? height, string? label, double? duration, bool mediaContext,
-        int affinity, string? title, Uri? thumbnail, List<SubtitleTrack> subs)
+        int affinity, string? title, Uri? thumbnail, List<SubtitleTrack> subs, IReadOnlyList<MediaCandidate> known)
     {
         bool descriptors = props.Keys.Any(StructuralMediaFields.IsDescriptor);
         string? typedMime = IsMediaMime(declaredMime) ? declaredMime : null;
@@ -330,12 +346,16 @@ internal sealed class PlayerConfigDiscovery
         {
             if (proposals.Count >= StructuralMediaFields.MaxProposalsPerObject) break;
             IReadOnlyList<string> words = StructuralMediaFields.Words(name);
+            // Recovery must not turn a named preview, advertisement or related
+            // clip into the full program just because it has media metadata.
+            if (known.Count > 0 && words.Any(w => w is "preview" or "teaser" or "thumb" or "thumbnail" or "poster" or "ad" or "ads" or "advert" or "related" or "background")) continue;
             IEnumerable<string?> texts = value.ValueKind == JsonValueKind.String ? [value.GetString()]
                 : value.EnumerateArray().Take(2).Select(item => item.ValueKind == JsonValueKind.String ? item.GetString() : null);
             foreach (string? text in texts)
             {
                 if (text is not { Length: >= 8 and <= 4096 }
-                    || UrlUtil.Resolve(baseUri, CleanAddress(text)) is not { Scheme: "http" or "https" } uri) continue;
+                    || UrlUtil.Resolve(baseUri, CleanAddress(text)) is not { Scheme: "http" or "https" } uri
+                    || known.Any(c => c.Url == uri)) continue;
                 double score = StructuralMediaFields.Score(words, uri, typedMime, descriptors, mediaContext);
                 bool shaped = MediaCandidate.Classify(uri, typedMime) != CandidateKind.Unknown;
                 string? hint = typedMime ?? (shaped ? null : StructuralMediaFields.MimeHint(words));
@@ -347,11 +367,7 @@ internal sealed class PlayerConfigDiscovery
                 if (proposals.Count >= StructuralMediaFields.MaxProposalsPerObject) break;
             }
         }
-        if (proposals.Count == 0) return;
-        var urls = proposals.Select(c => c.Url.AbsoluteUri).ToHashSet(StringComparer.Ordinal);
-        if (_proposals.Any(g => g.Candidates.Count == urls.Count && g.Candidates.All(c => urls.Contains(c.Url.AbsoluteUri)))) return;
-        if (_proposals.Count >= MaxProposalGroups) { _proposalOverflow = true; return; }
-        _proposals.Add(new ScoredGroup(proposals, affinity, title, duration, thumbnail, subs, strength));
+        return proposals.Count == 0 ? null : new ScoredGroup(proposals, affinity, title, duration, thumbnail, subs, strength);
     }
 
     private static string CleanAddress(string value) => value.Replace("\\/", "/", StringComparison.Ordinal)

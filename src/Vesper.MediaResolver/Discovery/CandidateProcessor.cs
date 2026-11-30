@@ -38,7 +38,7 @@ internal sealed class CandidateProcessor
     }
 
     public async Task<CandidateOutcome> ProcessAsync(IEnumerable<MediaCandidate> candidates, MediaRequestContext ctx, CancellationToken ct,
-        bool exactAssetGroup = false, double? expectedPlaybackDuration = null)
+        bool exactAssetGroup = false, double? expectedPlaybackDuration = null, bool collectPlaybackSamples = false)
     {
         var ordered = candidates.DistinctBy(c => c.Url.AbsoluteUri, StringComparer.Ordinal)
             .Take(_o.MaxCandidatesPerPage).ToArray();
@@ -56,7 +56,7 @@ internal sealed class CandidateProcessor
             {
                 if (ordered[i].Kind is CandidateKind.Hls or CandidateKind.Dash) return;
                 direct[i] = await ProbeDirectAsync(ordered[i], ctx, exactAssetGroup,
-                    headerSlots.Contains(i), headerDeadline.Token, token, expectedPlaybackDuration).ConfigureAwait(false);
+                    headerSlots.Contains(i), headerDeadline.Token, token, expectedPlaybackDuration, collectPlaybackSamples).ConfigureAwait(false);
             }).ConfigureAwait(false);
 
         var outcome = new CandidateOutcome();
@@ -104,7 +104,7 @@ internal sealed class CandidateProcessor
         bool Mp4LayoutUnverified = false, string? CompleteDigest = null, IReadOnlyList<string>? PayloadFingerprints = null);
 
     private async Task<DirectProbe> ProbeDirectAsync(MediaCandidate c, MediaRequestContext ctx,
-        bool exactAssetGroup, bool headerSlot, CancellationToken headerToken, CancellationToken ct, double? expectedPlaybackDuration)
+        bool exactAssetGroup, bool headerSlot, CancellationToken headerToken, CancellationToken ct, double? expectedPlaybackDuration, bool collectPlaybackSamples)
     {
         try
         {
@@ -146,6 +146,8 @@ internal sealed class CandidateProcessor
                 return new(null, null, MediaErrors.FromHttpStatus(probe.StatusCode, c.Url));
             string? completeDigest = null;
             byte[]? completeTail = null;
+            Vesper.Shared.Mp4Layout? completeLayout = null;
+            IReadOnlyList<string>? completePayload = null;
             if (rangedWitness)
             {
                 string? mismatch = probe.StatusCode != 206 ? "range-not-honored"
@@ -189,6 +191,8 @@ internal sealed class CandidateProcessor
                 start = complete.Prefix;
                 completeTail = complete.Tail;
                 completeDigest = complete.Digest;
+                completeLayout = complete.Layout;
+                completePayload = complete.PayloadFingerprints;
                 TraceRange("whole-proof-verified");
             }
             if (exactAssetGroup && BrowserAssetIdentity.AssetKey(c.Url) != BrowserAssetIdentity.AssetKey(probe.FinalUrl))
@@ -208,7 +212,7 @@ internal sealed class CandidateProcessor
                 return new(null, null, MediaErrors.NoMedia("The binary range has no recognizable complete media container.", false));
             if (binaryMp4 || !binaryRange && IsMp4(probe, c))
             {
-                if (Mp4HeaderFacts.DirectFileProblem(c.Url, probe, start, out layoutUnverified) is { } problem)
+                if (Mp4HeaderFacts.DirectFileProblem(c.Url, probe, start, out layoutUnverified, completeLayout) is { } problem)
                     return new(null, null, problem);
                 if (start is not null) facts = await ReadMp4FactsAsync(c.Url, ctx, probe, start, headerToken, ct).ConfigureAwait(false);
                 if (facts is null && completeTail is not null) facts = Mp4HeaderFacts.ReadTail(completeTail);
@@ -234,13 +238,53 @@ internal sealed class CandidateProcessor
                     : facts.DurationSeconds is not > 0 ? "duration-unavailable" : "track-or-codec-mismatch");
                 return new(null, null, MediaErrors.NoMedia("The ranged source could not be verified as a complete media file.", false));
             }
-            var payload = facts is { CompleteFileCandidate: true, Encrypted: false }
-                && (binaryMp4 || IsMp4(probe, c)) && start is not null && probe.ContentLength is long length
-                && !layoutUnverified ? Mp4HeaderFacts.PayloadFingerprints(start, length) : [];
+            IReadOnlyList<string> payload = [];
+            if (facts is { CompleteFileCandidate: true, Encrypted: false }
+                && (binaryMp4 || IsMp4(probe, c)) && start is not null && probe.ContentLength is long length)
+            {
+                if (!layoutUnverified) payload = completePayload ?? Mp4HeaderFacts.PayloadFingerprints(start, length);
+                // Only explicit playback matching needs extra requests. A stable
+                // validator binds all sampled boxes to the same complete resource.
+                if (collectPlaybackSamples && probe.StrongETag is not null && payload.Count < 4 && layoutUnverified
+                    && start.Length >= 8 && start.AsSpan(4, 4).SequenceEqual("ftyp"u8))
+                {
+                    var sampled = await SampleStableMp4Async(c.Url, ctx, probe, start, length, headerToken, ct).ConfigureAwait(false);
+                    if (sampled is not null)
+                    {
+                        if (Mp4HeaderFacts.DirectFileProblem(c.Url, probe, start, out layoutUnverified, sampled.Layout) is { } invalid)
+                            return new(null, null, invalid);
+                        payload = sampled.Samples;
+                    }
+                }
+            }
             return new(probe, facts, null, Mp4LayoutUnverified: layoutUnverified, CompleteDigest: completeDigest,
                 PayloadFingerprints: payload);
         }
         catch (MediaResolverException ex) { return new(null, null, ex.Error); }
+    }
+
+    private async Task<Mp4HeaderFacts.ProofScanner?> SampleStableMp4Async(Uri url, MediaRequestContext ctx,
+        ProbeResult probe, byte[] prefix, long length, CancellationToken budget, CancellationToken ct)
+    {
+        var scanner = new Mp4HeaderFacts.ProofScanner(length);
+        scanner.Append(prefix);
+        try
+        {
+            for (int i = 0; i < 4; i++)
+            {
+                if (scanner.NextProbeOffset() is not long offset) break;
+                if (budget.IsCancellationRequested) return null;
+                // Jump over media bodies using only validated top-level sizes.
+                // The transport verifies the same URL, strong ETag and extent.
+                var next = await _http.ReadBoundedRangeAsync(url, ctx, probe, offset, 16 * 1024, budget).ConfigureAwait(false);
+                if (next is null) return null;
+                scanner.Append(next);
+            }
+            scanner.NextProbeOffset();
+            return scanner;
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return null; }
+        catch (MediaResolverException) { return null; }
     }
 
     private void TraceRange(string reason)

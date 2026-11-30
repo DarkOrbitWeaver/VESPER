@@ -20,9 +20,9 @@ internal static class Mp4HeaderFacts
     // Unresolved prefixes are not positive evidence. Veto only contradictory
     // structure, an empty resource, or an identifiable non-media response.
     internal static MediaError? DirectFileProblem(Uri url, ProbeResult probe, ReadOnlySpan<byte> prefix,
-        out bool layoutUnverified)
+        out bool layoutUnverified, Mp4Layout? verifiedLayout = null)
     {
-        var layout = probe.ContentLength is long total ? Mp4TopLevelExtent.Inspect(prefix, total) : Mp4Layout.Unresolved;
+        var layout = verifiedLayout ?? (probe.ContentLength is long total ? Mp4TopLevelExtent.Inspect(prefix, total) : Mp4Layout.Unresolved);
         layoutUnverified = layout == Mp4Layout.Unresolved;
         string? reason = probe.InvalidExtent ? "the server returned an invalid media extent"
             : probe.ContentLength == 0 ? "the response is empty" : layout switch
@@ -81,7 +81,6 @@ internal static class Mp4HeaderFacts
         if (total < prefix.Length || prefix.Length < 8) return [];
         var result = new List<string>(4);
         long offset = 0;
-        Span<bool> values = stackalloc bool[256];
         for (int i = 0; i < 64 && offset <= prefix.Length - 8 && result.Count < 4; i++)
         {
             var box = prefix[(int)offset..];
@@ -97,22 +96,112 @@ internal static class Mp4HeaderFacts
             if (length < (ulong)header || length > (ulong)(total - offset)) break;
             if (box.Slice(4, 4).SequenceEqual("mdat"u8) && length >= (ulong)(header + sampleBytes)
                 && box.Length >= header + sampleBytes)
-            {
-                var sample = box.Slice(header, sampleBytes);
-                values.Clear();
-                int distinct = 0;
-                foreach (byte value in sample)
-                    if (!values[value]) { values[value] = true; distinct++; }
-                if (distinct >= 32 && !sample[..32].SequenceEqual(sample[^32..]))
-                {
-                    string digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(sample)).ToLowerInvariant();
-                    if (!result.Contains(digest, StringComparer.Ordinal)) result.Add(digest);
-                }
-            }
+                AddPayloadSample(box.Slice(header, sampleBytes), result);
             if (length > (ulong)(prefix.Length - offset)) break;
             offset += (long)length;
         }
         return result;
+    }
+
+    // Whole-object verification already consumes the complete response. Scan
+    // top-level boxes as it passes, retaining only a header and one sample.
+    // This also resolves layouts that a bounded prefix cannot classify.
+    internal sealed class ProofScanner(long total)
+    {
+        private readonly byte[] _header = new byte[16];
+        private readonly byte[] _sample = new byte[512];
+        private readonly List<string> _samples = new(4);
+        private long _position, _remaining;
+        private int _used, _needed = 8, _sampleUsed, _boxes;
+        private bool _sampling, _movie, _media, _fragment, _invalid, _limited;
+
+        internal IReadOnlyList<string> Samples => _samples;
+        internal Mp4Layout Layout => _invalid ? Mp4Layout.Invalid
+            : _limited || _position != total ? Mp4Layout.Unresolved
+            : _remaining != 0 || _used != 0 ? Mp4Layout.Invalid
+            : !_media ? _movie && !_fragment ? Mp4Layout.Initialization : Mp4Layout.Invalid
+            : !_movie ? _fragment ? Mp4Layout.Fragment : Mp4Layout.Invalid
+            : _fragment ? Mp4Layout.Fragmented : Mp4Layout.Progressive;
+
+        // A strong HTTP validator permits skipping a declared box body. Never
+        // skip an unfinished header or sample, or inspect arbitrary offsets.
+        internal long? NextProbeOffset()
+        {
+            if (_invalid || _limited) return null;
+            if (_remaining > 0 && !_sampling)
+            {
+                _position += _remaining;
+                _remaining = 0;
+            }
+            return _position < total && _boxes < 64 && _samples.Count < 4 ? _position : null;
+        }
+
+        internal void Append(ReadOnlySpan<byte> bytes)
+        {
+            while (!bytes.IsEmpty && !_invalid && !_limited)
+            {
+                if (_remaining > 0)
+                {
+                    int count = (int)Math.Min(_remaining, bytes.Length);
+                    if (_sampling)
+                    {
+                        int take = Math.Min(count, _sample.Length - _sampleUsed);
+                        bytes[..take].CopyTo(_sample.AsSpan(_sampleUsed));
+                        _sampleUsed += take;
+                        if (_sampleUsed == _sample.Length)
+                        {
+                            AddPayloadSample(_sample, _samples);
+                            _sampling = false;
+                        }
+                    }
+                    _remaining -= count;
+                    _position += count;
+                    bytes = bytes[count..];
+                    continue;
+                }
+                int copied = Math.Min(bytes.Length, _needed - _used);
+                bytes[..copied].CopyTo(_header.AsSpan(_used));
+                _used += copied;
+                _position += copied;
+                bytes = bytes[copied..];
+                if (_used < _needed) continue;
+                var status = Mp4TopLevelExtent.ReadBox(_header.AsSpan(0, _used), total - _position + _used,
+                    out int headerSize, out long size);
+                if (status == Mp4TopLevelExtent.BoxStatus.NeedMoreBytes)
+                {
+                    _needed = headerSize;
+                    continue;
+                }
+                if (status == Mp4TopLevelExtent.BoxStatus.Invalid) { _invalid = true; break; }
+                if (++_boxes > 100_000) { _limited = true; break; }
+                var type = _header.AsSpan(4, 4);
+                if (type.SequenceEqual("moov"u8))
+                {
+                    if (_movie) { _invalid = true; break; }
+                    _movie = true;
+                }
+                else if (type.SequenceEqual("moof"u8)) _fragment = true;
+                bool mdat = type.SequenceEqual("mdat"u8);
+                _remaining = size - headerSize;
+                _media |= mdat && _remaining > 0;
+                _sampling = mdat && _remaining >= _sample.Length && _samples.Count < 4 && _boxes <= 64;
+                _sampleUsed = 0;
+                _used = 0;
+                _needed = 8;
+            }
+        }
+    }
+
+    private static void AddPayloadSample(ReadOnlySpan<byte> sample, List<string> result)
+    {
+        Span<bool> values = stackalloc bool[256];
+        values.Clear();
+        int distinct = 0;
+        foreach (byte value in sample)
+            if (!values[value]) { values[value] = true; distinct++; }
+        if (distinct < 32 || sample[..32].SequenceEqual(sample[^32..])) return;
+        string digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(sample)).ToLowerInvariant();
+        if (!result.Contains(digest, StringComparer.Ordinal)) result.Add(digest);
     }
 
     internal static DirectMediaFacts? ReadTail(ReadOnlySpan<byte> tail)

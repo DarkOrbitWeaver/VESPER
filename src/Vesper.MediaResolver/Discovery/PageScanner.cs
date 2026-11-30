@@ -16,6 +16,7 @@ internal sealed class PageMetadata
     public Uri? Thumbnail { get; set; }
     public TimeSpan? Duration { get; set; }
     public List<MediaCandidate> Candidates { get; } = new();
+    public List<MediaCandidate> ExactRecoveryCandidates { get; } = new();
     public List<Uri> Embeds { get; } = new();
     public List<SubtitleTrack> Subtitles { get; } = new();
 }
@@ -170,6 +171,7 @@ internal static class PageScanner
                     Duration = _configs.BestDurationSeconds is { } seconds ? TimeSpan.FromSeconds(seconds) : null
                 };
                 exact.Candidates.AddRange(_configs.BestCandidates.Take(_max));
+                exact.ExactRecoveryCandidates.AddRange(_configs.ExactRecoveryCandidates.Take(Math.Min(_max, 4)));
                 if (exact.Candidates.Count > 0)
                 {
                     exact.VerifiedPostId = _requiredProgram;

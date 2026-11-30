@@ -8,6 +8,7 @@ using Vesper.MediaResolver.Utilities;
 using Vesper.MediaResolver.Models;
 using Vesper.MediaResolver.Security;
 using Vesper.Shared;
+using Vesper.MediaResolver.Discovery;
 
 namespace Vesper.MediaResolver.Core;
 
@@ -318,7 +319,8 @@ public sealed class SecureHttpClient : IDisposable
     // A missing validator is not permission to combine independent responses.
     // Accept one complete, identity-encoded response and compare its prefix to
     // the original observation. The caller binds its full digest to publication.
-    internal sealed record WholeProof(string Digest, byte[] Prefix, byte[]? Tail);
+    internal sealed record WholeProof(string Digest, byte[] Prefix, byte[]? Tail,
+        Mp4Layout? Layout, IReadOnlyList<string>? PayloadFingerprints);
 
     internal async Task<WholeProof?> ReadCompleteForProofAsync(Uri url, MediaRequestContext? ctx, ProbeResult probe,
         byte[] prefix, long? tailOffset, CancellationToken ct)
@@ -351,6 +353,10 @@ public sealed class SecureHttpClient : IDisposable
                 && offset < length && length - offset <= 256 * 1024 ? new byte[length - (int)offset] : null;
             await body.ReadExactlyAsync(data, timeout.Token).ConfigureAwait(false);
             if (!data.AsSpan().StartsWith(prefix)) return null;
+            var scanner = prefix.Length >= 8 && (prefix.AsSpan(4, 4).SequenceEqual("ftyp"u8)
+                || prefix.AsSpan(4, 4).SequenceEqual("styp"u8) || prefix.AsSpan(4, 4).SequenceEqual("moov"u8))
+                ? new Mp4HeaderFacts.ProofScanner(length) : null;
+            scanner?.Append(data);
             using var hash = System.Security.Cryptography.IncrementalHash.CreateHash(System.Security.Cryptography.HashAlgorithmName.SHA256);
             hash.AppendData(data);
             byte[] buffer = ArrayPool<byte>.Shared.Rent(64 * 1024);
@@ -362,6 +368,7 @@ public sealed class SecureHttpClient : IDisposable
                     int n = await body.ReadAsync(buffer.AsMemory(0, Math.Min(64 * 1024, length - position)), timeout.Token).ConfigureAwait(false);
                     if (n == 0) return null;
                     hash.AppendData(buffer, 0, n);
+                    scanner?.Append(buffer.AsSpan(0, n));
                     if (tail is not null && tailOffset is long from && position + n > from)
                     {
                         int skip = (int)Math.Max(0, from - position);
@@ -370,7 +377,7 @@ public sealed class SecureHttpClient : IDisposable
                     position += n;
                 }
                 if (await body.ReadAsync(buffer.AsMemory(0, 1), timeout.Token).ConfigureAwait(false) != 0) return null;
-                return new(Convert.ToHexString(hash.GetHashAndReset()), data, tail);
+                return new(Convert.ToHexString(hash.GetHashAndReset()), data, tail, scanner?.Layout, scanner?.Samples);
             }
             finally { ArrayPool<byte>.Shared.Return(buffer); }
         }

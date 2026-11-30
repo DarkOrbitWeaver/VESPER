@@ -118,6 +118,32 @@ public sealed class StructuralDiscoveryTests
         Assert.Contains(result.Item!.Representations, r => r.Url.AbsoluteUri == media);
     }
 
+    [Theory]
+    [InlineData(404, true)]
+    [InlineData(403, false)]
+    public async Task GenericSiteRepairsOnlyTheExactProgramAfterADeadAddress(int status, bool recover)
+    {
+        const string old = "https://cdn.structure.example/old.mp4";
+        const string current = "https://cdn.structure.example/new.mp4";
+        const string other = "https://cdn.structure.example/neighbor.mp4";
+        const string teaser = "https://cdn.structure.example/preview.mp4";
+        var handler = new FakeHttpHandler().Add(Page.AbsoluteUri, "<script type=\"application/json\">"
+            + """{"video":{"id":"abc123","videoUrl":"https://cdn.structure.example/old.mp4","mime_type":"video/mp4","width":720,"browser_native_hd_url":"https://cdn.structure.example/new.mp4","previewVideoUrl":"https://cdn.structure.example/preview.mp4"},"related":[{"id":"zzz999","videoUrl":"https://cdn.structure.example/neighbor.mp4"}]}"""
+            + "</script>").Add(old, "gone", status: status).AddMedia(current).AddMedia(other).AddMedia(teaser);
+        using var resolver = T.Resolver(handler);
+        var result = await resolver.ResolveAsync(T.Req(Page.AbsoluteUri), CancellationToken.None);
+        Assert.Equal(recover, result.IsSuccess);
+        Assert.Equal(1, handler.Count(Page.AbsoluteUri));
+        Assert.Equal(0, handler.Count(other));
+        Assert.Equal(0, handler.Count(teaser));
+        if (recover)
+        {
+            Assert.Equal("abc123", result.Item!.VerifiedPostId);
+            Assert.Equal(current, Assert.Single(result.Item.Representations).Url.AbsoluteUri);
+        }
+        else Assert.Equal(0, handler.Count(current));
+    }
+
     [Fact]
     public async Task AByteRangedHlsInitializationIsVerifiedInsteadOfAssumingMuxedAudio()
     {

@@ -60,6 +60,35 @@ public class ResolverCoreTests
         }
     }
 
+    [Theory]
+    [InlineData(404, true)]
+    [InlineData(200, true)]
+    [InlineData(403, false)]
+    [InlineData(429, false)]
+    public async Task ExactProgramRecoveryTriesNewFieldsAfterDeadKnownAddress(int status, bool recover)
+    {
+        const string page = "https://fixture.example/video/123456";
+        const string dead = "https://cdn.example/old.mp4";
+        const string current = "https://cdn.example/current.mp4";
+        const string other = "https://cdn.example/neighbor.mp4";
+        string html = "<script type=\"application/json\">"
+            + """{"items":[{"id":"123456","video_url":"https://cdn.example/old.mp4","width":720,"browser_native_hd_url":"https://cdn.example/current.mp4"},{"id":"999999","video_url":"https://cdn.example/neighbor.mp4"}]}"""
+            + "</script>";
+        var h = new FakeHttpHandler().Add(page, html).Add(dead, "not media", "text/html", status: status)
+            .AddMedia(current).AddMedia(other);
+        using var resolver = new DefaultMediaResolver(T.Options(), h, [Broken(new System.Text.Json.JsonException())]);
+        var result = await resolver.ResolveAsync(T.Req(page), CancellationToken.None);
+        Assert.Equal(recover, result.IsSuccess);
+        Assert.Equal(0, h.Count(other));
+        Assert.Equal(1, h.Count(page));
+        if (recover)
+        {
+            Assert.Equal("123456", result.Item!.VerifiedPostId);
+            Assert.Equal(current, Assert.Single(result.Item.Representations).Url.AbsoluteUri);
+        }
+        else Assert.Equal(0, h.Count(current));
+    }
+
     [Fact]
     public async Task ParserRouteDoesNotConvertARateLimitIntoRecovery()
     {

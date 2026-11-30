@@ -410,6 +410,55 @@ public class SiteAdapterTests
         Assert.Single(wrong.Requests);
     }
 
+    [Theory]
+    [InlineData(404, true)]
+    [InlineData(403, false)]
+    [InlineData(429, false)]
+    public async Task Vimeo_RecoversDeclaredDashAfterStructuralHlsFailureOnly(int status, bool success)
+    {
+        const string page = "https://vimeo.com/76979871";
+        const string config = "https://player.vimeo.com/video/76979871/config";
+        const string hls = "https://adaptive.vimeo-fixture.example/old.m3u8";
+        const string dash = "https://adaptive.vimeo-fixture.example/new.mpd";
+        var handler = new FakeHttpHandler().Add(config, """
+            {"video":{"id":76979871,"duration":30},"request":{"files":{
+              "hls":{"default_cdn":"primary","cdns":{"primary":{"url":"https://adaptive.vimeo-fixture.example/old.m3u8"}}},
+              "dash":{"default_cdn":"primary","cdns":{"primary":{"url":"https://adaptive.vimeo-fixture.example/new.mpd"}}}
+            }}}
+            """, "application/json")
+            .Add(hls, "not available", status: status)
+            .AddFile(dash, "reddit_dash.mpd", "application/dash+xml");
+        var result = await Resolve(handler, page);
+        Assert.Equal(success, result.IsSuccess);
+        Assert.Equal(success ? 1 : 0, handler.Count(dash));
+        if (success)
+        {
+            Assert.Contains(result.Item!.Representations, r => r.Id.StartsWith("vimeo-dash-", StringComparison.Ordinal) && r.HasVideo);
+            Assert.Contains(result.Item.Representations, r => r.Id.StartsWith("vimeo-dash-", StringComparison.Ordinal) && !r.HasVideo && r.HasAudio);
+        }
+    }
+
+    [Fact]
+    public async Task Vimeo_UsesDeclaredSecondaryCdnWhenPrimaryManifestIsMissing()
+    {
+        const string page = "https://vimeo.com/76979871";
+        const string config = "https://player.vimeo.com/video/76979871/config";
+        const string missing = "https://adaptive.vimeo-fixture.example/missing.m3u8";
+        const string current = "https://adaptive.vimeo-fixture.example/master.m3u8";
+        var handler = WithHls(new FakeHttpHandler(), "adaptive.vimeo-fixture.example").Add(config, """
+            {"video":{"id":76979871,"duration":62},"request":{"files":{
+              "hls":{"default_cdn":"primary","cdns":{
+                "secondary":{"url":"https://adaptive.vimeo-fixture.example/master.m3u8"},
+                "primary":{"url":"https://adaptive.vimeo-fixture.example/missing.m3u8"}}}
+            }}}
+            """, "application/json").Add(missing, "gone", status: 404);
+        var result = await Resolve(handler, page);
+        Assert.True(result.IsSuccess, result.Error?.Diagnostic);
+        Assert.Equal(1, handler.Count(missing));
+        Assert.Equal(1, handler.Count(current));
+        Assert.Contains(result.Item!.Representations, r => r.Protocol == StreamProtocol.Hls);
+    }
+
     // ---------------------------------------------------------------------------------------------- Dailymotion
 
     [Fact]

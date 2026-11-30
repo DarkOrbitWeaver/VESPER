@@ -323,9 +323,88 @@ public sealed class Mp4HeaderFactsTests
         Assert.Equal(requests, handler.Requests);
     }
 
+    [Fact]
+    public async Task Large_fragmented_range_proof_samples_later_boxes_without_another_request()
+    {
+        const string url = "https://cdn.example.com/opaque";
+        const string page = "https://video.example.com/watch";
+        byte[] payload(int seed, int size)
+        {
+            var bytes = new byte[size];
+            new Random(seed).NextBytes(bytes);
+            return bytes;
+        }
+        byte[] first = payload(1, 9 * 1024 * 1024);
+        byte[] second = payload(2, 4096);
+        byte[] third = payload(3, 4096);
+        byte[] file = Join(Box("ftyp", Ascii("isom")), Box("moov", Mvhd(1000, 15000),
+            Track("vide", "avc1", 1280, 720)), Box("moof"), Box("mdat", first),
+            Box("moof"), Box("mdat", second), Box("moof"), Box("mdat", third));
+        using var handler = new RangeFixture(file, "no-tag");
+        using var resolver = new DefaultMediaResolver(handler: handler);
+        var result = await resolver.ResolveAsync(new MediaDiscoveryRequest
+        {
+            Url = new Uri(page), Options = new DiscoveryOptions { ExactBrowserSource = true, ExpectedPlaybackDuration = 15 },
+            Browser = new BrowserDiscoveryMessage
+            {
+                Schema = BrowserDiscoveryMessage.CurrentSchema, PageUrl = page,
+                Candidates = [new BrowserMediaCandidate { Url = url, Kind = "direct", MimeType = "video/mp4", ObservedLength = file.Length }]
+            }
+        }, CancellationToken.None);
+        Assert.True(result.IsSuccess);
+        var rep = Assert.Single(result.Item!.Representations);
+        Assert.Equal(2, handler.Requests);
+        Assert.Equal("sha256-v1:" + Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(file)), rep.ContentIdentity);
+        Assert.Equal(new[] { first, second, third }.Select(bytes =>
+            Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes.AsSpan(0, 512))).ToLowerInvariant()),
+            rep.PlaybackPayloadFingerprints);
+    }
+
+    [Theory]
+    [InlineData("matching", true)]
+    [InlineData("tail-changed", false)]
+    public async Task Strong_validator_samples_large_fragmented_media_without_reading_its_body(string mode, bool matches)
+    {
+        const string page = "https://video.example.com/watch";
+        const string url = "https://cdn.example.com/large.mp4";
+        byte[] first = new byte[70 * 1024 * 1024];
+        byte[] second = new byte[4096], third = new byte[4096];
+        new Random(7).NextBytes(first.AsSpan(0, 512));
+        new Random(8).NextBytes(second);
+        new Random(9).NextBytes(third);
+        byte[] file = Join(Box("ftyp", Ascii("isom")), Box("moov", Mvhd(1000, 3600000),
+            Track("vide", "avc1", 1280, 720)), Box("moof"), Box("mdat", first),
+            Box("moof"), Box("mdat", second), Box("moof"), Box("mdat", third));
+        using var handler = new RangeFixture(file, mode);
+        using var resolver = new DefaultMediaResolver(handler: handler);
+        var result = await resolver.ResolveAsync(new MediaDiscoveryRequest
+        {
+            Url = new Uri(page),
+            Options = new DiscoveryOptions { ExactBrowserSource = true, CollectPlaybackSamples = true },
+            Browser = new BrowserDiscoveryMessage
+            {
+                Schema = BrowserDiscoveryMessage.CurrentSchema, PageUrl = page,
+                Candidates = [new BrowserMediaCandidate { Url = url, Kind = "direct", MimeType = "video/mp4",
+                    ObservedLength = file.Length, ObservedETag = "\"original\"" }]
+            }
+        }, CancellationToken.None);
+        Assert.True(result.IsSuccess);
+        var rep = Assert.Single(result.Item!.Representations);
+        Assert.Equal(file.Length, rep.FileSize);
+        Assert.InRange(handler.Requests, 2, 5);
+        Assert.InRange(handler.BytesServed, 1, 320 * 1024);
+        if (matches)
+            Assert.Equal(new[] { first, second, third }.Select(bytes =>
+                Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes.AsSpan(0, 512))).ToLowerInvariant()),
+                rep.PlaybackPayloadFingerprints);
+        else Assert.Empty(rep.PlaybackPayloadFingerprints);
+    }
+
     private sealed class RangeFixture(byte[] primary, string mode, byte[]? audio = null) : HttpMessageHandler
     {
         private int _requests;
+        private long _bytesServed;
+        public long BytesServed => Interlocked.Read(ref _bytesServed);
         public int Requests => Volatile.Read(ref _requests);
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
@@ -335,6 +414,7 @@ public sealed class Mp4HeaderFactsTests
             int start = (int)(range?.From ?? 0);
             int end = (int)Math.Min(range?.To ?? bytes.Length - 1, bytes.Length - 1);
             bool partial = mode != "ignored-range" && range is not null;
+            Interlocked.Add(ref _bytesServed, partial ? end - start + 1 : bytes.Length);
             var result = new HttpResponseMessage(partial ? HttpStatusCode.PartialContent : HttpStatusCode.OK)
             {
                 RequestMessage = request,

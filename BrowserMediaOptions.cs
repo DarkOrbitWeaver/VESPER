@@ -92,7 +92,8 @@ internal sealed partial class BrowserBridgeHandler
                 CollectionIntent = CollectionIntent.ItemOnly,
                 ExactBrowserSource = request.Type is "media-source-options" or "media-range-options",
                 ExactBrowserAssetGroup = request.Type == "media-group-options",
-                ExpectedPlaybackDuration = request.ExpectedPlaybackDuration
+                ExpectedPlaybackDuration = request.ExpectedPlaybackDuration,
+                CollectPlaybackSamples = request.PlaybackPayloadFingerprints is { Count: > 0 }
             }
         }, discovery.Token);
         if (resolved.Collection is { } collection)

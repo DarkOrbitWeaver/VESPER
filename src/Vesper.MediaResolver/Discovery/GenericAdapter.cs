@@ -106,7 +106,34 @@ internal sealed class GenericAdapter : IMediaSourceAdapter
         IReadOnlyList<MediaCandidate> ordered = request.Options.ExactBrowserAssetGroup ? candidates
             : SourcePrioritizer.Order(candidates, candidate => Describe(candidate, observed.Contains(candidate)));
         var outcome = await _svc.Candidates.ProcessAsync(ordered, ctx, ct, request.Options.ExactBrowserAssetGroup,
-            request.Options.ExpectedPlaybackDuration).ConfigureAwait(false);
+            request.Options.ExpectedPlaybackDuration, request.Options.CollectPlaybackSamples).ConfigureAwait(false);
+        // An exact record may retain obsolete vocabulary fields alongside a
+        // new delivery address. Retry only same-record proposals on a clean
+        // structural miss, never on access/policy/transport refusals.
+        if (meta is not null && outcome.Representations.Count == 0 && outcome.Problems.Count > 0
+            && outcome.Problems.All(p => p.Code is MediaErrorCode.NoDownloadableMedia or MediaErrorCode.SourceExpired
+                || p.Code == MediaErrorCode.VideoUnavailable && p.HttpStatus is 404 or 410))
+        {
+            var tried = candidates.Select(c => c.Url).Concat(browser?.Candidates.Select(c => c.Url) ?? []).ToHashSet();
+            PageMetadata? bound = requiredProgram is not null ? meta : null;
+            if (bound is null && request.PageResponse is { IsText: true } document
+                && PlayerConfigDiscovery.ExactProgramId(request.Url) is { } exact
+                && PlayerConfigDiscovery.ExactProgramId(document.FinalUrl) == exact
+                && document.FinalUrl.GetLeftPart(UriPartial.Authority) == request.Url.GetLeftPart(UriPartial.Authority))
+            {
+                // Generic sites can repair a dead recognized address too, but
+                // only if that address belonged to the exact requested record.
+                var exactMeta = PageScanner.Scan(document.Content, document.FinalUrl, _svc.Options.MaxCandidatesPerPage, exact);
+                if (exactMeta.Candidates.Any(c => tried.Contains(c.Url))) bound = exactMeta;
+            }
+            var recovery = bound?.ExactRecoveryCandidates.Where(c => !tried.Contains(c.Url)).ToArray() ?? [];
+            if (recovery.Length > 0)
+            {
+                candidates.AddRange(recovery);
+                outcome = await _svc.Candidates.ProcessAsync(recovery, ctx, ct).ConfigureAwait(false);
+                if (outcome.Representations.Count > 0) meta = bound;
+            }
+        }
         if (request.Options.ExactBrowserAssetGroup
             && outcome.Problems.FirstOrDefault(problem => problem.Code == MediaErrorCode.InvalidInput) is { } invalid)
             return MediaDiscoveryResult.Failure(invalid);
