@@ -826,3 +826,20 @@ test('fresh parent evidence keeps the newest twelve append witnesses',async()=>{
   assert.equal(evidence.fingerprints.length,24);
   assert.deepEqual([...evidence.recent],rows.slice(-12).reverse().map(row=>row.fingerprint));
 });
+
+test('deep composited playback surfaces tolerate a center overlay but reject mostly covered media',async()=>{
+  for(const covered of [false,true]){
+    const h=makeContentHarness(), card=new h.Elem('article'),surface=new h.Elem('div');
+    const player=new h.Video({src:'blob:https://www.tiktok.com/fixture',currentSrc:'blob:https://www.tiktok.com/fixture',
+      readyState:4,videoWidth:608,paused:false,currentTime:2,_visible:false,_computedStyle:{opacity:'0'}});
+    let parent=card;
+    for(let i=0;i<7;i++){const wrap=new h.Elem('div');parent.appendChild(wrap);parent=wrap;}
+    parent.appendChild(player);card.appendChild(surface);h.doc.body.appendChild(card);
+    h.doc.elementFromPoint=(x,y)=>covered||x>340&&x<460&&y>300&&y<500?h.doc.body:surface;
+    h.triggerMO([{type:'childList',target:h.doc.body,addedNodes:[card],removedNodes:[]}]);
+    h.doc.dispatch('playing',{target:player});h.flushRaf();await h.tick();h.flushRaf();
+    assert.equal(h.flyVisible,!covered);
+    if(!covered)assert.equal(h.context.testCurrentVideo(),player);
+    assert.equal(h.sentMessages.filter(m=>m.type==='media-options').length,0);
+  }
+});

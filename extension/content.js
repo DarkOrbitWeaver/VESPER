@@ -324,12 +324,16 @@
     const style = getComputedStyle(el);
     if (style.opacity !== '0' || style.visibility !== 'visible' || style.display === 'none'
         || style.contentVisibility === 'hidden' || hiddenPlayerContainer(el)) return false;
-    const hit = document.elementFromPoint((rect.left + rect.right) / 2, (rect.top + rect.bottom) / 2);
-    if (!hit) return false;
-    const area = (rect.right - rect.left) * (rect.bottom - rect.top);
+    // Overlay controls can be siblings of a deeply wrapped video. A single
+    // center hit can also land on an unrelated floating control. Require
+    // several samples inside the same closely fitting, rendered surface.
+    const width = rect.right - rect.left, height = rect.bottom - rect.top;
+    const hits = [[.5,.5],[.2,.2],[.8,.2],[.2,.8],[.8,.8]].map(([x,y]) =>
+      document.elementFromPoint(rect.left + width*x, rect.top + height*y));
+    const area = width * height;
     for (let parent = el.parentElement, depth = 0; parent && parent !== document.body
-        && parent !== document.documentElement && depth < 4; parent = parent.parentElement, depth++) {
-      if (!parent.contains(hit) || !renderedPlayerBox(parent)) continue;
+        && parent !== document.documentElement && depth < 12; parent = parent.parentElement, depth++) {
+      if (hits.filter(hit=>hit && parent.contains(hit)).length < 3 || !renderedPlayerBox(parent)) continue;
       const p = parent.getBoundingClientRect();
       if (p.width < box.width * 0.8 || p.width > box.width * 1.5
           || p.height < box.height * 0.8 || p.height > box.height * 1.5) continue;
