@@ -398,6 +398,27 @@ test('scroll discovers a playing card away from the middle row even with a pause
   assert.equal(h.fetchCalls.length, 0);
 });
 
+test('feed layout changes recover a previously hidden player without scrolling or playback events', async () => {
+  const h=makeContentHarness();
+  const first=new h.Video({src:'blob:https://www.tiktok.com/first',readyState:4,paused:false});
+  const next=new h.Video({src:'blob:https://www.tiktok.com/next',readyState:4,paused:true,_visible:false});
+  next._rect={left:650,top:40,right:1050,bottom:740,width:400,height:700};
+  h.doc.body.append(first,next);
+  h.triggerMO([{type:'childList',target:h.doc.body,addedNodes:[first,next],removedNodes:[]}]);
+  await h.tick();
+  h.flushRaf();
+  assert.equal(h.flyVisible,true);
+  const old=h.perch;
+  first._visible=false;
+  next._visible=true;
+  h.triggerMO([{type:'attributes',target:first,attributeName:'class'}]);
+  h.flushRaf();
+  assert.equal(h.flyVisible,true);
+  assert.notDeepEqual(h.perch,old);
+  assert.equal(h.sentMessages.filter(m=>m.type==='media-options').length,0);
+  assert.equal(h.fetchCalls.length,0);
+});
+
 test('SPA navigation recovers a late visible paused player without a scroll or intersection event', async () => {
   const h=makeContentHarness();
   const first=new h.Video({src:'blob:https://www.tiktok.com/first',readyState:4,paused:false});

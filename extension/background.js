@@ -1094,7 +1094,14 @@ function watchTabForManifests(tabId) {
     chrome.webRequest.onResponseStarted.addListener(listener,
       { urls: ['http://*/*', 'https://*/*'], types: ['xmlhttprequest', 'other'], tabId }, ['responseHeaders']);
   } catch { return; }
-  const watch = { listener, expires: now + MANIFEST_WATCH_MS };
+  const redirectListener = details => {
+    if (details.tabId === tabId) observeMediaRedirect(details);
+  };
+  try {
+    chrome.webRequest.onBeforeRedirect.addListener(redirectListener,
+      { urls: ['https://*/*'], types: ['xmlhttprequest', 'other'], tabId });
+  } catch { /* ordinary media observation still works */ }
+  const watch = { listener, redirectListener, expires: now + MANIFEST_WATCH_MS };
   watch.timer = setTimeout(() => { if (watchedTabs.get(tabId) === watch) unwatchTab(tabId); }, MANIFEST_WATCH_MS);
   watchedTabs.set(tabId, watch);
 }
@@ -1105,6 +1112,7 @@ function unwatchTab(tabId) {
   watchedTabs.delete(tabId);
   clearTimeout(watch.timer);
   try { chrome.webRequest.onResponseStarted.removeListener(watch.listener); } catch { /* already gone */ }
+  try { chrome.webRequest.onBeforeRedirect.removeListener(watch.redirectListener); } catch { /* already gone */ }
 }
 
 async function loadObservedSources() {
@@ -1392,7 +1400,7 @@ function isYouTubePage(page) {
   return /(?:^|\.)(?:youtube\.com|youtube-nocookie\.com|youtu\.be)$/i.test(page.hostname);
 }
 
-async function addSource(tabId, source, redirect = null) {
+async function addSource(tabId, source, redirect = null, requestId = null) {
   const url = VesperPlayerSource.http(source.url);
   if (!Number.isSafeInteger(tabId) || tabId < 0 || !source.documentId || !url
       || isMediaSegment(url.pathname) || !Number.isFinite(source.seen ?? Date.now())) return;
@@ -1416,7 +1424,8 @@ async function addSource(tabId, source, redirect = null) {
     state.sources.push({ ...latest, conflictingValidator });
     state.sources.sort((a, b) => a.seen - b.seen);
     if(redirect)await recordRedirect(state,redirect);
-    await saveTabState(tabId, state,{force:!!redirect});
+    const recovered = !redirect && requestId && await completeStoredRedirect(state, source, requestId);
+    await saveTabState(tabId, state,{force:!!redirect || !!recovered});
     await scheduleSourceExpiry();
   });
   await enforceSourceBudget();
@@ -1528,7 +1537,19 @@ async function recordRedirect(state,row) {
     if(previous && previous.seen>row.seen || row.complete &&
       (!previous || previous.requestId!==row.requestId || previous.target!==target))return;
     state.redirects=[...rows.filter(item=>!match(item)),{origin,target,document:row.document,
-      frame:row.frame,requestId:row.requestId,seen:row.seen,complete:row.complete}].slice(-16);
+      frame:row.frame,requestId:row.requestId,seen:row.seen,hops:row.hops,complete:row.complete}].slice(-16);
+}
+// MV3 may suspend between redirect and response events. The pending
+// record already contains the exact request and destination digest.
+async function completeStoredRedirect(state, source, requestId) {
+  const rows = pruneRedirects(state.redirects);
+  const pending = rows.filter(row => !row.complete && row.requestId === requestId
+    && row.document === source.documentId && row.frame === (source.frameId ?? 0)
+    && Number.isSafeInteger(row.hops) && row.hops >= 1 && row.hops <= 5
+    && source.seen >= row.seen && source.seen - row.seen <= 30000);
+  if (pending.length !== 1 || pending[0].target !== await evidenceDigest(source.url)) return false;
+  state.redirects = rows.map(row => row === pending[0] ? {...row, seen:source.seen, complete:true} : row);
+  return true;
 }
 async function saveRedirect(row) {
   await ensureObservedSourcesLoaded();
@@ -1545,6 +1566,10 @@ function observeMediaRedirect(details) {
   const from=VesperPlayerSource.http(details.url), to=VesperPlayerSource.http(details.redirectUrl);
   if (!from || !to || from.protocol!=='https:' || to.protocol!=='https:' || from.href===to.href) return;
   const prior=mediaRedirectRequests.get(details.requestId);
+  // A tab-scoped listener can overlap a static media listener.
+  if (prior && prior.tab===details.tabId && prior.document===details.documentId
+      && prior.frame===(details.frameId??0) && prior.from===from.href
+      && prior.target===to.href && prior.seen===details.timeStamp) return;
   const same=prior && prior.tab===details.tabId && prior.document===details.documentId
     && prior.frame===(details.frameId??0) && prior.target===from.href && details.timeStamp>=prior.seen
     && details.timeStamp-prior.seen<=30000;
@@ -1558,7 +1583,7 @@ function observeMediaRedirect(details) {
   }
   mediaRedirectBindings.delete(key);
   const chain={tab:details.tabId,document:details.documentId,frame:details.frameId??0,origin,
-    target:to.href,seen:details.timeStamp,hops,requestId:details.requestId,complete:false};
+    from:from.href,target:to.href,seen:details.timeStamp,hops,requestId:details.requestId,complete:false};
   // Persist invalidation as well as completion, including rejected overlong chains.
   void saveRedirect(chain).catch(()=>{});
   if (hops>5) { mediaRedirectRequests.delete(details.requestId); return; }
@@ -1611,7 +1636,7 @@ async function currentMediaRedirect(message,sender) {
 chrome.webRequest.onBeforeRedirect.addListener(observeMediaRedirect,
   {urls:['http://*/*','https://*/*'],types:['media']});
 chrome.webRequest.onBeforeRedirect.addListener(observeMediaRedirect,
-  {urls:['*://*.tiktok.com/video/*','*://*.tiktokcdn.com/*','*://*.tiktokcdn-us.com/*','*://*.tiktokv.com/*'],types:['xmlhttprequest','other']});
+  {urls:['*://*.tiktok.com/*','*://*.tiktokcdn.com/*','*://*.tiktokcdn-us.com/*','*://*.tiktokv.com/*'],types:['xmlhttprequest','other']});
 
 // Narrow listeners: only media requests, plus playlist-looking URLs. The worker sleeps otherwise.
 const observeMediaResponse = (details) => {
@@ -1673,7 +1698,7 @@ const observeMediaResponse = (details) => {
     unexpectedRange: details.statusCode === 200 && !!range,
     requestType: details.type, ...(details.typedManifest ? { typedManifest: true } : {}),
     documentId: details.documentId, frameId: details.frameId, seen: details.timeStamp
-  },redirect).catch(() => {});
+  },redirect,mediaRedirectScope(details) ? details.requestId : null).catch(() => {});
  };
 chrome.webRequest.onResponseStarted.addListener(observeMediaResponse,
   { urls: ['http://*/*', 'https://*/*'], types: ['media'] }, ['responseHeaders']);
@@ -2002,6 +2027,8 @@ async function independentObjectOptions(message, sender, page, player, missedPos
   const now = Date.now(), frame = sender.frameId ?? 0, tab = sender.tab.id;
   const changedAt = message.mediaChangedAt;
   if (!Number.isFinite(changedAt) || changedAt <= 0 || changedAt > now + 1000) return null;
+  await ensureObservedSourcesLoaded();
+  await sourceWrites.get(tab)?.catch(()=>{});
   const state = await tabState(tab);
   const scoped = state.sources.filter(item => item.documentId === sender.documentId && (item.frameId ?? 0) === frame
     && item.seen >= now - sourceLifetime(item) && item.seen <= now + 1000
@@ -2042,7 +2069,7 @@ async function independentObjectOptions(message, sender, page, player, missedPos
   const candidates = scoped.filter(item=>eligible(item) && matches(item));
   if (trace) for (const item of scoped) trace('object-candidate-checked', {
     sourceKind:item.kind, mime:item.mime, bytes:item.bytes, eligible:eligible(item),
-    conflict:!!item.conflictingValidator, reason:item.querySlice ? 'query-slice' : item.rangeResource ? 'range' : item.wholeRepresentation ? 'whole' : 'other'
+    conflict:!!item.conflictingValidator, routeMatch:!!matches(item), reason:item.querySlice ? 'query-slice' : item.rangeResource ? 'range' : item.wholeRepresentation ? 'whole' : 'other'
   },item.url);
   const sliceWitnesses = new Set(scoped.filter(requireExact ? matches : direct ? matchesDirect : bound).map(item=>item.url));
   if(sliceWitnesses.size || weak){
@@ -2052,7 +2079,7 @@ async function independentObjectOptions(message, sender, page, player, missedPos
     for(const item of slices) if(!candidates.some(other=>other.url===item.url)) candidates.push(item);
   }
   trace?.('object-candidates-filtered', { responses: state.sources.length, scoped: scoped.length, candidates: candidates.length,
-    exactMatches: exact.size, paths: paths.size, directMatches: direct ? sliceWitnesses.size : 0, worker });
+    exactMatches: exact.size, paths: paths.size, directMatches: direct ? sliceWitnesses.size : 0, redirected:!!redirect, worker });
   if(!candidates.length) return requireExact ? null : recoverObservedParent(message,sender,page,player,state,trace);
   if (redirect) {
     const digest=await evidenceDigest(redirect.target);

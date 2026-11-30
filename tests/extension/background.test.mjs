@@ -43,6 +43,7 @@ function load(nativeReplies = {}, { download, downloadHistory = [], signInPermis
   const timers = new Set();
   const timerDelays = [];
   const manifestWatchers = new Map();
+  const redirectWatchers = new Map();
   let finishDownloadCancel;
   let digestCalls = 0;
   let deferredDigestCall = 0;
@@ -106,10 +107,16 @@ function load(nativeReplies = {}, { download, downloadHistory = [], signInPermis
         }
       },
       onHeadersReceived: { addListener: fn => { onHeaders = fn; } },
-      onBeforeRedirect: { addListener: fn => {
-        redirectListeners.push(fn);
-        onRedirect = details => { for (const listener of redirectListeners) listener(details); };
-      } }
+      onBeforeRedirect: {
+        addListener: (fn, filter) => {
+          if (filter?.tabId !== undefined) redirectWatchers.set(filter.tabId, fn);
+          else redirectListeners.push(fn);
+          onRedirect = details => { for (const listener of redirectListeners) listener(details); };
+        },
+        removeListener: fn => {
+          for (const [tab, listener] of redirectWatchers) if (listener === fn) redirectWatchers.delete(tab);
+        }
+      }
     },
     tabs: {
       onUpdated: event, onRemoved: event, query: async () => [],
@@ -224,7 +231,7 @@ function load(nativeReplies = {}, { download, downloadHistory = [], signInPermis
   };
   vm.runInContext(readFileSync(new URL('../../extension/background.js', import.meta.url), 'utf8') + '\n;globalThis.__describe = describe;', context);
   return { describe: context.__describe, sent, preflights, policyRequests, actions, cookieLookups, badges, contextMenuItems, tabMessages, local, sessionData, downloadHistory, timerDelays, onCreated, onChanged, onHeaders, onRedirect, onMedia, onContextClicked, ports,
-    localData: localSeed, syncData, manifestWatchers, filename: item => {
+    localData: localSeed, syncData, manifestWatchers, redirectWatchers, filename: item => {
       if (!onFilename) return undefined;
       let suggested;
       onFilename(item, suggestion => { suggested = suggestion; });
@@ -1927,6 +1934,49 @@ test('completed redirect survives worker suspension, but a new unfinished chain 
     assert.equal((await third.message({type:'media-options',...scope},sender)).ok,false);
     assert.equal(third.sent.some(m=>m.type==='media-source-options'),false);
   }finally{third.stopWorker();}
+});
+
+test('a pending redirect can finish after worker suspension only with its exact response',async()=>{
+  const page='https://www.tiktok.com/@fixture/video/1234567890123456789';
+  const origin='https://www.tiktok.com/video/opaque';
+  const target='https://v16.tiktokcdn.com/video/current.mp4';
+  for(const mode of ['exact','foreign-request','foreign-document','foreign-frame','wrong-target','stale','superseded','overlong']){
+    const now=Date.now(),sender={url:page,tab:{id:198},frameId:0,documentId:'pending-redirect'};
+    const scope={pageUrl:page,playerPageUrl:page,playerUrl:origin,playerKey:'player-1',generation:1,
+      mediaChangedAt:now,playerHasMedia:true,multiplePlayers:false,serviceWorkerPlayback:true,
+      playerFacts:{durationSeconds:15.1,height:720,kind:'video'}};
+    const replies={'media-options':{ok:false,code:'source-changed'},'media-source-options':checkedSource(15.1)};
+    const sessionData={},first=load(replies,{sessionData});
+    const redirect=(app,id,url,time)=>app.onRedirect({url:origin,redirectUrl:url,requestId:id,tabId:198,
+      documentId:sender.documentId,frameId:0,method:'GET',type:'media',statusCode:302,timeStamp:time});
+    try{
+      if(mode==='overlong'){
+        let from=origin;
+        for(let i=1;i<=6;i++){
+          const to=i===6?target:target+'?hop='+i;
+          first.onRedirect({url:from,redirectUrl:to,requestId:'first',tabId:198,documentId:sender.documentId,
+            frameId:0,method:'GET',type:'media',statusCode:302,timeStamp:now+i/10});
+          from=to;
+        }
+      }else redirect(first,'first',target,now);
+      await first.evaluate('sourceStorageReady');
+      await first.evaluate('sourceWrites.get(198)');
+      assert.equal(sessionData['tab:198'].redirects[0].complete,false);
+    }finally{first.stopWorker();}
+    const second=load(replies,{sessionData});
+    try{
+      if(mode==='superseded')redirect(second,'new',target+'?new=1',now+2);
+      if(mode==='stale')second.advanceTime(31000);
+      await second.onMedia({url:mode==='wrong-target'?target+'?other=1':target,
+        requestId:mode==='foreign-request'?'other':'first',tabId:198,
+        documentId:mode==='foreign-document'?'other':sender.documentId,frameId:mode==='foreign-frame'?1:0,
+        method:'GET',type:'media',statusCode:200,timeStamp:now+(mode==='stale'?31000:3),
+        responseHeaders:responseHeaders({'Content-Type':'video/mp4','Content-Length':'500000'})});
+      const result=await second.message({type:'media-options',...scope},sender);
+      assert.equal(result.ok,mode==='exact',mode);
+      assert.equal(second.sent.some(m=>m.type==='media-source-options'),mode==='exact',mode);
+    }finally{second.stopWorker();}
+  }
 });
 
 test('controlled login-required page can recover only fresh exact authorized media', async () => {
@@ -3688,6 +3738,35 @@ test('watched video tabs discover extensionless complete media without accepting
     assert.deepEqual(app.sent.filter(message => message.type === 'media-source-options')
       .map(message => message.candidates[0].url), [actual]);
   } finally { app.stopWorker(); }
+});
+
+test('watched tabs observe extensionless XHR redirect chains without duplicate hops',async()=>{
+  const page='https://video.example/watch';
+  const origin='https://video.example/opaque/object';
+  const target='https://unfamiliar-cdn.example/opaque-media';
+  const now=Date.now(),sender={url:page,tab:{id:34},frameId:0,documentId:'redirect-watch'};
+  const app=load({'media-source-options':checkedSource(15.1)});
+  try{
+    await app.message({type:'media-element',watching:true},sender);
+    const redirect=app.redirectWatchers.get(34);
+    assert.equal(typeof redirect,'function');
+    const event={url:origin,redirectUrl:target,requestId:'opaque',tabId:34,documentId:sender.documentId,
+      frameId:0,method:'GET',type:'xmlhttprequest',statusCode:302,timeStamp:now};
+    redirect({...event,tabId:99});
+    assert.equal(app.evaluate('mediaRedirectRequests.size'),0);
+    redirect(event);
+    app.onRedirect(event);
+    assert.equal(app.evaluate("mediaRedirectRequests.get('opaque').hops"),1);
+    await app.manifestWatchers.get(34)({url:target,requestId:'opaque',tabId:34,documentId:sender.documentId,
+      frameId:0,method:'GET',type:'xmlhttprequest',statusCode:200,timeStamp:now+1,
+      responseHeaders:responseHeaders({'Content-Type':'video/mp4','Content-Length':'500000'})});
+    const row=app.sessionData['tab:34'].redirects[0];
+    assert.equal(row.complete,true);
+    assert.equal(row.hops,1);
+    app.evaluate('unwatchTab(34)');
+    assert.equal(app.redirectWatchers.has(34),false);
+    assert.equal(app.manifestWatchers.has(34),false);
+  }finally{app.stopWorker();}
 });
 
 test('playback transitions renew a watched tab without adding duplicate listeners', async () => {

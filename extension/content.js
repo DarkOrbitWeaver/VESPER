@@ -90,7 +90,11 @@
   const observedRoots = new WeakSet();
   const intersecting = new WeakMap();
   const resize = new ResizeObserver(schedule);
-  const layout = typeof MutationObserver === 'function' ? new MutationObserver(schedule) : null;
+  let layoutChanged = false;
+  const layout = typeof MutationObserver === 'function' ? new MutationObserver(() => {
+    layoutChanged = true;
+    schedule();
+  }) : null;
   let watchLayoutAgain = true;
   const visibility = new IntersectionObserver((entries) => {
     if (!alive()) return;
@@ -1733,6 +1737,16 @@
         scrolled = false;
         recoverFeedPlayer();
       }
+      if (layoutChanged) {
+        layoutChanged = false;
+        if (feedPage && (!video || !visiblePlayer(video))) {
+          let remaining = VesperIntelligence.PLAYER_POLICY.limit;
+          for (const player of observed) {
+            if (remaining-- <= 0) break;
+            if (!nearby.has(player) && visiblePlayer(player)) consider(player);
+          }
+        }
+      }
       refreshPlayerLayout();
       selectPlayer(true);
     });
@@ -1785,7 +1799,13 @@
     layout.disconnect();
     const targets = new Set();
     const options = { attributes: true, attributeFilter: ['class', 'style', 'hidden', 'aria-hidden', 'inert'] };
-    for (const player of [...nearby].slice(0, VesperIntelligence.PLAYER_POLICY.limit)) {
+    const players = new Set([...nearby].slice(0, VesperIntelligence.PLAYER_POLICY.limit));
+    // A CSS-hidden feed card may become visible without an intersection event.
+    if (feedPage) for (const player of observed) {
+      if (players.size >= VesperIntelligence.PLAYER_POLICY.limit) break;
+      players.add(player);
+    }
+    for (const player of players) {
       for (let node = playerAnchor(player), depth = 0; node && depth < 8; node = composedParent(node), depth++) {
         if (targets.has(node)) break;
         targets.add(node);

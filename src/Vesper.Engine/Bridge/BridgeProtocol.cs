@@ -607,7 +607,7 @@ public static class BridgeProtocol
         "chromeError", "chromeStarted", "routeMatch", "elapsedMs", "nativeMs", "dispatchMs", "probeMs", "acceptMs", "stageMs", "clickToAcceptMs",
         "source", "ready", "generation", "playing", "height", "durationMs", "preview", "refresh", "quick", "serviceWorker",
         "route", "reason", "worker", "multiplePlayers", "sourceKind", "scoped", "eligible", "rejected", "ranked", "verified", "compatible", "selected", "expired", "conflict", "expectedDurationMs", "actualDurationMs", "expectedHeight", "actualHeight", "fingerprints", "paths", "groups", "direct", "witnessed", "index", "budget", "hasAudio", "hasVideo", "cacheHit", "prefetch", "policy", "dropped",
-        "boundPlayer", "boundPost", "responses", "exactMatches", "candidates", "postLookup", "observedLookups",
+        "boundPlayer", "boundPost", "responses", "exactMatches", "directMatches", "candidates", "postLookup", "observedLookups",
         "witnesses", "witnessPaths", "objectKind", "contentBuild", "tracks", "completeTracks", "retainedBytes", "bodyProof", "attemptedBody", "subtitleFailures"
     ];
 
