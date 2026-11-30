@@ -40,6 +40,7 @@ function makeContentHarness({ href = 'https://www.tiktok.com/', videos = [] } = 
       this._visible = true;
       Object.assign(this, props);
     }
+    get parentNode() { return this.parentElement || null; }
     getBoundingClientRect() { return this._rect; }
     checkVisibility() { return this._visible; }
     getAttribute(k) { return this.attributes.get(k) ?? null; }
@@ -82,9 +83,13 @@ function makeContentHarness({ href = 'https://www.tiktok.com/', videos = [] } = 
     }
     remove() {
       if (this === mountedHost) mountedHost = null;
+      const siblings = this.parentElement?.children;
+      const at = siblings ? siblings.indexOf(this) : -1;
+      if (at >= 0) siblings.splice(at, 1);
       this.isConnected = false;
       this.parentElement = null;
     }
+    get parentNode() { return this.parentElement || null; }
     attachShadow() { const s = new Elem('#shadow'); s.host = this; return s; }
     addEventListener(type, fn) {
       if (!this._listeners.has(type)) this._listeners.set(type, []);
@@ -138,12 +143,26 @@ function makeContentHarness({ href = 'https://www.tiktok.com/', videos = [] } = 
     querySelectorAll: () => [],
     elementFromPoint: () => null,
     elementsFromPoint: () => [],
+    // Live pre-order traversal, as in a browser: a detached cursor has no way back to its former
+    // siblings, so nextNode() ends there. A snapshot of the tree would hide exactly that.
     createTreeWalker: root => {
-      const nodes = [];
-      const walk = n => { if (!n) return; nodes.push(n); for (const c of n.children || []) walk(c); };
-      walk(root);
-      let idx = 0;
-      return { get currentNode() { return nodes[idx] || null; }, nextNode() { idx++; return nodes[idx] || null; } };
+      let current = root;
+      const following = node => {
+        if (node.children?.length) return node.children[0];
+        for (let n = node; n && n !== root; n = n.parentElement) {
+          const siblings = n.parentElement?.children || [];
+          const at = siblings.indexOf(n);
+          if (at < 0) return null;
+          if (at + 1 < siblings.length) return siblings[at + 1];
+        }
+        return null;
+      };
+      return {
+        root,
+        get currentNode() { return current; },
+        set currentNode(node) { current = node; },
+        nextNode() { const next = following(current); if (next) current = next; return next; }
+      };
     },
     addEventListener(type, fn) {
       if (!docListeners.has(type)) docListeners.set(type, []);
@@ -229,7 +248,7 @@ function makeContentHarness({ href = 'https://www.tiktok.com/', videos = [] } = 
   vm.runInContext(src('vesper-inference'), context);
   vm.runInContext(src('browser-preferences'), context);
   vm.runInContext(src('browser-body'), context);
-  vm.runInContext(src('content').replace(/\}\)\(\);\s*$/, 'globalThis.testWitness = playerFragmentWitness; globalThis.testButtonDisabled = () => !!button?.disabled; })();'), context);
+  vm.runInContext(src('content').replace(/\}\)\(\);\s*$/, 'globalThis.testWitness = playerFragmentWitness; globalThis.testButtonDisabled = () => !!button?.disabled; globalThis.testRecordPlacementMiss = () => { lastPlacementFailure = Date.now(); }; globalThis.testErrorMessage = errorMessage; })();'), context);
 
   const flushRaf = () => {
     for (let i = 0; i < 10 && rafQueue.length; i++) {
@@ -237,9 +256,10 @@ function makeContentHarness({ href = 'https://www.tiktok.com/', videos = [] } = 
       for (const fn of q) fn(performance.now());
     }
   };
+  const stepRaf = () => { const q = rafQueue; rafQueue = []; for (const fn of q) fn(performance.now()); };
   const tick = (ms = 10) => new Promise(r => setTimeout(r, ms));
   return {
-    Media, Video, Elem, doc, context, window: context.window, flushRaf, tick, sentMessages, fetchCalls,
+    Media, Video, Elem, doc, context, window: context.window, flushRaf, stepRaf, tick, sentMessages, fetchCalls,
     triggerMO: records => moCallbacks.forEach(cb => cb(records)),
     triggerIntersection: entries => ioCallback(entries),
     get host() { return mountedHost; },
@@ -612,4 +632,131 @@ test('SPA navigation promotes an already-observed offscreen player once layout m
   await h.tick();
   h.flushRaf();
   assert.equal(h.flyVisible, true);
+});
+
+// ---- aaa.54: discovery, recovery and scan-order regressions -------------------------------
+
+test('a discovery walk whose cursor is removed between frames still reaches the rest of its root', async () => {
+  const h = makeContentHarness();
+  h.flushRaf(); await h.tick(); h.flushRaf();
+  const container = new h.Elem('main');
+  const churn = new h.Elem('div');
+  const fillers = [];
+  for (let i = 0; i < 1200; i++) { const filler = new h.Elem('span'); fillers.push(filler); churn.appendChild(filler); }
+  const card = new h.Elem('article');
+  const v = new h.Video({ src: 'blob:https://www.tiktok.com/late', currentSrc: 'blob:https://www.tiktok.com/late',
+    readyState: 4, paused: false });
+  card.appendChild(v);
+  container.append(churn, card);
+  h.doc.body.appendChild(container);
+  h.triggerMO([{ type: 'childList', target: h.doc.body, addedNodes: [container], removedNodes: [] }]);
+  h.stepRaf();   // One bounded frame: the cursor pauses inside the churn.
+  assert.equal(h.host, null, 'the walk is still in progress');
+  // The page replaces the subtree holding the paused cursor, as a hydrating feed does.
+  for (const filler of fillers) filler.isConnected = false;
+  churn.remove();
+  h.triggerMO([{ type: 'childList', target: container, addedNodes: [], removedNodes: [churn] }]);
+  h.flushRaf(); await h.tick(); h.flushRaf();
+  assert.ok(h.host && h.flyVisible, 'the playing video after the removed subtree must still be discovered');
+});
+
+// A playing video whose rendered box is rejected (opacity 0) when playback starts. Preferences
+// are settled first: until the hidden-hosts preference loads the Butterfly is suppressed, and
+// loading it re-evaluates every player, which would hide the defect these tests exist to expose.
+async function playingWhileInvisible(href, prepare = () => {}) {
+  const h = makeContentHarness({ href });
+  await h.tick(); h.flushRaf();
+  prepare(h);
+  const origin = new URL(href).origin;
+  const article = new h.Elem('article');
+  const v = new h.Video({ src: `blob:${origin}/fade`, currentSrc: `blob:${origin}/fade`, readyState: 4, paused: false, _visible: false });
+  article.appendChild(v);
+  h.doc.body.appendChild(article);
+  h.triggerMO([{ type: 'childList', target: h.doc.body, addedNodes: [article], removedNodes: [] }]);
+  h.flushRaf(); await h.tick(); h.flushRaf();
+  h.doc.dispatch('playing', { target: v });
+  h.flushRaf(); await h.tick(20); h.flushRaf();
+  assert.ok(!h.flyVisible, 'an invisible player is never selected');
+  return { h, v };
+}
+const reportedMissing = h => h.sentMessages.some(message => JSON.stringify(message).includes('butterfly-missing'));
+
+test('a feed video still fading in when playback starts gets the Butterfly once it is visible', async () => {
+  const { h, v } = await playingWhileInvisible('https://www.tiktok.com/');
+  v._visible = true;     // The transition progresses. The page raises no event for it.
+  v.currentTime = 1.5;
+  await h.tick(500); h.flushRaf();
+  assert.ok(h.host && h.flyVisible, 'the early bounded recheck attaches the now-visible playing video');
+});
+
+test('the same recovery runs on a site VESPER has no special knowledge of, without reporting', async () => {
+  const { h, v } = await playingWhileInvisible('https://videos.example.org/watch/abc');
+  v._visible = true;
+  v.currentTime = 1.5;
+  await h.tick(500); h.flushRaf();
+  assert.ok(h.host && h.flyVisible);
+  assert.ok(!reportedMissing(h));
+});
+
+test('a player paused during its fade still becomes eligible when visible', async () => {
+  const { h, v } = await playingWhileInvisible('https://www.tiktok.com/');
+  v.paused = true;
+  v._visible = true;
+  await h.tick(500); h.flushRaf();
+  assert.ok(h.host && h.flyVisible, 'a ready paused player is still downloadable');
+  assert.ok(!reportedMissing(h));
+});
+
+test('a fade longer than the early recheck is still caught by the final one', async () => {
+  const { h, v } = await playingWhileInvisible('https://www.tiktok.com/');
+  v.currentTime = 0.4;
+  await h.tick(450); h.flushRaf();
+  assert.ok(!h.flyVisible, 'still invisible at the early recheck');
+  v._visible = true;
+  v.currentTime = 1.2;
+  await h.tick(700); h.flushRaf();
+  assert.ok(h.host && h.flyVisible, 'the final recheck attaches it');
+});
+
+test('a recorded placement miss does not disarm recovery for the next card', async () => {
+  const { h, v } = await playingWhileInvisible('https://www.tiktok.com/', harness => harness.context.testRecordPlacementMiss());
+  v._visible = true;
+  v.currentTime = 1.5;
+  await h.tick(500); h.flushRaf();
+  assert.ok(h.host && h.flyVisible, 'recovery runs inside the diagnostic rate limit');
+  assert.ok(!reportedMissing(h), 'a recovered placement is not reported as missing');
+});
+
+test('a long feed session still reaches the newest card when CSS alone reveals it', async () => {
+  const h = makeContentHarness();
+  const feed = new h.Elem('main');
+  for (let i = 0; i < 300; i++) {
+    feed.appendChild(new h.Video({ src: `blob:https://www.tiktok.com/old-${i}`, currentSrc: `blob:https://www.tiktok.com/old-${i}`,
+      readyState: 4, paused: true, _visible: false }));
+  }
+  const newest = new h.Video({ src: 'blob:https://www.tiktok.com/newest', currentSrc: 'blob:https://www.tiktok.com/newest',
+    readyState: 4, paused: false, _visible: false });
+  feed.appendChild(newest);
+  h.doc.body.appendChild(feed);
+  h.triggerMO([{ type: 'childList', target: h.doc.body, addedNodes: [feed], removedNodes: [] }]);
+  h.flushRaf(); await h.tick(); h.flushRaf();
+  assert.equal(h.host, null, 'nothing is visible yet');
+  newest._visible = true;
+  h.window.dispatch('scroll');
+  h.flushRaf(); await h.tick(); h.flushRaf();
+  assert.ok(h.host && h.flyVisible, 'the 301st observed player must be inside the bounded recovery scan');
+});
+
+test('an elevated desktop is explained instead of reported as a failed connection', async () => {
+  // The helper and the page script each hold this sentence. Read the helper's copy from its source
+  // so the two cannot drift apart unnoticed.
+  const helper = readFileSync(new URL('../../src/Vesper.Engine/Bridge/BridgeFailure.cs', import.meta.url), 'utf8');
+  const declared = /PrivilegeMismatch =\s*"([^"]+)"/.exec(helper)?.[1];
+  assert.ok(declared, 'the helper declares its privilege explanation');
+  const h = makeContentHarness();
+  await h.tick();
+  const shown = reply => h.context.testErrorMessage(reply).textContent;
+  assert.equal(shown({ ok: false, code: 'app-unavailable', message: declared }), declared);
+  assert.equal(shown({ ok: false, code: 'app-unavailable', message: 'The desktop connection is unavailable.' }),
+    'Could not connect to the desktop helper.');
 });

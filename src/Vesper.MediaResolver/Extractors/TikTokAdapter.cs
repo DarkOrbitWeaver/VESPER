@@ -62,8 +62,10 @@ internal sealed class TikTokAdapter : AdapterBase
             var found = FindPlayerState(page.Content, videoId);
             state = found.Document;
             item = found.Item;
-            if (found.Status is 10222 or 10223)
-                return Fail(MediaErrors.LoginRequired("TikTok: private video"));
+            // 10216 is a private post and 10222 a private account. Both are visible to a signed-in
+            // account that has access, so neither is "unavailable": that verdict would end recovery.
+            if (found.Status is 10216 or 10222 or 10223)
+                return Fail(MediaErrors.LoginRequired("TikTok: private post or account"));
             if (found.Status == 10204)
                 return Fail(MediaErrors.Region($"TikTok statusCode 10204: {found.Message} (not available from this network or region)"));
             if (found.Status != 0)
@@ -80,6 +82,9 @@ internal sealed class TikTokAdapter : AdapterBase
             if (videoId is not null && s.P("id").Str() != videoId)
                 return Fail(MediaErrors.NoMedia("The TikTok player did not identify the requested video.", browserMayHelp: false));
             var video = s.P("video");
+            // A restricted post keeps its caption and artwork but withholds the player from signed-out visitors.
+            if (video is not { ValueKind: JsonValueKind.Object } && s.P("isContentClassified").Bool() == true)
+                return Fail(MediaErrors.LoginRequired("TikTok shows this post only to signed-in accounts"));
             request.Publish(new DiscoveryProgress(s.P("desc").Str(), Address(video.P("cover"))));
 
             var auth = request.AuthContext;
@@ -104,16 +109,30 @@ internal sealed class TikTokAdapter : AdapterBase
             }
             var reps = new List<MediaRepresentation>();
             var problems = new List<MediaError>();
+            // Addresses that answered but were not this video. They explain a failure only when
+            // nothing more specific is known, and never change which recovery is attempted.
+            var unusable = new List<MediaError>();
             var seen = new HashSet<string>(StringComparer.Ordinal);
             using var probeDeadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
             probeDeadline.CancelAfter(TimeSpan.FromSeconds(12));
             int budget = Math.Min(8, Options.MaxCandidatesPerPage);
-            async Task AddAddressesAsync(JsonElement? address, string id, JsonElement? bitrate = null)
+            // The page's own player address is the one known to play. Failing mirrors of alternate
+            // qualities must not spend the whole allowance before it is tried.
+            var play = video.P("playAddr");
+            var download = video.P("downloadAddr");
+            if (!Addresses(download).Any()) download = video.P("download").P("url");
+            bool hasPlay = Addresses(play).Any();
+            bool hasDownload = Addresses(download).Any();
+            int reserved = Math.Min(budget, (hasPlay ? 1 : 0) + (hasDownload ? 1 : 0));
+            int downloadReserve = hasDownload && (!hasPlay || budget >= 2) ? 1 : 0;
+            async Task AddAddressesAsync(JsonElement? address, string id, JsonElement? bitrate = null, int floor = 0)
             {
-                foreach (Uri url in Addresses(address).Take(4))
+                // CDN mirrors first; a site API address is a last resort (see IsSiteApiAddress).
+                foreach (Uri url in Addresses(address).Take(6).OrderBy(IsSiteApiAddress).Take(4))
                 {
+                    if (budget <= floor) return;
+                    if (IsSiteApiAddress(url) && reps.Count > 0) continue;
                     if (!seen.Add(url.AbsoluteUri)) continue;
-                    if (budget <= 0) return;
                     budget--;
                     var ctx = ContextFor(url);
                     ProbeResult probe;
@@ -146,9 +165,22 @@ internal sealed class TikTokAdapter : AdapterBase
                             : MediaErrors.FromHttpStatus(probe.StatusCode, url));
                         continue;
                     }
-                    // HEAD metadata and a status alone cannot distinguish a video from a challenge page.
-                    if (probe.ContentLength is 0 || probe.ContentType is not ("video/mp4" or "application/mp4" or "application/octet-stream")
-                        || probe.ContentType == "application/octet-stream" && UrlUtil.Extension(probe.FinalUrl) != "mp4") continue;
+                    if (probe.ContentLength is 0)
+                    {
+                        unusable.Add(MediaErrors.NoMedia("TikTok returned an empty media response.", browserMayHelp: true));
+                        continue;
+                    }
+                    // A status alone cannot distinguish a video from a challenge page, and neither can the
+                    // declared type: signed CDN paths carry no extension, and edges answer with generic,
+                    // missing or differently cased types. The leading bytes decide; the header is a hint.
+                    string? declared = probe.ContentType?.Trim().ToLowerInvariant();
+                    if (!StartsWithFileTypeBox(start) && declared is not ("video/mp4" or "application/mp4")
+                        && !(declared == "application/octet-stream" && UrlUtil.Extension(probe.FinalUrl) == "mp4"))
+                    {
+                        unusable.Add(MediaErrors.NoMedia(
+                            $"TikTok answered a media address with {declared ?? "no declared type"} and no MP4 signature.", browserMayHelp: true));
+                        continue;
+                    }
                     var expiry = ExpiryParser.Earliest(url, probe.FinalUrl);
                     if (expiry is { } end && end <= Svc.Now)
                     {
@@ -180,7 +212,11 @@ internal sealed class TikTokAdapter : AdapterBase
                         problems.Add(MediaErrors.NoMedia("TikTok returned substantially fewer bytes than the advertised representation.", true));
                         continue;
                     }
-                    if (facts is { HasVideo: false }) continue;
+                    if (facts is { HasVideo: false })
+                    {
+                        unusable.Add(MediaErrors.NoMedia("TikTok answered a video address with an audio-only file.", browserMayHelp: true));
+                        continue;
+                    }
                     string? codec = bitrate.P("CodecType").Str() ?? video.P("codecType").Str();
                     string? normalized = codec?.StartsWith("h265", StringComparison.OrdinalIgnoreCase) == true
                         || codec?.StartsWith("bytevc1", StringComparison.OrdinalIgnoreCase) == true ? "h265"
@@ -207,11 +243,17 @@ internal sealed class TikTokAdapter : AdapterBase
             int index = 0;
             foreach (var b in video.P("bitrateInfo").Items().Take(6))
             {
-                await AddAddressesAsync(b.P("PlayAddr") ?? b.P("playAddr"), $"tiktok-{b.P("GearName").Str() ?? "quality"}-{index}", b).ConfigureAwait(false);
+                var mirrors = b.P("PlayAddr") ?? b.P("playAddr");
+                // bytevc2 is ByteDance's private VVC variant. No standard decoder plays it, so offering
+                // it as the best quality would deliver a file that cannot be opened. Spend no probe on it.
+                if (IsUnplayableCodec(b.P("CodecType").Str()) || IsUnplayableCodec(mirrors.P("UrlKey").Str()))
+                    unusable.Add(MediaErrors.NoMedia("TikTok offered a quality only in its proprietary bytevc2 codec.", browserMayHelp: true));
+                else
+                    await AddAddressesAsync(mirrors, $"tiktok-{b.P("GearName").Str() ?? "quality"}-{index}", b, reserved).ConfigureAwait(false);
                 index++;
             }
-            await AddAddressesAsync(video.P("playAddr"), "tiktok-play").ConfigureAwait(false);
-            await AddAddressesAsync(video.P("downloadAddr"), "tiktok-download").ConfigureAwait(false);
+            await AddAddressesAsync(play, "tiktok-play", floor: downloadReserve).ConfigureAwait(false);
+            await AddAddressesAsync(download, "tiktok-download").ConfigureAwait(false);
             ct.ThrowIfCancellationRequested();
             string? author = s.P("author").P("uniqueId").Str() ?? s.P("author").Str();
             if (reps.Count == 0)
@@ -229,6 +271,7 @@ internal sealed class TikTokAdapter : AdapterBase
                 }
                 return Fail(problems.FirstOrDefault(problem => problem.Code is not (MediaErrorCode.VideoUnavailable or MediaErrorCode.NoDownloadableMedia))
                     ?? problems.FirstOrDefault()
+                    ?? unusable.FirstOrDefault()
                     ?? MediaErrors.NoMedia("TikTok supplied title and artwork but no verified media URL.", browserMayHelp: true));
             }
             string desc = s.P("desc").Str() ?? "";
@@ -351,7 +394,32 @@ internal sealed class TikTokAdapter : AdapterBase
     private static IEnumerable<Uri> Addresses(JsonElement? address)
     {
         if (U(address.Str()) is { } direct) { yield return direct; yield break; }
+        // Current hydration lists the player address as [{ "src": "https://..." }].
+        if (address is { ValueKind: JsonValueKind.Array })
+        {
+            foreach (var entry in address.Items())
+                if (U(entry.Str() ?? entry.P("src").Str()) is { } listed) yield return listed;
+            yield break;
+        }
         foreach (var entry in (address.P("UrlList") ?? address.P("urlList")).Items())
             if (U(entry.Str()) is { } url) yield return url;
+    }
+
+    // TikTok lists https://www.tiktok.com/aweme/v1/play/ beside its CDN mirrors. It answers a
+    // signed-out client with a challenge page. Bytes are verified here, so it stays available,
+    // but only after every mirror and never once a verified representation exists.
+    private static bool IsSiteApiAddress(Uri url) => url.Host.Equals("www.tiktok.com", StringComparison.OrdinalIgnoreCase)
+        && url.AbsolutePath.TrimEnd('/').Equals("/aweme/v1/play", StringComparison.OrdinalIgnoreCase);
+
+    private static bool IsUnplayableCodec(string? value) => value?.Contains("bytevc2", StringComparison.OrdinalIgnoreCase) == true;
+
+    // A well-formed file-type box at offset zero. A challenge page or a JSON error cannot carry one.
+    private static bool StartsWithFileTypeBox(ReadOnlySpan<byte> prefix)
+    {
+        if (prefix.Length < 16 || !prefix[4..8].SequenceEqual("ftyp"u8)) return false;
+        uint size = System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(prefix);
+        if (size < 16 || size > 4096 || size % 4 != 0) return false;
+        foreach (byte brand in prefix[8..12]) if (brand is < 0x20 or > 0x7E) return false;
+        return true;
     }
 }

@@ -84,6 +84,7 @@
   const nearby = new Set();
   const discoveryNodes = new Set();
   let discoveryObserver = null, discoveryFrame = 0, discoveryWalker = null, refreshAfterDiscovery = false, prunePlayers = false;
+  let discoveryTrail = null, discoveryResumes = 0;
   let scrolled = false, scrollSettleTimer = 0;
   const discoveryOptions = { childList: true, subtree: true, attributes: true,
     attributeFilter: ['src', 'href', 'controls', 'poster', 'id', 'data-permalink', 'data-vesper-shadow-host'] };
@@ -132,6 +133,7 @@
     discoveryFrame = 0;
     discoveryNodes.clear();
     discoveryWalker = null;
+    discoveryTrail = null;
     resourceObserver?.disconnect();
     resourceObserver = null;
     observed.clear();
@@ -946,22 +948,42 @@
           discoveryNodes.delete(node);
           if (!node.isConnected) continue;
           discoveryWalker = document.createTreeWalker(node, NodeFilter.SHOW_ELEMENT);
+          discoveryResumes = 0;
           if (node.nodeType !== 1) discoveryWalker.nextNode();
         }
-        const node = discoveryWalker.currentNode;
-        if (node.isConnected) {
-          if (node instanceof HTMLMediaElement) {
-            consider(node);
-            playersChanged = true;
-          } else if (node.tagName === 'SOURCE') {
-            consider(node.parentElement);
-            playersChanged = true;
-          } else if (node.tagName === 'A' && touchesCurrentCard(node)) {
-            refreshAfterDiscovery = true;
-          }
-          discoverShadow(node);
+        let node = discoveryWalker.currentNode;
+        if (!node.isConnected) {
+          // The cursor was detached while the walk was paused between frames. A detached node
+          // cannot reach its former siblings, so the walk used to end here and the rest of its
+          // root was never scanned. Resume from the nearest surviving ancestor instead. Its
+          // subtree is scanned again, which is bounded and idempotent.
+          const root = discoveryWalker.root;
+          const resume = discoveryTrail?.find(ancestor => ancestor.isConnected
+            && (ancestor === root || root?.contains?.(ancestor)));
+          discoveryTrail = null;
+          if (!resume || discoveryResumes++ >= 8) { discoveryWalker = null; continue; }
+          discoveryWalker.currentNode = node = resume;
         }
-        if (!node.isConnected || !discoveryWalker.nextNode()) discoveryWalker = null;
+        if (node instanceof HTMLMediaElement) {
+          consider(node);
+          playersChanged = true;
+        } else if (node.tagName === 'SOURCE') {
+          consider(node.parentElement);
+          playersChanged = true;
+        } else if (node.tagName === 'A' && touchesCurrentCard(node)) {
+          refreshAfterDiscovery = true;
+        }
+        discoverShadow(node);
+        if (!discoveryWalker.nextNode()) discoveryWalker = null;
+      }
+      // Remember where a paused cursor hangs, nearest ancestor first, up to the walk's root.
+      discoveryTrail = null;
+      if (discoveryWalker) {
+        discoveryTrail = [];
+        for (let ancestor = discoveryWalker.currentNode, depth = 0; ancestor && depth < 64; ancestor = ancestor.parentNode, depth++) {
+          discoveryTrail.push(ancestor);
+          if (ancestor === discoveryWalker.root) break;
+        }
       }
       if (prunePlayers) {
         prunePlayers = false;
@@ -1116,28 +1138,41 @@
   }
 
   function checkButterflyPlacement(player) {
-    if (!VesperPlayerSource.isSocialFeedSite(pageAddress()) || butterflyHidden() || document.hidden
-        || document.fullscreenElement || player.tagName !== 'VIDEO' || player.readyState < 2
-        || !visiblePlayer(player, 220, 140) || advertisementContext(player)
-        || Date.now() - lastPlacementFailure < 30_000) return;
-    if (video === player && host?.isConnected && button?.classList.contains('show')) return;
+    // Arm on geometry, not on rendered visibility. A card that is still fading in when playback
+    // starts raises no later event, so this single bounded recheck is its only re-evaluation.
+    // A recent miss must not disarm it either: the report below is rate limited, recovery is not.
+    if (butterflyHidden() || document.hidden
+        || document.fullscreenElement || !player.isConnected || player.tagName !== 'VIDEO' || player.readyState < 2
+        || !clippedPlayerRect(playerAnchor(player)?.getBoundingClientRect(), 220, 140) || advertisementContext(player)) return;
+    const shown = () => video === player && host?.isConnected && button?.classList.contains('show');
+    if (shown()) return;
     clearTimeout(placementTimer);
     const time = player.currentTime;
-    placementTimer = setTimeout(() => {
+    // Two bounded looks, then nothing. The early one keeps a short fade from leaving the control
+    // absent for a second; the one at 900 ms is the original check and may also report.
+    const recheck = final => {
       placementTimer = 0;
-      if (!alive() || butterflyHidden() || document.hidden || document.fullscreenElement || player.paused
-          || player.currentTime <= time || !visiblePlayer(player, 220, 140)
-          || video === player && host?.isConnected && button?.classList.contains('show')) return;
-      if (!panelMedia && !manualPlayer && !drag && !advertisementContext(player)) {
-        consider(player);
-        selectPlayer(true);
-        if (video === player && host?.isConnected && button?.classList.contains('show')) return;
+      if (!alive() || butterflyHidden() || document.hidden || document.fullscreenElement
+          || !player.isConnected || player.readyState < 2 || shown()) return;
+      if (visiblePlayer(player, 220, 140)) {
+        if (!panelMedia && !manualPlayer && !drag && !advertisementContext(player)) {
+          consider(player);
+          selectPlayer(true);
+          if (shown()) return;
+        }
+        if (final) {
+          // Only feeds report. Elsewhere the model may correctly prefer another player or abstain.
+          if (!feedPage || player.paused || player.currentTime <= time || Date.now() - lastPlacementFailure < 30_000) return;
+          lastPlacementFailure = Date.now();
+          void reportMediaFailure('placement', 'butterfly-missing', { player, generation: playback.get(player)?.generation, caseId: globalThis.crypto?.randomUUID?.(),
+            attempt: globalThis.crypto?.randomUUID?.() },
+            { state: video === player ? 'hidden' : video ? 'different-player' : 'unattached' });
+          return;
+        }
       }
-      lastPlacementFailure = Date.now();
-      void reportMediaFailure('placement', 'butterfly-missing', { player, generation: playback.get(player)?.generation, caseId: globalThis.crypto?.randomUUID?.(),
-        attempt: globalThis.crypto?.randomUUID?.() },
-        { state: video === player ? 'hidden' : video ? 'different-player' : 'unattached' });
-    }, 900);
+      if (!final) placementTimer = setTimeout(recheck, 650, true);
+    };
+    placementTimer = setTimeout(recheck, 250, false);
   }
 
   function resetPlayerSource(player, type) {
@@ -1730,6 +1765,18 @@
     updateFlyVisibility();
   }
 
+  // A bounded scan must reach the players nearest the reader. Insertion order lists the oldest
+  // first, so a long session spent the whole allowance on cards far above the viewport.
+  function recentPlayers(players, limit) {
+    if (players.size <= limit) return players;
+    // Keep only a bounded window even on very long feeds.
+    const recent = new Array(limit);
+    let count = 0;
+    for (const player of players) recent[count++ % limit] = player;
+    const start = count % limit;
+    return recent.slice(start).concat(recent.slice(0, start));
+  }
+
   function schedule() {
     if (alive() && !frame) frame = requestAnimationFrame(() => {
       frame = 0;
@@ -1740,9 +1787,7 @@
       if (layoutChanged) {
         layoutChanged = false;
         if (feedPage && (!video || !visiblePlayer(video))) {
-          let remaining = VesperIntelligence.PLAYER_POLICY.limit;
-          for (const player of observed) {
-            if (remaining-- <= 0) break;
+          for (const player of recentPlayers(observed, VesperIntelligence.PLAYER_POLICY.limit)) {
             if (!nearby.has(player) && visiblePlayer(player)) consider(player);
           }
         }
@@ -1765,7 +1810,7 @@
         && viewportCenterDistance(r) <= 0.45;
     };
     if (dominant(video)) return;
-    for (const el of [...nearby].slice(0, VesperIntelligence.PLAYER_POLICY.limit)) {
+    for (const el of recentPlayers(nearby, VesperIntelligence.PLAYER_POLICY.limit)) {
       if (!dominant(el)) continue;
       consider(el);
       return;
@@ -1786,9 +1831,7 @@
     }
     // Covered or newly recycled videos may not be hit-test targets. Reconcile a
     // bounded set of already observed players as well.
-    let remaining = VesperIntelligence.PLAYER_POLICY.limit;
-    for (const el of observed) {
-      if (remaining-- <= 0) break;
+    for (const el of recentPlayers(observed, VesperIntelligence.PLAYER_POLICY.limit)) {
       if (loaded(el)) consider(el);
     }
   }
@@ -1799,9 +1842,9 @@
     layout.disconnect();
     const targets = new Set();
     const options = { attributes: true, attributeFilter: ['class', 'style', 'hidden', 'aria-hidden', 'inert'] };
-    const players = new Set([...nearby].slice(0, VesperIntelligence.PLAYER_POLICY.limit));
+    const players = new Set(recentPlayers(nearby, VesperIntelligence.PLAYER_POLICY.limit));
     // A CSS-hidden feed card may become visible without an intersection event.
-    if (feedPage) for (const player of observed) {
+    if (feedPage) for (const player of [...recentPlayers(observed, VesperIntelligence.PLAYER_POLICY.limit)].reverse()) {
       if (players.size >= VesperIntelligence.PLAYER_POLICY.limit) break;
       players.add(player);
     }
@@ -3105,10 +3148,15 @@
     message.append(' ', copy);
   }
 
+  // Identical to BridgeFailure.PrivilegeMismatch in the desktop helper. A test compares the two sources.
+  const PRIVILEGE_MISMATCH = 'VESPER could not access the desktop connection. It may be running with different Windows privileges than your browser. Close VESPER and start it normally.';
+
   function errorMessage(reply, playbackReady = false) {
     const text = {
       'host-missing': 'Open VESPER → Settings → Browser to connect or repair the helper.',
-      'app-unavailable': 'Could not connect to the desktop helper.',
+      // The desktop is running but refuses this helper. Reporting only a failed connection
+      // would send the user to repair an installation that is not broken.
+      'app-unavailable': reply?.message === PRIVILEGE_MISMATCH ? PRIVILEGE_MISMATCH : 'Could not connect to the desktop helper.',
       'host-error': 'The connection to VESPER failed.',
       'desktop-version-mismatch': 'Update VESPER and its browser helper together. This extension needs a newer desktop build.',
       duplicate: 'This link is already in VESPER.',

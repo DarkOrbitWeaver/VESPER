@@ -1190,7 +1190,9 @@ public class SiteAdapterTests
         var photo = new FakeHttpHandler().Add(TikTokUrl, page("{\"statusCode\":0,\"itemInfo\":{\"itemStruct\":{\"id\":\"1\",\"imagePost\":{\"images\":[]}}}}"));
         Assert.Equal(MediaErrorCode.NoDownloadableMedia, (await Resolve(photo, TikTokUrl)).Error!.Code);
 
-        var gone = new FakeHttpHandler().Add(TikTokUrl, page("{\"statusCode\":10216,\"statusMsg\":\"video_not_exist\"}"));
+        // An unrecognised non-zero status stays a plain unavailable verdict. 10216 is a private post:
+        // see TikTok_PrivatePostAndRestrictedPostAskForSignIn.
+        var gone = new FakeHttpHandler().Add(TikTokUrl, page("{\"statusCode\":10215,\"statusMsg\":\"video_not_exist\"}"));
         Assert.Equal(MediaErrorCode.VideoUnavailable, (await Resolve(gone, TikTokUrl)).Error!.Code);
 
         var priv = new FakeHttpHandler().Add(TikTokUrl, page("{\"statusCode\":10222}"));
@@ -1213,7 +1215,10 @@ public class SiteAdapterTests
         Assert.Equal(1920, format.Height);
         Assert.Equal(4096, format.FileSize);
         Assert.Equal(playable, format.Url.AbsoluteUri);
-        Assert.Equal(4, handler.Requests.Count);
+        // Page, the refused mirror and the verified mirror. The site API address is not requested
+        // once a verified representation exists.
+        Assert.Equal(3, handler.Requests.Count);
+        Assert.Equal(0, handler.Count("/aweme/v1/play/"));
     }
 
     [Theory]
@@ -1228,6 +1233,137 @@ public class SiteAdapterTests
         var result = await Resolve(h, TikTokUrl);
         Assert.True(result.IsSuccess, result.Error?.Diagnostic);
         Assert.Equal(expected, Assert.Single(result.Item!.Representations).Context.CookieHeader);
+    }
+
+    // ---- acquisition rules reconciled against the reference extractor and observed CDN behaviour ----
+
+    private static string TikTokState(string video) =>
+        "<script id=\"__UNIVERSAL_DATA_FOR_REHYDRATION__\">{\"__DEFAULT_SCOPE__\":{\"webapp.video-detail\":{\"statusCode\":0,\"itemInfo\":{\"itemStruct\":{\"id\":\"7234567890123456789\",\"desc\":\"Fixture\",\"author\":{\"uniqueId\":\"fixtureuser\"},\"video\":"
+        + video + "}}}}}</script>";
+
+    // A file-type box, then sample data that runs past the 16 KiB probe window, then room for a
+    // trailing index: the shape of a real progressive MP4 whose index follows its samples.
+    private static byte[] Mp4Shaped(int length = 40_000)
+    {
+        var bytes = new byte[length];
+        new byte[] { 0, 0, 0, 24, (byte)'f', (byte)'t', (byte)'y', (byte)'p', (byte)'i', (byte)'s', (byte)'o', (byte)'m', 0, 0, 2, 0,
+            (byte)'i', (byte)'s', (byte)'o', (byte)'m', (byte)'m', (byte)'p', (byte)'4', (byte)'2' }.CopyTo(bytes, 0);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(24), 30_000);
+        "mdat"u8.CopyTo(bytes.AsSpan(28));
+        return bytes;
+    }
+
+    [Fact]
+    public async Task TikTok_PlayerAddressListedAsSourceObjectsIsRead()
+    {
+        const string media = "https://v16-webapp-prime.tiktok.com/video/tos/fixture/play/?signature=abc";
+        var handler = new FakeHttpHandler().Add(TikTokUrl, TikTokState("{\"duration\":9,\"playAddr\":[{\"src\":\"" + media + "\"}]}")).AddMedia(media);
+        var result = await Resolve(handler, TikTokUrl);
+        Assert.True(result.IsSuccess, result.Error?.Diagnostic);
+        Assert.Equal(media, Assert.Single(result.Item!.Representations).Url.AbsoluteUri);
+    }
+
+    [Fact]
+    public async Task TikTok_DownloadUrlIsUsedWhenTheDownloadAddressIsEmpty()
+    {
+        const string media = "https://v16-webapp-prime.tiktok.com/video/tos/fixture/download/?signature=abc";
+        var handler = new FakeHttpHandler()
+            .Add(TikTokUrl, TikTokState("{\"duration\":9,\"playAddr\":\"\",\"downloadAddr\":\"\",\"download\":{\"url\":\"" + media + "\"}}")).AddMedia(media);
+        var result = await Resolve(handler, TikTokUrl);
+        Assert.True(result.IsSuccess, result.Error?.Diagnostic);
+        var format = Assert.Single(result.Item!.Representations);
+        Assert.Equal("tiktok-download", format.Id);
+        Assert.Equal(media, format.Url.AbsoluteUri);
+    }
+
+    [Theory]
+    [InlineData("application/octet-stream")]
+    [InlineData("binary/octet-stream")]
+    [InlineData("Video/MP4")]
+    public async Task TikTok_ExtensionlessCdnIsJudgedByItsBytesNotItsDeclaredType(string contentType)
+    {
+        const string media = "https://v16-webapp-prime.tiktok.com/video/tos/useast2a/fixture/?mime_type=video_mp4&signature=abc";
+        var handler = new FakeHttpHandler().Add(TikTokUrl, TikTokState("{\"duration\":9,\"playAddr\":\"" + media + "\"}"))
+            .AddBinary(media, Mp4Shaped(), contentType);
+        var result = await Resolve(handler, TikTokUrl);
+        Assert.True(result.IsSuccess, result.Error?.Diagnostic);
+        Assert.Equal(40_000, Assert.Single(result.Item!.Representations).FileSize);
+    }
+
+    [Fact]
+    public async Task TikTok_NonMediaAnswerIsNamedAndNeverAccepted()
+    {
+        const string media = "https://v16-webapp-prime.tiktok.com/video/tos/fixture/?signature=abc";
+        var handler = new FakeHttpHandler().Add(TikTokUrl, TikTokState("{\"duration\":9,\"playAddr\":\"" + media + "\"}"))
+            .Add(media, "<html>Verify to continue</html>", "application/octet-stream");
+        var result = await Resolve(handler, TikTokUrl);
+        Assert.False(result.IsSuccess);
+        Assert.Equal(MediaErrorCode.NoDownloadableMedia, result.Error!.Code);
+        Assert.Contains("no MP4 signature", result.Error.Diagnostic);
+    }
+
+    [Fact]
+    public async Task TikTok_FailingAlternateQualitiesCannotStarveThePlayerAddress()
+    {
+        const string play = "https://v16-webapp-prime.tiktok.com/video/tos/fixture/play/?signature=play";
+        static string Mirror(int quality, int mirror) => "https://v" + (16 + mirror) + ".tiktokcdn.com/q" + quality + "?signature=s" + quality + mirror;
+        static string Quality(int quality) => "{\"GearName\":\"gear" + quality + "\",\"CodecType\":\"h264\",\"PlayAddr\":{\"UrlList\":["
+            + string.Join(",", Enumerable.Range(0, 3).Select(mirror => "\"" + Mirror(quality, mirror) + "\"")) + "]}}";
+        var handler = new FakeHttpHandler()
+            .Add(TikTokUrl, TikTokState("{\"duration\":9,\"bitrateInfo\":[" + Quality(0) + "," + Quality(1) + "," + Quality(2) + "],\"playAddr\":\"" + play + "\"}"))
+            .AddMedia(play);
+        for (int quality = 0; quality < 3; quality++)
+            for (int mirror = 0; mirror < 3; mirror++)
+                handler.Add(Mirror(quality, mirror), "refused", status: 403);
+        var result = await Resolve(handler, TikTokUrl);
+        Assert.True(result.IsSuccess, result.Error?.Diagnostic);
+        Assert.Equal(play, Assert.Single(result.Item!.Representations).Url.AbsoluteUri);
+    }
+
+    [Fact]
+    public async Task TikTok_AnUnprobedQualityMirrorDoesNotConsumeTheReservedPlayerAddress()
+    {
+        const string play = "https://v16.tiktokcdn.com/player?signature=play";
+        const string download = "https://v16.tiktokcdn.com/download?signature=download";
+        var handler = new FakeHttpHandler();
+        string[] failed = Enumerable.Range(0, 6).Select(i => $"https://v16.tiktokcdn.com/refused{i}").ToArray();
+        foreach (string url in failed) handler.Add(url, "refused", status: 403);
+        static string Quality(IEnumerable<string> urls) => "{\"PlayAddr\":{\"UrlList\":["
+            + string.Join(",", urls.Select(url => "\"" + url + "\"")) + "]}}";
+        handler.Add(TikTokUrl, TikTokState("{\"duration\":9,\"bitrateInfo\":["
+            + Quality(failed.Take(4)) + "," + Quality(failed.Skip(4).Append(play))
+            + "],\"playAddr\":\"" + play + "\",\"download\":{\"url\":\"" + download + "\"}}"))
+            .AddMedia(play).AddMedia(download);
+        var result = await Resolve(handler, TikTokUrl);
+        Assert.True(result.IsSuccess, result.Error?.Diagnostic);
+        Assert.Equal(1, handler.Count("/player"));
+        Assert.Equal(1, handler.Count("/download"));
+    }
+
+    [Fact]
+    public async Task TikTok_ProprietaryCodecQualityIsNeitherProbedNorOffered()
+    {
+        const string vvc = "https://v16.tiktokcdn.com/vvc?signature=a";
+        const string avc = "https://v16.tiktokcdn.com/avc?signature=b";
+        string body = TikTokState("{\"duration\":9,\"bitrateInfo\":["
+            + "{\"GearName\":\"adapt_1080\",\"CodecType\":\"h266\",\"PlayAddr\":{\"UrlKey\":\"v12044gd0000fixture_bytevc2_1080p_2500000\",\"UrlList\":[\"" + vvc + "\"]}},"
+            + "{\"GearName\":\"normal_720\",\"CodecType\":\"h264\",\"PlayAddr\":{\"UrlKey\":\"v12044gd0000fixture_h264_720p_1200000\",\"UrlList\":[\"" + avc + "\"]}}]}");
+        var handler = new FakeHttpHandler().Add(TikTokUrl, body).AddMedia(vvc).AddMedia(avc);
+        var result = await Resolve(handler, TikTokUrl);
+        Assert.True(result.IsSuccess, result.Error?.Diagnostic);
+        Assert.Equal(avc, Assert.Single(result.Item!.Representations).Url.AbsoluteUri);
+        Assert.Equal(0, handler.Count("/vvc"));
+    }
+
+    [Fact]
+    public async Task TikTok_PrivatePostAndRestrictedPostAskForSignIn()
+    {
+        static string State(string detail) => "<script id=\"__UNIVERSAL_DATA_FOR_REHYDRATION__\">{\"__DEFAULT_SCOPE__\":{\"webapp.video-detail\":" + detail + "}}</script>";
+        var privatePost = new FakeHttpHandler().Add(TikTokUrl, State("{\"statusCode\":10216,\"statusMsg\":\"status_self_see\"}"));
+        Assert.Equal(MediaErrorCode.LoginRequired, (await Resolve(privatePost, TikTokUrl)).Error!.Code);
+        var restricted = new FakeHttpHandler().Add(TikTokUrl,
+            State("{\"statusCode\":0,\"itemInfo\":{\"itemStruct\":{\"id\":\"7234567890123456789\",\"desc\":\"Restricted\",\"isContentClassified\":true}}}"));
+        Assert.Equal(MediaErrorCode.LoginRequired, (await Resolve(restricted, TikTokUrl)).Error!.Code);
     }
 
     [Fact]

@@ -49,8 +49,12 @@ internal static class Program
     private static async Task<int> RunSessionAsync(Stream input, ReplyWriter replies, string sessionId)
     {
         // Answered locally: the handshake must not wake the desktop app.
-        await replies.WriteAsync(Serialize(BridgeResponse.Success(sessionId, data: new { mux = true, maxInFlight = MaxInFlight })),
-            CancellationToken.None);
+        try
+        {
+            await replies.WriteAsync(Serialize(BridgeResponse.Success(sessionId, data: new { mux = true, maxInFlight = MaxInFlight })),
+                CancellationToken.None);
+        }
+        catch (IOException) { return 0; }   // The browser gave up on the handshake and closed the port.
         using var slots = new SemaphoreSlim(MaxInFlight);
         var running = new HashSet<Task>();
         try
@@ -70,7 +74,7 @@ internal static class Program
                 }, TaskScheduler.Default);
             }
         }
-        catch (Exception ex) when (ex is IOException or InvalidDataException)
+        catch (Exception ex) when (ex is IOException or InvalidDataException or ObjectDisposedException)
         {
             // Chrome closed the port or sent an invalid frame. In-flight replies have nowhere to go.
         }
@@ -94,9 +98,11 @@ internal static class Program
             else
                 reply = await HandleAsync(request, json, limit.Token);
         }
-        catch (Exception ex) when (ex is IOException or InvalidDataException or OperationCanceledException or TimeoutException)
+        catch (Exception ex)
         {
-            reply = Serialize(BridgeResponse.Fail(TryReadId(json) ?? "unknown000", "error", "The desktop connection failed while answering."));
+            // Every accepted frame is answered exactly once. A fault that escaped here left this request
+            // id unanswered: the helper stayed alive and the browser waited out its whole deadline.
+            reply = Serialize(BridgeFailure.FromException(TryReadId(json) ?? "unknown000", ex));
         }
         await replies.TryWriteAsync(reply);
     }
@@ -142,6 +148,13 @@ internal static class Program
         catch (Exception ex) when (ex is IOException or InvalidDataException or OperationCanceledException)
         {
             await replies.TryWriteAsync(Serialize(BridgeResponse.Fail(id, "error", "The browser message could not be processed.")));
+            return 1;
+        }
+        catch (Exception ex)
+        {
+            // Answer before exiting. An unhandled fault ended the process without a reply, and the
+            // browser learned only that the native host had exited.
+            await replies.TryWriteAsync(Serialize(BridgeFailure.FromException(id, ex)));
             return 1;
         }
     }
@@ -269,11 +282,20 @@ internal static class Program
         return Serialize(BridgeResponse.Fail(request.Id, "app-unavailable", "VESPER started but did not answer in time. Try again in a moment."));
     }
 
-    private static async Task<string?> TryRequestAsync(string pipe, string json, CancellationToken ct, bool bringReviewForward)
+    internal static async Task<string?> TryRequestAsync(string pipe, string json, CancellationToken ct, bool bringReviewForward)
     {
-        try { return await BridgePipe.RequestAsync(pipe, json, TimeSpan.FromMilliseconds(500), TimeSpan.FromMinutes(5), ct, bringReviewForward); }
+        NamedPipeClientStream client;
+        try { client = await BridgePipe.ConnectAsync(pipe, TimeSpan.FromMilliseconds(500), ct); }
         catch (TimeoutException) { return null; }
         catch (IOException) { return null; }
+
+        // Only a failed connection may start the desktop and retry. Once a pipe
+        // is connected, a failed exchange may have submitted a job already.
+        await using (client)
+        {
+            if (bringReviewForward) BridgePipe.AllowDesktopForeground(client);
+            return await BridgePipe.ExchangeAsync(client, json, TimeSpan.FromMinutes(5), ct);
+        }
     }
 
     // Concurrent session requests share one launch: the others wait for the same desktop instance.

@@ -15,6 +15,7 @@
 
   <ItemGroup>
     <ProjectReference Include="..\Vesper.Engine\Vesper.Engine.csproj" />
+    <InternalsVisibleTo Include="Vesper.Tests" />
   </ItemGroup>
 
 </Project>
