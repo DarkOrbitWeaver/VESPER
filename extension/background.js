@@ -1078,25 +1078,35 @@ function bestRefusal(results) {
 }
 
 const watchedTabs = new Map();
+const MEDIA_WATCH_KEY = 'vesperMediaWatches';
+let mediaWatchWrites = Promise.resolve();
+function saveMediaWatches() {
+  const snapshot = [...watchedTabs].map(([tab, watch]) => [tab, watch.expires]);
+  mediaWatchWrites = mediaWatchWrites.catch(()=>{}).then(() =>
+    chrome.storage.session.set({[MEDIA_WATCH_KEY]:snapshot})).catch(()=>{});
+  return mediaWatchWrites;
+}
 
 // Script-driven players may fetch manifests or full media from extensionless URLs.
 // Only recently active video tabs are watched; unrelated response types are discarded.
-function watchTabForManifests(tabId) {
-  if (!Number.isSafeInteger(tabId) || tabId < 0) return;
+function watchTabForManifests(tabId, expires = Date.now() + MANIFEST_WATCH_MS, restore = false) {
   const now = Date.now();
+  if (!Number.isSafeInteger(tabId) || tabId < 0 || !Number.isFinite(expires)
+      || expires <= now || expires > now + MANIFEST_WATCH_MS) return;
   for (const [id, watch] of watchedTabs) if (watch.expires <= now) unwatchTab(id);
   const existing = watchedTabs.get(tabId);
   if (existing) {
     clearTimeout(existing.timer);
-    existing.expires = now + MANIFEST_WATCH_MS;
+    existing.expires = expires;
     existing.timer = setTimeout(() => {
       if (watchedTabs.get(tabId) === existing) unwatchTab(tabId);
-    }, MANIFEST_WATCH_MS);
-    return;
+    }, expires - now);
+    return restore ? undefined : saveMediaWatches();
   }
   while (watchedTabs.size >= MAX_WATCHED_TABS) unwatchTab(watchedTabs.keys().next().value);
   const listener = details => {
-    if (details.tabId !== tabId || details.method !== 'GET') return;
+    if (details.tabId !== tabId || details.method !== 'GET' || details.incognito
+        || capturePaused === true || !(watchedTabs.get(tabId)?.expires > Date.now())) return;
     const type = (details.responseHeaders?.find(h => h.name.toLowerCase() === 'content-type')?.value || '').trim();
     const manifest = /mpegurl|dash\+xml/i.test(type);
     if (manifest) {
@@ -1118,15 +1128,16 @@ function watchTabForManifests(tabId) {
       { urls: ['http://*/*', 'https://*/*'], types: ['xmlhttprequest', 'other'], tabId }, ['responseHeaders']);
   } catch { return; }
   const redirectListener = details => {
-    if (details.tabId === tabId) observeMediaRedirect(details);
+    if (details.tabId === tabId && watchedTabs.get(tabId)?.expires > Date.now()) observeMediaRedirect(details);
   };
   try {
     chrome.webRequest.onBeforeRedirect.addListener(redirectListener,
       { urls: ['https://*/*'], types: ['xmlhttprequest', 'other'], tabId });
   } catch { /* ordinary media observation still works */ }
-  const watch = { listener, redirectListener, expires: now + MANIFEST_WATCH_MS };
-  watch.timer = setTimeout(() => { if (watchedTabs.get(tabId) === watch) unwatchTab(tabId); }, MANIFEST_WATCH_MS);
+  const watch = { listener, redirectListener, expires };
+  watch.timer = setTimeout(() => { if (watchedTabs.get(tabId) === watch) unwatchTab(tabId); }, expires - now);
   watchedTabs.set(tabId, watch);
+  return restore ? undefined : saveMediaWatches();
 }
 
 function unwatchTab(tabId) {
@@ -1136,6 +1147,19 @@ function unwatchTab(tabId) {
   clearTimeout(watch.timer);
   try { chrome.webRequest.onResponseStarted.removeListener(watch.listener); } catch { /* already gone */ }
   try { chrome.webRequest.onBeforeRedirect.removeListener(watch.redirectListener); } catch { /* already gone */ }
+  return saveMediaWatches();
+}
+
+async function restoreMediaWatches() {
+  const stored = (await chrome.storage.session.get(MEDIA_WATCH_KEY))[MEDIA_WATCH_KEY];
+  if (!Array.isArray(stored)) return;
+  if (await captureCanBegin()) {
+    for (const row of stored.slice(-MAX_WATCHED_TABS)) {
+      if (Array.isArray(row) && row.length === 2)
+        watchTabForManifests(row[0], row[1], true);
+    }
+  }
+  await saveMediaWatches();
 }
 
 async function loadObservedSources() {
@@ -1762,8 +1786,9 @@ chrome.webRequest.onResponseStarted.addListener(observeMediaResponse, {
 chrome.tabs.onUpdated.addListener((tabId, change) => {
   if (change.status === 'loading' && change.url) {
     void inTabOrder(tabId, async () => {
+      await mediaWatchesReady;
       forgetTab(tabId);                        // the page is gone; its sources go with it
-      unwatchTab(tabId);
+      await unwatchTab(tabId);
       clearMediaPrefetch(tabId);
       await chrome.storage.session.remove(`tab:${tabId}`);
       await clearBrowserChoicesForTab(tabId);
@@ -1773,8 +1798,9 @@ chrome.tabs.onUpdated.addListener((tabId, change) => {
   }
 });
 chrome.tabs.onRemoved.addListener(tabId => inTabOrder(tabId, async () => {
+  await mediaWatchesReady;
   forgetTab(tabId);
-  unwatchTab(tabId);
+  await unwatchTab(tabId);
   clearMediaPrefetch(tabId);
   await chrome.storage.session.remove(`tab:${tabId}`);
   await clearBrowserChoicesForTab(tabId);
@@ -2252,11 +2278,13 @@ async function independentObjectOptions(message, sender, page, player, missedPos
   const options=ranked.filter(item=>!(item.group||[item]).some(member=>matchesNeverCaptureHost({url:member.url,referrer:sender.url}))).slice(0,budget);
   const auth=await mediaAuthorization(page.href,sender,{userGesture:true,candidateUrls:options.flatMap(item=>(item.group||[item]).map(member=>member.url))});
   if((requireExact || options.some(item=>item.postDeclaration)) && !auth.authorized) return null;
+  const fingerprints=playbackWitnesses(message.playerResourceFingerprints);
   const checked=await verifyObservedSerial(options,{auth,pageUrl:page.href,title:message.title,tab,
-    deadline, trace, allowIndependentAlternatives:true,
+    deadline, trace, allowIndependentAlternatives:true,playbackFingerprints:fingerprints,
     expectedPlaybackDuration:player.durationSeconds,
     verificationScope: !auth.authorized && message.refresh !== true ? await formatScope(message,sender) : null},budget);
-  const usable=distinctVerifiedDeliveries(checked.filter(result=>independentMediaMatch(player,result.reply)),auth.authorized===true);
+  const usable=distinctVerifiedDeliveries(checked.filter(result=>independentMediaMatch(player,result.reply))
+    .sort((a,b)=>VesperMediaEvidence.manifestMatches(b.reply,fingerprints)-VesperMediaEvidence.manifestMatches(a.reply,fingerprints)),auth.authorized===true);
   trace?.('object-verification-finished', { verified:checked.length, compatible:usable.length });
   if(!usable.length) {
     const refusal=bestRefusal(checked);
@@ -2817,8 +2845,7 @@ async function playerOptions(message, sender) {
       const boundMatch = result => usableReply(result) && (exactResources.has(result.source.url)
         || result.source.group?.some(member => exactResources.has(member.url))
         || result.source.sliceEvidence?.every(member => exactResources.has(member.url))
-        || Number.isInteger(result.reply.data?.playbackMatches) && result.reply.data.playbackMatches > 0
-          && result.reply.data.playbackMatches <= fingerprints.size);
+        || VesperMediaEvidence.manifestMatches(result.reply,[...fingerprints])>0);
       const needsMore = !checked.some(usableReply) || fingerprints.size > 0 && !checked.some(boundMatch);
       if (!socialSite && needsMore && ranked.length > VERIFY_LIMIT && options.deadline - Date.now() >= 1000
           && !checked.some(result => SOCIAL_LOOKUP_STOPS.has(result.reply?.code)
@@ -2832,7 +2859,7 @@ async function playerOptions(message, sender) {
       if (socialRefusal && !checked.some(usableReply)) return browserFallback(socialRefusal.reply);
       const association = VesperMediaEvidence.associate({
         sources: checked, player, currentUrl: source?.href || '',
-        resources: [...resourceWitness], exactResources: [...exactResources], fragments: rankingFragments.map(fragment =>
+        resources: [...resourceWitness], exactResources: [...exactResources], playbackFingerprints:[...fingerprints], fragments: rankingFragments.map(fragment =>
           fragment.origin + '/' + fragment.parts.join('/')),
         scope: [tab, frame, sender.documentId].join(':'), playerKey: message.playerKey || 'player',
         generation: Number.isSafeInteger(message.generation) && message.generation > 0 ? message.generation : 1,
@@ -3246,7 +3273,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
       case 'media-element': {
         // Renew the bounded media response observer for a tab with a video.
-        if (message.watching === true && await captureCanBegin()) watchTabForManifests(sender.tab?.id);
+        await mediaWatchesReady;
+        if (message.watching === true && !sender.tab?.incognito && await captureCanBegin())
+          await watchTabForManifests(sender.tab?.id);
         return { ok: true };
       }
       case 'tab-state': {
@@ -3380,6 +3409,9 @@ async function openContextMedia(pageUrl, info, tab) {
 chrome.storage.onChanged.addListener((changes, areaName) => {
   if (areaName !== 'local' || changes.vesperPaused?.newValue !== true) return;
   mediaPrefetchCache.clear();
+  void mediaWatchesReady.then(async () => {
+    for (const tab of watchedTabs.keys()) await unwatchTab(tab);
+  }).catch(()=>{});
   // Forget pending cache ownership, but retain the in-flight budget until the requests settle.
   for (const key of mediaLookups.keys()) if (key.includes('|prefetch|')) mediaLookups.delete(key);
 });
@@ -3490,4 +3522,7 @@ async function flash(tabId, reply, frameId = 0) {
 // Chrome downloads
 
 importScripts('browser-downloads.js');
+// Restore only the bounded active-tab observation leases, not credentials or bodies.
+// The first wake event can precede asynchronous restoration; playback progress renews leases.
+const mediaWatchesReady = restoreMediaWatches().catch(()=>{});
 importScripts('browser-managed.js');

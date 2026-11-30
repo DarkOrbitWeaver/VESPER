@@ -3666,6 +3666,8 @@ test('playback membership can recover a correct manifest beyond the first usable
   const app = load({'media-source-options': message => {
     const reply = checkedSource(60);
     reply.data.playbackMatches = message.candidates[0].url === actual && message.playbackFingerprints?.includes(fingerprint) ? 1 : 0;
+    reply.data.playbackWitnesses=reply.data.playbackMatches?[fingerprint]:[];
+    reply.data.playbackCatalogueComplete=true;
     return reply;
   }});
   try {
@@ -4982,5 +4984,62 @@ test('a non-controlled object player can investigate a cross-CDN parent using th
     assert.equal(app.sent.filter(req=>req.type==='media-source-options').length,1);
     const selected=await app.message({...scope,type:'media-source-select',sourceChoice:options.data.sourceChoices[0].token},sender);
     assert.equal(selected.ok,true,JSON.stringify(selected));
+  }finally{app.stopWorker();}
+});
+
+test('active media observation leases survive worker restart without reviving expired or paused tabs',async()=>{
+  const sessionData={};
+  const first=load({}, {sessionData});
+  const sender={url:'https://example.test/watch',tab:{id:88},frameId:0,documentId:'lease-doc'};
+  try{
+    await first.message({type:'media-element',watching:true},sender);
+    assert.equal(sessionData.vesperMediaWatches[0][0],88);
+    const expiry=sessionData.vesperMediaWatches[0][1];
+    sessionData.vesperMediaWatches.push([89,Date.now()-10000],[90,Date.now()+86400000]);
+    first.stopWorker();
+    const next=load({}, {sessionData});
+    try{
+      await next.evaluate('mediaWatchesReady');
+      assert.deepEqual([...next.manifestWatchers.keys()],[88]);
+      assert.equal(sessionData.vesperMediaWatches[0][1],expiry,'restoration must not extend a lease');
+      const observe=next.manifestWatchers.get(88);
+      const now=Date.now(),url='https://unfamiliar.example/opaque?id=1';
+      await observe({url,tabId:88,frameId:0,documentId:sender.documentId,method:'GET',type:'xmlhttprequest',
+        statusCode:200,timeStamp:now,responseHeaders:responseHeaders({'Content-Type':'application/dash+xml'})});
+      assert.ok((await next.evaluate('tabState(88)')).sources.some(x=>x.url===url));
+      await next.evaluate('unwatchTab(88)');
+      await observe({url:url+'&later=1',tabId:88,frameId:0,documentId:sender.documentId,method:'GET',type:'xmlhttprequest',
+        statusCode:200,timeStamp:now,responseHeaders:responseHeaders({'Content-Type':'application/dash+xml'})});
+      assert.equal((await next.evaluate('tabState(88)')).sources.length,1);
+      assert.deepEqual(sessionData.vesperMediaWatches,[]);
+    }finally{next.stopWorker();}
+    sessionData.vesperMediaWatches=[[88,expiry]];
+    const paused=load({}, {sessionData,localData:{vesperPaused:true}});
+    try{
+      await paused.evaluate('mediaWatchesReady');
+      assert.equal(paused.manifestWatchers.size,0);
+      assert.deepEqual(sessionData.vesperMediaWatches,[]);
+    }finally{paused.stopWorker();}
+  }finally{first.stopWorker();}
+});
+
+test('independent acquisition passes playback fingerprints into native catalogue verification and prioritizes matched delivery',async()=>{
+  const page='https://example.test/watch',direct='https://cdn.example/independent.mp4',parent='https://catalog.example/current.mpd';
+  const now=Date.now(),sender={url:page,tab:{id:93},frameId:0,documentId:'independent-verified-parent'};
+  const digest=async url=>Buffer.from(await webcrypto.subtle.digest('SHA-256',new TextEncoder().encode(url))).toString('hex');
+  const fingerprints=[await digest(direct),await digest(parent),...Array.from({length:22},(_,i)=>i.toString(16).padStart(64,'0'))];
+  const app=load({'media-source-options':req=>req.candidates[0].url===parent?parentReply(fingerprints):checkedSource(61)});
+  try{
+    for(const [url,mime] of [[direct,'video/mp4'],[parent,'application/dash+xml']])
+      await app.onMedia({url,tabId:93,frameId:0,documentId:sender.documentId,method:'GET',type:'xmlhttprequest',
+        statusCode:200,timeStamp:now,responseHeaders:responseHeaders({'Content-Type':mime,'Content-Length':'500000'})});
+    const result=await app.message({type:'media-options',pageUrl:page,playerPageUrl:page,playerUrl:'blob:https://example.test/player',
+      playerKey:'player-1',generation:1,mediaChangedAt:now,playerHasMedia:true,multiplePlayers:false,serviceWorkerPlayback:true,
+      playerFacts:{durationSeconds:61,height:720,kind:'video'},playerResourceFingerprints:fingerprints},sender);
+    assert.equal(result.ok,true,JSON.stringify(result));
+    assert.equal(result.data.sourceChoices.length,2);
+    assert.ok(app.sent.filter(req=>req.type==='media-source-options').every(req=>req.playbackFingerprints.length===24));
+    assert.equal(app.evaluate('sourceSelections.get('+JSON.stringify(result.data.sourceChoices[0].token)+').url'),parent);
+    assert.equal(result.data.sourceChoices[0].requiresConfirmation,true);
   }finally{app.stopWorker();}
 });

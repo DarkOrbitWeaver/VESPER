@@ -119,12 +119,26 @@ globalThis.VesperMediaEvidence = (() => {
 
   // A graph is constructed for one picker request, never persisted across
   // documents. Edges are evidence, not download authority.
-  function associate({ sources, player = {}, currentUrl = '', resources = [], exactResources = [], fragments = [],
+  // A count is not a playback identity. Rank only catalogue witnesses that
+  // the native verifier actually matched against this request's append evidence.
+  function manifestMatches(reply, fingerprints) {
+    const data = reply?.data;
+    if (!reply?.ok || data?.playbackCatalogueComplete !== true || !Array.isArray(data.playbackWitnesses)
+        || data.playbackWitnesses.length < 1 || data.playbackWitnesses.length > 24
+        || data.playbackMatches !== data.playbackWitnesses.length) return 0;
+    const expected = new Set(Array.isArray(fingerprints) ? fingerprints.slice(0,24) : []);
+    const actual = new Set(data.playbackWitnesses);
+    return actual.size === data.playbackWitnesses.length
+      && [...actual].every(value=>typeof value==='string' && /^[a-f0-9]{64}$/.test(value) && expected.has(value))
+      ? actual.size : 0;
+  }
+
+  function associate({ sources, player = {}, currentUrl = '', resources = [], exactResources = [], fragments = [], playbackFingerprints = [],
     scope = 'picker', playerKey = 'player', generation = 1, worker = false } = {}) {
     const list = Array.isArray(sources) ? sources.slice(0, 32) : [];
     const observed = new Set(Array.isArray(resources) ? resources.slice(0, 12) : []);
     const bound = new Set(Array.isArray(exactResources) ? exactResources.slice(0, 32) : []);
-    const paths = new Set(Array.isArray(fragments) ? fragments.slice(0, 16) : []);
+    const paths = new Set(Array.isArray(fragments) ? fragments.slice(0, 24) : []);
     const parse = value => {
       try {
         const url = new URL(value);
@@ -161,8 +175,8 @@ globalThis.VesperMediaEvidence = (() => {
         const hits = distinctive ? fragmentPaths.filter(path => path.startsWith(url.origin + dir)).length : 0;
         if (hits) edges.push({ kind: 'segment-family', weight: Math.min(6, hits * 2) });
       }
-      const memberships = entry.reply?.data?.playbackMatches;
-      if (entry.reply?.ok === true && Number.isInteger(memberships) && memberships > 0 && memberships <= 12)
+      const memberships = manifestMatches(entry.reply, playbackFingerprints);
+      if (memberships > 0)
         edges.push({ kind: 'manifest-segment', weight: Math.min(30, 12 + 3 * memberships) });
       const match = score(player, facts);
       if (match) edges.push({ kind: 'media-facts', weight: match });
@@ -197,5 +211,5 @@ globalThis.VesperMediaEvidence = (() => {
       ? nodes.find(node => node.index === decision.selected)?.entry || null : null };
   }
 
-  return { mediaFacts, playerFacts, score, trackLabel, matchesPlayback, associate };
+  return { mediaFacts, playerFacts, score, trackLabel, matchesPlayback, manifestMatches, associate };
 })();

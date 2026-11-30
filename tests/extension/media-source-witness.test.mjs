@@ -346,10 +346,15 @@ test('media evidence graph ranks without confusing duration or directory with as
   vm.runInContext(script('vesper-evidence-graph'), context);
   vm.runInContext(script('media-evidence'), context);
   const graph = context.VesperMediaEvidence;
-  const entry = (url, matches) => ({source:{url},reply:{ok:true,data:{duration:60,playbackMatches:matches,choices:[{height:720,hasVideo:true}]}}});
+  const witnesses=Array.from({length:24},(_,i)=>i.toString(16).padStart(64,'0'));
+  const entry = (url, matches, proof=[]) => ({source:{url},reply:{ok:true,data:{duration:60,playbackMatches:matches,
+    playbackCatalogueComplete:true,playbackWitnesses:proof,choices:[{height:720,hasVideo:true}]}}});
   const unrelated = entry('https://cdn.test/nearby.mpd',0);
-  const actual = entry('https://cdn.test/unfamiliar.mpd',2);
-  const result = graph.associate({sources:[unrelated,actual],player:{durationSeconds:60,height:720}});
+  const actual = entry('https://cdn.test/unfamiliar.mpd',24,witnesses);
+  const result = graph.associate({sources:[unrelated,actual],player:{durationSeconds:60,height:720},playbackFingerprints:witnesses});
+  for(const bad of [entry('https://cdn.test/count.mpd',24),entry('https://cdn.test/foreign.mpd',1,['f'.repeat(64)]),
+    entry('https://cdn.test/duplicate.mpd',2,[witnesses[0],witnesses[0]])])
+    assert.equal(graph.manifestMatches(bad.reply,witnesses),0);
   assert.equal(result.nodes[0].entry,actual);
   assert.ok(result.nodes[0].edges.some(edge=>edge.kind==='manifest-segment'));
   assert.equal(result.selected,null);

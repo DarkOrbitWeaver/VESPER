@@ -1139,12 +1139,18 @@
       'seeking', 'ended', 'emptied', 'loadstart', 'encrypted']) {
       target.addEventListener(type, onMediaEvent, { capture: true, passive: true, signal });
     }
-    if (feedPage) target.addEventListener('timeupdate', onMediaEvent, { capture: true, passive: true, signal });
+    target.addEventListener('timeupdate', onMediaEvent, { capture: true, passive: true, signal });
   }
 
   function onMediaEvent({ type, target: player }) {
     if (!alive() || !(player instanceof HTMLMediaElement)) return;
     if (type === 'timeupdate') {
+      // A long playing video can outlive the extension worker or its watch lease.
+      // The existing announcement throttle limits renewal to once per minute.
+      if (player === video && !player.paused && !player.ended && !document.hidden
+          && !butterflyHidden() && !player.mediaKeys && !protectedVideos.has(player))
+        announceVideoElement();
+      if (!feedPage) return;
       // A feed can keep playing after its last layout/playing notification.
       // Reconcile only while the companion is missing, on actual playback
       // progress, with a per-player throttle. No polling or network probes.
