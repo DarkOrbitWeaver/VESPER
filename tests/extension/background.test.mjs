@@ -5443,3 +5443,40 @@ test('multi-player pages and attached objects admit only anonymously verified cu
     }finally{app.stopWorker();}
   }
 });
+
+test('ordinary multi-player object discovery prefers anonymous sample matches over nearby lookalikes',async()=>{
+  const page='https://video.example/watch',now=Date.now(),sender={url:page,tab:{id:230},frameId:0,documentId:'ordinary-payload'};
+  const actual='https://cdn.example/actual.mp4',other='https://cdn.example/other.mp4';
+  const hashes=['a'.repeat(64),'b'.repeat(64)];
+  for(const mode of ['matched','attached','foreign','one-sample','changed']){
+    const app=load({'media-source-options':req=>{
+      const reply=checkedSource(61);
+      if(mode!=='foreign'&&req.candidates[0].url===actual&&req.playbackPayloadFingerprints?.length===2)
+        reply.data.playbackVideoSamples=mode==='one-sample'?hashes.slice(0,1):hashes;
+      return reply;
+    },'media-select':{ok:true}}, {prefs:{useSignIn:true},signInPermission:true});
+    try{
+      for(const url of [other,actual])await app.onMedia({url,tabId:230,frameId:0,documentId:sender.documentId,method:'GET',statusCode:200,type:'xmlhttprequest',
+        timeStamp:now,responseHeaders:responseHeaders({'Content-Type':'video/mp4','Content-Length':'500000'})});
+      const attached=mode==='attached';
+      const scope={pageUrl:page,playerPageUrl:page,playerUrl:attached?'':'blob:https://video.example/player',playerKey:'player-1',generation:1,
+        mediaChangedAt:now,playerHasMedia:true,multiplePlayers:!attached,playerFacts:{durationSeconds:61,height:720,kind:'video'},playerPayloadFingerprints:hashes};
+      const result=await app.message({...scope,type:'media-options'},sender);
+      const matched=mode!=='foreign'&&mode!=='one-sample';
+      assert.equal(result.ok,matched,JSON.stringify(result));
+      assert.ok(app.sent.filter(req=>req.type==='media-source-options').every(req=>!req.authorized&&!req.mediaAuth&&!req.hostCredentials));
+      if(!matched)continue;
+      assert.equal(result.data.sourceChoices.length,1);
+      const choice=result.data.sourceChoices[0];
+      assert.equal(choice.payloadSampleMatch,true);
+      assert.equal(choice.requiresConfirmation,true);
+      assert.equal(app.evaluate('sourceSelections.get('+JSON.stringify(choice.token)+').url'),actual);
+      const selected=await app.message({...scope,type:'media-source-select',sourceChoice:choice.token},sender);
+      assert.equal(selected.ok,true,mode);
+      const submitted=await app.message({...scope,type:'media-select',mediaSession:selected.data.mediaSession,formatChoice:0,mode:'download',
+        playerPayloadFingerprints:mode==='changed'?[]:hashes},sender);
+      assert.equal(submitted.ok,mode!=='changed',mode);
+      assert.equal(app.sent.some(req=>req.type==='media-select'),mode!=='changed',mode);
+    }finally{app.stopWorker();}
+  }
+});

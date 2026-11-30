@@ -2583,7 +2583,9 @@ async function playerOptions(message, sender) {
     message.manifestOnPlayer === true, message.workerMediaSource === true, mutedLoop, message.multiplePlayers === true, message.mediaChangedAt].join('|');
   const partialFingerprints = binding && !source && message.generation > 0 && sender.documentId
     ? playbackWitnesses(message.playerPartialFingerprints).filter(digest => playbackFingerprints.includes(digest)) : [];
-  const lookupKey = [playerScope, playbackFingerprints.join(','), partialFingerprints.join(','), JSON.stringify(playerPaths)].join('|');
+  const playbackPayloadFingerprints = binding && !source && message.generation > 0 && sender.documentId
+    ? playbackWitnesses(message.playerPayloadFingerprints,16) : [];
+  const lookupKey = [playerScope, playbackFingerprints.join(','), partialFingerprints.join(','), JSON.stringify(playerPaths), playbackPayloadFingerprints.join(',')].join('|');
   const verificationScope = !auth.authorized && !message.refresh && binding && sender.documentId
     && Number.isInteger(message.generation) && message.generation > 0 ? playerScope : null;
   if (message.refresh === true && message.prefetch !== true) mediaPrefetchCache.delete(lookupKey);
@@ -2709,6 +2711,20 @@ async function playerOptions(message, sender) {
       || identity.startsWith('bilibili:')
       || identity.startsWith('instagram:') && ['reel', 'reels'].includes(VesperPlayerSource.instagramPost(page.pathname.split('/').filter(Boolean))?.kind));
     postBound = Boolean(singleVideo);
+    // Ordinary object playback needs the same sample-only admission as a
+    // controlled player. Nearby lookalikes are not evidence of the selected
+    // program, and must not receive browser credentials merely for a probe.
+    if (!prefetch && binding && !specificIdentity && !source && !manifest
+        && !exactResources.size && !playerFragments.length && !message.playerSampleFingerprints?.length
+        && (message.multiplePlayers === true || attachedObjectEvidence(message))
+        && (/^blob:/i.test(message.playerUrl || '') || attachedObjectEvidence(message))
+        && message.workerMediaSource !== true && playerActiveOrLoaded && player.durationSeconds
+        && player.live !== true && playbackPayloadFingerprints.length >= 2) {
+      if (!(await refreshNeverCaptureHosts()) || matchesNeverCaptureHost({url:page.href,referrer:sender.url}))
+        return {ok:false,code:'blocked',message:'VESPER could not confirm that this site permits native acquisition.'};
+      return await independentFallback() || {ok:false,code:'no-reusable-source',
+        message:'No observed media could be matched to the selected player.'};
+    }
     const observedRange = matching && isRangedMediaCandidate(matching) && !isWholeDirectSource(matching);
     if (observedRange) possibleSources.unshift(matching);
     candidateCount = possibleSources.length;

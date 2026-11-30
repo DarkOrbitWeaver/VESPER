@@ -1248,6 +1248,36 @@ test('a hidden butterfly has no layout watchers unless an explicit picker is ope
   assert.equal(observed, 1);
 });
 
+test('resource association indexes eligible players once per media batch and never binds duplicates', () => {
+  const content=source('content'),start=content.indexOf('  function watchMediaResources(');
+  const end=content.indexOf('  function announceVideoElement(',start);
+  const unique='https://cdn.example/a.mp4',duplicate='https://cdn.example/b.mp4',unknown='https://cdn.example/c.mp4';
+  const players=[{key:'a',src:unique},{key:'b',src:duplicate},{key:'c',src:duplicate},
+    {key:'detached',src:unique,isConnected:false},{key:'unloaded',src:unique,readyState:0,paused:true}]
+    .map(p=>({isConnected:true,readyState:4,paused:false,...p}));
+  let reads=0,callback;
+  const recorded=[];
+  const http=value=>new URL(value);
+  const context=vm.createContext({nearby:new Set(players),alive:()=>true,resourceObserver:null,
+    PerformanceObserver:class {constructor(fn){callback=fn;}observe(){}},
+    VesperPlayerSource:{http},VesperIntelligence:{http,sourceKind:(_url,mime)=>mime==='video/mp4'?'direct':'unknown'},
+    playerSource:player=>{reads++;return player.src;},rememberFragment(){},
+    evidenceKey:player=>player.key,mediaLedger:{record:value=>recorded.push(value)},location:{origin:'https://example.test'},
+    performance:{timeOrigin:1000}});
+  const watch=vm.runInContext(content.slice(start,end)+'\nwatchMediaResources;',context);
+  watch();
+  const entry=(name,contentType='video/mp4')=>({name,contentType,entryType:'resource',initiatorType:'fetch',startTime:1});
+  callback({getEntries:()=>[entry('https://cdn.example/image.png','image/png')]});
+  assert.equal(reads,0);
+  callback({getEntries:()=>[entry(unique),entry(duplicate),entry(unknown),entry(unique)]});
+  assert.equal(reads,3,'one URL read for each eligible player, not each resource');
+  assert.deepEqual(recorded.map(row=>row.playerKey),['a',null,null,'a']);
+  players[1].src=unknown;
+  callback({getEntries:()=>[entry(duplicate)]});
+  assert.equal(reads,6);
+  assert.equal(recorded.at(-1).playerKey,'c','the index is local to each batch');
+});
+
 test('a feed player can become visible before its intersection notification arrives', () => {
   const content = source('content');
   const start = content.indexOf('  function visiblePlayer(');

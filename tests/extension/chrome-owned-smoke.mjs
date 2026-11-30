@@ -23,6 +23,9 @@ const captureRaceTest = process.env.VESPER_CAPTURE_RACE_TEST === '1';
 const playerRaceTest = process.env.VESPER_PLAYER_RACE_TEST === '1';
 // Opt-in matched renderer workload; run independently of capture/native tests.
 const feedPerformanceTest = process.env.VESPER_FEED_PERFORMANCE_TEST === '1';
+const feedPerformanceRounds = Number(process.env.VESPER_FEED_PERFORMANCE_ROUNDS || 1);
+if (feedPerformanceTest && (!Number.isSafeInteger(feedPerformanceRounds) || feedPerformanceRounds < 1 || feedPerformanceRounds > 60))
+  throw new Error('VESPER_FEED_PERFORMANCE_ROUNDS must be an integer from 1 to 60.');
 const nativeDownloadFolder = process.env.VESPER_TEST_DOWNLOAD_FOLDER
   ? resolve(process.env.VESPER_TEST_DOWNLOAD_FOLDER) : null;
 const nativeDataDirectory = process.env.VESPER_TEST_DATA_DIRECTORY
@@ -192,8 +195,9 @@ async function main() {
             card.innerHTML = i < 2 ? '<video src="/player.webm" autoplay muted loop></video><section></section>' : '<section></section>';
             feed.append(card);
           }
-          window.runFeed = async () => {
+          window.runFeed = async (round=0) => {
             const gaps=[], longTasks=[];
+            let recycledPlayers=0;
             const observer = new PerformanceObserver(list => longTasks.push(...list.getEntries().map(e=>e.duration)));
             observer.observe({type:'longtask'});
             let previous=performance.now();
@@ -201,11 +205,18 @@ async function main() {
             for (let i=0;i<120;i++) {
               await new Promise(requestAnimationFrame);
               const t=performance.now(); gaps.push(t-previous); previous=t;
+              // Recycled feed cards change the actual media element, not just its surrounding text.
+              if (${feedPerformanceRounds} > 1 && i%30===0) {
+                const old=feed.children[(i/30)%2].querySelector('video');
+                const replacement=old.cloneNode();
+                old.replaceWith(replacement);
+                recycledPlayers++;
+              }
               const section=feed.children[i%12].querySelector('section');
               const parent=document.createElement('div'); section.replaceChildren(parent);
               for(let j=0;j<8;j++){
                 const child=document.createElement('div');parent.append(child);
-                child.innerHTML='<span><a href="/post/'+i+'">post</a></span>'.repeat(8);
+                child.innerHTML='<span><a href="/post/'+(round*120+i)+'">post</a></span>'.repeat(8);
               }
               scrollTo(0, (i%24)*120);
             }
@@ -213,7 +224,9 @@ async function main() {
             observer.disconnect();
             gaps.sort((a,b)=>a-b);
             return {elapsedMs:performance.now()-started,frames:gaps.length,p95FrameMs:gaps[Math.floor(gaps.length*.95)],
-              maxFrameMs:gaps.at(-1),longTasks:longTasks.length,longTaskMs:longTasks.reduce((a,b)=>a+b,0)};
+              maxFrameMs:gaps.at(-1),longTasks:longTasks.length,longTaskMs:longTasks.reduce((a,b)=>a+b,0),
+              maxLongTaskMs:Math.max(0,...longTasks),recycledPlayers,
+              playingVideos:[...document.querySelectorAll('video')].filter(v=>v.readyState>=2&&!v.paused&&v.currentTime>0).length};
           };
         </script>`);
       return;
@@ -669,8 +682,16 @@ async function main() {
         await browser.send('Performance.enable', {}, session);
         const before = await metrics();
         const cpuBefore = (await browser.send('SystemInfo.getProcessInfo')).processInfo;
-        const run = await browser.send('Runtime.evaluate', { expression: 'runFeed()', awaitPromise:true,returnByValue:true }, session);
-        assert.ok(!run.exceptionDetails, 'Feed workload failed.');
+        const rounds=[];
+        for(let round=0;round<feedPerformanceRounds;round++) {
+          // Bound each CDP evaluation independently; a long single evaluation would
+          // be limited by the smoke connection's ordinary request deadline.
+          const run=await browser.send('Runtime.evaluate',{expression:`runFeed(${round})`,awaitPromise:true,returnByValue:true},session);
+          assert.ok(!run.exceptionDetails,'Feed workload failed.');
+          assert.equal(run.result.value.playingVideos,2,'Recycled players did not resume playback.');
+          const sample=await metrics();
+          rounds.push({...run.result.value,heapBytes:sample.JSHeapUsedSize});
+        }
         const after = await metrics();
         const cpuAfter = (await browser.send('SystemInfo.getProcessInfo')).processInfo;
         const cpuSeconds = {};
@@ -683,7 +704,12 @@ async function main() {
         await browser.send('Page.navigate',{url:'about:blank'},session);
         await delay(300);
         const afterNavigation=await metrics();
-        perfResults.push({mode,...run.result.value,cpuSeconds,
+        const total = key => rounds.reduce((sum,round)=>sum+round[key],0);
+        const peak = key => Math.max(...rounds.map(round=>round[key]));
+        perfResults.push({mode,rounds:rounds.length,elapsedMs:total('elapsedMs'),frames:total('frames'),
+          worstRoundP95FrameMs:peak('p95FrameMs'),maxFrameMs:peak('maxFrameMs'),longTasks:total('longTasks'),
+          longTaskMs:total('longTaskMs'),maxLongTaskMs:peak('maxLongTaskMs'),recycledPlayers:total('recycledPlayers'),
+          peakSampledHeapBytes:peak('heapBytes'),roundMetrics:rounds,cpuSeconds,
           taskMs:(after.TaskDuration-before.TaskDuration)*1000,
           scriptMs:(after.ScriptDuration-before.ScriptDuration)*1000,
           layoutMs:(after.LayoutDuration-before.LayoutDuration)*1000,

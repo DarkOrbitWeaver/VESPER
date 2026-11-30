@@ -831,7 +831,9 @@
     try {
       resourceObserver = new PerformanceObserver(list => {
         if (!nearby.size || !alive()) return;
-        const players = [...nearby].filter(el => el.isConnected && (el.readyState >= 1 || !el.paused));
+        // Only build the exact player index when this batch actually has media.
+        // A feed can report many unrelated resources per callback.
+        let playerByUrl;
         for (const entry of list.getEntries().slice(-24)) {
           if (entry.entryType !== 'resource'
               || !['fetch', 'xmlhttprequest', 'video', 'audio', 'other'].includes(entry.initiatorType)) continue;
@@ -842,9 +844,16 @@
               && /^(?:video|audio)\/|mp2t/i.test(mime))) rememberFragment(url, entry);
           if (!url || kind === 'fragment'
               || kind === 'unknown' && !['video', 'audio'].includes(entry.initiatorType)) continue;
-          const matchingPlayers = players.filter(el => VesperPlayerSource.http(playerSource(el))?.href === url);
+          if (!playerByUrl) {
+            playerByUrl = new Map();
+            for (const el of nearby) {
+              if (!el.isConnected || el.readyState < 1 && el.paused) continue;
+              const current = VesperPlayerSource.http(playerSource(el))?.href;
+              if (current) playerByUrl.set(current, playerByUrl.has(current) ? null : el);
+            }
+          }
           // Being the sole playing element does not bind all fetches on the page to it.
-          const player = matchingPlayers.length === 1 ? matchingPlayers[0] : null;
+          const player = playerByUrl.get(url) || null;
           const start = Number.isFinite(entry.startTime) && entry.startTime >= 0
             ? performance.timeOrigin + entry.startTime : null;
           if (!Number.isFinite(start)) continue;
