@@ -817,3 +817,12 @@ test('transparent active video on a visible composited feed card retains its But
     assert.equal(h.sentMessages.filter(m => m.type === 'media-options').length, 0, 'presentation must not initiate acquisition');
   }
 });
+test('fresh parent evidence keeps the newest twelve append witnesses',async()=>{
+  const h=makeContentHarness();
+  const v=new h.Video({src:'blob:https://www.tiktok.com/append',currentSrc:'blob:https://www.tiktok.com/append',readyState:4});
+  const now=Date.now(), rows=Array.from({length:24},(_,i)=>({path:'https://cdn.test/part'+i,seen:now-24000+i*1000,fingerprint:i.toString(16).padStart(64,'0')}));
+  v.dispatchEvent=event=>{if(event.type==='vesper-media-provenance-request')v.setAttribute('data-vesper-media-provenance',JSON.stringify({paths:rows,tracks:[]}));return true;};
+  const evidence=h.context.testWitness(v,{src:v.currentSrc,srcObject:v.srcObject,changedAt:now-25000});
+  assert.equal(evidence.fingerprints.length,24);
+  assert.deepEqual([...evidence.recent],rows.slice(-12).reverse().map(row=>row.fingerprint));
+});

@@ -805,7 +805,7 @@
       const fingerprints = [...new Set(valid.map(item => item.fingerprint).filter(v => typeof v === 'string' && /^[a-f0-9]{64}$/.test(v)))];
       const tracks = Array.isArray(data.tracks) ? data.tracks.slice(0, 4) : [];
       const cutoff = Math.max(now - 120_000, binding.changedAt - 2000);
-      const recent = [...new Set(valid.filter(item=>item.seen>=cutoff).map(item=>item.fingerprint)
+      const recent = [...new Set(valid.filter(item=>item.seen>=cutoff).sort((a,b)=>b.seen-a.seen).map(item=>item.fingerprint)
         .filter(value=>typeof value==='string' && /^[a-f0-9]{64}$/.test(value)))].slice(0,12);
       const partial = [...new Set(valid.filter(item => item.fragmentOnly === true).map(item => item.fingerprint)
         .filter(value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)))];
@@ -3430,7 +3430,8 @@
     if (message?.type === 'vesper-probe-current') {
       const same = panelMedia && message.attempt && panelMedia.attempt === message.attempt
         && panelMedia.playerKey === message.playerKey && panelMedia.generation === message.generation
-        && isCurrentRequest(panelRequest) && !document.hidden && serviceWorkerPlayback(panelMedia.player)
+        && isCurrentRequest(panelRequest) && !document.hidden
+        && serviceWorkerPlayback(panelMedia.player) === (message.controlled === true)
         && !workerMediaSource(panelMedia.player);
       const fresh = same ? freshParentEvidence(panelMedia.player).playerResourceFingerprints : [];
       sendResponse({ok:Array.isArray(message.witnesses)&&message.witnesses.slice(0,12).some(value=>fresh.includes(value))});

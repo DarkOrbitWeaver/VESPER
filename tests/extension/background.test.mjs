@@ -4937,3 +4937,50 @@ test('one retained fragment is not an original file fallback after native discov
     assert.equal(app.sent.some(m=>m.type==='media-source-options'),false);
   }finally{app.stopWorker();}
 });
+
+test('an unusable standalone response does not consume the parent-catalogue recovery route',async()=>{
+  const direct='https://media.example/observed.mp4';
+  const parent='https://catalog.example/video.mpd';
+  const digest=Buffer.from(await webcrypto.subtle.digest('SHA-256',new TextEncoder().encode(direct))).toString('hex');
+  for(const mode of ['structural','mismatch','long-playback','site-refused','protected','expired-parent','stale-player']){
+    const {app,scope,sender,add}=parentFixture({'media-source-options':req=>{
+      if(req.candidates[0].url===parent)return parentReply();
+      if(mode==='mismatch')return checkedSource(2);
+      return {ok:false,code:mode==='site-refused'||mode==='protected'?mode:'no-media'};
+    },'media-select':{ok:true}},()=>mode!=='stale-player');
+    try{
+      if(mode==='long-playback')scope.mediaChangedAt-=5*60_000;
+      const manifest=mode==='expired-parent'?parent+'?expires=1600000000':parent;
+      await add(manifest,'dash');
+      scope.playerResourceFingerprints=[digest,'1'.repeat(64)];
+      scope.recentAppendFingerprints=['1'.repeat(64)];
+      await app.onMedia({url:direct,tabId:221,frameId:0,documentId:sender.documentId,method:'GET',statusCode:200,type:'xmlhttprequest',
+        timeStamp:Date.now(),responseHeaders:responseHeaders({'Content-Type':'video/mp4','Content-Length':'500000'})});
+      const reply=await app.message({...scope,type:'media-options'},sender);
+      const probes=app.sent.filter(req=>req.type==='media-source-options');
+      const allowed=['structural','mismatch','long-playback'].includes(mode);
+      assert.equal(!!reply.data?.sourceChoices?.[0]?.requiresPlaybackWitness,allowed,mode+': '+JSON.stringify(reply));
+      assert.deepEqual(probes.map(r=>r.candidates[0].url),allowed?[direct,parent]:[direct],mode);
+      if(allowed){
+        const selected=await app.message({...scope,type:'media-source-select',sourceChoice:reply.data.sourceChoices[0].token},sender);
+        assert.equal(selected.ok,true,mode);
+      }
+    }finally{app.stopWorker();}
+  }
+});
+
+test('a non-controlled object player can investigate a cross-CDN parent using the same current append proof',async()=>{
+  const {app,scope,sender,add}=parentFixture({'media-options':{ok:false,code:'no-media'},'media-source-options':()=>parentReply()},message=>message.controlled===false);
+  try{
+    scope.serviceWorkerPlayback=false;
+    scope.pageUrl=scope.playerPageUrl=sender.url='https://x.com/home';
+    scope.playerUrl='blob:https://x.com/fixture';
+    await add('https://lists.example/path/main.m3u8');
+    const options=await app.message({...scope,type:'media-options'},sender);
+    assert.equal(options.ok,true,JSON.stringify(options));
+    assert.equal(options.data.sourceChoices[0].requiresPlaybackWitness,true);
+    assert.equal(app.sent.filter(req=>req.type==='media-source-options').length,1);
+    const selected=await app.message({...scope,type:'media-source-select',sourceChoice:options.data.sourceChoices[0].token},sender);
+    assert.equal(selected.ok,true,JSON.stringify(selected));
+  }finally{app.stopWorker();}
+});

@@ -488,7 +488,7 @@ async function pinnedObjectEvidence(selection) {
 
 function recentParents(sources, documentId, frame, changedAt, now) {
   return sources.filter(item=>item.documentId===documentId&&(item.frameId??0)===frame
-    && ['hls','dash'].includes(item.kind)&&item.seen>=Math.max(now-120000,changedAt-15000)
+    && ['hls','dash'].includes(item.kind)&&item.seen>=Math.max(now-sourceLifetime(item),changedAt-15000)
     && item.seen<=now+1000&&(VesperEvidenceGraph.expiresAt(item.url)??Infinity)>now);
 }
 const parentSetDigest = sources => evidenceDigest(JSON.stringify(sources.map(item=>
@@ -2050,9 +2050,10 @@ function independentMediaMatch(player, reply) {
 // Search only observed parent manifests. Native parsing must enumerate every
 // segment of each competing single-rendition catalogue and establish a unique
 // edge back to a recent append witness. Never authorize an opaque worker.
-async function recoverObservedParent(message,sender,page,player,state,trace) {
-  if(message.serviceWorkerPlayback!==true || message.workerMediaSource===true
-      || VesperPlayerSource.http(message.playerUrl) || !player.kind || !diagnosticCaseId(message.attempt)) return null;
+async function recoverObservedParent(message,sender,page,player,state,trace,deadline=Date.now()+VERIFY_DEADLINE_MS) {
+  if(message.workerMediaSource===true
+      || VesperPlayerSource.http(message.playerUrl) || !player.kind || !diagnosticCaseId(message.attempt)
+      || Date.now()>=deadline) return null;
   const witnesses=playbackWitnesses(message.recentAppendFingerprints,12);
   if(!witnesses.length)return null;
   const tab=sender.tab.id,frame=sender.frameId??0,changedAt=message.mediaChangedAt;
@@ -2065,7 +2066,7 @@ async function recoverObservedParent(message,sender,page,player,state,trace) {
     let timer;
     try{
       const reply=await Promise.race([chrome.tabs.sendMessage(tab,{type:'vesper-probe-current',attempt:message.attempt,
-        generation:message.generation,playerKey:message.playerKey,witnesses},{documentId:sender.documentId,frameId:frame}),
+        generation:message.generation,playerKey:message.playerKey,witnesses,controlled:message.serviceWorkerPlayback===true},{documentId:sender.documentId,frameId:frame}),
         new Promise(resolve=>{timer=setTimeout(()=>resolve(null),750)})]);
       return reply?.ok===true;
     }catch{return false;}finally{clearTimeout(timer);}
@@ -2075,7 +2076,7 @@ async function recoverObservedParent(message,sender,page,player,state,trace) {
   let checked,stop;
   try{
     checked=await verifyObservedSerial(parents,{auth:{},pageUrl:page.href,title:message.title,tab,
-      deadline:Date.now()+VERIFY_DEADLINE_MS,trace,stillCurrent,playbackFingerprints:witnesses,
+      deadline,trace,stillCurrent,playbackFingerprints:witnesses,
       verificationScope:message.refresh!==true?await formatScope(message,sender):null},2);
     stop=checked.find(row=>SOCIAL_LOOKUP_STOPS.has(row.reply?.code)||row.reply?.code==='expired-selection')?.reply;
   }finally{parentGovernor.settle({ticket:admission.ticket,code:stop?.code??(checked?.every(row=>row.reply?.ok)?'ok':undefined),
@@ -2092,7 +2093,7 @@ async function recoverObservedParent(message,sender,page,player,state,trace) {
   return {ok:true,data:{title:message.title,sourceChoices:rememberSourceSelections([{...source,verified:reply,parentWitnesses:proof}],{
     identity:VesperPlayerSource.identity(page.href),tab,frame,documentId:sender.documentId,generation:message.generation,playerKey:message.playerKey,
     playerUrl:message.playerUrl||'',playerFacts:player,title:message.title,signed:false,independentObject:true,independentDirect:false,
-    independentControlled:true,independentSinglePlayer:false,independentWorker:false,parentSet,parentChangedAt:changedAt
+    independentControlled:message.serviceWorkerPlayback===true,independentSinglePlayer:false,independentWorker:false,parentSet,parentChangedAt:changedAt
   })}};
 }
 
@@ -2236,16 +2237,40 @@ async function independentObjectOptions(message, sender, page, player, missedPos
       .sort((a,b)=>b.priority-a.priority || b.preference-a.preference || a.index-b.index).map(row=>row.item);
   }
   trace?.('independent-probe-budget', { ranked:ranked.length, budget:VERIFY_LIMIT, eligible:Math.min(ranked.length,VERIFY_LIMIT) });
-  const options=ranked.filter(item=>!(item.group||[item]).some(member=>matchesNeverCaptureHost({url:member.url,referrer:sender.url}))).slice(0,VERIFY_LIMIT);
+  const deadline=Date.now()+VERIFY_DEADLINE_MS;
+  // Preserve room for a stronger catalogue investigation when standalone
+  // candidates are structurally unusable. Never repeat a probed parent or
+  // continue after a policy/authorization refusal.
+  const parents=!requireExact && !direct && !message.workerMediaSource && diagnosticCaseId(message.attempt)
+    && playbackWitnesses(message.recentAppendFingerprints,12).length
+    ? recentParents(state.sources,sender.documentId,frame,changedAt,now) : [];
+  const reserve=parents.length>0 && parents.length<=2
+    && parents.every(parent=>!parent.conflictingValidator && !matchesNeverCaptureHost({url:parent.url,referrer:sender.url})
+      && !ranked.some(item=>(item.group||[item]).some(member=>member.url===parent.url)))
+    ? parents.length : 0;
+  const budget=VERIFY_LIMIT-reserve;
+  const options=ranked.filter(item=>!(item.group||[item]).some(member=>matchesNeverCaptureHost({url:member.url,referrer:sender.url}))).slice(0,budget);
   const auth=await mediaAuthorization(page.href,sender,{userGesture:true,candidateUrls:options.flatMap(item=>(item.group||[item]).map(member=>member.url))});
   if((requireExact || options.some(item=>item.postDeclaration)) && !auth.authorized) return null;
   const checked=await verifyObservedSerial(options,{auth,pageUrl:page.href,title:message.title,tab,
-    deadline:Date.now()+VERIFY_DEADLINE_MS, trace, allowIndependentAlternatives:true,
+    deadline, trace, allowIndependentAlternatives:true,
     expectedPlaybackDuration:player.durationSeconds,
-    verificationScope: !auth.authorized && message.refresh !== true ? await formatScope(message,sender) : null},VERIFY_LIMIT);
+    verificationScope: !auth.authorized && message.refresh !== true ? await formatScope(message,sender) : null},budget);
   const usable=distinctVerifiedDeliveries(checked.filter(result=>independentMediaMatch(player,result.reply)),auth.authorized===true);
   trace?.('object-verification-finished', { verified:checked.length, compatible:usable.length });
-  if(!usable.length) return bestRefusal(checked) || null;
+  if(!usable.length) {
+    const refusal=bestRefusal(checked);
+    if(reserve && checked.every(({reply})=>reply?.ok || VesperPlanner.discoveryCanContinue(reply))
+        && !checked.some(({reply})=>SOCIAL_LOOKUP_STOPS.has(reply?.code) || reply?.code==='expired-selection')) {
+      const latest=await tabState(tab);
+      // The reserved budget was for this exact set, not newly observed parents.
+      if(await parentSetDigest(recentParents(latest.sources,sender.documentId,frame,changedAt,Date.now()))===await parentSetDigest(parents)) {
+        const recovered=await recoverObservedParent(message,sender,page,player,latest,trace,deadline);
+        if(recovered)return recovered;
+      }
+    }
+    return refusal || null;
+  }
   // These are successful format probes, not correct-player or delivery labels.
   // Count each shape once per scope; access/expiry/timeout never teach failure.
   const receipt = await formatScope(message,sender);
