@@ -2087,9 +2087,9 @@ test('ordinary signed-in post recovers its exact current resource after a login-
 });
 
 test('ordinary signed-in playback checks its completed redirect before an unrelated page lookup',async()=>{
-  const page='https://www.tiktok.com/@fixture/video/7431234567890123456';
-  const origin='https://www.tiktok.com/video/opaque',target='https://cdn.test/verified.mp4';
-  for(const mode of ['exact','changed','disabled','no-cookie','foreign','stale','refused']){
+  const target='https://cdn.test/verified.mp4';
+  for(const page of ['https://www.tiktok.com/@fixture/video/7431234567890123456','https://www.bilibili.com/video/BV1xx411c7mD','https://fixture.example/watch/123456']) for(const mode of ['exact','changed','disabled','no-cookie','foreign','stale','refused']){
+    const origin=new URL('/video/opaque',page).href;
     const now=Date.now(),sender={url:page,tab:{id:231},frameId:0,documentId:'ordinary-redirect'};
     const scope={pageUrl:page,playerPageUrl:page,playerUrl:origin,playerKey:'player-1',generation:1,
       mediaChangedAt:now,playerHasMedia:true,multiplePlayers:false,serviceWorkerPlayback:false,

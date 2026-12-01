@@ -221,8 +221,32 @@ globalThis.VesperPlayerSource = (() => {
       const detail = name === '__UNIVERSAL_DATA_FOR_REHYDRATION__'
         ? state?.__DEFAULT_SCOPE__?.['webapp.video-detail'] || state?.__DEFAULT_SCOPE__?.['webapp.reflow.video.detail']
         : name === '__NEXT_DATA__' ? state?.props?.pageProps : state?.VideoPage;
-      if (detail?.statusCode != null && detail.statusCode !== 0) continue;
-      const item = name === 'SIGI_STATE' || name === 'sigi-persisted-data' ? state?.ItemModule?.[id] : detail?.itemInfo?.itemStruct;
+      if (detail?.statusCode != null && detail.statusCode !== 0 && detail.statusCode !== '0') continue;
+      let item = name === 'SIGI_STATE' || name === 'sigi-persisted-data' ? state?.ItemModule?.[id] : detail?.itemInfo?.itemStruct;
+      // Feed hydration can wrap exact items in a list instead of itemInfo.
+      // Match the complete string ID; no title, timing or neighboring URL
+      // can substitute for it. Only run on an explicit picker request.
+      if (!item) {
+        const pending = [[state, 0]];
+        let visited = 0, incomplete = false;
+        while (pending.length && visited++ < 12000) {
+          const [node, depth] = pending.pop();
+          if (!node || typeof node !== 'object') continue;
+          if (node.id === id && node.video && typeof node.video === 'object') {
+            if (item) { incomplete = true; break; }
+            item = node;
+          }
+          if (depth >= 16) continue;
+          for (const child of Object.values(node)) {
+            if (child && typeof child === 'object') {
+              if (pending.length + visited >= 12000) { incomplete = true; break; }
+              pending.push([child, depth + 1]);
+            }
+          }
+          if (incomplete) break;
+        }
+        if (incomplete || pending.length || visited > 12000) continue;
+      }
       const video = item?.video;
       if (item?.id !== id || item.imagePost || !video || !Number.isFinite(video.duration)
           || video.duration <= 0 || Math.abs(video.duration - playbackDuration) > Math.max(1, playbackDuration * 0.03)) continue;

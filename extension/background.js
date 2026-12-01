@@ -2647,7 +2647,7 @@ async function playerOptions(message, sender) {
     // A completed, current player redirect is stronger than a fresh request
     // to a different page endpoint. Verify the actual authorized resource
     // first, rather than treating a page refusal as a media refusal.
-    if (!prefetch && serialLookups && binding && source && !matching
+    if (!prefetch && binding && source && !matching
         && message.multiplePlayers === false && playerActiveForWatch(message)
         && !sender.tab?.incognito && await signInEnabled()
         && await currentMediaRedirect(message,sender)) {
@@ -2999,7 +2999,7 @@ async function playerOptions(message, sender) {
       // The page endpoint may require login even while the current browser
       // has access to its media. Only fresh exact observed resources may
       // answer that failure, not timing-only candidates or another post.
-      if (serialLookups && !prefetch && binding && !independentAttempted && !trafficWork
+      if (!prefetch && binding && !independentAttempted && !trafficWork
           && (reply.code === 'sign-in' || VesperPlanner.lookupDisposition(reply).health === 'structural-miss'
             && postDeclarationUrls(message,sender,page).length > 0) && await signInEnabled()) {
         independentAttempted = true;

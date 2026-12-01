@@ -36,7 +36,20 @@ internal static class PublicMetaEmbed
         return null;
     }
 
-    private static bool HasRefusal(string html)
+    // The user can paste a public plugin URL directly, not only arrive here
+    // through the normal post's canonical link.
+    internal static bool IsFacebookPlugin(Uri uri) => uri.IdnHost is "www.facebook.com" or "facebook.com"
+        && uri.AbsolutePath == "/plugins/video.php";
+
+    internal static Target? DirectTarget(Uri uri)
+    {
+        if (!IsFacebookPlugin(uri) || uri.Scheme != "https" || !uri.IsDefaultPort || uri.UserInfo.Length != 0
+            || UrlUtil.TryAbsolute(UrlUtil.QueryValue(uri, "href")) is not { } post
+            || !TryPost(post, out string id, out bool instagram) || instagram) return null;
+        return new(id, uri, false);
+    }
+
+    internal static bool HasRefusal(string html)
     {
         foreach (string key in new[] { "\"login_required\"", "\"challenge_required\"", "\"is_private\"", "\"copyright_blocked\"" })
         {
@@ -59,6 +72,7 @@ internal static class PublicMetaEmbed
 
     internal static (List<MediaCandidate> Candidates, bool Refused) Read(Target target, string html)
     {
+        if (HasRefusal(html)) return ([], true);
         List<MediaCandidate>? selected = null;
         int scripts = 0, visited = 0;
         foreach (HtmlTag tag in HtmlScanner.Scan(html))
@@ -67,8 +81,9 @@ internal static class PublicMetaEmbed
                 || !body.Contains(target.Instagram ? "\"contextJSON\"" : "\"videoData\"", StringComparison.Ordinal)) continue;
             if (++scripts > 4) return ([], false);
             int marker = body.IndexOf("s.handle(", StringComparison.Ordinal);
-            if (marker < 0 || body.IndexOf("s.handle(", marker + 9, StringComparison.Ordinal) >= 0) return ([], false);
-            using var document = JsonBalanced.ExtractAfter(body, "s.handle(", 1_500_000);
+            if (marker >= 0 && body.IndexOf("s.handle(", marker + 9, StringComparison.Ordinal) >= 0) return ([], false);
+            using var document = marker >= 0 ? JsonBalanced.ExtractAfter(body, "s.handle(", 1_500_000)
+                : tag.Attr("data-sjs") is not null || tag.Attr("type") == "application/json" ? JsonExt.TryParse(body) : null;
             if (document is null) return ([], false);
             var nodes = new Stack<JsonElement>();
             nodes.Push(document.RootElement);
@@ -104,8 +119,9 @@ internal static class PublicMetaEmbed
                     {
                         if (data.GetArrayLength() != 1) return ([], false);
                         var media = data[0];
-                        if (media.P("video_id").Str() != target.Id || media.P("is_live_stream").Bool() != false
-                            || media.P("is_hls").Bool() != false || media.P("is_drm").Bool() == true) return ([], false);
+                        if (media.P("video_id").Str() != target.Id) return ([], false);
+                        if (media.P("is_drm").Bool() == true) return ([], true);
+                        if (media.P("is_live_stream").Bool() != false || media.P("is_hls").Bool() != false) return ([], false);
                         List<MediaCandidate> found = [];
                         Add(found, media.P("sd_src").Str());
                         Add(found, media.P("hd_src").Str());
@@ -144,6 +160,13 @@ internal static class PublicMetaEmbed
         if (uri.Scheme != "https" || !uri.IsDefaultPort || uri.UserInfo.Length != 0
             || !instagram && uri.IdnHost is not ("www.facebook.com" or "facebook.com")) return false;
         string[] path = uri.AbsolutePath.Split('/', StringSplitOptions.RemoveEmptyEntries);
+        if (!instagram && uri.AbsolutePath.TrimEnd('/') is "/watch" or "/video.php" or "/video/video.php" or "/video/embed")
+        {
+            string? v = UrlUtil.QueryValue(uri, "v") ?? UrlUtil.QueryValue(uri, "video_id");
+            if (v is not { Length: >= 5 and <= 32 } || !v.All(char.IsAsciiDigit)) return false;
+            id = v;
+            return true;
+        }
         if (path.Length is < 2 or > 3) return false;
         string kind = path[^2], value = path[^1];
         if (instagram)

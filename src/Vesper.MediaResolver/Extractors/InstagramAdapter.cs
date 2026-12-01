@@ -67,6 +67,7 @@ internal sealed class InstagramAdapter : AdapterBase
         List<MediaCandidate> candidates = embedded?.Videos.FirstOrDefault()?.Candidates ?? [];
         MediaDiscoveryResult result = await _generic.ResolveAsync(request, candidates, ct, includeBrowserCandidates: candidates.Count == 0)
             .ConfigureAwait(false);
+        if (candidates.Count > 0 && !result.IsSuccess) request.GenericPageExhausted = true;
         if (result.Item is { } item)
             return MediaDiscoveryResult.FromItem(item with
             {
@@ -168,7 +169,8 @@ internal sealed class InstagramAdapter : AdapterBase
         bool competing = false;
         foreach (HtmlTag tag in HtmlScanner.Scan(html))
         {
-            if (tag.Name != "script" || tag.Attr("data-sjs") is null) continue;
+            if (tag.Name != "script" || tag.Attr("data-sjs") is null
+                && !string.Equals(tag.Attr("type"), "application/json", StringComparison.OrdinalIgnoreCase)) continue;
             if (++scripts > MaxSjsScripts)
             {
                 if (unlabelled is not null) competing = true;
@@ -178,7 +180,12 @@ internal sealed class InstagramAdapter : AdapterBase
             using JsonDocument? document = JsonExt.TryParse(body);
             if (document is null) continue;
 
-            foreach (JsonElement media in document.RootElement.FindAll("if_not_gated_logged_out", maxResults: 32))
+            var legacy = document.RootElement.FindAll("if_not_gated_logged_out", maxResults: 32)
+                .Select(media => (Media: media, Legacy: tag.Attr("data-sjs") is not null));
+            var exactRecords = document.RootElement.FindAll("shortcode_media", maxResults: 16)
+                .Concat(document.RootElement.FindAll("xdt_shortcode_media", maxResults: 16))
+                .Select(media => (Media: media, Legacy: false));
+            foreach (var (media, allowUnlabelled) in legacy.Concat(exactRecords))
             {
                 string? code = target.Shortcode is null ? null : media.P("code").Str() ?? media.P("shortcode").Str();
                 bool hasShortcode = !string.IsNullOrWhiteSpace(code);
@@ -188,6 +195,9 @@ internal sealed class InstagramAdapter : AdapterBase
                         competing = true;
                     continue;
                 }
+                // The additional GraphQL layouts require the exact requested
+                // shortcode; they may also contain recommended videos.
+                if (!allowUnlabelled && !hasShortcode) continue;
                 bool useImmediately = hasShortcode || target.Shortcode is null;
                 string? caption = media.P("caption").P("text").Str();
                 string? uploader = media.P("owner").P("username").Str() ?? media.P("user").P("username").Str();
@@ -278,8 +288,8 @@ internal sealed class InstagramAdapter : AdapterBase
         if (results.Count >= maxChoices || UrlUtil.TryAbsolute(rawUrl) is not { } url
             || url.Scheme is not ("http" or "https") || !IsInstagramMediaHost(url) || !seen.Add(url.AbsoluteUri)) return;
 
-        int? width = PositiveDimension(metadata.P("width").Int());
-        int? height = PositiveDimension(metadata.P("height").Int());
+        int? width = PositiveDimension(metadata.P("width").Int() ?? metadata.P("dimensions").P("width").Int());
+        int? height = PositiveDimension(metadata.P("height").Int() ?? metadata.P("dimensions").P("height").Int());
         results.Add(new MediaCandidate(url, CandidateKind.Direct, "video/mp4", width, height,
             DurationSeconds: duration));
     }

@@ -52,6 +52,9 @@ internal sealed class GenericAdapter : IMediaSourceAdapter
             || PlayerConfigDiscovery.ExactProgramId(page.FinalUrl) != requiredProgram))
             return MediaDiscoveryResult.Failure(MediaErrors.SourceChanged("The exact post response could not be established."));
         var candidates = new List<MediaCandidate>();
+        // An adapter-supplied exact record owns its candidate set; page-wide
+        // discovery may supply metadata but must not add competing videos.
+        bool exactAdapterRecord = !includeBrowserCandidates && requiredProgram is null && additionalCandidates is not null;
         if (requiredProgram is null && includeBrowserCandidates && browser is not null) candidates.AddRange(browser.Candidates);
 
         PageMetadata? meta = null;
@@ -82,6 +85,22 @@ internal sealed class GenericAdapter : IMediaSourceAdapter
                 else
                 {
                     meta = PageScanner.Scan(resp.Content, resp.FinalUrl, _svc.Options.MaxCandidatesPerPage, requiredProgram);
+                    if (requiredProgram is null && PublicMetaEmbed.IsFacebookPlugin(request.Url))
+                    {
+                        var target = PublicMetaEmbed.DirectTarget(request.Url);
+                        if (target is null || !PublicMetaEmbed.SameEmbed(target, resp.FinalUrl))
+                            return MediaDiscoveryResult.Failure(MediaErrors.SourceChanged("Facebook embed identity could not be established."));
+                        var exactEmbed = PublicMetaEmbed.Read(target, resp.Content);
+                        if (exactEmbed.Refused) return MediaDiscoveryResult.Failure(MediaErrors.AuthRequired("The embed explicitly restricts this media."));
+                        if (exactEmbed.Candidates.Count == 0)
+                            return MediaDiscoveryResult.Failure(MediaErrors.NoMedia("Facebook embed did not identify a verified single video.", true));
+                        meta.Candidates.Clear();
+                        meta.Embeds.Clear();
+                        meta.Candidates.AddRange(exactEmbed.Candidates);
+                        meta.VerifiedPostId = target.Id;
+                        exactAdapterRecord = true;
+                        candidates.AddRange(exactEmbed.Candidates);
+                    }
                     // The browser route failed its own budget/validation. Admit only
                     // *new* exact-record addresses; reinterpreting an observed
                     // range without its original validator would erase a constraint.
@@ -90,7 +109,7 @@ internal sealed class GenericAdapter : IMediaSourceAdapter
                         var tried = browser.Candidates.Select(c => c.Url.AbsoluteUri).ToHashSet(StringComparer.Ordinal);
                         candidates.AddRange(meta.Candidates.Where(c => !tried.Contains(c.Url.AbsoluteUri)));
                     }
-                    else candidates.AddRange(meta.Candidates);
+                    else if (!exactAdapterRecord) candidates.AddRange(meta.Candidates);
                     request.Publish(new DiscoveryProgress(meta.Title, meta.Thumbnail));
                 }
             }
@@ -150,7 +169,7 @@ internal sealed class GenericAdapter : IMediaSourceAdapter
                     if (outcome.Representations[i].Content == StreamContent.VideoOnly)
                         outcome.Representations[i] = outcome.Representations[i] with { StandaloneVideo = false };
         }
-        if (outcome.Representations.Count == 0)
+        if (outcome.Representations.Count == 0 && !exactAdapterRecord)
         {
             // Only a clean structural miss can try a single public embed.
             // Do not replay authenticated, browser-bound, or refused requests.
@@ -180,7 +199,12 @@ internal sealed class GenericAdapter : IMediaSourceAdapter
         }
         if (outcome.Representations.Count == 0)
         {
-            var embedded = requiredProgram is null ? await TryEmbedsAsync(request, meta, ct).ConfigureAwait(false) : null;
+            // An unrelated iframe is not a recovery for a refused resource,
+            // nor for an explicitly selected adapter record.
+            bool structuralMiss = outcome.Problems.All(p => p.Code is MediaErrorCode.NoDownloadableMedia or MediaErrorCode.SourceExpired
+                || p.Code == MediaErrorCode.VideoUnavailable && p.HttpStatus is 404 or 410);
+            var embedded = requiredProgram is null && !exactAdapterRecord && structuralMiss
+                ? await TryEmbedsAsync(request, meta, ct).ConfigureAwait(false) : null;
             if (embedded is not null) return embedded;
             if (requiredProgram is null && request.Browser is null && candidates.Count == 0 && meta is not null)
                 request.GenericPageExhausted = true;

@@ -143,6 +143,13 @@ internal sealed class BilibiliAdapter : AdapterBase
         if (pcode != 0) return Fail(MapCode(pcode, play.P("message").Str(), "playurl"));
         var pdata = play.P("data");
 
+        // The API may return a different part after a stale watch selection.
+        // Validate any explicit identity before accepting its media URLs.
+        if (pdata.P("cid").Long() is { } playCid && playCid != cid
+            || pdata.P("bvid").Str() is { } returnedBvid && returnedBvid != bvid
+            || pdata.P("aid").Long() is { } returnedAid && returnedAid != data.P("aid").Long())
+            return Fail(MediaErrors.SourceChanged("Bilibili playurl describes another video or part"));
+
         var reps = new List<MediaRepresentation>();
         var backupUrls = new Dictionary<string, List<Uri>>(StringComparer.Ordinal);
         var dash = pdata.P("dash");
@@ -243,8 +250,12 @@ internal sealed class BilibiliAdapter : AdapterBase
 
             var checkedTracks = await Task.WhenAll(candidates.Select(async index =>
                 (Index: index, Track: await VerifyTrackAsync(reps[index], backupUrls.GetValueOrDefault(reps[index].Id), ct).ConfigureAwait(false)))).ConfigureAwait(false);
-            foreach (var track in checkedTracks)
-                reps[track.Index] = track.Track;
+            // A declared quality is not executable when every supplied mirror
+                // fails its own probe. Keep only the reachable members of the bounded wave.
+            var verified = checkedTracks.Where(t => t.Track is not null).Select(t => t.Track!).ToList();
+            if (!verified.Any(t => t.HasVideo) || !verified.Any(t => t.HasAudio))
+                return Fail(MediaErrors.NoMedia("Bilibili did not provide a reachable video and audio pair.", browserMayHelp: true));
+            reps = verified;
         }
 
         var item = new MediaItem
@@ -265,18 +276,26 @@ internal sealed class BilibiliAdapter : AdapterBase
         return MediaDiscoveryResult.FromItem(item);
     }
 
-    private async Task<MediaRepresentation> VerifyTrackAsync(MediaRepresentation track, IReadOnlyList<Uri>? backups, CancellationToken ct)
+    private async Task<MediaRepresentation?> VerifyTrackAsync(MediaRepresentation track, IReadOnlyList<Uri>? backups, CancellationToken ct)
     {
         IEnumerable<Uri> mirrors = backups is { Count: > 0 } ? [track.Url, .. backups] : [track.Url];
-        foreach (Uri mirror in mirrors.Distinct())
+        foreach (Uri mirror in mirrors.Distinct().Take(4))
         {
             try
             {
                 ProbeResult probe = await Http.ProbeGetAsync(mirror, track.Context, ct).ConfigureAwait(false);
-                if (!probe.IsSuccess || probe.StatusCode != 206 || probe.ContentLength is not > 0
-                    || probe.StrongETag is not { } tag
-                    || probe.ContentType?.StartsWith("text/", StringComparison.OrdinalIgnoreCase) == true)
-                    continue;
+                if (probe.StatusCode is 429 or 451) throw new MediaResolverException(MediaErrors.FromHttpStatus(probe.StatusCode, mirror));
+                if (!probe.IsSuccess || probe.ContentLength is not > 0
+                    || probe.ContentType is not { } mime
+                    || !(mime.StartsWith("video/", StringComparison.OrdinalIgnoreCase)
+                        || mime.StartsWith("audio/", StringComparison.OrdinalIgnoreCase)
+                        || mime.Equals("application/mp4", StringComparison.OrdinalIgnoreCase)
+                        || mime.Equals("application/octet-stream", StringComparison.OrdinalIgnoreCase))) continue;
+                // Reachability and byte extent do not establish a resumable
+                // identity without a strong validator.
+                if (probe.StrongETag is not { } tag || probe.StatusCode != 206)
+                    return track with { Url = mirror, FileSize = probe.ContentLength,
+                        ExpiresAt = ExpiryParser.FromUrl(mirror) ?? track.ExpiresAt };
 
                 string resourceHash = Hash(probe.FinalUrl.AbsoluteUri);
                 string identity = "http-v1:" + Hash(resourceHash + "|" + tag + "|" +
@@ -291,12 +310,13 @@ internal sealed class BilibiliAdapter : AdapterBase
                     ExpiresAt = ExpiryParser.FromUrl(mirror) ?? track.ExpiresAt
                 };
             }
-            catch (MediaResolverException)
+            catch (MediaResolverException ex) when (ex.Error.Code is not (MediaErrorCode.RateLimited
+                or MediaErrorCode.RegionRestricted or MediaErrorCode.BlockedBySecurityPolicy or MediaErrorCode.DrmProtected))
             {
                 // A refused mirror must try backup CDNs before leaving the track unverified.
             }
         }
-        return track;
+        return null;
     }
 
     private static string Hash(string value) => Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(

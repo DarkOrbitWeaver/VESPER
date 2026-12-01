@@ -119,4 +119,10 @@ test('TikTok browser state yields only the selected post’s legitimate media de
     downloadAddr:{src:mirror}}};
   assert.deepEqual([...parse(page,name=>name==='sigi-persisted-data'?JSON.stringify({ItemModule:{[id]:persisted}}):null,15.1)],[url,mirror]);
   assert.deepEqual([...parse(page,name=>name==='sigi-persisted-data'?JSON.stringify({ItemModule:{[id]:{...persisted,id:'other'}}}):null,15.1)],[]);
+  const feed=items=>name=>name==='__UNIVERSAL_DATA_FOR_REHYDRATION__'?JSON.stringify({__DEFAULT_SCOPE__:{'webapp.recommend':{itemList:items}}}):null;
+  assert.deepEqual([...parse(page,feed([{...item,id:'neighbor'},item]),15.1)],[url,mirror]);
+  assert.deepEqual([...parse(page,feed([{...item,id:'neighbor'}]),15.1)],[]);
+  assert.deepEqual([...parse(page,feed([item,{...item,video:{duration:15,playAddr:mirror}}]),15.1)],[]);
+  assert.deepEqual([...parse(page,feed([{...item,id:Number(id)}]),15.1)],[]);
+  assert.deepEqual([...parse(page,read(item,'0'),15.1)],[url,mirror]);
 });

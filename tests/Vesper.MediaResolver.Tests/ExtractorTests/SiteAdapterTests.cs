@@ -121,6 +121,31 @@ public class SiteAdapterTests
         Assert.DoesNotContain(h.Requests, request => request.Url.AbsolutePath.Contains("/api/", StringComparison.Ordinal));
     }
 
+    [Theory]
+    [InlineData(200, true)]
+    [InlineData(404, false)]
+    [InlineData(403, false)]
+    public async Task Instagram_ExactGraphQlRecordCannotBeMixedWithPageWideVideo(int status, bool success)
+    {
+        const string chosen = "https://scontent.cdninstagram.com/exact.mp4";
+        const string neighbor = "https://scontent.cdninstagram.com/neighbor.mp4";
+        string body = """
+            <script type="application/json">{"data":{"xdt_shortcode_media":{"shortcode":"FixtureCode","id":"123456789","video_url":"https://scontent.cdninstagram.com/exact.mp4","dimensions":{"width":720,"height":1280}}}}</script>
+            <video src="https://scontent.cdninstagram.com/neighbor.mp4"></video>
+            """;
+        var handler = new FakeHttpHandler().Add(InstagramPage, body).Add(neighbor, "unrelated", "video/mp4");
+        if (success) handler.AddMedia(chosen);
+        else handler.Add(chosen, "unavailable", status: status);
+        var result = await Resolve(handler, InstagramPage);
+        Assert.Equal(success, result.IsSuccess);
+        Assert.Equal(0, handler.Count(neighbor));
+        if (success)
+        {
+            Assert.Equal("FixtureCode", result.Item!.VerifiedPostId);
+            Assert.Equal(chosen, Assert.Single(result.Item.Representations).Url.AbsoluteUri);
+        }
+    }
+
     [Fact]
     public async Task Instagram_PrefersTheRequestedReelOverOtherEmbeddedVideos()
     {
@@ -284,6 +309,32 @@ public class SiteAdapterTests
         var result = await Resolve(h, page);
         Assert.Equal(success, result.IsSuccess);
         Assert.Equal(success ? 1 : 0, h.Requests.Count(r => r.Url.AbsoluteUri == video));
+        if (success) Assert.Equal(id, result.Item!.VerifiedPostId);
+    }
+
+    [Theory]
+    [InlineData("exact", true)]
+    [InlineData("neighbor", false)]
+    [InlineData("drm", false)]
+    [InlineData("spoof", false)]
+    [InlineData("rate", false)]
+    public async Task Facebook_DirectPluginUrlUsesItsExactEmbeddedVideo(string mode, bool success)
+    {
+        const string id = "123456789012345";
+        const string video = "https://video.fbcdn.net/exact.mp4";
+        const string neighbor = "https://video.fbcdn.net/neighbor.mp4";
+        string post = mode == "spoof" ? "https://facebook.com.invalid/reel/" + id : "https://www.facebook.com/watch/?v=" + id;
+        string page = "https://www.facebook.com/plugins/video.php?href=" + Uri.EscapeDataString(post);
+        var record = new { video_id = mode == "neighbor" ? "123456789012346" : id,
+            is_live_stream = false, is_hls = false, is_drm = mode == "drm", sd_src = video };
+        string body = "<script type=\"application/json\">" + JsonSerializer.Serialize(new { video_id = id, videoData = new[] { record } })
+            + "</script><video src=\"" + neighbor + "\"></video>";
+        var handler = new FakeHttpHandler().Add(page, body, status: mode == "rate" ? 429 : 200)
+            .AddMedia(video).AddMedia(neighbor);
+        var result = await Resolve(handler, page);
+        Assert.Equal(success, result.IsSuccess);
+        Assert.Equal(0, handler.Count(neighbor));
+        Assert.Equal(success ? 1 : 0, handler.Count(video));
         if (success) Assert.Equal(id, result.Item!.VerifiedPostId);
     }
 
@@ -786,7 +837,41 @@ public class SiteAdapterTests
     private static FakeHttpHandler BiliServer() => new FakeHttpHandler()
         .AddFile("https://api.bilibili.com/x/web-interface/view?bvid=BV1xx411c7mD", "bilibili_view.json")
         .AddFile("https://api.bilibili.com/x/player/playurl?bvid=BV1xx411c7mD&cid=279786&fnval=4048&fourk=1", "bilibili_playurl.json")
-        .AddFile("https://api.bilibili.com/x/player/playurl?bvid=BV1xx411c7mD&cid=279787&fnval=4048&fourk=1", "bilibili_playurl.json");
+        .AddFile("https://api.bilibili.com/x/player/playurl?bvid=BV1xx411c7mD&cid=279787&fnval=4048&fourk=1", "bilibili_playurl.json")
+        .AddMedia("https://upos.bilivideo-fixture.example/v80.m4s?deadline=4000000000")
+        .AddMedia("https://upos.bilivideo-fixture.example/v64.m4s?deadline=4000000000")
+        .AddMedia("https://upos.bilivideo-fixture.example/v125.m4s")
+        .AddMedia("https://upos.bilivideo-fixture.example/a192.m4s", "audio/mp4")
+        .AddMedia("https://upos.bilivideo-fixture.example/a64.m4s", "audio/mp4");
+
+    [Theory]
+    [InlineData("dead-quality", true)]
+    [InlineData("dead-audio", false)]
+    [InlineData("wrong-part", false)]
+    public async Task Bilibili_OffersOnlyReachableTracksFromTheRequestedPart(string mode, bool success)
+    {
+        const string page = "https://www.bilibili.com/video/BV1xx411c7mD";
+        const string cdn = "https://upos.bilivideo-fixture.example/";
+        var h = BiliServer();
+        if (mode == "wrong-part")
+            h.Add("https://api.bilibili.com/x/player/playurl?bvid=BV1xx411c7mD&cid=279786&fnval=4048&fourk=1",
+                Fixture.Load("bilibili_playurl.json").Replace("\"data\": {", "\"data\": { \"cid\": 279787,"), "application/json");
+        else if (mode == "dead-audio")
+        {
+            h.Add(cdn + "a192.m4s", "denied", status: 403);
+            h.Add(cdn + "a64.m4s", "missing", status: 404);
+        }
+        else h.Add(cdn + "v125.m4s", "gone", status: 404);
+        var result = await Resolve(h, page);
+        Assert.Equal(success, result.IsSuccess);
+        if (success)
+        {
+            Assert.DoesNotContain(result.Item!.Representations, r => r.Height == 2160);
+            Assert.Contains(result.Item.Representations, r => r.HasVideo);
+            Assert.Contains(result.Item.Representations, r => r.HasAudio);
+        }
+        if (mode == "wrong-part") Assert.DoesNotContain(h.Requests, r => r.Url.Host == "upos.bilivideo-fixture.example");
+    }
 
     [Fact]
     public async Task Bilibili_DashStreams_CarryRefererHdrAndExpiry()
