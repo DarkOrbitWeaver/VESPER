@@ -7,7 +7,25 @@ import vm from 'node:vm';
 const context = { URL };
 vm.createContext(context);
 vm.runInContext(readFileSync(new URL('../../extension/player-source.js', import.meta.url), 'utf8'), context);
-const { cardPage, playbackKind } = context.VesperPlayerSource;
+const { cardPage, playbackKind, responsePostRecords } = context.VesperPlayerSource;
+
+test('response declarations reject conflicting IDs, duplicate records, bad schemes and refusal records',()=>{
+  const url='https://v16-webapp-prime.tiktok.com/video/tos/current/?sig=fixture';
+  const id='7712183433530871060', other='7712183433530871061';
+  const node=(id,address=url)=>({id,video:{duration:28,playAddr:address}});
+  const rows=value=>JSON.parse(JSON.stringify(responsePostRecords(value,'tiktok')));
+  assert.deepEqual(rows({itemList:[node(id),node(other,'https://unrelated.example/video.mp4')]}),
+    [{identity:'tiktok:'+id,duration:28,urls:[url]}]);
+  assert.deepEqual(rows({itemList:[node(id),node(id,url+'-different')]}),[]);
+  assert.deepEqual(rows({itemList:[{...node(id),aweme_id:other}]}),[]);
+  assert.deepEqual(rows({itemList:[{...node(id),statusCode:10204}]}),[]);
+  assert.deepEqual(rows({itemList:[node(Number(id))]}),[]);
+  assert.deepEqual(rows({statusCode:10204,itemList:[node(id)]}),[]);
+  const ig='https://scontent.cdninstagram.com/movie.mp4';
+  const reels=JSON.parse(JSON.stringify(responsePostRecords({data:{shortcode_media:{
+    shortcode:'DgY9ukQzYh9',video_duration:28,video_url:ig}}},'instagram')));
+  assert.deepEqual(reels,[{identity:'instagram:DgY9ukQzYh9',duration:28,urls:[ig]}]);
+});
 
 test('loaded standalone audio in a VIDEO wrapper is classified by metadata, not tag name',()=>{
   assert.equal(playbackKind({tagName:'AUDIO',readyState:0}),'audio');

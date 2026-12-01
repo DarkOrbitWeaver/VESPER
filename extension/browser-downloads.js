@@ -288,6 +288,16 @@ function githubArchiveTarget(address) {
   return new URL('/' + repo + '/' + (format === 'zip' ? 'zip' : 'tar.gz') + '/' + ref, 'https://codeload.github.com');
 }
 
+// GitHub release assets use named download endpoints.
+// The redirect to the asset CDN is a GET contract. Never export GitHub
+// session cookies to that CDN; inaccessible assets remain browser-owned.
+function githubReleaseAsset(address) {
+  const url = new URL(address);
+  return url.origin === 'https://github.com' && !url.search && !url.hash
+    && /^\/[\w.-]+\/[\w.-]+\/releases\/download\/[^/]+\/[^/]+$/.test(url.pathname)
+    && VesperEarlyDownload.concreteFile(url.href);
+}
+
 const earlyDirectInFlight = new Map();
 async function earlyDirectDownload(message, sender) {
   const chromeFallback = { ok: false, fallback: true };
@@ -356,9 +366,10 @@ async function earlyDirectDownload(message, sender) {
       // With permission, check the same signed-in representation the click would see.
       // A guest file can look valid while containing different data.
       const archiveTarget = githubArchiveTarget(url);
+      const releaseAsset = githubReleaseAsset(url);
       const address = new URL(url);
       // Public source archives have a known CDN destination. Keep GitHub cookies out of this request.
-      const allowCreds = !archiveTarget && page.protocol === 'https:' && await signInEnabled();
+      const allowCreds = !archiveTarget && !releaseAsset && page.protocol === 'https:' && await signInEnabled();
       const credMode = allowCreds && address.origin === page.origin ? 'include' : 'omit';
       const redirect = credMode === 'include' ? 'error' : 'follow';
       if (credMode === 'include' && await captureSiteDecision({ url, referrer: page.href }, true) !== 'allowed')
@@ -375,12 +386,20 @@ async function earlyDirectDownload(message, sender) {
       try {
         // Generated archive endpoints and presigned links have a GET contract.
         // Probe using that method first, not a different identity after refusal.
-        if (!archiveTarget && !VesperEarlyDownload.signedDownload(address)) {
+        if (!archiveTarget && !releaseAsset && !VesperEarlyDownload.signedDownload(address)) {
           facts.method = 'HEAD';
-          response = await fetch(url, { method: 'HEAD', credentials: credMode, redirect,
-            cache: 'no-store', signal: controller.signal });
+          try {
+            response = await fetch(url, { method: 'HEAD', credentials: credMode, redirect,
+              cache: 'no-store', signal: controller.signal });
+          } catch (error) {
+            // Only an anonymous transport failure can justify another probe.
+            // Keep the original deadline, request context and ownership checks.
+            if (credMode !== 'omit' || controller.signal.aborted || !captureAllowed(generation) || browserOwns()) throw error;
+            facts.headTransportFailed = true;
+          }
         }
         if (!response || [405, 501].includes(response.status)) {
+          if (!captureAllowed(generation) || browserOwns()) return fallback();
           facts.method = 'GET';
           await response?.body?.cancel?.().catch(() => {});
           response = await fetch(url, { method: 'GET', headers: { Range: 'bytes=0-0' }, credentials: credMode, redirect,
@@ -412,7 +431,7 @@ async function earlyDirectDownload(message, sender) {
       const explicitName = VesperEarlyDownload.explicitName(address, page, message.downloadName);
       const html = mime === 'text/html' || mime === 'application/xhtml+xml';
       const namedHtml = /\.(?:html?|xhtml)$/i.test(explicitName || '') && attachment;
-      const binary = /^(?:video\/|audio\/|application\/(?:octet-stream|zip|x-zip-compressed|x-7z-compressed|x-rar-compressed|vnd\.rar|gzip|x-gzip|x-msdownload|x-msi|x-msdos-program|vnd\.android\.package-archive|x-iso9660-image|x-apple-diskimage|vnd\.debian\.binary-package|x-rpm|x-tar|x-xz|x-bzip2|zstd))/.test(mime || '');
+      const binary = /^(?:video\/|audio\/|application\/(?:octet-stream|zip|x-zip-compressed|x-7z-compressed|x-rar-compressed|vnd\.rar|gzip|x-gzip|x-msdownload|x-msi|x-msdos-program|vnd\.android\.package-archive|x-iso9660-image|vnd\.efi\.iso|x-apple-diskimage|vnd\.debian\.binary-package|x-rpm|x-tar|x-xz|x-bzip2|zstd))/.test(mime || '');
       const lengthText = rangeTotal || response.headers.get('content-length') || '';
       const length = /^\d+$/.test(lengthText) ? Number(lengthText) : undefined;
       const rawEtag = response.headers.get('etag')?.trim();
@@ -435,7 +454,15 @@ async function earlyDirectDownload(message, sender) {
         return fallback('archive-response');
       if (!final || credMode === 'include' && (response.redirected || final.origin !== page.origin)
           || final.protocol !== 'https:' && final.origin !== page.origin) return fallback('redirect-unverified');
-      if (semanticOnly && !attachment || html && !namedHtml || !attachment && explicitName === null && !binary) return fallback('file-intent-unverified');
+      if (releaseAsset && (!attachment || !['https://release-assets.githubusercontent.com', 'https://objects.githubusercontent.com'].includes(final.origin)))
+        return fallback('release-response');
+      // Vendor binary types do not need an exhaustive MIME registry when a
+      // concrete file click, stable extent, validator and range support agree.
+      // Do not accept web documents, script or structured-data responses here.
+      const vendorBinary = VesperEarlyDownload.concreteFile(url) && acceptsRanges && !!strongEtag
+        && /^application\/(?:vnd\.|x-)[a-z0-9.+-]+$/i.test(mime || '')
+        && !/(?:json|xml|html|javascript|ecmascript|php|script|x-www-form-urlencoded)(?:$|[.+-])/i.test(mime);
+      if (semanticOnly && !attachment || html && !namedHtml || !attachment && explicitName === null && !binary && !vendorBinary) return fallback('file-intent-unverified');
       if (!useGitHubArchive && (length === undefined ? !(archiveTarget && strongEtag) : !Number.isSafeInteger(length) || length <= 0))
         return fallback('length-unverified');
       if (!useGitHubArchive && !strongEtag && !lastModified && !useAttachmentLength) return fallback('validator-unverified');

@@ -33,6 +33,69 @@
   const retainedMseOrder = [];
   let totalRetainedBytes = 0;
   let pendingDigests = 0;
+  const postRecords = new Map();
+  const postSource = globalThis.VesperPlayerSource;
+  const observedJson = new WeakSet();
+  const MAX_POST_JSON = 2 * 1024 * 1024;
+
+  function postResponseSite(address, type) {
+    const url = parseHttpUrl(address);
+    if (!postSource || !url || url.origin !== globalThis.location?.origin
+        || !/json/i.test(type || '')) return null;
+    if (/(?:^|\.)tiktok\.com$/.test(url.hostname)
+        && /^\/(?:api\/|aweme\/)/.test(url.pathname)) return 'tiktok';
+    if (/(?:^|\.)instagram\.com$/.test(url.hostname)
+        && /^\/(?:api\/v1\/|graphql\/query)/.test(url.pathname)) return 'instagram';
+    return null;
+  }
+
+  function rememberPostResponse(response, address, type, value) {
+    const site = postResponseSite(address,type);
+    if (!site || !value || typeof value !== 'object' || observedJson.has(response)) return;
+    observedJson.add(response);
+    const at = now();
+    for (const row of postSource.responsePostRecords(value,site)) {
+      postRecords.delete(row.identity);
+      postRecords.set(row.identity,{...row,at});
+    }
+    for (const [key,row] of postRecords) if (at-row.at>TTL) postRecords.delete(key);
+    while (postRecords.size>64) postRecords.delete(postRecords.keys().next().value);
+  }
+
+  function rememberPostText(response, address, type, value) {
+    if (observedJson.has(response) || !postResponseSite(address,type)
+        || typeof value !== 'string' || value.length > MAX_POST_JSON) return;
+    // Some Relay and XHR clients consume JSON as text. Only inspect the
+    // original successful response, not arbitrary page-created JSON.
+    try {
+      const raw = value.replace(/^for\s*\(;;\);\s*/, '');
+      rememberPostResponse(response,address,type,JSON.parse(raw));
+    } catch {}
+  }
+
+  function rememberXhrPost(xhr, value) {
+    const meta = requestMeta.get(xhr);
+    if (!meta || xhr.readyState !== 4 || xhr.status < 200 || xhr.status >= 300
+        || observedJson.has(meta)) return;
+    meta.completedAt ??= now();
+    if (now()-meta.completedAt>TTL) return;
+    const type=xhr.getResponseHeader?.('content-type');
+    if (xhr.responseType==='json') rememberPostResponse(meta,xhr.responseURL,type,value);
+    else if (!xhr.responseType || xhr.responseType==='text') rememberPostText(meta,xhr.responseURL,type,value);
+  }
+
+  // The content script asks for one selected post, never the cached feed.
+  document.addEventListener('vesper-post-declaration-request',event=>{
+    const player=event.composedPath?.()[0] || event.target;
+    if (!(player instanceof HTMLMediaElement) || player.mediaKeys || player.readyState<2) return;
+    try {
+      const identity=player.getAttribute('data-vesper-post-identity');
+      const row=postRecords.get(identity);
+      if (!row || now()-row.at>TTL || !Number.isFinite(player.duration)
+          || Math.abs(row.duration-player.duration)>Math.max(1,player.duration*.03)) return;
+      player.setAttribute('data-vesper-post-declaration',JSON.stringify(row.urls));
+    } catch {}
+  },true);
 
   const SLICE_QUERY_KEYS = new Set(['bytestart', 'byteend', 'range', 'sq', 'segment', 'seg', 'chunk', 'frag', 'part']);
 
@@ -379,6 +442,24 @@
 
     // 2. Response body readers
     if (typeof Response === 'function') {
+      replace(Response.prototype,'json',original=>function(...args) {
+        const promise=apply(original,this,args);
+        try {
+          const type=this.headers?.get('content-type');
+          if (this.ok && postResponseSite(this.url,type))
+            promise.then(value=>rememberPostResponse(this,this.url,type,value),()=>{}).catch(()=>{});
+        } catch {}
+        return promise;
+      });
+      replace(Response.prototype,'text',original=>function(...args) {
+        const promise=apply(original,this,args);
+        try {
+          const type=this.headers?.get('content-type');
+          if (this.ok && postResponseSite(this.url,type))
+            promise.then(value=>rememberPostText(this,this.url,type,value),()=>{}).catch(()=>{});
+        } catch {}
+        return promise;
+      });
       for (const method of ['arrayBuffer', 'blob', 'bytes']) {
         replace(Response.prototype, method, original => function (...args) {
           const promise = apply(original, this, args);
@@ -569,6 +650,16 @@
         return apply(original, this, [name, value]);
       });
       try {
+        const textDesc = Object.getOwnPropertyDescriptor(XMLHttpRequest.prototype, 'responseText');
+        if (textDesc?.get && textDesc.configurable) {
+          Object.defineProperty(XMLHttpRequest.prototype,'responseText',{
+            ...textDesc, get() {
+              const value=apply(textDesc.get,this,[]);
+              try { rememberXhrPost(this,value); } catch {}
+              return value;
+            }
+          });
+        }
         const respDesc = Object.getOwnPropertyDescriptor(XMLHttpRequest.prototype, 'response');
         if (respDesc?.get && respDesc.configurable) {
           Object.defineProperty(XMLHttpRequest.prototype, 'response', {
@@ -577,6 +668,8 @@
               const val = apply(respDesc.get, this, []);
               try {
                 if (this.readyState === 4 && this.status >= 200 && this.status < 300) {
+                  if (this.responseType === 'json' || !this.responseType || this.responseType === 'text')
+                    rememberXhrPost(this,val);
                   if (this.responseType === 'arraybuffer' || this.responseType === 'blob') {
                     const meta = requestMeta.get(this);
                     // Reading the same completed XHR again is not new traffic.

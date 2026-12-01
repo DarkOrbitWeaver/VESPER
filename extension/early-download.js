@@ -36,6 +36,12 @@
       return (file.test(name) || archivePath.test(url.pathname)) && !/[\\/\x00-\x1f\x7f]/.test(name) ? url.href : null;
     } catch { return null; }
   }
+  function concreteFile(url) {
+    try {
+      const name = decodeURIComponent(new URL(url).pathname.split('/').at(-1));
+      return file.test(name) && !/[\\/\x00-\x1f\x7f]/.test(name);
+    } catch { return false; }
+  }
   function referrer(page, target, policy) {
     try {
       const from = new URL(page), to = new URL(target);
@@ -60,5 +66,5 @@
     const url = candidate(anchor.href, page, anchor.getAttribute('download'), explicitIntent);
     return url && { anchor, url, explicitIntent };
   }
-  globalThis.VesperEarlyDownload = Object.freeze({candidate, clickCandidate, explicitName, signedDownload, referrer});
+  globalThis.VesperEarlyDownload = Object.freeze({candidate, clickCandidate, explicitName, signedDownload, concreteFile, referrer});
 })();

@@ -3215,7 +3215,7 @@
   // Explicitly selected post metadata is an independent rendition hint.
   function freshPostEvidence(player, page) {
     if (!player?.isConnected || player.readyState < 2 || player.mediaKeys || protectedVideos.has(player)
-        || !VesperPlayerSource.identity(page)?.startsWith('tiktok:')
+        || !/^(?:tiktok:\d{10,24}|instagram:[\w-]{1,128})$/.test(VesperPlayerSource.identity(page)||'')
         || hasOtherPlayer(player)
         || VesperPlayerSource.identity(pageForPlayer(player)) !== VesperPlayerSource.identity(page)) return {};
     const documentIdentity=VesperPlayerSource.identity(pageAddress());
@@ -3223,7 +3223,25 @@
     const binding=playback.get(player);
     if (feed && (!/^https?:/.test(documentIdentity||'') || !binding?.changedAt
         || VesperPlayerSource.http(page)?.origin!==location.origin)) return {};
-    const urls = VesperPlayerSource.tiktokPostMedia(page, id => document.getElementById?.(id)?.textContent, player.duration);
+    const identity = VesperPlayerSource.identity(page);
+    const site = identity.split(':')[0];
+    const urls = site==='tiktok' ? VesperPlayerSource.tiktokPostMedia(page, id => document.getElementById?.(id)?.textContent, player.duration) : [];
+    try {
+      player.removeAttribute('data-vesper-post-declaration');
+      player.setAttribute('data-vesper-post-identity',identity);
+      player.dispatchEvent(new Event('vesper-post-declaration-request',{bubbles:true,composed:true}));
+      const raw=player.getAttribute('data-vesper-post-declaration');
+      if (raw && raw.length<=50000) {
+        const declared=JSON.parse(raw);
+        if (Array.isArray(declared)) for (const value of declared.slice(0,12)) {
+          const url=VesperPlayerSource.declaredMediaUrl(value,site);
+          if (url && !urls.includes(url) && urls.length<12) urls.push(url);
+        }
+      }
+    } catch {} finally {
+      player.removeAttribute('data-vesper-post-identity');
+      player.removeAttribute('data-vesper-post-declaration');
+    }
     return urls.length ? { postResourceUrls: urls, ...(feed ? {playerPageUrl:page,
       mediaChangedAt:binding.changedAt,playerHasMedia:true} : {}) } : {};
   }

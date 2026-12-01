@@ -4389,6 +4389,101 @@ test('Chrome creation during native staging abandons before accepting', async ()
 function earlyHeaders(url=earlyUrl, changes={}) {
   return {status:200,url,headers:new Headers({'Content-Type':'application/octet-stream','Content-Length':'500000','ETag':'"v1"','Content-Disposition':'attachment',...changes})};
 }
+test('a cross-origin ISO with the EFI disk image MIME type is accepted before Chrome owns it', async()=>{
+  const url='https://download.example.net/bazzite-nvidia-open-stable-live-amd64.iso';
+  const app=load({'browser-capture':started,'browser-transfer':transfer('active')},{earlyFetch:async(address,opts)=>{
+    assert.equal(address,url); assert.equal(opts.method,'HEAD');
+    return earlyHeaders(url,{'Content-Type':'application/vnd.efi.iso','Content-Length':'9102135296','Content-Disposition':'','Accept-Ranges':'bytes'});
+  }});
+  try {
+    const reply=await app.message({type:'early-download',url},earlySender);
+    assert.equal(reply.ok,true);
+    assert.equal(app.sent[0].browserProof.length,9102135296);
+    assert.equal(app.sent[0].browserProof.contentType,'application/vnd.efi.iso');
+    assert.equal(app.sent[0].browserProof.attachment,false);
+    assert.equal(app.sent[1].operation,'accept');
+    assert.equal(app.downloadHistory.length,0);
+  } finally {app.stopWorker()}
+});
+test('GitHub installer release uses bounded anonymous GET even when Chrome sign-in is enabled',async()=>{
+  const page='https://github.com/FedoraQt/MediaWriter/releases';
+  const url=page+'/download/5.3.2/FedoraMediaWriter-win64-5.3.2.exe';
+  const target='https://release-assets.githubusercontent.com/github-production-release-asset/123/fixture?sig=fixture';
+  for(const mode of ['ok','refused','unrelated','inline']){
+    const calls=[];
+    const app=load({'browser-capture':started,'browser-transfer':transfer('active')},{
+      prefs:{useSignIn:true},signInPermission:true,earlyFetch:async(address,options)=>{
+        calls.push(options);
+        assert.equal(address,url);
+        assert.equal(options.method,'GET');
+        assert.equal(options.credentials,'omit');
+        assert.equal(options.redirect,'follow');
+        assert.equal(options.headers.Range,'bytes=0-0');
+        return {...earlyHeaders(mode==='unrelated'?'https://other.example/setup.exe':target,{
+          'Content-Length':'30187764','Content-Disposition':mode==='inline'?'':'attachment',
+          'Accept-Ranges':'bytes'}),redirected:true,status:mode==='refused'?403:200};
+      }});
+    try{
+      const reply=await app.message({type:'early-download',url},{...earlySender,url:page});
+      assert.equal(reply.ok,mode==='ok',mode);
+      assert.equal(calls.length,1,mode);
+      if(mode==='ok'){
+        assert.equal(app.sent[0].items[0].url,target);
+        assert.equal(app.sent[0].items[0].cookie,undefined);
+        assert.equal(app.sent[0].browserProof.length,30187764);
+        assert.equal(app.sent[1].operation,'accept');
+        assert.deepEqual(app.downloadHistory,[]);
+      }else assert.equal(app.sent.length,0);
+    }finally{app.stopWorker()}
+  }
+});
+
+test('anonymous HEAD transport failure permits one bounded GET but explicit access refusals do not',async()=>{
+  for(const mode of ['transport','403','429']){
+    const calls=[];
+    const app=load({'browser-capture':started,'browser-transfer':transfer('active')},{
+      earlyFetch:async(address,opts)=>{
+        calls.push(opts);
+        if(opts.method==='HEAD'){
+          if(mode==='transport')throw new TypeError('HEAD transport failed');
+          return {...earlyHeaders(address),status:Number(mode)};
+        }
+        assert.equal(opts.headers.Range,'bytes=0-0');
+        return earlyHeaders(address);
+      }});
+    try{
+      const reply=await app.message({type:'early-download',url:earlyUrl},earlySender);
+      assert.equal(reply.ok,mode==='transport');
+      assert.deepEqual(calls.map(x=>x.method),mode==='transport'?['HEAD','GET']:['HEAD']);
+      if(mode==='transport')assert.equal(calls[0].signal,calls[1].signal);
+      else assert.equal(app.sent.length,0);
+    }finally{app.stopWorker()}
+  }
+});
+
+test('concrete binary links admit verified vendor MIME types but not structured documents',async()=>{
+  for(const [mime,ranges,ok] of [
+    ['application/vnd.vendor.installer',true,true],
+    ['application/x-custom-disk-image',true,true],
+    ['application/vnd.vendor.installer',false,false],
+    ['application/vnd.vendor.error+json',true,false],
+    ['application/vnd.vendor.document+xml',true,false],
+    ['application/x-httpd-php',true,false],
+    ['text/html',true,false]
+  ]){
+    const app=load({'browser-capture':started,'browser-transfer':transfer('active')},{
+      earlyFetch:async address=>earlyHeaders(address,{
+        'Content-Type':mime,'Content-Disposition':'','Accept-Ranges':ranges?'bytes':'none'
+      })});
+    try{
+      const reply=await app.message({type:'early-download',url:earlyUrl},earlySender);
+      assert.equal(reply.ok,ok,mime);
+      if(!ok)assert.equal(app.sent.length,0);
+    }finally{app.stopWorker()}
+  }
+});
+
+
 test('trusted direct intent stages and accepts before any Chrome download exists', async()=>{
   const app=load({'browser-capture':started,'browser-transfer':transfer('active')},{earlyFetch:async(url,opts)=>{
     assert.equal(url,earlyUrl);assert.equal(opts.method,'HEAD');assert.equal(opts.credentials,'omit');return earlyHeaders();
@@ -4982,6 +5077,43 @@ test('authorized controlled TikTok recovers a declared rendition without a brows
     }finally{app.stopWorker();}
   }
 });
+
+test('Instagram live post declarations take precedence over unrelated fresh traffic',async()=>{
+  const page='https://www.instagram.com/reels/DgY9ukQzYh9/',feed='https://www.instagram.com/reels/';
+  const candidate='https://scontent.cdninstagram.com/selected.mp4?token=fixture';
+  for(const mode of ['valid','neighbor','stale','changed','multiple']){
+    const now=Date.now(),sender={url:feed,tab:{id:198},frameId:0,documentId:'ig-live-declaration'};
+    const scope={pageUrl:page,playerPageUrl:page,playerUrl:'blob:https://www.instagram.com/current',
+      playerKey:'player-1',generation:1,mediaChangedAt:now,playerHasMedia:true,multiplePlayers:mode==='multiple',
+      serviceWorkerPlayback:true,playerFacts:{durationSeconds:28,height:720,kind:'video'},postResourceUrls:[candidate]};
+    const app=load({'media-options':{ok:false,code:'source-changed'},'media-source-options':checkedSource(28),'media-select':{ok:true}},
+      {signInPermission:true,prefs:{useSignIn:true}});
+    try{
+      const observe=(url,at)=>app.onMedia({url,tabId:198,frameId:0,documentId:sender.documentId,method:'GET',
+        statusCode:200,type:'xmlhttprequest',timeStamp:at,responseHeaders:responseHeaders({'Content-Type':'video/mp4','Content-Length':'500000','ETag':'"media"'})});
+      await observe(candidate+'-neighbor',now);
+      if(mode!=='neighbor')await observe(candidate,mode==='stale'?now-30000:now);
+      const result=await app.message({type:'media-options',...scope},sender);
+      const probes=app.sent.filter(m=>m.type==='media-source-options');
+      if(mode==='valid'||mode==='changed'){
+        assert.equal(result.ok,true,JSON.stringify(result));
+        assert.deepEqual(probes.map(m=>m.candidates[0].url),[candidate]);
+        const choice=result.data.sourceChoices[0];
+        assert.equal(choice.requiresPostWitness,true);
+        const selected=await app.message({...scope,type:'media-source-select',sourceChoice:choice.token,
+          postResourceUrls:mode==='changed'?[]:[candidate]},sender);
+        assert.equal(selected.ok,mode!=='changed');
+        if(selected.ok)assert.equal((await app.message({...scope,type:'media-select',mediaSession:selected.data.mediaSession,formatChoice:0,mode:'download'},sender)).ok,true);
+      }else{
+        // Weak observed routes may present a confirmation choice, but must
+        // not claim a current post declaration for stale or ambiguous media.
+        assert.equal(result.data?.sourceChoices?.some(choice=>choice.requiresPostWitness)||false,false);
+        assert.equal(probes.some(m=>m.candidates[0].url===candidate),false);
+      }
+    }finally{app.stopWorker();}
+  }
+});
+
 
 test('signed-in TikTok feed declarations require a fresh observed rendition of the selected post',async()=>{
   const page='https://www.tiktok.com/embed/v2/7712183433530871060',feed='https://www.tiktok.com/';

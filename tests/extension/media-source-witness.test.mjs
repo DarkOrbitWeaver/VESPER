@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 const script = name => readFileSync(new URL('../../extension/'+name+'.js', import.meta.url), 'utf8');
 
-function setup() {
+function setup(site='https://site.test') {
   let time = 100_000, serial = 0;
   const listeners = new Map();
   class WitnessURL extends URL {
@@ -39,11 +39,14 @@ function setup() {
   class FetchResponse {
     constructor(url, mime, buffer) {
       this.url = url;
+      this.ok = true;
       this.headers = { get: () => mime };
       this.promise = Promise.resolve(buffer);
     }
     arrayBuffer() { return this.promise; }
     blob() { return this.promise; }
+    json() { return this.promise; }
+    text() { return this.promise; }
   }
   class Xhr extends EventTarget {
     readyState = 0;
@@ -52,15 +55,17 @@ function setup() {
     setRequestHeader() {}
     send() {}
     finish(value) { this.value = value; this.readyState = 4; this.status = 200; this.dispatchEvent(new Event('loadend')); }
-    get responseType() { return 'arraybuffer'; }
+    get responseType() { return this.type || 'arraybuffer'; }
+    get responseText() { return this.value; }
     get response() { return this.value; }
     getAllResponseHeaders() { return 'content-type: video/mp4\r\n'; }
-    getResponseHeader(name) { throw new Error('Unexpected direct header read: '+name); }
+    getResponseHeader(name) { if(this.type==='json'||this.type==='text')return 'application/json'; throw new Error('Unexpected direct header read: '+name); }
   }
   const context = vm.createContext({ URL: WitnessURL, MediaSource: Source, SourceBuffer: Buffer, btoa,
-    HTMLMediaElement: Player, Response: FetchResponse, XMLHttpRequest: Xhr, WeakRef, ArrayBuffer, Blob,
+    HTMLMediaElement: Player, Response: FetchResponse, XMLHttpRequest: Xhr, WeakRef, ArrayBuffer, Blob, location:new URL(site),
     Date: class extends Date { static now() { return time; } },
     document: { addEventListener: (type, fn) => listeners.set(type, fn) } });
+  vm.runInContext(script('player-source'), context);
   vm.runInContext(script('media-source-witness'), context);
   const player = () => {
     const source = new Source();
@@ -82,9 +87,60 @@ function setup() {
     listeners.get('vesper-mse-export-request')({target:el});
     return JSON.parse(el.getAttribute('data-vesper-mse-export-chunk') || 'null');
   };
-  return {player, declaration, request: el => provenance(el).paths, provenance, exportChunk, FetchResponse, Xhr, WitnessURL, MediaSource: Source, Player, context,
+  const postDeclaration=(el,id)=>{
+    el.removeAttribute('data-vesper-post-declaration');
+    el.setAttribute('data-vesper-post-identity',id);
+    listeners.get('vesper-post-declaration-request')({target:el});
+    return JSON.parse(el.getAttribute('data-vesper-post-declaration') || '[]');
+  };
+  return {player, declaration, postDeclaration, request: el => provenance(el).paths, provenance, exportChunk, FetchResponse, Xhr, WitnessURL, MediaSource: Source, Player, context,
     advance: ms => time += ms};
 }
+
+test('live consumed JSON and text declare only the requested Instagram post, without another fetch',async()=>{
+  const b=setup('https://www.instagram.com');
+  const el=b.player().el; el.duration=28;
+  const first='https://scontent.cdninstagram.com/first.mp4?token=fixture';
+  const next='https://scontent.cdninstagram.com/next.mp4?token=fixture';
+  const data={data:{edges:[{node:{code:'DgY9ukQzYh9',video_duration:28,video_versions:[{url:first}]}},
+    {node:{code:'neighbor',video_duration:28,video_versions:[{url:next}]}}]}};
+  const address='https://www.instagram.com/graphql/query';
+  const response=new b.FetchResponse(address,'application/json',data);
+  assert.equal(await response.json(),data);
+  assert.deepEqual(b.postDeclaration(el,'instagram:DgY9ukQzYh9'),[first]);
+  assert.deepEqual(b.postDeclaration(el,'instagram:missing'),[]);
+  el.duration=60; assert.deepEqual(b.postDeclaration(el,'instagram:DgY9ukQzYh9'),[]);
+  el.duration=28; el.mediaKeys={}; assert.deepEqual(b.postDeclaration(el,'instagram:DgY9ukQzYh9'),[]);
+  el.mediaKeys=null;
+  b.advance(120001);
+  await response.json();
+  assert.deepEqual(b.postDeclaration(el,'instagram:DgY9ukQzYh9'),[]);
+  const raw='for (;;);'+JSON.stringify(data);
+  assert.equal(await new b.FetchResponse(address,'application/json',raw).text(),raw);
+  assert.deepEqual(b.postDeclaration(el,'instagram:DgY9ukQzYh9'),[first]);
+  b.advance(120001);
+  await new b.FetchResponse('https://unrelated.example/graphql/query','application/json',data).json();
+  assert.deepEqual(b.postDeclaration(el,'instagram:DgY9ukQzYh9'),[]);
+});
+
+test('reused XHRs contribute fresh TikTok declarations, not stale or neighboring records',()=>{
+  const b=setup('https://www.tiktok.com');
+  const el=b.player().el; el.duration=37;
+  const id='7712183433530871060', other='7712183433530871061';
+  const first='https://v16-webapp-prime.tiktok.com/video/tos/first/?sig=exact';
+  const next='https://v16-webapp-prime.tiktok.com/video/tos/next/?sig=exact';
+  const record=(id,url)=>({itemList:[{id,video:{duration:37,playAddr:url}}]});
+  const xhr=new b.Xhr(); xhr.type='json';
+  xhr.open('GET','https://www.tiktok.com/api/recommend/item_list/'); xhr.send(); xhr.finish(record(id,first));
+  assert.deepEqual(xhr.response,record(id,first));
+  assert.deepEqual(b.postDeclaration(el,'tiktok:'+id),[first]);
+  xhr.type='text'; xhr.open('GET','https://www.tiktok.com/api/recommend/item_list/'); xhr.send();
+  const raw=JSON.stringify(record(other,next)); xhr.finish(raw);
+  assert.equal(xhr.responseText,raw);
+  assert.deepEqual(b.postDeclaration(el,'tiktok:'+other),[next]);
+  b.advance(120001); void xhr.responseText;
+  assert.deepEqual(b.postDeclaration(el,'tiktok:'+other),[]);
+});
 
 test('attached declarations are unique, typed, and do not invoke accessors', () => {
   const b = setup(), a = b.player();

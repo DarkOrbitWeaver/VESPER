@@ -2207,12 +2207,13 @@ function feedDeclarationChangedAt(message,sender,page) {
 }
 
 function postDeclarationUrls(message,sender,page) {
+  const identity=VesperPlayerSource.identity(page?.href)||'';
   if (message.prefetch === true || sender.tab?.incognito
-      || message.multiplePlayers !== false || !/^tiktok:\d{10,24}$/.test(VesperPlayerSource.identity(page?.href)||'')
+      || message.multiplePlayers !== false || !/^(?:tiktok:\d{10,24}|instagram:[\w-]{1,128})$/.test(identity)
       || VesperPlayerSource.identity(sender.url) !== VesperPlayerSource.identity(page.href)
         && feedDeclarationChangedAt(message,sender,page)===null
       || !Array.isArray(message.postResourceUrls)) return [];
-  return [...new Set(message.postResourceUrls.slice(0,12).map(VesperPlayerSource.tiktokMediaUrl)
+  return [...new Set(message.postResourceUrls.slice(0,12).map(value=>VesperPlayerSource.declaredMediaUrl(value,identity.split(':')[0]))
     .filter(url=>url && VesperBrowserBody.eligibleHttpMedia(url) && byteSliceFamily(url)===url
       && (VesperEvidenceGraph.expiresAt(url)??Infinity)>Date.now()))];
 }
@@ -2340,14 +2341,14 @@ async function independentObjectOptions(message, sender, page, player, missedPos
     exactMatches: exact.size, paths: paths.size, directMatches: direct ? sliceWitnesses.size : 0, redirected:!!redirect, worker });
   // Try already-loaded, exact-post declarations only after stronger evidence
   // is absent, with signed-in permission and explicit source confirmation.
-  if (!candidates.length && (direct || requireExact && message.multiplePlayers === false)
-      && player.kind === 'video' && await signInEnabled()) {
+  if (!sampleOnly && !candidates.some(item=>bound(item) || direct && matchesDirect(item))
+      && message.multiplePlayers === false && player.kind === 'video' && await signInEnabled()) {
     const declared = postDeclarationUrls(message,sender,page).filter(url=>url!==direct?.href
       && !matchesNeverCaptureHost({url,referrer:sender.url}));
     const observed = new Set(scoped.filter(recent).map(item=>byteSliceFamily(item.url)));
     const ordered = [...declared.filter(url=>observed.has(url)),...declared.filter(url=>!observed.has(url))];
     for (const url of ordered) {
-      if (candidates.length>=VERIFY_LIMIT) break;
+      if (candidates.filter(item=>item.postDeclaration).length>=VERIFY_LIMIT) break;
       const postChangedAt=feedDeclarationChangedAt(message,sender,page);
       const candidate=declaredPostCandidate(url,state.sources,sender,postChangedAt);
       if (candidate) candidates.push({...candidate,postDeclaration:true,postDigest:await evidenceDigest(url),
@@ -2362,17 +2363,18 @@ async function independentObjectOptions(message, sender, page, player, missedPos
         candidates[i]={...candidates[i],redirectDigest:digest};
   }
   const identity=VesperPlayerSource.identity(page.href);
-  let ranked=candidates[0]?.postDeclaration ? candidates : rankObservedSources(candidates,changedAt,sampled,fragments,exact);
+  const declarations=candidates.filter(item=>item.postDeclaration);
+  let ranked=declarations.length ? declarations : rankObservedSources(candidates,changedAt,sampled,fragments,exact);
   // Separate audio/video resources of one validated asset can be checked
   // anonymously together. The sample-only admission gate still applies.
-  ranked=groupObservedAssets(ranked,identity,message.multiplePlayers === false || sampleOnly);
+  if (!ranked[0]?.postDeclaration) ranked=groupObservedAssets(ranked,identity,message.multiplePlayers === false || sampleOnly);
   if (sampleOnly) ranked.sort((a,b)=>durationPriority(b,player.durationSeconds)-durationPriority(a,player.durationSeconds));
   // Transfer learning at the transport-shape level: only weak candidates may
   // be reordered. The model cannot change admission or select an identity.
   const shape = item => item.group?.length > 1 ? 'group' : item.sliceEvidence ? 'slice'
     : item.kind === 'direct' ? isWholeDirectSource(item) ? 'whole' : 'range' : item.kind;
   const strategy = 'independent-probe-v1';
-  if (weak && ranked.length > 1) {
+  if (weak && !ranked[0]?.postDeclaration && ranked.length > 1) {
     const shapes = [...new Set(ranked.map(shape))];
     const history = new Map(await Promise.all(shapes.map(async key =>
       [key, await VesperExperience.standing('shape:' + key, strategy)])));
@@ -2476,7 +2478,7 @@ async function playerOptions(message, sender) {
     generation:message.generation, worker:message.workerMediaSource === true, serviceWorker:message.serviceWorkerPlayback === true,
     multiplePlayers:message.multiplePlayers === true, playing:message.playerPlaying === true,
     expectedHeight:player.height, expectedDurationMs:Math.round((player.durationSeconds || 0)*1000),
-    fingerprints:message.playerResourceFingerprints?.length || 0, paths:message.playerFragmentUrls?.length || 0 }, message.playerUrl);
+    fingerprints:message.playerResourceFingerprints?.length || 0, paths:message.playerFragmentUrls?.length || 0, payloadFingerprints:message.playerPayloadFingerprints?.length||0, postDeclarations:message.postResourceUrls?.length||0 }, message.playerUrl);
   const mismatchedUrls = new Set();
   function forCurrentPlayer(reply, url) {
     reply = explainMediaProtocol(reply);

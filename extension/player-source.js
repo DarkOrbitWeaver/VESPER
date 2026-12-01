@@ -194,6 +194,90 @@ globalThis.VesperPlayerSource = (() => {
       ? url.href : null;
   }
 
+  function declaredMediaUrl(value, site) {
+    if (site === 'tiktok') return tiktokMediaUrl(value);
+    const url = http(value);
+    return site === 'instagram' && url?.protocol === 'https:' && !url.port
+      && /(?:^|\.)(?:cdninstagram\.com|fbcdn\.net)$/i.test(url.hostname)
+      && /\.mp4$/i.test(url.pathname) ? url.href : null;
+  }
+
+  // Extract only explicitly named video records from an already-consumed JSON
+  // response. Do not inspect captions, account data, arbitrary URL fields or
+  // other response bodies. The caller retains only the bounded declarations.
+  function responsePostRecords(root, site) {
+    if (!['instagram','tiktok'].includes(site) || !root || typeof root !== 'object') return [];
+    if (root.status === 'fail' || root.statusCode != null && ![0,'0'].includes(root.statusCode)
+        || root.status_code != null && ![0,'0'].includes(root.status_code)) return [];
+    const pending = [[root,0]], records = new Map(), ambiguous = new Set();
+    let visited = 0;
+    while (pending.length) {
+      if (++visited > 12000) return [];
+      const [node,depth] = pending.pop();
+      if (!node || typeof node !== 'object') continue;
+      let id, duration, urls = new Set();
+      const add = value => {
+        if (urls.size >= 12) return;
+        const url = declaredMediaUrl(value,site);
+        if (url) urls.add(url);
+      };
+      const addresses = value => {
+        if (typeof value === 'string') add(value);
+        else if (Array.isArray(value)) for (const entry of value.slice(0,8))
+          add(typeof entry === 'string' ? entry : entry?.src || entry?.url);
+        else if (value && typeof value === 'object') {
+          const list=value.UrlList || value.urlList || value.url_list;
+          if (Array.isArray(list)) for (const entry of list.slice(0,8))
+            add(typeof entry === 'string' ? entry : entry?.src || entry?.url);
+          else add(value.src || value.url);
+        }
+      };
+      if (node.status === 'fail' || node.statusCode != null && ![0,'0'].includes(node.statusCode)
+          || node.status_code != null && ![0,'0'].includes(node.status_code)) continue;
+      if (site === 'tiktok' && node.video && !node.imagePost && !node.image_post_info) {
+        const video = node.video;
+        id = node.id ?? node.aweme_id;
+        if (typeof id !== 'string' || !/^\d{10,24}$/.test(id)
+            || node.id != null && node.aweme_id != null && node.id !== node.aweme_id) id = null;
+        duration = video.duration;
+        if (node.aweme_id && video.play_addr && Number.isFinite(duration)) duration /= 1000;
+        if (id) {
+          addresses(video.playAddr || video.play_addr);
+          addresses(video.downloadAddr || video.download_addr);
+          addresses(video.download?.url);
+          const bitrates = video.bitrateInfo || video.bit_rate;
+          if (Array.isArray(bitrates)) for (const bitrate of bitrates.slice(0,6)) {
+            const address = bitrate?.PlayAddr || bitrate?.playAddr || bitrate?.play_addr;
+            if (/bytevc2/i.test(String(bitrate?.CodecType || bitrate?.codec_type || '')+' '+String(address?.UrlKey || address?.url_key || ''))) continue;
+            addresses(address);
+          }
+        }
+      } else if (site === 'instagram' && !node.carousel_media && !node.edge_sidecar_to_children) {
+        id = node.code ?? node.shortcode;
+        if (typeof id !== 'string' || !/^[\w-]{1,128}$/.test(id)
+            || node.code != null && node.shortcode != null && node.code !== node.shortcode) id = null;
+        duration = node.video_duration;
+        if (id) {
+          if (Array.isArray(node.video_versions)) for (const version of node.video_versions.slice(0,12)) add(version?.url);
+          add(node.video_url);
+        }
+      }
+      if (id && urls.size && Number.isFinite(duration) && duration > 0 && duration <= 86400) {
+        const key = site+':'+id, value = {identity:key,duration,urls:[...urls]};
+        const prior = records.get(key);
+        if (prior && (prior.duration !== duration || prior.urls.length !== value.urls.length
+            || !prior.urls.every(url=>urls.has(url)))) ambiguous.add(key);
+        else records.set(key,value);
+      }
+      if (depth >= 16) continue;
+      for (const child of Object.values(node)) if (child && typeof child === 'object') {
+        if (pending.length+visited >= 12000) return [];
+        pending.push([child,depth+1]);
+      }
+    }
+    return [...records.values()].filter(row=>!ambiguous.has(row.identity)).slice(0,64);
+  }
+
   function tiktokPostMedia(page, scripts, playbackDuration) {
     const match = /^tiktok:(\d{10,24})$/.exec(identity(page) || '');
     if (!match || !Number.isFinite(playbackDuration) || playbackDuration <= 0) return [];
@@ -263,5 +347,5 @@ globalThis.VesperPlayerSource = (() => {
   }
 
   return { http, identity, cardPage, kind, playbackKind, isSocialFeedSite, blocksPassiveProbe, instagramPost, isFacebookHost,
-    tiktokMediaUrl, tiktokPostMedia };
+    tiktokMediaUrl, tiktokPostMedia, declaredMediaUrl, responsePostRecords };
 })();
