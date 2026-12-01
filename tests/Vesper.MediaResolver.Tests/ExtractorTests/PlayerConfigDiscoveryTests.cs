@@ -67,11 +67,11 @@ public class PlayerConfigDiscoveryTests
                 signatureBase64 = Convert.ToBase64String(signer.SignData(payload, System.Security.Cryptography.HashAlgorithmName.SHA256)) });
         }
         h.Add(api, JsonSerializer.Serialize(new { old, fresh, other = unrelated }), "application/json");
-        Assert.True(resolver.RulePacks.TryInstallSignedPack(Pack(2, "old")));
+        Assert.True(resolver.RulePacks.TryInstallSignedPack(Pack(3, "old")));
         var first = await resolver.ResolveAsync(T.Req(page), CancellationToken.None);
         Assert.True(first.IsSuccess, first.Error?.Diagnostic);
         Assert.Equal(old, Assert.Single(first.Item!.Representations).Url.AbsoluteUri);
-        Assert.True(resolver.RulePacks.TryInstallSignedPack(Pack(3, "fresh")));
+        Assert.True(resolver.RulePacks.TryInstallSignedPack(Pack(4, "fresh")));
         var next = await resolver.ResolveAsync(T.Req(page), CancellationToken.None);
         Assert.True(next.IsSuccess, next.Error?.Diagnostic);
         Assert.Equal(fresh, Assert.Single(next.Item!.Representations).Url.AbsoluteUri);
@@ -95,6 +95,68 @@ public class PlayerConfigDiscoveryTests
         var result = await resolver.ResolveAsync(T.Req(page), CancellationToken.None);
         Assert.Equal(code, result.Error!.Code);
         Assert.Single(h.Requests);
+    }
+
+    [Theory]
+    [InlineData("exact", true)]
+    [InlineData("dead-primary", true)]
+    [InlineData("wrong-record", true)]
+    [InlineData("duplicate", false)]
+    [InlineData("refused", false)]
+    [InlineData("media-refused", false)]
+    public async Task SignedExactRecordRulesRecoverOnlyFromDeclaredProgramRoutes(string mode, bool success)
+    {
+        const string page = "https://fixture-rule.example/watch/123456";
+        const string first = "https://api.fixture-rule.example/old/123456";
+        const string second = "https://api.fixture-rule.example/new/123456";
+        const string dead = "https://cdn.fixture-rule.example/dead.mp4";
+        const string fresh = "https://cdn.fixture-rule.example/current.mp4";
+        const string neighbor = "https://cdn.fixture-rule.example/neighbor.mp4";
+        using var signer = System.Security.Cryptography.ECDsa.Create(System.Security.Cryptography.ECCurve.NamedCurves.nistP256);
+        var h = new FakeHttpHandler().Add(page, "<video src=\"" + neighbor + "\"></video>")
+            .AddMedia(fresh).AddMedia(neighbor).Add(dead, "gone", status: mode == "media-refused" ? 403 : 404);
+        object Record(string id, string src) => new { id, title = "Exact record", url = src };
+        object[] primary = mode switch
+        {
+            "exact" => [Record("999999", neighbor), Record("123456", fresh)],
+            "wrong-record" => [Record("999999", neighbor)],
+            "duplicate" => [Record("123456", fresh), Record("123456", neighbor)],
+            _ => [Record("123456", dead)]
+        };
+        h.Add(first, JsonSerializer.Serialize(new { items = primary }), "application/json", status: mode == "refused" ? 403 : 200);
+        h.Add(second, JsonSerializer.Serialize(new { items = mode == "duplicate"
+            ? new[] { Record("123456", fresh), Record("123456", neighbor) } : [Record("123456", fresh)] }), "application/json");
+        using var resolver = new Vesper.MediaResolver.Core.DefaultMediaResolver(new Vesper.MediaResolver.Core.ResolverOptions
+        {
+            RulePackPublicKeySpki = Convert.ToBase64String(signer.ExportSubjectPublicKeyInfo())
+        }, h);
+        byte[] payload = JsonSerializer.SerializeToUtf8Bytes(new
+        {
+            schema = "vesper.extractor-pack/1", version = 3, publishedAt = "2026-12-01",
+            rules = new[] { new { id = "fixture", name = "Fixture", domains = new[] { "fixture-rule.example" },
+                urlPattern = "^/watch/(?<id>[0-9]+)$", apiTemplates = new[] { "https://api.fixture-rule.example/old/{id}", "https://api.fixture-rule.example/new/{id}" },
+                recordJsonPaths = new[] { "items[]" }, recordIdJsonPaths = new[] { "id" },
+                titleJsonPaths = new[] { "title" }, streamJsonPaths = new[] { "url" },
+                allowedCdnDomains = new[] { "cdn.fixture-rule.example" }, requireOriginHeader = true } }
+        });
+        Assert.True(resolver.RulePacks.TryInstallSignedPack(JsonSerializer.Serialize(new
+        {
+            payloadBase64 = Convert.ToBase64String(payload),
+            signatureBase64 = Convert.ToBase64String(signer.SignData(payload, System.Security.Cryptography.HashAlgorithmName.SHA256))
+        })));
+        var result = await resolver.ResolveAsync(T.Req(page), CancellationToken.None);
+        Assert.Equal(success, result.IsSuccess);
+        Assert.Equal(0, h.Count(neighbor));
+        Assert.Equal(0, h.Count(page));
+        Assert.Equal(mode is "exact" or "refused" or "media-refused" ? 0 : 1, h.Count(second));
+        if (success)
+        {
+            Assert.Equal("123456", result.Item!.VerifiedPostId);
+            Assert.Equal("Exact record", result.Item.Title);
+            var representation = Assert.Single(result.Item.Representations);
+            Assert.Equal(fresh, representation.Url.AbsoluteUri);
+            Assert.Equal("https://fixture-rule.example", representation.Context.Origin);
+        }
     }
 
     [Fact]

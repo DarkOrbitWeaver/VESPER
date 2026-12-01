@@ -6,7 +6,7 @@
 import {writeFile} from 'node:fs/promises';
 import {createHash} from 'node:crypto';
 import {pathToFileURL} from 'node:url';
-import {validateManifest} from './collect-public-reference.mjs';
+import {validateManifest, defaults} from './collect-public-reference.mjs';
 
 const LIMIT=8*1024*1024, MAX_JSON=2*1024*1024;
 const sha=value=>createHash('sha256').update(String(value)).digest('hex');
@@ -18,9 +18,10 @@ const safeUrl=raw=>{
     // Remove only the known public catalogue analytics parameters.
     if(url.hostname==='upload.wikimedia.org')
       for(const k of ['utm_source','utm_campaign','utm_content'])url.searchParams.delete(k);
-    if(url.protocol==='http:'&&url.hostname==='svs.gsfc.nasa.gov')url.protocol='https:';
+    if(url.protocol==='http:'&&['svs.gsfc.nasa.gov','images-assets.nasa.gov'].includes(url.hostname))url.protocol='https:';
     if(url.protocol!=='https:'||url.username||url.password||url.search||url.hash||url.port
-      ||!['upload.wikimedia.org','cdn.freesound.org','svs.gsfc.nasa.gov'].includes(url.hostname))return null;
+      ||!['upload.wikimedia.org','cdn.freesound.org','svs.gsfc.nasa.gov','images-assets.nasa.gov',
+        'storage.googleapis.com','download.samplelib.com','mdn.github.io','media.w3.org'].includes(url.hostname))return null;
     return url.href;
   }catch{return null;}
 };
@@ -56,7 +57,7 @@ export function uniqueCandidates(candidates){
 }
 async function commons(){
   const result=[];
-  for(const cat of ['Videos_of_animals','Videos_of_birds','Videos_of_waterfalls']){
+  for(const cat of ['Videos_of_animals','Videos_of_birds','Videos_of_waterfalls','Videos_of_insects','Videos_of_trains','Videos_of_flowers']){
     const u=new URL('https://commons.wikimedia.org/w/api.php');
     for(const [k,v] of Object.entries({action:'query',generator:'categorymembers',gcmtitle:'Category:'+cat,gcmlimit:'50',gcmtype:'file',prop:'imageinfo',iiprop:'url|mime|sha1|size',format:'json'}))u.searchParams.set(k,v);
     const j=await json(u);
@@ -65,14 +66,14 @@ async function commons(){
       if(!i||!/^video\/(?:webm|mp4)$/.test(i.mime||''))continue;
       result.push(candidate('wikimedia-commons','train',p.pageid,i.url,{size:i.size,duration:i.duration,identity:i.sha1}));
     }
-    if(uniqueCandidates(result).length>=16)break;
+    if(uniqueCandidates(result).length>=32)break;
     await pause(300);
   }
-  return uniqueCandidates(result).slice(0,16);
+  return uniqueCandidates(result).slice(0,32);
 }
 async function freesound(){
   const result=[];
-  for(const term of ['bird','water','wind']){
+  for(const term of ['bird','water','wind','rain','footsteps','piano']){
     const u=new URL('https://api.openverse.org/v1/audio/');
     u.searchParams.set('q',term);u.searchParams.set('page_size','20');
     const j=await json(u);
@@ -84,10 +85,10 @@ async function freesound(){
       if(!id)continue;
       result.push(candidate('freesound-public','validation',id,x.url,{duration:x.duration/1000}));
     }
-    if(uniqueCandidates(result).length>=16)break;
+    if(uniqueCandidates(result).length>=32)break;
     await pause(300);
   }
-  return uniqueCandidates(result).slice(0,16);
+  return uniqueCandidates(result).slice(0,32);
 }
 async function nasa(){
   const result=[],seen=new Set(),queue=[5656,5101,5212,5000,5200,5300,5400,5500];
@@ -105,6 +106,32 @@ async function nasa(){
   }
   return uniqueCandidates(result).slice(0,12);
 }
+// The public NASA image/video library has separately declared low-resolution
+// renditions. Use one bounded rendition per NASA asset, never count its
+// different encodings as separate programs. Both NASA catalogues remain
+// confined to the holdout partition.
+async function nasaLibrary(){
+  const result=[],seen=new Set();
+  for(const query of ['earth orbit','moon animation','solar system']){
+    const url=new URL('https://images-api.nasa.gov/search');
+    url.searchParams.set('q',query);url.searchParams.set('media_type','video');url.searchParams.set('page_size','10');
+    const listing=await json(url);
+    for(const item of listing.collection?.items||[]){
+      const id=item.data?.[0]?.nasa_id;
+      if(typeof id!=='string'||!id.length||id.length>160||seen.has(id))continue;
+      seen.add(id);
+      try{
+        const asset=await json('https://images-api.nasa.gov/asset/'+encodeURIComponent(id));
+        const variants=(asset.collection?.items||[]).map(row=>safeUrl(row.href)).filter(Boolean);
+        const url=variants.find(value=>/~preview\.mp4$/i.test(value))||variants.find(value=>/~mobile\.mp4$/i.test(value));
+        if(url)result.push(candidate('nasa-library-public','holdout',id,url));
+      }catch(e){console.log(JSON.stringify({family:'nasa-library-public',status:e.message}));}
+      await pause(300);
+      if(seen.size>=24)return uniqueCandidates(result);
+    }
+  }
+  return uniqueCandidates(result);
+}
 async function probe(c){
   try{
     const response=await fetch(c.entry.expected,{method:'HEAD',headers,redirect:'error',signal:AbortSignal.timeout(10000)});
@@ -120,8 +147,10 @@ async function probe(c){
   }catch(e){return {status:'unreachable',programId:c.entry.programId};}
 }
 export async function discover(output){
-  const groups=await Promise.allSettled([commons(),freesound(),nasa()]);
-  const raw=uniqueCandidates(groups.flatMap(g=>g.status==='fulfilled'?g.value:[]));
+  const groups=await Promise.allSettled([commons(),freesound(),nasa(),nasaLibrary()]);
+  const direct=defaults.map(row=>{const value=candidate(row.group,row.split,row.programId,row.expected||row.page);
+    return value?{...value,entry:{...value.entry,programId:row.programId}}:null;});
+  const raw=uniqueCandidates([...groups.flatMap(g=>g.status==='fulfilled'?g.value:[]),...direct]);
   const attempts=[];
   // Bound active requests and avoid hammering one origin.
   for(let start=0;start<raw.length;start+=3){

@@ -17,6 +17,10 @@ public sealed record DeclarativeExtractorRule
     public required string Name { get; init; }
     public required IReadOnlyList<string> Domains { get; init; }
     public string? UrlPattern { get; init; }
+    // Optional exact-record contract. Paths are relative to the selected
+    // object; a record must explicitly name the requested URL capture.
+    public IReadOnlyList<string> RecordJsonPaths { get; init; } = [];
+    public IReadOnlyList<string> RecordIdJsonPaths { get; init; } = [];
     public IReadOnlyList<string> TitleJsonPaths { get; init; } = [];
     public IReadOnlyList<string> StreamJsonPaths { get; init; } = [];
     public IReadOnlyList<string> ManifestJsonPaths { get; init; } = [];
@@ -170,9 +174,12 @@ public sealed class RulePackStore
                 || rule.ApiTemplates.Any(value => value is not { Length: > 0 and <= 1024 }
                     || value.Contains("{url}", StringComparison.Ordinal)))
                 return false;
-            IReadOnlyList<string>?[] paths = [rule.TitleJsonPaths, rule.ManifestJsonPaths, rule.StreamJsonPaths];
+            IReadOnlyList<string>?[] paths = [rule.TitleJsonPaths, rule.ManifestJsonPaths, rule.StreamJsonPaths, rule.RecordJsonPaths, rule.RecordIdJsonPaths];
             if (paths.Any(list => list is not { Count: <= 16 }
                 || list.Any(path => path is not { Length: > 0 and <= 160 })))
+                return false;
+            if (rule.RecordJsonPaths.Count > 0 && rule.RecordIdJsonPaths.Count == 0
+                || rule.RecordIdJsonPaths.Count > 0 && (rule.UrlPattern is null || rule.AllowedCdnDomains.Count == 0))
                 return false;
             foreach (string rx in rule.HtmlStreamRegexes)
             {
@@ -264,23 +271,64 @@ internal sealed class DeclarativeExtractorAdapter : IMediaSourceAdapter
             Origin = rule.RequireOriginHeader ? UrlUtil.Origin(request.Url) : request.AuthContext.Origin
         };
 
-        // 1. Optional templated JSON API calls (e.g. public player config APIs)
+        bool exact = rule.RecordIdJsonPaths.Count > 0;
+        if (exact && extractedId is null) return MediaDiscoveryResult.Failure(MediaErrors.NotThisSite("The rule has no exact program identity."));
+        MediaDiscoveryResult? previous = null;
+        var tried = new HashSet<Uri>();
+        // A supplied media URL is already the requested delivery route, not
+        // a player identifier to expand into an alternative protocol.
+        if (!exact && MediaCandidate.Classify(request.Url, null) != CandidateKind.Unknown)
+        {
+            AddRuleCandidate(candidates, request.Url);
+            return await VerifyAsync().ConfigureAwait(false)
+                ?? MediaDiscoveryResult.Failure(MediaErrors.NotThisSite("The supplied media URL is outside the rule scope."));
+        }
+        // 1. Optional templated JSON API calls (e.g. public player config APIs).
+        // Each response is an alternative, not an invitation to combine tracks
+        // across unrelated records or blindly retry access refusals.
         foreach (string template in rule.ApiTemplates.Take(3))
         {
             string expanded = template
                 .Replace("{id}", Uri.EscapeDataString(extractedId ?? ""), StringComparison.Ordinal)
                 .Replace("{host}", request.Url.Host, StringComparison.Ordinal);
             if (!Uri.TryCreate(expanded, UriKind.Absolute, out Uri? apiUri) || apiUri.Scheme != "https"
-                || apiUri.UserInfo.Length != 0 || string.IsNullOrEmpty(extractedId) && template.Contains("{id}", StringComparison.Ordinal))
+                || apiUri.UserInfo.Length != 0 || !apiUri.IsDefaultPort || !rule.Domains.Any(d => UrlUtil.HostIs(apiUri, d))
+                || string.IsNullOrEmpty(extractedId) && template.Contains("{id}", StringComparison.Ordinal))
                 continue;
             try
             {
-                var apiResp = await _svc.Http.GetStringAsync(apiUri, null, ct, _svc.Options.MaxJsonBytes, "application/json").ConfigureAwait(false);
-                if (apiResp.StatusCode is 401 or 403 or 429 or 451)
-                    return MediaDiscoveryResult.Failure(MediaErrors.FromHttpStatus(apiResp.StatusCode, apiResp.FinalUrl));
-                if (apiResp.IsSuccess && JsonExt.TryParse(apiResp.Content) is { } doc)
+                var kind = MediaCandidate.Classify(apiUri, null);
+                if (kind is CandidateKind.Hls or CandidateKind.Dash && !exact)
                 {
-                    using (doc) ExtractFromJson(doc.RootElement, request.Url, rule, candidates, ref title);
+                    // Preserve a parameterized original manifest. A player
+                    // token is not interchangeable with an unsigned URL.
+                    if (request.Url.Query.Length != 0)
+                    {
+                        if (request.Url.GetLeftPart(UriPartial.Path) != apiUri.GetLeftPart(UriPartial.Path)) continue;
+                        apiUri = request.Url;
+                    }
+                    AddRuleCandidate(candidates, apiUri, isManifest: true);
+                }
+                else
+                {
+                    var apiResp = await _svc.Http.GetStringAsync(apiUri, ctx, ct, _svc.Options.MaxJsonBytes, "application/json").ConfigureAwait(false);
+                    if (apiResp.StatusCode is 401 or 403 or 429 or 451)
+                        return MediaDiscoveryResult.Failure(MediaErrors.FromHttpStatus(apiResp.StatusCode, apiResp.FinalUrl));
+                    if (apiResp.IsSuccess && rule.Domains.Any(d => UrlUtil.HostIs(apiResp.FinalUrl, d))
+                        && JsonExt.TryParse(apiResp.Content) is { } doc)
+                    {
+                        using (doc)
+                        {
+                            JsonElement? record = exact ? FindRecord(doc.RootElement, rule, extractedId!) : doc.RootElement;
+                            if (record is { } selected) ExtractFromJson(selected, apiResp.FinalUrl, rule, candidates, ref title);
+                        }
+                    }
+                }
+                var attempt = await VerifyAsync().ConfigureAwait(false);
+                if (attempt is not null)
+                {
+                    if (attempt.IsSuccess || !StructuralMiss(attempt)) return attempt;
+                    previous = attempt;
                 }
             }
             catch (MediaResolverException ex)
@@ -292,14 +340,14 @@ internal sealed class DeclarativeExtractorAdapter : IMediaSourceAdapter
         }
 
         // 2. HTML + Hydration JSON extraction
-        if (candidates.Count == 0)
+        if (candidates.Count == 0 && !exact)
         {
             try
             {
                 var page = request.PageResponse ?? await _svc.Http.GetStringAsync(request.Url, ctx, ct).ConfigureAwait(false);
                 if (page.StatusCode is 401 or 403 or 429 or 451)
                     return MediaDiscoveryResult.Failure(MediaErrors.FromHttpStatus(page.StatusCode, page.FinalUrl));
-                if (page.IsSuccess && page.IsText)
+                if (page.IsSuccess && page.IsText && rule.Domains.Any(d => UrlUtil.HostIs(page.FinalUrl, d)))
                 {
                     request.PageResponse = page;
                     string decoded = page.Content.Replace("\\/", "/", StringComparison.Ordinal).Replace("\\u002F", "/", StringComparison.OrdinalIgnoreCase).Replace("\\u0026", "&", StringComparison.OrdinalIgnoreCase);
@@ -323,22 +371,62 @@ internal sealed class DeclarativeExtractorAdapter : IMediaSourceAdapter
             }
         }
 
-        if (rule.AllowedCdnDomains.Count > 0)
-            candidates.RemoveAll(c => !rule.AllowedCdnDomains.Any(host => UrlUtil.HostIs(c.Url, host)));
-        if (candidates.Count == 0)
-            return MediaDiscoveryResult.Failure(MediaErrors.NotThisSite($"Declarative rule '{rule.Id}' found no direct candidates; deferring"));
+        var final = await VerifyAsync().ConfigureAwait(false) ?? previous;
+        if (final is not null) return final;
+        if (exact) return MediaDiscoveryResult.Failure(MediaErrors.SourceChanged("No unique response record names the requested program."));
+        return MediaDiscoveryResult.Failure(MediaErrors.NotThisSite($"Declarative rule '{rule.Id}' found no direct candidates; deferring"));
 
-        var result = await _generic.ResolveAsync(request, candidates, ct, includeBrowserCandidates: false).ConfigureAwait(false);
-        if (result.Item is { } item)
+        async Task<MediaDiscoveryResult?> VerifyAsync()
         {
-            return MediaDiscoveryResult.FromItem(item with
+            var eligible = candidates.Where(c => (rule.AllowedCdnDomains.Count == 0
+                || rule.AllowedCdnDomains.Any(host => UrlUtil.HostIs(c.Url, host))) && tried.Add(c.Url)).ToArray();
+            candidates.Clear();
+            string? selectedTitle = title;
+            title = null;
+            if (eligible.Length == 0) return null;
+            var result = await _generic.ResolveAsync(request, eligible, ct, includeBrowserCandidates: false, candidateContext: ctx).ConfigureAwait(false);
+            return result.Item is { } item ? MediaDiscoveryResult.FromItem(item with
             {
-                Provider = rule.Id,
-                MediaId = extractedId ?? item.MediaId,
-                Title = title ?? item.Title
-            }, result.Warnings, result.Notes);
+                Provider = rule.Id, MediaId = extractedId ?? item.MediaId, Title = selectedTitle ?? item.Title,
+                VerifiedPostId = exact ? extractedId : null
+            }, result.Warnings, result.Notes) : result;
         }
-        return result;
+    }
+
+    private static bool StructuralMiss(MediaDiscoveryResult result) => result.Error?.Code is
+        MediaErrorCode.NoDownloadableMedia or MediaErrorCode.SourceExpired or MediaErrorCode.SourceChanged
+        || result.Error is { Code: MediaErrorCode.VideoUnavailable, HttpStatus: 404 or 410 };
+
+    private static JsonElement? FindRecord(JsonElement root, DeclarativeExtractorRule rule, string id)
+    {
+        List<JsonElement> records = [];
+        if (rule.RecordJsonPaths.Count == 0) records.Add(root);
+        foreach (string path in rule.RecordJsonPaths)
+        {
+            var nodes = EvaluateJsonPath(root, path, out bool overflow);
+            if (overflow || records.Count + nodes.Count > 24) return null;
+            records.AddRange(nodes);
+        }
+        JsonElement? found = null;
+        int count = 0;
+        foreach (var record in records)
+        {
+            if (++count > 24) return null;
+            if (record.ValueKind != JsonValueKind.Object) continue;
+            var identityNodes = new List<JsonElement>();
+            foreach (string path in rule.RecordIdJsonPaths)
+            {
+                var nodes = EvaluateJsonPath(record, path, out bool overflow);
+                if (overflow || identityNodes.Count + nodes.Count > 24) return null;
+                identityNodes.AddRange(nodes);
+            }
+            var ids = identityNodes.Select(value => value.Str()).Where(value => value is not null).Distinct(StringComparer.Ordinal).ToArray();
+            if (ids.Contains(id, StringComparer.Ordinal) && ids.Length != 1) return null;
+            if (ids.Length != 1 || ids[0] != id) continue;
+            if (found is not null) return null;
+            found = record;
+        }
+        return found;
     }
 
     private static void ExtractFromJson(JsonElement root, Uri baseUri, DeclarativeExtractorRule rule, List<MediaCandidate> candidates, ref string? title)
@@ -358,7 +446,8 @@ internal sealed class DeclarativeExtractorAdapter : IMediaSourceAdapter
                 if (el.ValueKind == JsonValueKind.String && UrlUtil.Resolve(baseUri, el.GetString()) is { } u)
                     AddRuleCandidate(candidates, u);
 
-        // Also run universal config discovery on the API JSON
+        // Run reusable extraction only inside a selected exact record (or for
+        // legacy rules on their already-declared single API response).
         var universal = new PlayerConfigDiscovery();
         universal.Scan(root, baseUri, explicitPlayer: true);
         foreach (var c in universal.BestCandidates)
@@ -379,11 +468,15 @@ internal sealed class DeclarativeExtractorAdapter : IMediaSourceAdapter
         list.Add(new MediaCandidate(uri, kind));
     }
 
-    private static IEnumerable<JsonElement> EvaluateJsonPath(JsonElement current, string path)
+    private static IEnumerable<JsonElement> EvaluateJsonPath(JsonElement current, string path) => EvaluateJsonPath(current, path, out _);
+
+    private static IReadOnlyList<JsonElement> EvaluateJsonPath(JsonElement current, string path, out bool overflow)
     {
+        overflow = false;
         string[] steps = path.Split('.', StringSplitOptions.RemoveEmptyEntries);
         List<JsonElement> frontier = [current];
-        foreach (string step in steps.Take(8))
+        if (steps.Length > 8) { overflow = true; return []; }
+        foreach (string step in steps)
         {
             var next = new List<JsonElement>();
             bool arrayWildcard = step.EndsWith("[]", StringComparison.Ordinal);
@@ -396,11 +489,14 @@ internal sealed class DeclarativeExtractorAdapter : IMediaSourceAdapter
                     if (node.ValueKind != JsonValueKind.Object || !node.TryGetProperty(propName, out target))
                         continue;
                 }
-                if (next.Count >= 24) break;
+                if (next.Count >= 25) { overflow = true; break; }
                 if (arrayWildcard)
                 {
                     if (target.ValueKind == JsonValueKind.Array)
-                        next.AddRange(target.EnumerateArray().Take(24 - next.Count));
+                    {
+                        if (target.GetArrayLength() > 25 - next.Count) overflow = true;
+                        next.AddRange(target.EnumerateArray().Take(25 - next.Count));
+                    }
                 }
                 else next.Add(target);
             }

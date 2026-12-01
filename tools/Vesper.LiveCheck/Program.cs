@@ -24,9 +24,21 @@ string corpus = args[0], outDir = Path.GetFullPath(args[1]);
 string? ffmpegDir = Arg("--ffmpeg-dir");
 int timeoutSeconds = int.TryParse(Arg("--timeout"), out int t) ? t : 900;
 string? only = Arg("--only");
+bool strict = args.Contains("--strict", StringComparer.Ordinal);
+if (strict && ffmpegDir is null)
+{
+    Console.Error.WriteLine("--strict requires independent decoding via --ffmpeg-dir");
+    return 2;
+}
+if (timeoutSeconds <= 0) return 2;
 Directory.CreateDirectory(outDir);
 string downloads = Path.Combine(outDir, "downloads"), data = Path.Combine(outDir, "engine-data");
 Directory.CreateDirectory(downloads);
+if (File.Exists(Path.Combine(outDir, "results.jsonl")))
+{
+    Console.Error.WriteLine("Choose a new output directory; previous evidence must not be mixed with this run.");
+    return 2;
+}
 
 var rows = new List<Dictionary<string, object?>>();
 using var engine = DownloadEngine.Start(new EngineOptions { DataDirectory = data, DefaultFolder = downloads });
@@ -43,7 +55,17 @@ foreach (string line in File.ReadLines(corpus))
     File.AppendAllText(Path.Combine(outDir, "results.jsonl"), json + Environment.NewLine);
 }
 File.WriteAllText(Path.Combine(outDir, "summary.md"), Summary(rows));
-return 0;
+var qualified = rows.Where(row => row.GetValueOrDefault("mode")?.ToString() is not ("discover" or "collection")).ToArray();
+int fullNative = qualified.Count(row => row.GetValueOrDefault("native") is true
+    && row.GetValueOrDefault("download")?.ToString() == "pass"
+    && row.GetValueOrDefault("independentValidation")?.ToString()?.StartsWith("full decode ok", StringComparison.Ordinal) == true);
+File.WriteAllText(Path.Combine(outDir, "qualification.json"), JsonSerializer.Serialize(new
+{
+    cases = rows.Count, deliveryCases = qualified.Length, fullNative,
+    discoveryOnly = rows.Count - qualified.Length,
+    unresolved = qualified.Length - fullNative
+}, new JsonSerializerOptions { WriteIndented = true }));
+return strict && (rows.Count == 0 || fullNative != qualified.Length || rows.Any(row => row.GetValueOrDefault("discovery")?.ToString() != "pass")) ? 1 : 0;
 
 async Task<Dictionary<string, object?>> RunAsync(string platform, string scenario, string mode, string url)
 {
@@ -136,10 +158,15 @@ async Task<Dictionary<string, object?>> RunAsync(string platform, string scenari
         await Task.Delay(500);
     }
     row["downloadSeconds"] = Math.Round(sw.Elapsed.TotalSeconds, 1);
+    row["kind"] = snap?.Kind.ToString();
+    row["native"] = snap?.Kind is JobKind.Http or JobKind.Hls or JobKind.Dash or JobKind.Merge;
     if (snap is not { State: JobState.Completed, FinalPath: { } path })
     {
         row["download"] = "fail";
         row["failure"] = $"job {snap?.State} {snap?.Reason}: {snap?.Message}";
+        // A timed-out case must not compete with or contaminate later cases.
+        if (snap?.State is not (JobState.Completed or JobState.Failed or JobState.NeedsAttention or JobState.NeedsLink or JobState.Suspect or JobState.Cancelled))
+            row["timeoutCancelled"] = (await engine.CancelDownloadAsync(added.JobId)).Cancelled;
         return row;
     }
     row["download"] = "pass";

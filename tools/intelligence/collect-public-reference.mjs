@@ -70,6 +70,29 @@ export function validateManifest(input) {
   });
 }
 
+// A separate controlled stratum uses actual public media bytes and browser
+// observations, but an authored multi-player layout. It is training-only,
+// never independent evaluation evidence or a substitute for a social feed.
+export function controlledSpecs(manifest) {
+  const specs = validateManifest(manifest);
+  const training = specs.filter(row => row.split === 'train' && row.expected && !row.probeOnly);
+  return training.flatMap((row, i) => {
+    const family = training.filter(other => other.group === row.group && other.expected !== row.expected);
+    if (!family.length) return [];
+    return [{...row, competitors: [family[i % family.length].expected], controlled: true,
+      variant: i % 3}];
+  });
+}
+
+function controlledDocument(spec) {
+  const escape = value => value.replace(/&/g,'&amp;').replace(/"/g,'&quot;').replace(/</g,'&lt;');
+  const media = (url,width) => '<video src="' + escape(url) + '" width="' + width + '" height="240" controls muted preload="metadata"></video>';
+  const target = media(spec.expected,spec.variant===1?280:520);
+  const other = spec.competitors.map(url=>media(url,spec.variant===1?520:280)).join('');
+  return '<!doctype html><meta charset="utf-8"><style>body{margin:20px;display:flex;gap:20px;align-items:center}video{background:black}</style>'
+    + (spec.variant===2?other+target:target+other);
+}
+
 const loadRuntime = () => {
   const c = vm.createContext({URL});
   return Promise.all(['vesper-model.js','vesper-inference.js','vesper-evidence-graph.js'].map(async file =>
@@ -129,8 +152,9 @@ export function sourceObservation(runtime, spec, playback, responses, reference,
   return {candidates:rows,chosen:chosen??null,established:!!chosen};
 }
 
-async function run(chrome,output,manifest) {
-  const specs=validateManifest(manifest);
+async function run(chrome,output,manifest,controlled=false) {
+  const specs=controlled?controlledSpecs(manifest):validateManifest(manifest);
+  if(!specs.length)throw Error('No eligible reference cases');
   const runtime=await loadRuntime();
   const root=await mkdtemp(join(tmpdir(),'vesper-public-reference-'));
   const corpus={player:{train:[],validation:[],holdout:[]},source:{train:[],validation:[],holdout:[]}};
@@ -204,8 +228,13 @@ async function run(chrome,output,manifest) {
         await send('Page.enable',{},session);
         await send('Target.setAutoAttach',{autoAttach:true,waitForDebuggerOnStart:false,flatten:true},session);
         stage='navigate';
-        const nav=await send('Page.navigate',{url:spec.page},session);
-        if(nav.errorText)throw Error('navigation failed');
+        if(spec.controlled){
+          const tree=await send('Page.getFrameTree',{},session);
+          await send('Page.setDocumentContent',{frameId:tree.frameTree.frame.id,html:controlledDocument(spec)},session);
+        }else{
+          const nav=await send('Page.navigate',{url:spec.page},session);
+          if(nav.errorText)throw Error('navigation failed');
+        }
         // A WeakMap in a QA-only isolated world binds progression to the same
         // DOM element. Reordered/recycled elements must not inherit old IDs.
         const expression=`(()=>{const state=globalThis.__vesperReference??=( {ids:new WeakMap(),next:0} );
@@ -296,21 +325,23 @@ async function run(chrome,output,manifest) {
         const ref=current.overflow||playback.length>32?{status:'observation-overflow'}:current.incomplete?{status:'observer-incomplete'}:referenceLabel(spec,playback,responses);
         // Nested viewport geometry is not top-level visibility; do not train player intent from it.
         // Do not train a competing-player ranker on the gesture used to establish its reference.
-        const playerFeatures=beforeVerification.length>1?beforeVerification:playback;
+        const playerFeatures=beforeVerification.length>1&&!spec.controlled?beforeVerification:playback;
         const playerRows=playerFeatures.filter(p=>p.area>0&&p.frame===frame&&p.execution===session)
           .map(({src,declaredUrl,declaredUrls,played,frame,execution,contextId,position,seeking,...row})=>row);
         const source=sourceObservation(runtime,spec,playback,responses,ref,targetPlayer?.id);
         observations.push({...common,split:spec.split,players:playerRows,sourceCandidates:source?.candidates||[],
           mediaResponses:responses.length,overflow:current.overflow||playback.length>32,
           contexts:[...current.sessions.values()],frameCount:new Set(playback.map(p=>p.frame)).size,incomplete:current.incomplete});
-        const intent=playerIntentLabel(ref,playerFeatures,playerRows);
+        const intent=spec.controlled&&ref.status==='verified'&&playerRows.length>=2&&playerRows.some(row=>row.id===ref.playerId)
+          ? {status:'controlled-intent',chosen:ref.playerId} : playerIntentLabel(ref,playerFeatures,playerRows);
         labels.push({...common,status:ref.status,player:ref.playerId||null,playerIntent:intent.status,source:source?.established?source.chosen:null});
-        if(intent.status==='verified'&&playback.every(p=>p.frame===frame&&p.execution===session)
+        const label=spec.controlled?'fixture':'verified';
+        if((intent.status==='verified'||intent.status==='controlled-intent')&&playback.every(p=>p.frame===frame&&p.execution===session)
             &&playerFeatures.every(p=>p.frame===frame&&p.execution===session)
             &&playerFeatures.some(p=>p.id===ref.playerId&&matchesUrl(p,ref.resource)))
-          corpus.player[spec.split].push({...common,label:'verified',chosen:intent.chosen,candidates:playerRows});
-        if(source?.established)
-          corpus.source[spec.split].push({...common,label:'verified',chosen:source.chosen,candidates:source.candidates});
+          corpus.player[spec.split].push({...common,label,chosen:intent.chosen,candidates:playerRows});
+        if(source?.established&&(!spec.controlled||source.candidates.length>=2))
+          corpus.source[spec.split].push({...common,label,chosen:source.chosen,candidates:source.candidates});
         const summarize=rank=>({selected:rank.selected,decisive:rank.decisive,confidence:rank.confidence,reason:rank.reason});
         decisions.push({caseId,player:summarize(runtime.VesperInference.rankPlayers(playerRows)),
           source:summarize(runtime.VesperInference.rankSources(source?.candidates||[]))});
@@ -335,8 +366,9 @@ async function run(chrome,output,manifest) {
         coverage[kind]=reviewCoverage(schema,partitions);
       }else coverage[kind]={ready:false,reason:'missing-partition'};
     }
-    const result={format:'vesper.public-reference/1',browser,manifestSha256:sha(JSON.stringify(specs)),
-      provenance:'independent predeclared public direct playback reference; not a representative social/worker corpus',
+    const result={format:controlled?'vesper.controlled-reference/1':'vesper.public-reference/1',browser,manifestSha256:sha(JSON.stringify(specs)),
+      provenance:controlled?'controlled training-only browser playback; never independent evaluation':
+        'independent predeclared public direct playback reference; not a representative social/worker corpus',
       featureSchemaSha256:sha(await readFile(new URL('../../extension/vesper-inference.js',import.meta.url))),
       graphSha256:sha(await readFile(new URL('../../extension/vesper-evidence-graph.js',import.meta.url))),
       shippedModelSha256:sha(await readFile(new URL('../../extension/vesper-model.js',import.meta.url))),
@@ -350,7 +382,8 @@ async function run(chrome,output,manifest) {
   }
 }
 if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
-  const [chrome,output,manifestPath]=process.argv.slice(2);
+  const [chrome,output,manifestPath,mode]=process.argv.slice(2);
   if(!chrome||!output)throw Error('Specify isolated Chrome executable and new output JSON');
-  await run(chrome,output,manifestPath?JSON.parse(await readFile(manifestPath,'utf8')):defaults);
+  if(mode&&mode!=='--controlled')throw Error('Unknown reference mode');
+  await run(chrome,output,manifestPath?JSON.parse(await readFile(manifestPath,'utf8')):defaults,mode==='--controlled');
 }

@@ -29,11 +29,12 @@ public class PerformanceTests
         sb.Append("#EXT-X-ENDLIST\n");
         string text = sb.ToString();
 
-        long before = GC.GetTotalAllocatedBytes(true);
+        // The synchronous parser runs on this thread; parallel tests must not pollute its allocation budget.
+        long before = GC.GetAllocatedBytesForCurrentThread();
         var sw = Stopwatch.StartNew();
         var parsed = HlsParser.Parse(text, new Uri("https://cdn.example.com/p/index.m3u8"));
         sw.Stop();
-        long allocated = GC.GetTotalAllocatedBytes(true) - before;
+        long allocated = GC.GetAllocatedBytesForCurrentThread() - before;
 
         _out.WriteLine($"HLS 20k segments: {sw.ElapsedMilliseconds} ms, {allocated / 1024 / 1024.0:F1} MiB allocated (input {text.Length / 1024} KiB)");
         Assert.Equal(20_000, parsed.Media!.Segments.Count);

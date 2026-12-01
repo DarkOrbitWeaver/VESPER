@@ -44,7 +44,8 @@ internal sealed class GenericAdapter : IMediaSourceAdapter
         ResolveAsync(request, null, ct);
 
     internal async Task<MediaDiscoveryResult> ResolveAsync(MediaDiscoveryRequest request,
-        IEnumerable<MediaCandidate>? additionalCandidates, CancellationToken ct, bool includeBrowserCandidates = true, string? requiredProgram = null)
+        IEnumerable<MediaCandidate>? additionalCandidates, CancellationToken ct, bool includeBrowserCandidates = true, string? requiredProgram = null,
+        MediaRequestContext? candidateContext = null)
     {
         var browser = request.ValidatedBrowser;
         if (requiredProgram is not null && (request.PageResponse is not { IsText: true } page
@@ -60,7 +61,19 @@ internal sealed class GenericAdapter : IMediaSourceAdapter
         PageMetadata? meta = null;
         Uri pageUrl = request.Url;
 
-        if (candidates.Count == 0)
+        if (exactAdapterRecord)
+        {
+            // An exact adapter already resolved the requested media. Do not
+            // refetch a potentially login-gated page or admit its other players.
+            candidates.AddRange(additionalCandidates!);
+            if (request.PageResponse is { IsText: true } loaded
+                && loaded.FinalUrl.GetLeftPart(UriPartial.Authority) == request.Url.GetLeftPart(UriPartial.Authority))
+            {
+                pageUrl = loaded.FinalUrl;
+                meta = PageScanner.Scan(loaded.Content, loaded.FinalUrl, _svc.Options.MaxCandidatesPerPage);
+            }
+        }
+        else if (candidates.Count == 0)
         {
             var kind = MediaCandidate.Classify(pageUrl, null);
             if (requiredProgram is null && kind != CandidateKind.Unknown)
@@ -115,9 +128,9 @@ internal sealed class GenericAdapter : IMediaSourceAdapter
             }
         }
 
-        var ctx = browser?.Context
-            ?? (meta is not null ? new MediaRequestContext { Referer = UrlUtil.WithoutFragment(pageUrl).AbsoluteUri } : MediaRequestContext.Empty);
-        if (requiredProgram is null && additionalCandidates is not null) candidates.AddRange(additionalCandidates);
+        var ctx = candidateContext ?? browser?.Context
+            ?? (meta is not null || exactAdapterRecord ? new MediaRequestContext { Referer = UrlUtil.WithoutFragment(pageUrl).AbsoluteUri } : MediaRequestContext.Empty);
+        if (!exactAdapterRecord && requiredProgram is null && additionalCandidates is not null) candidates.AddRange(additionalCandidates);
 
         // Negative evidence (muted loops, isolated fragments) must not consume the bounded probe and manifest
         // budget. An exact browser asset group is one verified program and keeps its order.
@@ -129,7 +142,7 @@ internal sealed class GenericAdapter : IMediaSourceAdapter
         // An exact record may retain obsolete vocabulary fields alongside a
         // new delivery address. Retry only same-record proposals on a clean
         // structural miss, never on access/policy/transport refusals.
-        if (meta is not null && outcome.Representations.Count == 0 && outcome.Problems.Count > 0
+        if (!exactAdapterRecord && meta is not null && outcome.Representations.Count == 0 && outcome.Problems.Count > 0
             && outcome.Problems.All(p => p.Code is MediaErrorCode.NoDownloadableMedia or MediaErrorCode.SourceExpired
                 || p.Code == MediaErrorCode.VideoUnavailable && p.HttpStatus is 404 or 410))
         {
@@ -213,13 +226,13 @@ internal sealed class GenericAdapter : IMediaSourceAdapter
 
         // Credentials remain scoped by the HTTP client. Player metadata and
         // tracks from a failed browser binding are not properties of this post.
-        var boundBrowser = requiredProgram is null ? browser : null;
+        var boundBrowser = requiredProgram is null && !exactAdapterRecord ? browser : null;
         string title = boundBrowser?.Title ?? meta?.Title ?? TitleFromUrl(request.Url);
         var subtitles = new List<SubtitleTrack>();
         if (request.Options.IncludeSubtitles)
         {
             subtitles.AddRange(outcome.Subtitles);
-            if (meta is not null) subtitles.AddRange(meta.Subtitles);
+            if (meta is not null && !exactAdapterRecord) subtitles.AddRange(meta.Subtitles);
             if (boundBrowser is not null) subtitles.AddRange(boundBrowser.Subtitles);
         }
 

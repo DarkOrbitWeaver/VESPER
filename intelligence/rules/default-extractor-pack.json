@@ -1,6 +1,6 @@
 {
   "schema": "vesper.extractor-pack/1",
-  "version": 1,
+  "version": 2,
   "publishedAt": "2026-04-01T00:00:00Z",
   "rules": [
     {
@@ -28,7 +28,7 @@
       "name": "Cloudflare Stream",
       "domains": ["cloudflarestream.com", "videodelivery.net"],
       "urlPattern": "^/(?<id>[a-f0-9]{32})(?:[/?#]|$)",
-      "apiTemplates": ["https://videodelivery.net/{id}/manifest/video.m3u8"],
+      "apiTemplates": ["https://{host}/{id}/manifest/video.m3u8"],
       "htmlStreamRegexes": ["https://[a-z0-9.-]*(?:cloudflarestream\\.com|videodelivery\\.net)/[a-f0-9]{32}/manifest/video\\.(?:m3u8|mpd)"]
     },
     {
@@ -36,6 +36,7 @@
       "name": "Mux Player",
       "domains": ["stream.mux.com", "player.mux.com"],
       "urlPattern": "^/(?<id>[A-Za-z0-9]{16,64})(?:\\.(?:m3u8|mp4))?(?:[/?#]|$)",
+      "apiTemplates": ["https://stream.mux.com/{id}.m3u8"],
       "htmlStreamRegexes": ["https://stream\\.mux\\.com/[A-Za-z0-9]+\\.m3u8(?:\\?[^\"'\\s<>]*)?"]
     },
     {

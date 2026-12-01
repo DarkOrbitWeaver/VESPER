@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import {readFileSync} from 'node:fs';
-import {validateManifest,referenceLabel,sourceObservation,playerIntentLabel} from '../../tools/intelligence/collect-public-reference.mjs';
+import {validateManifest,referenceLabel,sourceObservation,playerIntentLabel,controlledSpecs} from '../../tools/intelligence/collect-public-reference.mjs';
 
 const url='https://cdn.example.org/video.mp4', other='https://cdn.example.org/other.mp4';
 const spec={group:'public-family',split:'train',programId:'program-one',page:url};
@@ -23,6 +23,17 @@ test('public reference manifest rejects signed URLs, local addresses, duplicate 
   assert.throws(()=>validateManifest([{...spec,competitors:['https://private.local/a']}]),/Invalid competing resources/);
   assert.throws(()=>validateManifest([{...spec,competitors:[other]},{...spec,group:'second-family',programId:'program-two',page:other,split:'holdout'}]),/Resource crosses partitions/);
   assert.deepEqual(validateManifest([{...spec,competitors:[other]}])[0].competitors,[other]);
+});
+
+test('controlled layouts contain only distinct resources from the same training family',()=>{
+  const rows=[spec,{...spec,programId:'program-two',page:other},
+    {...spec,group:'holdout-family',split:'holdout',programId:'program-three',page:'https://cdn.example.org/holdout.mp4'},
+    {...spec,group:'other-training',programId:'program-four',page:'https://cdn.example.org/alone.mp4'}];
+  const controlled=controlledSpecs(rows);
+  assert.equal(controlled.length,2);
+  assert.deepEqual(controlled.map(row=>row.competitors),[[other],[url]]);
+  assert.ok(controlled.every(row=>row.split==='train'&&row.controlled));
+  assert.equal(controlledSpecs([rows[2]]).length,0);
 });
 
 test('reference label requires predeclared identity, actual playback and a successful response, independent of model',()=>{
