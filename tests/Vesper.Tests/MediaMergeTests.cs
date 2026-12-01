@@ -198,6 +198,90 @@ public sealed class MediaMergeTests
         Assert.Equal(0.45, edit.SegmentDuration / (double)clipped.EditMovieTimescale, 7);
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task OpusClipCopiesRequestedAudibleRange(bool merge, bool outside)
+    {
+        await using var server = new FaultServer();
+        byte[] source = Fixture("quiet-track.webm");
+        server.Extra["/clip/opus.webm"] = source;
+        await server.StartAsync();
+        using var h = new Harness();
+        var range = new MediaTimeRange(.12, outside ? 2 : .35);
+        string url = server.Url("/clip/opus.webm");
+        string json = merge ? new MediaMergePlan
+        {
+            OutputContainer = "webm", RequireAudio = true, OutputRange = range,
+            Tracks = [new MergeTrack("audio", "opus", url, source.Length, "webm", "opus", "opus-source")]
+        }.ToJson() : JsonSerializer.Serialize(range);
+        var added = h.Engine.Add(new AddRequest(url, FileName: "clip.webm",
+            Kind: merge ? JobKind.Merge : JobKind.Http, MediaProvider: "fixture",
+            MediaPlanJson: json, Output: MediaOutput.Opus));
+        Assert.True(added.Ok, added.Message);
+        var done = await h.WaitAsync(added.JobId, job => job.State is JobState.Completed or JobState.NeedsAttention or JobState.Failed);
+        if (outside)
+        {
+            Assert.Equal(JobState.NeedsAttention, done.State);
+            Assert.Null(done.FinalPath);
+            return;
+        }
+        Assert.True(done.State == JobState.Completed, $"{done.State} {done.Reason}: {done.Message}");
+        Assert.EndsWith(".opus", done.FinalPath);
+        using var output = File.OpenRead(done.FinalPath!);
+        var timeline = RawAudioTimeline.Read(output, done.FileName, default);
+        Assert.Equal(.23, timeline.DurationSeconds, 5);
+    }
+
+    [Fact]
+    public async Task DirectMp4ClipDoesNotRequireAProviderByteIdentity()
+    {
+        await using var server = new FaultServer();
+        using var video = new MemoryStream(Fixture("video-only.mp4"));
+        using var audio = new MemoryStream(AacFmp4());
+        using var combined = new MemoryStream();
+        MediaMerger.Merge([(Track(video, TrackKind.Video), video), (Track(audio, TrackKind.Audio), audio)], "mp4", combined, default);
+        server.Extra["/clip/direct.mp4"] = combined.ToArray();
+        await server.StartAsync();
+        using var h = new Harness();
+        var added = h.Engine.Add(new AddRequest(server.Url("/clip/direct.mp4"), FileName: "clip.mp4",
+            MediaProvider: "fixture", MediaPlanJson: DirectMediaPlan.Mp4Clip(new MediaTimeRange(.25, .7), true)));
+        Assert.True(added.Ok, added.Message);
+        var done = await h.WaitAsync(added.JobId, job => job.State is JobState.Completed or JobState.NeedsAttention or JobState.Failed);
+        Assert.True(done.State == JobState.Completed, $"{done.State} {done.Reason}: {done.Message}");
+        using var output = File.OpenRead(done.FinalPath!);
+        var tracks = MediaMerger.Demux(output, output.Length, default);
+        Assert.Equal(2, tracks.Count);
+        Assert.All(tracks, t => Assert.Equal(.45, Assert.Single(t.EditList!).SegmentDuration / (double)t.EditMovieTimescale, 7));
+    }
+
+    [Fact]
+    public void SingleTrackSegmentClipRebasesLateTimestampsWithoutChangingPackets()
+    {
+        using var source = new MemoryStream(Fixture("video-only.mp4"));
+        var track = Track(source, TrackKind.Video);
+        long offset = 12L * track.Timescale;
+        long first = track.Samples.Min(s => s.Dts + s.CtsOffset);
+        long last = track.Samples.Max(s => s.Dts + s.CtsOffset + s.Duration);
+        var expected = track.Samples.Select(s => (s.Offset, s.Size, s.CtsOffset, s.Duration)).ToArray();
+        for (int i = 0; i < track.Samples.Count; i++)
+        {
+            var sample = track.Samples[i];
+            sample.Dts += offset;
+            track.Samples[i] = sample;
+        }
+        double duration = (last - first) / (double)track.Timescale;
+        Mp4Clip.RebaseSegmentTrack(track, new MediaTimeRange(12, 12 + duration), default);
+        Assert.Equal(0, track.Samples[0].Dts);
+        Assert.Equal(expected, track.Samples.Select(s => (s.Offset, s.Size, s.CtsOffset, s.Duration)).ToArray());
+        Assert.Equal(duration, Assert.Single(track.EditList!).SegmentDuration / (double)track.EditMovieTimescale, 7);
+        using var output = new MemoryStream();
+        MediaMerger.Merge([(track, source)], "mp4", output, default);
+        var actual = MediaMerger.Demux(output, output.Length, default);
+        Assert.Equal(duration, Assert.Single(actual).DurationSeconds, 3);
+    }
+
     private static byte[] Fixture(string name) => File.ReadAllBytes(Path.Combine(AppContext.BaseDirectory, "Fixtures", "Media", name));
     private static byte[] AacFmp4() => [.. Fixture("audio-init.mp4"), .. Fixture("audio-1.m4s")];
     private static byte[] TinyPng() => Convert.FromBase64String(

@@ -171,6 +171,16 @@ public sealed partial class DownloadEngine
                 return new AddResult(AddStatus.Invalid, Guid.Empty, credentialError);
         }
 
+        bool mp4ClipPlan = DirectMediaPlan.TryMp4Clip(request.MediaPlanJson, out _, out _);
+        if (mp4ClipPlan && (request.Kind != JobKind.Http || request.Output != MediaOutput.Original
+            || request.MediaProvider is not { Length: > 0 and <= 80 }
+            || !string.Equals(Path.GetExtension(request.FileName ?? uri.AbsolutePath), ".mp4", StringComparison.OrdinalIgnoreCase)
+            || request.ExpectedSha256 is not null || request.PieceMapJson is not null || request.BrowserProof is not null
+            || request.MediaMetadataJson is not null))
+            return new AddResult(AddStatus.Invalid, Guid.Empty, "MP4 trimming requires an original MP4 media download.");
+        if (request.Kind == JobKind.Http && request.Output == MediaOutput.Original
+            && request.MediaPlanJson?.Contains("\"mp4Clip\"", StringComparison.Ordinal) == true && !mp4ClipPlan)
+            return new AddResult(AddStatus.Invalid, Guid.Empty, "Invalid MP4 clip plan.");
         bool webmClipPlan = DirectMediaPlan.TryWebmClip(request.MediaPlanJson, out _);
         if (webmClipPlan &&
             (request.Kind != JobKind.Http || request.Output != MediaOutput.Original || request.MediaProvider != "generic"
@@ -189,9 +199,9 @@ public sealed partial class DownloadEngine
             && string.Equals(request.MediaProvider, "generic", StringComparison.Ordinal);
         if (requestedAudioIfPresentPlan && !audioIfPresentPlan)
             return new AddResult(AddStatus.Invalid, Guid.Empty, "The audio-optional plan requires an original generic media download.");
-        if (request.Kind == JobKind.Http && request.Output == MediaOutput.Wav && request.MediaPlanJson is not null
+        if (request.Kind == JobKind.Http && request.Output is (MediaOutput.Wav or MediaOutput.Opus) && request.MediaPlanJson is not null
             && !MediaTimeRange.TryParse(request.MediaPlanJson, out _))
-            return new AddResult(AddStatus.Invalid, Guid.Empty, "The requested WAV range is invalid.");
+            return new AddResult(AddStatus.Invalid, Guid.Empty, "The requested audio range is invalid.");
         if (request.Kind == JobKind.Http && request.Output == MediaOutput.M4a && request.MediaPlanJson is not null
             && !MediaTimeRange.TryParse(request.MediaPlanJson, out _))
             return new AddResult(AddStatus.Invalid, Guid.Empty, "The requested M4A range is invalid.");
@@ -300,7 +310,7 @@ public sealed partial class DownloadEngine
                 MediaExpiresAt = request.MediaExpiresAt,
                 Output = request.Output,
                 BrowserProof = request.BrowserProof,
-                MediaPlanJson = request.Kind is JobKind.Hls or JobKind.Dash or JobKind.Merge || request.Output is MediaOutput.Wav or MediaOutput.M4a || audioIfPresentPlan || webmClipPlan
+                MediaPlanJson = request.Kind is JobKind.Hls or JobKind.Dash or JobKind.Merge || request.Output is MediaOutput.Wav or MediaOutput.M4a or MediaOutput.Opus || audioIfPresentPlan || webmClipPlan || mp4ClipPlan
                     ? request.MediaPlanJson : null,
                 TotalBytes = request.PieceMapJson is not null && PieceMap.TryParse(request.PieceMapJson, out PieceMap map, out _) ? map.TotalLength : null
             };
@@ -342,8 +352,13 @@ public sealed partial class DownloadEngine
                 && MediaMergePlan.TryParse(request.MediaPlanJson, Options.AllowPrivateNetworks, out MediaMergePlan next, out _)
                 && previous.Fingerprint == next.Fingerprint;
 
-        if (request.Kind == JobKind.Http && request.Output is (MediaOutput.Wav or MediaOutput.M4a))
+        if (request.Kind == JobKind.Http && request.Output is (MediaOutput.Wav or MediaOutput.M4a or MediaOutput.Opus))
             return SameTimeRange(existing.MediaPlanJson, request.MediaPlanJson);
+
+        bool previousMp4Clip = DirectMediaPlan.TryMp4Clip(existing.MediaPlanJson, out var previousMp4Range, out bool previousAudio);
+        bool requestedMp4Clip = DirectMediaPlan.TryMp4Clip(request.MediaPlanJson, out var requestedMp4Range, out bool requestedAudio);
+        if (previousMp4Clip || requestedMp4Clip)
+            return previousMp4Clip && requestedMp4Clip && previousMp4Range == requestedMp4Range && previousAudio == requestedAudio;
 
         bool previousWebmClip = DirectMediaPlan.TryWebmClip(existing.MediaPlanJson, out MediaTimeRange previousRange);
         bool requestedWebmClip = DirectMediaPlan.TryWebmClip(request.MediaPlanJson, out MediaTimeRange requestedRange);

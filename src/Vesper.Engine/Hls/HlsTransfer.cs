@@ -293,7 +293,11 @@ internal sealed class HlsTransfer(DownloadEngine engine, JobSession session, Htt
         finally { foreach (byte[] key in keys.Values) CryptographicOperations.ZeroMemory(key); }
         await session.CheckpointAsync(force: true, ct).ConfigureAwait(false);
         engine.UpdateJob(Job, j => { j.TotalBytes = offset; j.Message = ""; });
-        return await engine.FinalizeAsync(session, ct).ConfigureAwait(false);
+        // Preserve the selected segment window, but remove its original absolute
+        // media timeline from single-track fragmented clips before publication.
+        var segmentClip = fragmented && clipRange is not null && actualStart > 0
+            && plan.RequireAudio != plan.RequireVideo ? new MediaTimeRange(actualStart, actualEnd) : null;
+        return await engine.FinalizeAsync(session, ct, segmentClip).ConfigureAwait(false);
     }
 
     private async Task<RunOutcome> RunLiveAsync(string playlistUrl, HlsMedia media, Cursor? cursor, HlsTrackPlan.Selection plan, CancellationToken ct)

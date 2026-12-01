@@ -6,6 +6,54 @@ namespace Vesper.Engine;
 /// <summary>Copies unlaced Opus packets into Ogg, preserving OpusHead pre-skip and channel mapping.</summary>
 internal static class OpusMuxer
 {
+    // Keep decoder preroll and express the audible interval with Ogg granules.
+    internal static void Clip(DemuxedTrack track, Stream source, MediaTimeRange range, CancellationToken ct)
+    {
+        if (!range.IsValid || track is not { Kind: TrackKind.Audio, Codec: "opus", Timescale: > 0 }
+            || track.HasLacing || track.Samples.Count == 0 || track.EditList is not null || track.EditMediaTime != 0
+            || track.CodecPrivate is not { Length: >= 19 } head || !head.AsSpan(0, 8).SequenceEqual("OpusHead"u8)
+            || head[8] != 1 || head[9] == 0)
+            throw new MediaContainerException("The selected Opus track has no supported complete packet timeline.");
+        int initialSkip = BinaryPrimitives.ReadUInt16LittleEndian(head.AsSpan(10));
+        long firstTime = track.Samples[0].Dts;
+        long start = checked(initialSkip + (long)Math.Round(range.StartSeconds * 48_000));
+        long end = checked(initialSkip + (long)Math.Round(range.EndSeconds * 48_000));
+        if (end <= start) throw new MediaContainerException("The selected Opus range is too short.");
+        long cursor = 0, selectedStart = 0, finalEnd = 0, audibleEnd = 0;
+        int first = -1, last = -1, finalPacketDuration = 0;
+        Span<byte> toc = stackalloc byte[2];
+        for (int i = 0; i < track.Samples.Count; i++)
+        {
+            ct.ThrowIfCancellationRequested();
+            var sample = track.Samples[i];
+            if (sample.Size is < 1 or > 61_440 || sample.Offset < 0 || sample.Offset > source.Length - sample.Size
+                || sample.CtsOffset != 0 || sample.Dts < firstTime
+                || Int128.Abs(((Int128)sample.Dts - firstTime) * 48_000 - (Int128)cursor * track.Timescale) > (Int128)track.Timescale * 96)
+                throw new MediaContainerException("The selected Opus packet timeline has gaps or invalid positions.");
+            source.Position = sample.Offset;
+            int read = Math.Min(sample.Size, 2); source.ReadExactly(toc[..read]);
+            int duration = PacketSamples(toc[..read]);
+            int padding = EndPaddingSamples(sample, duration, i == track.Samples.Count - 1);
+            long next = checked(cursor + duration);
+            if (first < 0 || cursor <= Math.Max(0, start - 3840)) { first = i; selectedStart = cursor; }
+            if (cursor < end) { last = i; finalEnd = next; finalPacketDuration = duration; }
+            audibleEnd = next - padding;
+            cursor = next;
+        }
+        long skip = start - selectedStart, endPadding = finalEnd - end;
+        if (first < 0 || last < first || end > audibleEnd || skip is < 0 or > ushort.MaxValue
+            || endPadding < 0 || endPadding >= finalPacketDuration)
+            throw new MediaContainerException("The selected range extends outside the Opus audio timeline.");
+        var selected = track.Samples.GetRange(first, last - first + 1);
+        var tail = selected[^1];
+        tail.DiscardPaddingNs = (long)(((Int128)endPadding * 1_000_000_000 + 24_000) / 48_000);
+        selected[^1] = tail;
+        byte[] clippedHead = (byte[])head.Clone();
+        BinaryPrimitives.WriteUInt16LittleEndian(clippedHead.AsSpan(10), (ushort)skip);
+        track.CodecPrivate = clippedHead;
+        track.Samples = selected;
+    }
+
     internal static async Task<string> WriteAsync(DemuxedTrack track, Stream source, Stream output,
         MediaMergeMetadata? metadata, MediaThumbnail? cover, CancellationToken ct)
     {

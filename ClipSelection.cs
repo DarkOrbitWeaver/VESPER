@@ -22,12 +22,12 @@ internal static class ClipSelection
         if (!MediaTransferBridge.SupportsTimeRange(choice)) return ClipMode.None;
         if (choice.Kind == JobKind.Http && choice.CanUseFullFileClip && choice.Output == MediaOutput.Original
             && Path.GetExtension(choice.FileName).Equals(".webm", StringComparison.OrdinalIgnoreCase)) return ClipMode.Keyframes;
-        if (choice.Output == MediaOutput.Wav || choice.CanUseFullFileClip) return ClipMode.FullFile;
+        if (choice.Output is MediaOutput.Wav or MediaOutput.Opus || choice.CanUseFullFileClip) return ClipMode.FullFile;
         return ModeFor(choice.Output, choice.Kind);
     }
 
     internal static ClipMode ModeFor(MediaOutput output, JobKind kind) =>
-        output == MediaOutput.Wav && (kind is JobKind.Http or JobKind.Merge) ? ClipMode.FullFile : ClipMode.Segments;
+        output is (MediaOutput.Wav or MediaOutput.Opus) && (kind is JobKind.Http or JobKind.Merge) ? ClipMode.FullFile : ClipMode.Segments;
 
     internal static string Notice(ClipMode mode) => mode switch
     {

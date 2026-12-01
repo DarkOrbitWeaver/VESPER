@@ -25,6 +25,10 @@ string? ffmpegDir = Arg("--ffmpeg-dir");
 int timeoutSeconds = int.TryParse(Arg("--timeout"), out int t) ? t : 900;
 string? only = Arg("--only");
 bool strict = args.Contains("--strict", StringComparer.Ordinal);
+double? clipStart = Arg("--clip-start") is { } startText ? double.Parse(startText, System.Globalization.CultureInfo.InvariantCulture) : null;
+double? clipEnd = Arg("--clip-end") is { } endText ? double.Parse(endText, System.Globalization.CultureInfo.InvariantCulture) : null;
+var output = Enum.Parse<MediaOutputPreference>(Arg("--output") ?? "Original", ignoreCase: true);
+if ((clipStart is null) != (clipEnd is null)) return 2;
 if (strict && ffmpegDir is null)
 {
     Console.Error.WriteLine("--strict requires independent decoding via --ffmpeg-dir");
@@ -128,7 +132,7 @@ async Task<Dictionary<string, object?>> RunAsync(string platform, string scenari
         _ when mode.StartsWith('h') && int.TryParse(mode[1..], out int h) => new FormatPreferences { Mode = QualityMode.Custom, TargetHeight = h, Fallback = FallbackPolicy.Fail },
         _ => new FormatPreferences()
     };
-    var (choice, error) = MediaTransferBridge.Prepare(item, prefs);
+    var (choice, error) = MediaTransferBridge.Prepare(item, prefs, output: output, clipStartSeconds: clipStart, clipEndSeconds: clipEnd);
     if (choice is null)
     {
         row["selection"] = "fail";
@@ -137,6 +141,9 @@ async Task<Dictionary<string, object?>> RunAsync(string platform, string scenari
     }
     row["selection"] = "pass";
     row["choice"] = $"{choice.Kind} {choice.FormatId} {choice.Quality}";
+    row["output"] = choice.Output.ToString();
+    row["requestedClipStart"] = clipStart;
+    row["requestedClipEnd"] = clipEnd;
     sw.Restart();
     AddResult added = engine.Add(new AddRequest(choice.Url, downloads, choice.FileName, true, choice.Referer, choice.UserAgent,
         Kind: choice.Kind, OriginalPageUrl: choice.OriginalPageUrl, MediaProvider: choice.Provider, MediaId: choice.MediaId,

@@ -12,7 +12,8 @@ internal sealed record Mp4Progress(uint Sequence, IReadOnlyList<Mp4TrackProgress
 /// <summary>
 /// Structural validator, not a decoder or a general muxer. Supports clear avc1/avc3/hvc1/hev1/av01/mp4a/Opus
 /// fragmented MP4 with moof-relative offsets, tfdt, explicit trun data offsets, and contiguous track timelines.
-/// Absolute offsets, encrypted samples and track changes are rejected. Single rate-1 media edits are preserved only during remux.
+/// Absolute offsets, encrypted samples and track changes are rejected. A single open-ended rate-1 edit may
+/// be preserved in fragmented output; finite edits require the remux path.
 /// No payload-sized allocations: mdat is checked by declared sample ranges, not copied or scanned.
 /// </summary>
 internal sealed class FragmentedMp4
@@ -68,7 +69,6 @@ internal sealed class FragmentedMp4
         foreach (var trak in traks)
         {
             var tk = Boxes(data, trak.Payload, trak.End);
-            if (!captureSamples && tk.Any(b => b.Type == "edts")) throw Bad("Edit-list timelines require remuxing and are not supported.");
             var tkhd = One(tk, "tkhd"); Need(tkhd, 24);
             int version = data[tkhd.Payload];
             if (version is not (0 or 1)) throw Bad("Unsupported tkhd version.");
@@ -142,7 +142,12 @@ internal sealed class FragmentedMp4
                 long editStart = ev == 0 ? BinaryPrimitives.ReadInt32BigEndian(data.Slice(p + 4, 4))
                     : BinaryPrimitives.ReadInt64BigEndian(data.Slice(p + 8, 8));
                 if (editStart < 0 || U32(data, p + entrySize - 4) != 0x00010000)
-                    throw Bad("Only a nonnegative rate-1 media edit is supported during remux.");
+                    throw Bad("Only a nonnegative rate-1 media edit is supported.");
+                // CMAF initialization commonly describes an open-ended media edit
+                // (duration zero, e.g. a composition offset). The original init
+                // and contiguous fragments already preserve that presentation.
+                if (!captureSamples && editDuration != 0)
+                    throw Bad("Finite edit-list timelines require remuxing.");
                 mediaTrack.MovieTimescale = movieScale;
                 mediaTrack.EditMovieTimescale = movieScale;
                 mediaTrack.EditMediaTime = editStart;
@@ -360,6 +365,11 @@ internal sealed class FragmentedMp4
         if (_captureSamples)
             foreach (var track in _tracks.Values)
                 Mp4Demuxer.ResolveOpenEndedFragmentEdit(track.Media);
+        else
+            foreach (var track in _tracks.Values)
+                if (track.Media.EditList is [{ SegmentDuration: 0, MediaTime: >= 0 } edit]
+                    && (track.Next is not ulong end || (ulong)edit.MediaTime >= end))
+                    throw Bad("An open-ended edit begins outside the captured media timeline.");
     }
 
     private static List<Box> Boxes(ReadOnlySpan<byte> data, int start, int end)

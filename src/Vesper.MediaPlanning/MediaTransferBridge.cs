@@ -136,6 +136,7 @@ internal static class MediaTransferBridge
 
         var original = PrepareSource(item, prefs, exact: null, out FormatSelection? source,
             clipStartSeconds, clipEndSeconds);
+        if (clipStartSeconds is not null) return (null, original.Error ?? "No compatible MP4 source supports this trim. Choose Original format.");
         if (original.Choice is { } choice && CanConvert(choice)
             && choice.MediaPlanJson != DirectMediaPlan.AudioIfPresent
             && !prefs.EmbedSubtitles
@@ -166,7 +167,7 @@ internal static class MediaTransferBridge
             return (null, opus ? "This source has no supported native Opus track to copy." : "WAV requires a source audio track and a Windows decoder for its codec.");
         if (choice.Kind is not (JobKind.Http or JobKind.Merge))
             return (null, "This output requires a complete supported audio file.");
-        if (opus && start is not null) return (null, "Opus clipping is not available; choose WAV for an exact audio clip.");
+
         string? plan = choice.MediaPlanJson;
         if (start is double first)
         {
@@ -186,12 +187,14 @@ internal static class MediaTransferBridge
     private static (MediaDownloadChoice? Choice, string? Error) PrepareM4a(MediaItem item, FormatPreferences prefs,
         double? clipStartSeconds, double? clipEndSeconds)
     {
-        var original = PrepareSource(item, prefs, exact: null, out FormatSelection? source,
-            clipStartSeconds, clipEndSeconds);
+        var original = PrepareSource(item, prefs, exact: null, out FormatSelection? source);
         if (original.Choice is not { } choice || source?.Audio is not { } audio) return original;
 
         if (IsNativeAac(audio))
+        {
+            if (clipStartSeconds is not null) return PrepareSource(item, prefs, audio, out _, clipStartSeconds, clipEndSeconds);
             return (choice with { FileName = Path.ChangeExtension(choice.FileName, ".m4a") }, null);
+        }
 
         string? codec = audio.AudioCodec;
         // Only offer a conversion this PC can actually perform (VES-033); otherwise fall back to a native copy.
@@ -209,6 +212,7 @@ internal static class MediaTransferBridge
                 exact: null, out _, clipStartSeconds, clipEndSeconds).Choice is { } sourceAac)
             return (sourceAac with { FileName = Path.ChangeExtension(sourceAac.FileName, ".m4a") }, null);
 
+        if (clipStartSeconds is not null) return (null, "No matching native AAC track can be trimmed as M4A. Select Opus or WAV for this audio.");
         if (canEncode && codec is not null)
         {
             // A merge job keeps its tags in the plan. A direct file needs them here, or the converted M4A has none.
@@ -280,6 +284,12 @@ internal static class MediaTransferBridge
             Container: "mp4" or "m4a", AudioCodec: "aac", AudioUnverified: false, IsLive: false }
         && !HasIncompatibleAacProfile(track);
 
+    private static bool CanClipDirectMp4(MediaRepresentation? track) => track is
+        { Protocol: StreamProtocol.Http, Container: "mp4", IsLive: false, AudioUnverified: false,
+            VideoCodec: "h264" or "h265" or "av1" or "vp9" }
+        && (track.Content == StreamContent.VideoAndAudio && track.AudioCodec == "aac" && !HasIncompatibleAacProfile(track)
+            || track.Content == StreamContent.VideoOnly && track.StandaloneVideo);
+
     private static bool CanClipLocalMp4Tracks(IReadOnlyList<MediaRepresentation> tracks, string? outputContainer)
     {
         if (tracks.Count is < 1 or > 2
@@ -299,9 +309,10 @@ internal static class MediaTransferBridge
         {
             return tracks[0] is
             {
-                Content: StreamContent.VideoAndAudio, Container: "mp4", VideoCodec: "h264", AudioCodec: "aac",
+                Content: StreamContent.VideoAndAudio, Container: "mp4", VideoCodec: "h264" or "h265" or "av1" or "vp9", AudioCodec: "aac",
                 AudioUnverified: false
-            };
+            } || tracks[0] is { Content: StreamContent.VideoOnly, Container: "mp4",
+                VideoCodec: "h264" or "h265" or "av1" or "vp9", StandaloneVideo: true, AudioUnverified: false };
         }
 
         if (tracks.Count(track => track.Content == StreamContent.VideoOnly) != 1
@@ -310,7 +321,7 @@ internal static class MediaTransferBridge
 
         MediaRepresentation video = tracks.Single(track => track.Content == StreamContent.VideoOnly);
         MediaRepresentation audio = tracks.Single(track => track.Content == StreamContent.AudioOnly);
-        return video.Container == "mp4" && video.VideoCodec == "h264"
+        return video.Container == "mp4" && video.VideoCodec is "h264" or "h265" or "av1" or "vp9"
             && (audio.Container is "mp4" or "m4a") && audio.AudioCodec == "aac";
     }
 
@@ -470,11 +481,23 @@ internal static class MediaTransferBridge
                 AudioUnverified: false, IsLive: false, VideoCodec: "vp8" or "vp9" }
             && item.Duration is { TotalSeconds: > 0 }
             && !UrlUtil.HostIs(item.SourceUrl, "instagram.com", "tiktok.com", "youtube.com", "youtube-nocookie.com", "youtu.be", "facebook.com", "fb.watch");
+        bool directMp4 = selection.Audio is null && CanClipDirectMp4(selection.Video);
+        if (clipStartSeconds is double directStart && directMp4 && step.Protocol == StreamProtocol.Http
+            && !CanClipLocalMp4Tracks([selection.Video!], step.Container ?? selection.OutputContainer))
+        {
+            if (selection.Subtitles.Count > 0) return (null, LocalMp4ClipSubtitleError);
+            return (new MediaDownloadChoice(step.Url.AbsoluteUri, Path.ChangeExtension(plan.SuggestedFileName, ".mp4"),
+                JobKind.Http, step.Context.Referer, step.Context.UserAgent, item.SourceUrl.AbsoluteUri,
+                item.Provider, item.MediaId, selection.Summary, item.Thumbnail?.AbsoluteUri, plan.ExpiresAt,
+                DirectMediaPlan.Mp4Clip(new MediaTimeRange(directStart, clipEndSeconds!.Value), selection.HasAudio), selection.Video!.Id,
+                Secrets: TransferSecrets(step.Context, step.Url), HostCookies: TransferHostCookies(selection.Streams),
+                OriginHeader: step.Context.Origin), null);
+        }
         if (clipStartSeconds is not null && step.Protocol == StreamProtocol.Http && !silentWebm)
         {
             if (selection.Video is not { } localMuxedVideo || selection.Audio is not null
                 || !CanClipLocalMp4Tracks([localMuxedVideo], step.Container ?? selection.OutputContainer)
-                || MergeCapability.MuxedContainer(localMuxedVideo, "mp4") is not { } localMuxedContainer)
+                || (localMuxedVideo.StandaloneVideo ? localMuxedVideo.Container : MergeCapability.MuxedContainer(localMuxedVideo, "mp4")) is not { } localMuxedContainer)
                 return (null, step.Container == "webm"
                     ? "This WebM cannot be trimmed by the current keyframe clipper. Only verified silent VP8/VP9 WebM is supported."
                     : LocalMp4ClipSourceError);
@@ -536,7 +559,7 @@ internal static class MediaTransferBridge
                 && step.Container is ("mp3" or "flac" or "ogg" or "vorbis" or "opus")
                     ? SerializeAudioMetadata(item) : null,
             CanUseFullFileClip: clipStartSeconds is null && step.Protocol == StreamProtocol.Http
-                && (silentWebm || directAacClip || selection.Video is { } localClipVideo && selection.Audio is null
+                && (silentWebm || directAacClip || directMp4 || selection.Video is { } localClipVideo && selection.Audio is null
                     && CanClipLocalMp4Tracks([localClipVideo], step.Container ?? selection.OutputContainer)),
             HostCookies: TransferHostCookies(selection.Streams),
             OriginHeader: step.Context.Origin), null);
@@ -861,7 +884,7 @@ internal static class MediaTransferBridge
 
     internal static bool SupportsTimeRange(MediaDownloadChoice choice)
     {
-        if (choice.Output == MediaOutput.Wav) return choice.Kind is JobKind.Http or JobKind.Merge;
+        if (choice.Output is MediaOutput.Wav or MediaOutput.Opus) return choice.Kind is JobKind.Http or JobKind.Merge;
         if (choice.Kind == JobKind.Hls) return true;
         if (choice.Kind == JobKind.Http) return choice.Output == MediaOutput.Original && choice.CanUseFullFileClip;
         if (choice.MediaPlanJson is null) return false;

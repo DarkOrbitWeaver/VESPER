@@ -401,7 +401,7 @@ public sealed class DiscoveryAndNativeOutputTests
     }
 
     [Fact]
-    public void Opus_and_mp3_outputs_do_not_claim_audio_clipping()
+    public void Opus_output_supports_native_clipping_but_mp3_does_not_claim_it()
     {
         var opus = new MediaRepresentation
         {
@@ -417,9 +417,12 @@ public sealed class DiscoveryAndNativeOutputTests
 
         MediaDownloadChoice opusChoice = Assert.IsType<MediaDownloadChoice>(MediaTransferBridge.Prepare(item,
             FormatPreferences.AudioOnly, output: MediaOutputPreference.Opus).Choice);
-        Assert.Equal(ClipMode.None, ClipSelection.ModeFor(opusChoice));
-        Assert.Null(MediaTransferBridge.Prepare(item, FormatPreferences.AudioOnly,
+        Assert.Equal(ClipMode.FullFile, ClipSelection.ModeFor(opusChoice));
+        var opusClip = Assert.IsType<MediaDownloadChoice>(MediaTransferBridge.Prepare(item, FormatPreferences.AudioOnly,
             output: MediaOutputPreference.Opus, clipStartSeconds: 10, clipEndSeconds: 25).Choice);
+        Assert.Equal(MediaOutput.Opus, opusClip.Output);
+        Assert.True(MediaMergePlan.TryParse(opusClip.MediaPlanJson, false, out var opusPlan, out var opusError), opusError);
+        Assert.Equal(new MediaTimeRange(10, 25), opusPlan.OutputRange);
 
         var mp3Clip = MediaTransferBridge.Prepare(item, FormatPreferences.AudioOnly,
             output: MediaOutputPreference.Mp3, clipStartSeconds: 10, clipEndSeconds: 25);
@@ -454,8 +457,19 @@ public sealed class DiscoveryAndNativeOutputTests
         {
             MediaDownloadChoice choice = Assert.IsType<MediaDownloadChoice>(MediaTransferBridge.Prepare(
                 VideoItem(source), FormatPreferences.BestQuality, output: MediaOutputPreference.CompatibleVideo).Choice);
-            Assert.False(choice.CanUseFullFileClip);
-            Assert.Equal(ClipMode.None, ClipSelection.ModeFor(choice));
+            bool supported = source.Id != "he-aac";
+            Assert.Equal(supported, choice.CanUseFullFileClip);
+            Assert.Equal(supported ? ClipMode.FullFile : ClipMode.None, ClipSelection.ModeFor(choice));
+            if (supported)
+            {
+                var clip = Assert.IsType<MediaDownloadChoice>(MediaTransferBridge.Prepare(VideoItem(source),
+                    FormatPreferences.BestQuality, output: MediaOutputPreference.CompatibleVideo,
+                    clipStartSeconds: 10, clipEndSeconds: 25).Choice);
+                Assert.Equal(JobKind.Http, clip.Kind);
+                Assert.True(DirectMediaPlan.TryMp4Clip(clip.MediaPlanJson, out var range, out var requireAudio));
+                Assert.Equal(new MediaTimeRange(10, 25), range);
+                Assert.True(requireAudio);
+            }
         }
     }
 

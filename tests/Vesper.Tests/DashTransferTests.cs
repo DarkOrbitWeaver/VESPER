@@ -76,7 +76,7 @@ public sealed class DashTransferTests
     [Theory]
     [InlineData(0)]
     [InlineData(1)]
-    public void FragmentedMediaEditIsPreservedOnlyWhenRemuxing(int version)
+    public void FragmentedOpenEndedMediaEditIsPreservedByCopyAndRemux(int version)
     {
         byte[] init = Fixture("audio-init.mp4");
         int moov = Tag(init, "moov") - 4;
@@ -98,7 +98,14 @@ public sealed class DashTransferTests
         BinaryPrimitives.WriteUInt32BigEndian(edited.AsSpan(trak), (uint)(trakSize + edits.Length));
         BinaryPrimitives.WriteUInt32BigEndian(edited.AsSpan(moov),
             BinaryPrimitives.ReadUInt32BigEndian(init.AsSpan(moov)) + (uint)edits.Length);
+        var copy = FragmentedMp4.Open(edited);
+        copy.ValidateFragment(Fixture("audio-1.m4s"), edited.Length);
+        copy.Finish(true, false);
+        Assert.Equal(1, Assert.Single(Assert.Single(copy.GetTracks()).EditList!).MediaTime);
+        // A finite edit must not be copied as an open-ended fragmented timeline.
+        edited[insert + (version == 0 ? 27 : 31)] = 1;
         Assert.Throws<MediaContainerException>(() => FragmentedMp4.Open(edited));
+        edited[insert + (version == 0 ? 27 : 31)] = 0;
         var remux = FragmentedMp4.Open(edited, captureSamples: true);
         byte[] fragment = Fixture("audio-1.m4s");
         remux.ValidateFragment(fragment, edited.Length);

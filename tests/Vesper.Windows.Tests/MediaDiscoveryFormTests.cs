@@ -143,8 +143,10 @@ public sealed class MediaDiscoveryFormTests
         });
     }
 
-    [Fact]
-    public void TimeRangeKeepsTheExactEndAndBlocksAnIncompatibleFormat()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TimeRangeKeepsTheExactEndAndBlocksOnlyAnIncompatibleFormat(bool unverifiedAudio)
     {
         OnSta(() =>
         {
@@ -153,7 +155,7 @@ public sealed class MediaDiscoveryFormTests
                 Protocol = StreamProtocol.Hls,
                 Url = new Uri("https://sample.example.test/1080.m3u8")
             };
-            MediaItem sample = Item("sample", [hls, Representation("sample", "mp4", 480, 30)]) with
+            MediaItem sample = Item("sample", [hls, Representation("sample", "mp4", 480, 30) with { AudioUnverified = unverifiedAudio }]) with
             {
                 Duration = TimeSpan.FromSeconds(92.7)
             };
@@ -191,8 +193,17 @@ public sealed class MediaDiscoveryFormTests
 
             output.SelectedIndex = 0;
             Assert.True(clip.Checked);
-            Assert.False(download.Enabled);
-            Assert.False(queue.Enabled);
+            Assert.Equal(!unverifiedAudio, download.Enabled);
+            Assert.Equal(!unverifiedAudio, queue.Enabled);
+            if (!unverifiedAudio)
+            {
+                var direct = ((MediaDownloadChoice? Choice, string? Error))prepare.Invoke(form, null)!;
+                Assert.Null(direct.Error);
+                Assert.Equal(JobKind.Http, direct.Choice!.Kind);
+                using var json = System.Text.Json.JsonDocument.Parse(direct.Choice.MediaPlanJson!);
+                var exact = System.Text.Json.JsonSerializer.Deserialize<MediaTimeRange>(json.RootElement.GetProperty("mp4Clip").GetRawText());
+                Assert.Equal(new MediaTimeRange(10, sample.Duration!.Value.TotalSeconds), exact);
+            }
             clip.Checked = false;
             Assert.True(download.Enabled);
         });

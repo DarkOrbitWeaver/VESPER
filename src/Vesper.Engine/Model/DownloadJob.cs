@@ -30,6 +30,29 @@ public static class DirectMediaPlan
     public static string WebmClip(MediaTimeRange range) =>
         System.Text.Json.JsonSerializer.Serialize(new { webmClip = range });
 
+    public static string Mp4Clip(MediaTimeRange range, bool requireAudio) =>
+        System.Text.Json.JsonSerializer.Serialize(new { mp4Clip = range, requireAudio });
+
+    internal static bool TryMp4Clip(string? json, out MediaTimeRange range, out bool requireAudio)
+    {
+        range = null!; requireAudio = false;
+        if (json is null || json.Length > 1024) return false;
+        try
+        {
+            using var document = System.Text.Json.JsonDocument.Parse(json);
+            var root = document.RootElement;
+            if (root.ValueKind != System.Text.Json.JsonValueKind.Object || !root.TryGetProperty("mp4Clip", out var clip)
+                || !root.TryGetProperty("requireAudio", out var audio)
+                || audio.ValueKind is not (System.Text.Json.JsonValueKind.True or System.Text.Json.JsonValueKind.False)
+                || !MediaTimeRange.TryParse(clip.GetRawText(), out range)) return false;
+            requireAudio = audio.GetBoolean();
+            return true;
+        }
+        catch (System.Text.Json.JsonException) { return false; }
+    }
+
+    internal static bool IsLocalClip(string? json) => TryWebmClip(json, out _) || TryMp4Clip(json, out _, out _);
+
     internal static bool TryWebmClip(string? json, out MediaTimeRange range)
     {
         range = null!;

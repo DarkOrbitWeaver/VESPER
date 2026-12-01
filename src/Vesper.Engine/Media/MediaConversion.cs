@@ -102,6 +102,8 @@ public sealed partial class DownloadEngine
 
             if (audioClip is not null)
                 Mp4Clip.Apply(tracks, audioClip, ct);
+            if (job.Output == MediaOutput.Opus && RequestedWaveRange(job) is { } opusRange)
+                OpusMuxer.Clip(audio!, source, opusRange, ct);
 
             file = await TryReusePreparedConversionAsync(job, source, tracks, audio, video, stage, ct, rawAudio).ConfigureAwait(false);
             if (file is not null)

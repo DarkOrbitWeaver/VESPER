@@ -13,7 +13,7 @@ public sealed partial class DownloadEngine
     public IReadOnlyList<AcquisitionTimelineEvent> ReadRecentAcquisitionEvents(int max = 1000) => _store.ReadCaseEvents(null, max);
 
     // finalization: verify (only against a TRUSTED digest) and publish
-    internal async Task<RunOutcome> FinalizeAsync(JobSession session, CancellationToken ct)
+    internal async Task<RunOutcome> FinalizeAsync(JobSession session, CancellationToken ct, MediaTimeRange? segmentClip = null)
     {
         DownloadJob job = session.Job;
         if (session.BrowserApproval is { Task.IsCompletedSuccessfully: false }) return BrowserFallbackOutcome;
@@ -43,6 +43,7 @@ public sealed partial class DownloadEngine
         Failpoint("finalize.afterFlush");
 
         bool webmClip = DirectMediaPlan.TryWebmClip(job.MediaPlanJson, out var webmRange);
+        bool mp4Clip = DirectMediaPlan.TryMp4Clip(job.MediaPlanJson, out var mp4Range, out bool clipAudio);
         if (job.Kind == JobKind.Http && job.MediaProvider is not null)
         {
             string extension = Path.GetExtension(job.FileName).ToLowerInvariant();
@@ -52,6 +53,8 @@ public sealed partial class DownloadEngine
             if (format == "webm" && job.Output == MediaOutput.Original && job.MediaProvider == "generic"
                 && job.MediaPlanJson is not null && job.MediaPlanJson != DirectMediaPlan.AudioIfPresent && !webmClip)
                 return RunOutcome.NeedsAttention("trim-failed", "Invalid WebM media plan. The original source was kept; nothing was published.");
+            if (mp4Clip && format != "mp4")
+                return RunOutcome.NeedsAttention("trim-failed", "The selected MP4 is not available. The source was kept; nothing was published.");
             if (webmClip && format != "webm")
                 return RunOutcome.NeedsAttention("trim-failed", "The selected WebM is not available. The source was kept; nothing was published.");
             // A switch of transport is not a change of the requested tracks.
@@ -83,7 +86,7 @@ public sealed partial class DownloadEngine
                 try
                 {
                     if (webmClip) MediaTrackProbe.RequireSilentWebmHeader(file, ct);
-                    else MediaTrackProbe.RequireAudio(file, format, ct, allowSilentStandalone, job.PartialIdentity);
+                    else if (!mp4Clip) MediaTrackProbe.RequireAudio(file, format, ct, allowSilentStandalone, job.PartialIdentity);
                 }
                 catch (MediaContainerException ex)
                 { return RunOutcome.NeedsAttention("media-validation", ex.Message + " Saved data was kept."); }
@@ -119,11 +122,25 @@ public sealed partial class DownloadEngine
             { return RunOutcome.NeedsAttention("trim-failed", ex.Message + " The original source was kept; nothing was published."); }
             if (prepared is null) return RunOutcome.NeedsAttention("trim-failed", "The WebM clip could not be prepared. The original source was kept; nothing was published.");
         }
+        else if (mp4Clip && job.Kind == JobKind.Http && job.Output == MediaOutput.Original && job.MediaProvider is not null)
+        {
+            try { (prepared, completionNotice) = await PrepareDirectClipAsync(job, mp4Range, true, clipAudio, ct).ConfigureAwait(false); }
+            catch (MediaContainerException ex)
+            { return RunOutcome.NeedsAttention("trim-failed", ex.Message + " The original source was kept; nothing was published."); }
+            if (prepared is null) return RunOutcome.NeedsAttention("trim-failed", "The MP4 clip could not be prepared. The original source was kept; nothing was published.");
+        }
+        else if (segmentClip is not null && job.Output == MediaOutput.Original)
+        {
+            try { (prepared, completionNotice) = await PrepareDirectClipAsync(job, segmentClip, true, false, ct, singleSegmentTrack: true).ConfigureAwait(false); }
+            catch (MediaContainerException ex)
+            { return RunOutcome.NeedsAttention("trim-failed", ex.Message + " The selected segments were kept; nothing was published."); }
+            if (prepared is null) return RunOutcome.NeedsAttention("trim-failed", "The selected segments could not be rebased. Nothing was published.");
+        }
         else if (job.Output == MediaOutput.Original)
             (prepared, completionNotice) = await PrepareAudioMetadataAsync(job, ct).ConfigureAwait(false);
         else (prepared, completionNotice) = await ConvertMediaAsync(job, ct).ConfigureAwait(false);
-        if (prepared is null && job.Kind == JobKind.Http && job.Output == MediaOutput.M4a
-            && job.MediaPlanJson is not null)
+        if (prepared is null && (job.Kind == JobKind.Http && job.Output == MediaOutput.M4a && job.MediaPlanJson is not null
+            || job.Output == MediaOutput.Opus && RequestedWaveRange(job) is not null))
             return RunOutcome.NeedsAttention("trim-failed", "The requested audio clip could not be prepared. The full source was kept; nothing was published.");
         RunOutcome outcome;
         try
@@ -968,7 +985,7 @@ public sealed partial class DownloadEngine
             if (job.PendingFinalPath is not null || job.State is JobState.Converting or JobState.Finalizing or JobState.Verifying)
                 return false;
             if (job.FinalPath is null && (job.Kind == JobKind.Merge || job.Output != MediaOutput.Original
-                || job.MediaMetadataJson is not null || DirectMediaPlan.TryWebmClip(job.MediaPlanJson, out _)))
+                || job.MediaMetadataJson is not null || DirectMediaPlan.IsLocalClip(job.MediaPlanJson)))
                 return false;
             DownloadJob saved = job.CopyForUpdate();
             saved.ExpectedSha256 = normalized;

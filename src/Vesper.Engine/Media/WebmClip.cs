@@ -52,7 +52,11 @@ internal static class WebmClip
 public sealed partial class DownloadEngine
 {
     private async Task<(PreparedMediaFile? File, string? Notice)> PrepareWebmClipAsync(
-        DownloadJob job, MediaTimeRange range, CancellationToken ct)
+        DownloadJob job, MediaTimeRange range, CancellationToken ct) =>
+        await PrepareDirectClipAsync(job, range, false, false, ct).ConfigureAwait(false);
+
+    private async Task<(PreparedMediaFile? File, string? Notice)> PrepareDirectClipAsync(
+        DownloadJob job, MediaTimeRange range, bool mp4, bool requireAudio, CancellationToken ct, bool singleSegmentTrack = false)
     {
         SetPhase(job, JobState.Converting);
         string stage = PublicationStagePath(job);
@@ -63,12 +67,25 @@ public sealed partial class DownloadEngine
             using var source = PartialFile.OpenOwnedRead(job);
             List<DemuxedTrack> tracks;
             using (ProcessingTiming.Measure(job.Id, ProcessingPhase.Probe, source.Length))
-                tracks = WebmDemuxer.Read(source, source.Length, ct);
-            if (tracks.Count != 1 || tracks[0].Kind != TrackKind.Video)
-                throw new MediaContainerException("The selected silent WebM contains unexpected tracks.");
-            var actual = WebmClip.Apply(tracks[0], range, ct);
-            string notice = "Keyframe-aligned clip: " + TimeSpan.FromSeconds(actual.Start).ToString(@"hh\:mm\:ss\.fff")
-                + "–" + TimeSpan.FromSeconds(actual.End).ToString(@"hh\:mm\:ss\.fff") + ".";
+                tracks = mp4 ? MediaMerger.Demux(source, source.Length, ct) : WebmDemuxer.Read(source, source.Length, ct);
+            string? notice = null;
+            if (mp4)
+            {
+                if (singleSegmentTrack ? tracks.Count != 1 || tracks[0].Kind is not (TrackKind.Video or TrackKind.Audio)
+                    : tracks.Count != (requireAudio ? 2 : 1) || tracks.Count(t => t.Kind == TrackKind.Video) != 1
+                    || tracks.Count(t => t.Kind == TrackKind.Audio) != (requireAudio ? 1 : 0))
+                    throw new MediaContainerException("The selected MP4 contains different tracks than the requested format.");
+                if (singleSegmentTrack) Mp4Clip.RebaseSegmentTrack(tracks[0], range, ct);
+                else Mp4Clip.Apply(tracks, range, ct);
+            }
+            else
+            {
+                if (tracks.Count != 1 || tracks[0].Kind != TrackKind.Video)
+                    throw new MediaContainerException("The selected silent WebM contains unexpected tracks.");
+                var actual = WebmClip.Apply(tracks[0], range, ct);
+                notice = "Keyframe-aligned clip: " + TimeSpan.FromSeconds(actual.Start).ToString(@"hh\:mm\:ss\.fff")
+                    + "–" + TimeSpan.FromSeconds(actual.End).ToString(@"hh\:mm\:ss\.fff") + ".";
+            }
             if (TryReusePreparedAudioMetadata(job, stage) is { } existing)
             {
                 ready = true;
@@ -78,10 +95,10 @@ public sealed partial class DownloadEngine
                 await _remuxSlots.WaitAsync(ct).ConfigureAwait(false);
             permit = true;
             using var output = CreateOwnedStage(stage, FileShare.None, out identity);
-            var inputs = new List<(DemuxedTrack Track, Stream Source)> { (tracks[0], source) };
+            var inputs = tracks.Select(track => (Track: track, Source: (Stream)source)).ToList();
             MergeResult merged;
             using (ProcessingTiming.Measure(job.Id, ProcessingPhase.Remux, source.Length))
-                merged = MediaMerger.Merge(inputs, "webm", output, ct);
+                merged = MediaMerger.Merge(inputs, mp4 ? "mp4" : "webm", output, ct);
             using (ProcessingTiming.Measure(job.Id, ProcessingPhase.DiskFlush, output.Length))
                 output.Flush(flushToDisk: true);
             long length = output.Length;

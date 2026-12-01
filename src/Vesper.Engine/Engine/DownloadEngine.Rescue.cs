@@ -289,7 +289,7 @@ public sealed partial class DownloadEngine
         if (snapshot.Reason == "recovery-integrity-missing" && input?.PieceMapJson is null)
             return "Provide the original trusted piece-checksum map before continuing this recovered download.";
         if ((sha is not null || pieces is not null) && (snapshot.Output != MediaOutput.Original
-            || snapshot.MediaMetadataJson is not null || DirectMediaPlan.TryWebmClip(snapshot.MediaPlanJson, out _)))
+            || snapshot.MediaMetadataJson is not null || DirectMediaPlan.IsLocalClip(snapshot.MediaPlanJson)))
             return "This download changes the source file. A source checksum cannot verify its processed output. Saved data was kept.";
         return null;
     }
