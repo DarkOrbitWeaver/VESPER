@@ -1190,6 +1190,7 @@ public class MediaPageLinkTests
     [InlineData("https://www.youtube.com/shorts/123", "YouTube")]
     [InlineData("https://www.tiktok.com/@creator/video/123456", "TikTok")]
     [InlineData("https://www.instagram.com/reel/abc123/", "Instagram")]
+    [InlineData("https://www.instagram.com/reels/DgY9ukQzYh9/", "Instagram")]
     [InlineData("https://vimeo.com/12345", "Vimeo")]
     public void Known_video_pages_are_not_direct_file_links(string address, string site)
     {

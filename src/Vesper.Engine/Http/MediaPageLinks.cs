@@ -37,6 +37,7 @@ public static class MediaPageLinks
         }
         if (Domain(host, "instagram.com") &&
             (path.StartsWith("/reel/", StringComparison.OrdinalIgnoreCase)
+              || path.StartsWith("/reels/", StringComparison.OrdinalIgnoreCase)
              || path.StartsWith("/p/", StringComparison.OrdinalIgnoreCase)
              || path.StartsWith("/tv/", StringComparison.OrdinalIgnoreCase)))
         {
