@@ -165,7 +165,7 @@ internal static class MediaSourceRescue
                 ? Path.ChangeExtension(choice.FileName, Path.GetExtension(job.FileName)) : choice.FileName;
             last = await engine.SwitchMediaAcquisitionAsync(job.Id,
                 new MediaAcquisitionReplacement(new ResolvedMediaSource(item.Provider, item.MediaId!, format.Id,
-                    choice.Url, choice.ExpiresAt, secrets), choice.Kind, fileName, choice.Quality!,
+                    choice.Url, choice.ExpiresAt, secrets, format.Context.HostCookies, format.Context.Origin), choice.Kind, fileName, choice.Quality!,
                     choice.MediaPlanJson, format.FileSizeIsEstimate ? null : format.FileSize, choice.Referer, choice.UserAgent),
                 job.SourceUrl, ct).ConfigureAwait(false);
             if (last.Accepted || !StillAwaitingSource(engine, job)) return last;
@@ -189,7 +189,8 @@ internal static class MediaSourceRescue
         if (!TryRefreshCredentials(format, out IReadOnlyDictionary<string, string>? secrets, out string? error))
             return new RescueResult(false, RescueMode.None, error!, 0);
         return await engine.RefreshMediaSourceAsync(job.Id, new ResolvedMediaSource(item.Provider,
-            item.MediaId!, format.Id, format.Url.AbsoluteUri, format.ExpiresAt, secrets), ct, expectedExpiredSource);
+            item.MediaId!, format.Id, format.Url.AbsoluteUri, format.ExpiresAt, secrets,
+            format.Context.HostCookies, format.Context.Origin), ct, expectedExpiredSource);
     }
 
     internal static async Task<RescueResult> RefreshLiveHlsAsync(DownloadEngine engine, JobSnapshot job, MediaItem item, CancellationToken ct,
@@ -202,7 +203,8 @@ internal static class MediaSourceRescue
         if (!TryRefreshCredentials(format, out IReadOnlyDictionary<string, string>? secrets, out string? error))
             return new RescueResult(false, RescueMode.None, error!, 0);
         return await engine.RefreshMediaSourceAsync(job.Id, new ResolvedMediaSource(item.Provider,
-            item.MediaId!, format.Id, format.Url.AbsoluteUri, format.ExpiresAt, secrets), ct, expectedExpiredSource);
+            item.MediaId!, format.Id, format.Url.AbsoluteUri, format.ExpiresAt, secrets,
+            format.Context.HostCookies, format.Context.Origin), ct, expectedExpiredSource);
     }
 
     private static async Task<RescueResult> RefreshDashAsync(DownloadEngine engine, JobSnapshot job, MediaItem item,
@@ -218,10 +220,11 @@ internal static class MediaSourceRescue
         if (choice is not { Kind: JobKind.Dash, MediaPlanJson: { } plan })
             return new RescueResult(false, RescueMode.None, planningError ?? "The refreshed DASH representation cannot be planned safely.", 0);
         return await engine.RefreshDashPlanAsync(job.Id, new ResolvedMediaSource(item.Provider, item.MediaId!,
-            format.Id, choice.Url, choice.ExpiresAt, secrets), plan, ct, automatic ? job.SourceUrl : null).ConfigureAwait(false);
+            format.Id, choice.Url, choice.ExpiresAt, secrets, format.Context.HostCookies, format.Context.Origin),
+            plan, ct, automatic ? job.SourceUrl : null).ConfigureAwait(false);
     }
 
-    private static bool TryRefreshCredentials(MediaRepresentation format, out IReadOnlyDictionary<string, string>? secrets, out string? error)
+    internal static bool TryRefreshCredentials(MediaRepresentation format, out IReadOnlyDictionary<string, string>? secrets, out string? error)
     {
         secrets = null;
         error = null;
@@ -233,7 +236,9 @@ internal static class MediaSourceRescue
         }
 
         var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        foreach (KeyValuePair<string, string> header in format.Context.HeadersFor(format.Url))
+        // Preserve exact-path cookies separately. HeadersFor would flatten a
+        // scoped Cookie into an origin-wide secret during refresh.
+        foreach (KeyValuePair<string, string> header in format.Context.PrimaryCredentialsFor(format.Url) ?? new Dictionary<string, string>())
         {
             string? name = header.Key.Equals("Cookie", StringComparison.OrdinalIgnoreCase) ? "Cookie"
                 : header.Key.Equals("Authorization", StringComparison.OrdinalIgnoreCase) ? "Authorization" : null;
@@ -243,7 +248,7 @@ internal static class MediaSourceRescue
                 return false;
             }
         }
-        if (format.Context.HasCredentials && headers.Count == 0)
+        if (format.Context.HasCredentials && headers.Count == 0 && format.Context.HostCookies.Count == 0)
         {
             error = "The refreshed link requires credentials that are not authorized for that media host. Saved data was kept.";
             return false;
@@ -294,8 +299,10 @@ internal static class MediaSourceRescue
         if (choice is not { Kind: JobKind.Merge, MediaPlanJson: { } plan })
             return new RescueResult(false, RescueMode.None,
                 error ?? "The refreshed source cannot be planned the same way. Saved data was kept.", 0);
-        if (choice.Secrets is { Count: > 0 })
-            return await engine.RefreshMergePlanWithCredentialsAsync(job.Id, plan, choice.ExpiresAt, choice.Secrets, ct, automatic ? job.SourceUrl : null)
+        if (choice.Secrets is { Count: > 0 } || choice.HostCookies is { Count: > 0 } || !string.IsNullOrEmpty(choice.OriginHeader))
+            return await engine.RefreshMergePlanWithCredentialsAsync(job.Id, plan, choice.ExpiresAt,
+                choice.Secrets ?? new Dictionary<string, string>(), ct, automatic ? job.SourceUrl : null,
+                choice.HostCookies, choice.OriginHeader)
                 .ConfigureAwait(false);
         return await engine.RefreshMergePlanAsync(job.Id, plan, choice.ExpiresAt, ct, automatic ? job.SourceUrl : null).ConfigureAwait(false);
     }

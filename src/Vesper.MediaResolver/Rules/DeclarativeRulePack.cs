@@ -151,10 +151,13 @@ public sealed class RulePackStore
     {
         if (pack.Schema != DeclarativeRulePack.CurrentSchema || pack.Version < 1 || pack.Rules is null || pack.Rules.Count > 256)
             return false;
+        var ids = new HashSet<string>(StringComparer.Ordinal);
         foreach (DeclarativeExtractorRule rule in pack.Rules)
         {
             if (rule is null || string.IsNullOrWhiteSpace(rule.Id) || rule.Id.Length > 64
-                || rule.Domains is not { Count: > 0 and <= 16 }
+                || !ids.Add(rule.Id) || rule.Domains is not { Count: > 0 and <= 16 }
+                || rule.AllowedCdnDomains is not { Count: <= 32 }
+                || rule.AllowedCdnDomains.Any(host => Uri.CheckHostName(host) != UriHostNameType.Dns)
                 || rule.Domains.Any(host => Uri.CheckHostName(host) != UriHostNameType.Dns))
                 return false;
             if (rule.UrlPattern is { Length: > 512 }) return false;
@@ -273,12 +276,19 @@ internal sealed class DeclarativeExtractorAdapter : IMediaSourceAdapter
             try
             {
                 var apiResp = await _svc.Http.GetStringAsync(apiUri, null, ct, _svc.Options.MaxJsonBytes, "application/json").ConfigureAwait(false);
+                if (apiResp.StatusCode is 401 or 403 or 429 or 451)
+                    return MediaDiscoveryResult.Failure(MediaErrors.FromHttpStatus(apiResp.StatusCode, apiResp.FinalUrl));
                 if (apiResp.IsSuccess && JsonExt.TryParse(apiResp.Content) is { } doc)
                 {
                     using (doc) ExtractFromJson(doc.RootElement, request.Url, rule, candidates, ref title);
                 }
             }
-            catch (MediaResolverException) { }
+            catch (MediaResolverException ex)
+            {
+                if (ex.Error.Code is MediaErrorCode.AuthorizationRequired or MediaErrorCode.LoginRequired or MediaErrorCode.RateLimited
+                    or MediaErrorCode.RegionRestricted or MediaErrorCode.BlockedBySecurityPolicy or MediaErrorCode.DrmProtected)
+                    return MediaDiscoveryResult.Failure(ex.Error);
+            }
         }
 
         // 2. HTML + Hydration JSON extraction
@@ -287,6 +297,8 @@ internal sealed class DeclarativeExtractorAdapter : IMediaSourceAdapter
             try
             {
                 var page = request.PageResponse ?? await _svc.Http.GetStringAsync(request.Url, ctx, ct).ConfigureAwait(false);
+                if (page.StatusCode is 401 or 403 or 429 or 451)
+                    return MediaDiscoveryResult.Failure(MediaErrors.FromHttpStatus(page.StatusCode, page.FinalUrl));
                 if (page.IsSuccess && page.IsText)
                 {
                     request.PageResponse = page;
@@ -303,13 +315,20 @@ internal sealed class DeclarativeExtractorAdapter : IMediaSourceAdapter
                     }
                 }
             }
-            catch (MediaResolverException) { }
+            catch (MediaResolverException ex)
+            {
+                if (ex.Error.Code is MediaErrorCode.AuthorizationRequired or MediaErrorCode.LoginRequired or MediaErrorCode.RateLimited
+                    or MediaErrorCode.RegionRestricted or MediaErrorCode.BlockedBySecurityPolicy or MediaErrorCode.DrmProtected)
+                    return MediaDiscoveryResult.Failure(ex.Error);
+            }
         }
 
+        if (rule.AllowedCdnDomains.Count > 0)
+            candidates.RemoveAll(c => !rule.AllowedCdnDomains.Any(host => UrlUtil.HostIs(c.Url, host)));
         if (candidates.Count == 0)
             return MediaDiscoveryResult.Failure(MediaErrors.NotThisSite($"Declarative rule '{rule.Id}' found no direct candidates; deferring"));
 
-        var result = await _generic.ResolveAsync(request, candidates, ct).ConfigureAwait(false);
+        var result = await _generic.ResolveAsync(request, candidates, ct, includeBrowserCandidates: false).ConfigureAwait(false);
         if (result.Item is { } item)
         {
             return MediaDiscoveryResult.FromItem(item with

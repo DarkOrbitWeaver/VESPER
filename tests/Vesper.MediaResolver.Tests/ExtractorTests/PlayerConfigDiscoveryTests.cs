@@ -39,6 +39,65 @@ public class PlayerConfigDiscoveryTests
     }
 
     [Fact]
+    public async Task SignedRuleUpdateInvalidatesOldDiscoveryCacheAndRestrictsDeclaredCandidates()
+    {
+        const string page = "https://fixture-rule.example/video/123456";
+        const string api = "https://fixture-rule.example/api/123456";
+        const string old = "https://cdn.fixture-rule.example/old.mp4";
+        const string fresh = "https://cdn.fixture-rule.example/fresh.mp4";
+        const string unrelated = "https://neighbor.example/unrelated.mp4";
+        using var signer = System.Security.Cryptography.ECDsa.Create(System.Security.Cryptography.ECCurve.NamedCurves.nistP256);
+        var h = new FakeHttpHandler().Add(page, "<html><video src=\"" + unrelated + "\"></video></html>")
+            .AddMedia(old).AddMedia(fresh).AddMedia(unrelated);
+        using var resolver = new Vesper.MediaResolver.Core.DefaultMediaResolver(new Vesper.MediaResolver.Core.ResolverOptions
+        {
+            RulePackPublicKeySpki = Convert.ToBase64String(signer.ExportSubjectPublicKeyInfo()),
+            CacheTtl = TimeSpan.FromMinutes(5)
+        }, h);
+        string Pack(int version, string field)
+        {
+            byte[] payload = JsonSerializer.SerializeToUtf8Bytes(new
+            {
+                schema = "vesper.extractor-pack/1", version, publishedAt = "2026-12-01",
+                rules = new[] { new { id = "fixture", name = "Fixture", domains = new[] { "fixture-rule.example" },
+                    urlPattern = "^/video/(?<id>[0-9]+)$", apiTemplates = new[] { "https://fixture-rule.example/api/{id}" },
+                    streamJsonPaths = new[] { field, "other" }, allowedCdnDomains = new[] { "cdn.fixture-rule.example" } } }
+            });
+            return JsonSerializer.Serialize(new { payloadBase64 = Convert.ToBase64String(payload),
+                signatureBase64 = Convert.ToBase64String(signer.SignData(payload, System.Security.Cryptography.HashAlgorithmName.SHA256)) });
+        }
+        h.Add(api, JsonSerializer.Serialize(new { old, fresh, other = unrelated }), "application/json");
+        Assert.True(resolver.RulePacks.TryInstallSignedPack(Pack(2, "old")));
+        var first = await resolver.ResolveAsync(T.Req(page), CancellationToken.None);
+        Assert.True(first.IsSuccess, first.Error?.Diagnostic);
+        Assert.Equal(old, Assert.Single(first.Item!.Representations).Url.AbsoluteUri);
+        Assert.True(resolver.RulePacks.TryInstallSignedPack(Pack(3, "fresh")));
+        var next = await resolver.ResolveAsync(T.Req(page), CancellationToken.None);
+        Assert.True(next.IsSuccess, next.Error?.Diagnostic);
+        Assert.Equal(fresh, Assert.Single(next.Item!.Representations).Url.AbsoluteUri);
+        Assert.Equal(2, h.Count(api));
+        Assert.Equal(0, h.Count(unrelated));
+    }
+
+    [Theory]
+    [InlineData(401, MediaErrorCode.LoginRequired)]
+    [InlineData(403, MediaErrorCode.AuthorizationRequired)]
+    [InlineData(429, MediaErrorCode.RateLimited)]
+    [InlineData(451, MediaErrorCode.RegionRestricted)]
+    public async Task DeclarativeAdapterDoesNotTreatExplicitRefusalAsAMissingLayout(int status, MediaErrorCode code)
+    {
+        const string page = "https://streamable.com/fixture";
+        const string api = "https://api.streamable.com/videos/fixture";
+        const string video = "https://cdn-fixture.streamable.com/video/mp4/neighbor.mp4";
+        var h = new FakeHttpHandler().Add(api, "", status: status)
+            .Add(page, "<video src=\"" + video + "\"></video>").AddMedia(video);
+        using var resolver = T.Resolver(h);
+        var result = await resolver.ResolveAsync(T.Req(page), CancellationToken.None);
+        Assert.Equal(code, result.Error!.Code);
+        Assert.Single(h.Requests);
+    }
+
+    [Fact]
     public void CdnCookiesAreBoundToHttpsOriginAndExactCaseSensitivePath()
     {
         var page = new Uri(Page);

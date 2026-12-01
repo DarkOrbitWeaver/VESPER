@@ -239,7 +239,8 @@ public sealed class DefaultMediaResolver : IMediaResolver, IDisposable
             return await ResolveRouteAsync(GenericAdapter.Descriptor, svc, request, ct, "exact-source").ConfigureAwait(false);
         }
 
-        string cacheKey = $"{request.Url.AbsoluteUri}|{request.Options.CollectionIntent}|{request.Options.PageToken}|{request.Options.IncludeSubtitles}|{request.Options.MaxCollectionItems}|{request.Options.ResolveEmbeds}|{request.Options.EmbedDepth}";
+        int packVersion = _rulePacks.Current.Version;
+        string cacheKey = $"{packVersion}|{request.Url.AbsoluteUri}|{request.Options.CollectionIntent}|{request.Options.PageToken}|{request.Options.IncludeSubtitles}|{request.Options.MaxCollectionItems}|{request.Options.ResolveEmbeds}|{request.Options.EmbedDepth}";
         bool cacheable = _cache is not null && request.Browser is null;
         if (cacheable && _cache!.TryGet(cacheKey, svc.Now, out var hit))
         {
@@ -260,7 +261,8 @@ public sealed class DefaultMediaResolver : IMediaResolver, IDisposable
         MediaDiscoveryResult? result = null;
         string? winner = null;
         var structuralMisses = new HashSet<string>(StringComparer.Ordinal);
-        string healthScope = request.Url.GetLeftPart(UriPartial.Authority) + "|discovery-v2";
+        // A repaired rule must not inherit the previous version's failure history.
+        string healthScope = request.Url.GetLeftPart(UriPartial.Authority) + $"|discovery-v3|{packVersion}";
         string receiptKey = request.Url.GetComponents(UriComponents.HttpRequestUrl, UriFormat.UriEscaped);
         var matches = _descriptors.Where(descriptor => descriptor.Matches(request.Url)).ToArray();
         bool hasAlternative = matches.Length >= 2 && matches[0].Id == "declarative-pack";
@@ -277,7 +279,7 @@ public sealed class DefaultMediaResolver : IMediaResolver, IDisposable
             var answer = await ResolveRouteAsync(descriptor, svc, request, ct, descriptor.Id).ConfigureAwait(false);
             bool fallback = answer.Error?.Code == MediaErrorCode.NotThisSite
                 || answer.Error is { Code: MediaErrorCode.NoDownloadableMedia, BrowserMayHelp: true }
-                || answer.Error?.Code is MediaErrorCode.UnsupportedSite or MediaErrorCode.SourceExpired;
+                || answer.Error?.Code is MediaErrorCode.UnsupportedSite or MediaErrorCode.SourceExpired or MediaErrorCode.SourceChanged;
             if (_options.DevelopmentDecision is not null)
                 EmitDecision("route-disposition", descriptor.Id, answer.Error?.Code.ToString() ?? "ok", fallback: fallback);
             if (answer.IsSuccess) winner = descriptor.Id;

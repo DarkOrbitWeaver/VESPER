@@ -216,7 +216,8 @@ public sealed partial class DownloadEngine
                 ct.ThrowIfCancellationRequested();
                 using var response = await _http.SendAsync(url, new RequestSpec(extent.Start, extent.End - 1,
                     IfRangeEtag: proof?.ETag, Referer: job.Referer, UserAgent: job.UserAgent, Secrets: credentials?.Headers,
-                    CredentialOrigin: credentials?.Origin.AbsoluteUri, ExpectedResourceIdentity: proof?.ResourceIdentity), ct).ConfigureAwait(false);
+                    CredentialOrigin: credentials?.Origin.AbsoluteUri, ExpectedResourceIdentity: proof?.ResourceIdentity,
+                    HostCookies: credentials?.HostCookies, OriginHeader: credentials?.OriginHeader), ct).ConfigureAwait(false);
                 RangeCheck range = HttpFacts.CheckRangeResponse(response, extent.Start, extent.End - 1);
                 string? etag = HttpFacts.StrongEtag(response);
                 if (!range.IsValid || range.EndInclusive != extent.End - 1 || range.Total is not long total

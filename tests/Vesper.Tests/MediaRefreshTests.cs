@@ -384,6 +384,37 @@ public sealed class MediaRefreshTests
         Assert.Equal(stalled.CommittedBytes, persisted.Extents.TotalBytes);
     }
 
+    [Theory]
+    [InlineData("valid", true)]
+    [InlineData("insecure", false)]
+    [InlineData("query", false)]
+    [InlineData("control", false)]
+    public void RefreshedExactPathCredentialsNeverBecomeHostWideSecrets(string mode, bool expected)
+    {
+        const string path = "https://cdn.example/clip";
+        const string cookie = "session=fixture-scoped";
+        string scope = mode == "insecure" ? "http://cdn.example/clip" : mode == "query" ? path + "?q=1" : path;
+        var context = new MediaRequestContext
+        {
+            HostCookies = new Dictionary<string, string> { [scope] = mode == "control" ? cookie + "\r\n" : cookie },
+            Origin = "https://example.test"
+        };
+        var format = new MediaRepresentation { Id = "720", Url = new Uri(path + "?new=1"), Context = context };
+        Assert.True(VESPER.MediaSourceRescue.TryRefreshCredentials(format, out var primary, out _));
+        Assert.Null(primary);
+        var source = new ResolvedMediaSource("fixture", "post", "720", format.Url.AbsoluteUri,
+            Secrets: primary, HostCookies: context.HostCookies, OriginHeader: context.Origin);
+        Assert.Equal(expected, DownloadEngine.TryCreateReplacementCredentials(source, out var credentials, out _));
+        Assert.DoesNotContain(cookie, JsonSerializer.Serialize(source));
+        if (expected)
+        {
+            Assert.Empty(credentials!.Headers);
+            Assert.Equal(cookie, Assert.Single(credentials.HostCookies!).Value);
+            Assert.Equal(path, Assert.Single(credentials.HostCookies!).Key);
+            Assert.Equal(context.Origin, credentials.OriginHeader);
+        }
+    }
+
     [Fact]
     public async Task RefreshedMediaCookiesAreScopedToTheNewOriginAndNeverSerialized()
     {

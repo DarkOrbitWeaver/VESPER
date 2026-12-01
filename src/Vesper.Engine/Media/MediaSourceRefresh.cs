@@ -5,7 +5,9 @@ namespace Vesper.Engine;
 /// <summary>A newly resolved plain-file URL, not permission to append a different representation.</summary>
 public sealed record ResolvedMediaSource(string Provider, string MediaId, string FormatId, string Url,
     DateTimeOffset? ExpiresAt = null,
-    [property: JsonIgnore] IReadOnlyDictionary<string, string>? Secrets = null);
+    [property: JsonIgnore] IReadOnlyDictionary<string, string>? Secrets = null,
+    [property: JsonIgnore] IReadOnlyDictionary<string, string>? HostCookies = null,
+    [property: JsonIgnore] string? OriginHeader = null);
 
 public sealed partial class DownloadEngine
 {
@@ -62,17 +64,18 @@ public sealed partial class DownloadEngine
             .ConfigureAwait(false);
     }
 
-    private static bool TryCreateReplacementCredentials(ResolvedMediaSource replacement,
+    internal static bool TryCreateReplacementCredentials(ResolvedMediaSource replacement,
         out RequestCredentials? credentials, out string error)
     {
         credentials = null;
         error = "";
-        if (replacement.Secrets is not { Count: > 0 } supplied) return true;
+        if (replacement.Secrets is not { Count: > 0 } && replacement.HostCookies is not { Count: > 0 }
+            && string.IsNullOrEmpty(replacement.OriginHeader)) return true;
         if (!UrlPolicy.TryParse(replacement.Url, out Uri uri, out _))
         { error = "Credentials were supplied for an invalid refreshed link."; return false; }
 
         var headers = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
-        foreach ((string name, string value) in supplied)
+        foreach ((string name, string value) in replacement.Secrets ?? new Dictionary<string, string>())
         {
             string canonical = name.Equals("Cookie", StringComparison.OrdinalIgnoreCase) ? "Cookie"
                 : name.Equals("Authorization", StringComparison.OrdinalIgnoreCase) ? "Authorization" : "";
@@ -82,8 +85,23 @@ public sealed partial class DownloadEngine
             headers[canonical] = value;
         }
 
+        var scoped = new Dictionary<string, string>(StringComparer.Ordinal);
+        if (replacement.HostCookies is { } cookies)
+        {
+            if (cookies.Count > 64) { error = "Too many refreshed cookie scopes."; return false; }
+            foreach ((string scope, string value) in cookies)
+            {
+                if (!UrlPolicy.TryParse(scope, out Uri target, out _) || target.Scheme != "https"
+                    || target.Query.Length != 0 || target.Fragment.Length != 0 || string.IsNullOrEmpty(value)
+                    || value.Length > 8192 || value.Any(char.IsControl)
+                    || !scoped.TryAdd(target.GetLeftPart(UriPartial.Path), value))
+                { error = "Invalid refreshed cookie scope."; return false; }
+            }
+        }
+        if (replacement.OriginHeader is { } header && (header.Length > 512 || header.Any(char.IsControl)))
+        { error = "Invalid refreshed origin header."; return false; }
         var origin = new UriBuilder(uri) { Path = "/", Query = "", Fragment = "", UserName = "", Password = "" }.Uri;
-        credentials = new RequestCredentials(origin, headers);
+        credentials = new RequestCredentials(origin, headers, scoped.Count > 0 ? scoped : null, replacement.OriginHeader);
         return true;
     }
 
@@ -152,7 +170,7 @@ public sealed partial class DownloadEngine
     /// </summary>
     public async Task<RescueResult> RefreshMergePlanWithCredentialsAsync(Guid id, string replacementPlanJson,
         DateTimeOffset? expiresAt, IReadOnlyDictionary<string, string> secrets, CancellationToken ct = default,
-        string? expectedExpiredSource = null)
+        string? expectedExpiredSource = null, IReadOnlyDictionary<string, string>? hostCookies = null, string? originHeader = null)
     {
         using var operation = EnterOperation(ct);
         ct = operation.Token;
@@ -160,7 +178,7 @@ public sealed partial class DownloadEngine
         if (MediaMergePlan.TryParse(replacementPlanJson, Options.AllowPrivateNetworks, out var parsed, out _)
             && parsed.IsSegmented)
             return await RefreshSegmentedMergePlanAsync(id, replacementPlanJson, expiresAt, ct,
-                expectedExpiredSource, secrets).ConfigureAwait(false);
+                expectedExpiredSource, secrets, hostCookies, originHeader).ConfigureAwait(false);
         DownloadJob original;
         DownloadJob snapshot;
         ExtentSet savedExtents;
@@ -188,7 +206,8 @@ public sealed partial class DownloadEngine
             if (expiresAt <= DateTimeOffset.UtcNow) return Rejected("The replacement source is already expired.");
             if (next.Tracks.Count == 0 || !UrlPolicy.TryParse(next.Tracks[0].Url, out Uri firstTrack, out _))
                 return Rejected("The refreshed merge plan has no valid track address.");
-            if (!TryCreateMergeCredentials(next, firstTrack, secrets, out credentials, out string credentialError)
+            if (!TryCreateMergeCredentials(next, firstTrack, secrets, out credentials, out string credentialError,
+                    hostCookies: hostCookies, originHeader: originHeader)
                 || credentials is null)
                 return Rejected(credentialError.Length > 0 ? credentialError : "The refreshed merge credentials are unavailable.");
             original = job;
@@ -246,7 +265,8 @@ public sealed partial class DownloadEngine
             {
                 using HttpResponseMessage response = await _http.SendAsync(uri, new RequestSpec(0, end,
                     Referer: referer, UserAgent: userAgent, Secrets: credentials.Headers,
-                    CredentialOrigin: credentials.Origin.AbsoluteUri), ct).ConfigureAwait(false);
+                    CredentialOrigin: credentials.Origin.AbsoluteUri, HostCookies: credentials.HostCookies,
+                    OriginHeader: credentials.OriginHeader), ct).ConfigureAwait(false);
                 if (response.StatusCode is System.Net.HttpStatusCode.Unauthorized or System.Net.HttpStatusCode.Forbidden)
                     return "A refreshed merge track requires different sign-in access. Saved data and credentials were kept.";
                 if (response.StatusCode != System.Net.HttpStatusCode.PartialContent)
@@ -369,7 +389,7 @@ public sealed partial class DownloadEngine
 
     private async Task<RescueResult> RefreshSegmentedMergePlanAsync(Guid id, string replacementPlanJson,
         DateTimeOffset? expiresAt, CancellationToken ct, string? expectedExpiredSource,
-        IReadOnlyDictionary<string, string>? secrets = null)
+        IReadOnlyDictionary<string, string>? secrets = null, IReadOnlyDictionary<string, string>? hostCookies = null, string? originHeader = null)
     {
         RequestCredentials? credentials = null;
         DownloadJob snapshot;
@@ -398,12 +418,12 @@ public sealed partial class DownloadEngine
             next = next with { ClipRange = current.ClipRange, OutputRange = current.OutputRange, Metadata = current.Metadata };
             if (!CanRebaseSegmentedPlan(current, next, out string shapeError)) return Rejected(shapeError);
             if (expiresAt <= DateTimeOffset.UtcNow) return Rejected("The replacement source is already expired.");
-            if (secrets is not null)
+            if (secrets is not null || hostCookies is { Count: > 0 } || !string.IsNullOrEmpty(originHeader))
             {
                 if (!UrlPolicy.TryParse(next.Tracks[0].Url, out Uri firstTrack, out _))
                     return Rejected("The refreshed merge plan has no valid track address.");
                 if (!TryCreateMergeCredentials(next, firstTrack, secrets, out credentials, out string credentialError,
-                        allowSegmented: true) || credentials is null)
+                        allowSegmented: true, hostCookies: hostCookies, originHeader: originHeader) || credentials is null)
                     return Rejected(credentialError.Length > 0 ? credentialError : "The refreshed merge credentials are unavailable.");
             }
             savedPlanJson = job.MediaPlanJson!;
