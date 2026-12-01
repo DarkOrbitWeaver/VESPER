@@ -10,6 +10,7 @@ namespace Vesper.MediaResolver.Extractors;
 internal sealed class InstagramAdapter : AdapterBase
 {
     private const string PageAccept = "text/html,application/xhtml+xml;q=0.9,*/*;q=0.5";
+    private const int MaxJsonScriptTags = 64;
     private const int MaxSjsScripts = 8;
     private const int MaxEmbeddedJsonChars = 1_500_000;
     private const int MaxVideoChoices = 16;
@@ -81,6 +82,8 @@ internal sealed class InstagramAdapter : AdapterBase
         {
             if (IsLoginPage(page.FinalUrl, page.Content))
                 return Fail(MediaErrors.LoginRequired("Instagram returned a sign-in page instead of accessible media."));
+            if (IsUnavailableErrorPage(page.FinalUrl, page.Content))
+                return Fail(MediaErrors.Unavailable("Instagram reported that this post is unavailable or has been removed."));
             return Fail(MediaErrors.BrowserContext("Instagram exposed page metadata but no verified playable URL. Open the accessible post or story in Chrome and use the VESPER picker; the browser can observe media that the page does not publish in its HTML."));
         }
         return result;
@@ -164,19 +167,21 @@ internal sealed class InstagramAdapter : AdapterBase
     {
         ambiguous = false;
         maxCandidates = Math.Max(1, maxCandidates);
-        int scripts = 0;
+        int jsonTags = 0, scripts = 0;
         EmbeddedPageMedia? unlabelled = null;
         bool competing = false;
         foreach (HtmlTag tag in HtmlScanner.Scan(html))
         {
             if (tag.Name != "script" || tag.Attr("data-sjs") is null
                 && !string.Equals(tag.Attr("type"), "application/json", StringComparison.OrdinalIgnoreCase)) continue;
+            if (++jsonTags > MaxJsonScriptTags) break;
+            if (tag.Body is not { Length: > 0 and <= MaxEmbeddedJsonChars } body
+                || !HasEmbeddedMediaMarker(body)) continue;
             if (++scripts > MaxSjsScripts)
             {
                 if (unlabelled is not null) competing = true;
                 break;
             }
-            if (tag.Body is not { Length: > 0 and <= MaxEmbeddedJsonChars } body) continue;
             using JsonDocument? document = JsonExt.TryParse(body);
             if (document is null) continue;
 
@@ -184,6 +189,7 @@ internal sealed class InstagramAdapter : AdapterBase
                 .Select(media => (Media: media, Legacy: tag.Attr("data-sjs") is not null));
             var exactRecords = document.RootElement.FindAll("shortcode_media", maxResults: 16)
                 .Concat(document.RootElement.FindAll("xdt_shortcode_media", maxResults: 16))
+                .Concat(target.Shortcode is not null ? FindCodeBearingMediaObjects(document.RootElement) : [])
                 .Select(media => (Media: media, Legacy: false));
             foreach (var (media, allowUnlabelled) in legacy.Concat(exactRecords))
             {
@@ -303,6 +309,53 @@ internal sealed class InstagramAdapter : AdapterBase
             || host.EndsWith(".cdninstagram.com", StringComparison.OrdinalIgnoreCase)
             || host.Equals("fbcdn.net", StringComparison.OrdinalIgnoreCase)
             || host.EndsWith(".fbcdn.net", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static bool HasEmbeddedMediaMarker(string body) =>
+        body.Contains("video_versions", StringComparison.Ordinal)
+        || body.Contains("video_url", StringComparison.Ordinal)
+        || body.Contains("carousel_media", StringComparison.Ordinal)
+        || body.Contains("shortcode_media", StringComparison.Ordinal)
+        || body.Contains("if_not_gated_logged_out", StringComparison.Ordinal);
+
+    // Reels feed payloads (xdt_api__v1__clips__home__connection_v2 / media__shortcode__web_info)
+    // store items with an explicit "code" or "shortcode" field rather than a shortcode_media wrapper.
+    private static List<JsonElement> FindCodeBearingMediaObjects(JsonElement root)
+    {
+        var results = new List<JsonElement>();
+        var stack = new Stack<JsonElement>();
+        stack.Push(root);
+        int visited = 0;
+        while (stack.Count > 0 && results.Count < 32 && ++visited <= 25_000)
+        {
+            JsonElement node = stack.Pop();
+            if (node.ValueKind == JsonValueKind.Object)
+            {
+                if ((!string.IsNullOrWhiteSpace(node.P("code").Str()) || !string.IsNullOrWhiteSpace(node.P("shortcode").Str()))
+                    && (HasVideoSource(node) || node.P("carousel_media") is { ValueKind: JsonValueKind.Array }))
+                    results.Add(node);
+                foreach (JsonProperty prop in node.EnumerateObject())
+                    if (prop.Value.ValueKind is JsonValueKind.Object or JsonValueKind.Array)
+                        stack.Push(prop.Value);
+            }
+            else if (node.ValueKind == JsonValueKind.Array)
+            {
+                foreach (JsonElement item in node.EnumerateArray())
+                    if (item.ValueKind is JsonValueKind.Object or JsonValueKind.Array)
+                        stack.Push(item);
+            }
+        }
+        return results;
+    }
+
+    private static bool IsUnavailableErrorPage(Uri url, string body)
+    {
+        string host = url.IdnHost;
+        bool isInstagramHost = host.Equals("instagram.com", StringComparison.OrdinalIgnoreCase)
+            || host.EndsWith(".instagram.com", StringComparison.OrdinalIgnoreCase);
+        return isInstagramHost && !HasEmbeddedMediaMarker(body)
+            && (body.Contains("\"PolarisErrorRoot.entrypoint\"", StringComparison.Ordinal)
+                || body.Contains("\"pageID\":\"httpErrorPage\"", StringComparison.Ordinal));
     }
 
     private static bool IsLoginPage(Uri url, string body)

@@ -135,23 +135,34 @@ internal sealed class FragmentedMp4
                 Need(elst, 8);
                 uint ev = U32(data, elst.Payload);
                 int entrySize = ev == 0 ? 12 : ev == 0x01000000 ? 20 : 0;
-                if (entrySize == 0 || U32(data, elst.Payload + 4) != 1 || elst.End - elst.Payload != 8 + entrySize)
-                    throw Bad("Only a single rate-1 media edit is supported during remux.");
-                int p = elst.Payload + 8;
-                ulong editDuration = ev == 0 ? U32(data, p) : BinaryPrimitives.ReadUInt64BigEndian(data.Slice(p, 8));
-                long editStart = ev == 0 ? BinaryPrimitives.ReadInt32BigEndian(data.Slice(p + 4, 4))
-                    : BinaryPrimitives.ReadInt64BigEndian(data.Slice(p + 8, 8));
-                if (editStart < 0 || U32(data, p + entrySize - 4) != 0x00010000)
+                uint entryCount = U32(data, elst.Payload + 4);
+                if (entrySize == 0 || entryCount is not (1 or 2) || elst.End - elst.Payload != 8 + (int)entryCount * entrySize)
+                    throw Bad("Only a rate-1 media edit, optionally preceded by a positive empty edit, is supported.");
+                var parsedEdits = new List<Mp4EditListEntry>((int)entryCount);
+                for (int ei = 0; ei < entryCount; ei++)
+                {
+                    int ep = elst.Payload + 8 + ei * entrySize;
+                    ulong segDur = ev == 0 ? U32(data, ep) : BinaryPrimitives.ReadUInt64BigEndian(data.Slice(ep, 8));
+                    long medTime = ev == 0 ? BinaryPrimitives.ReadInt32BigEndian(data.Slice(ep + 4, 4))
+                        : BinaryPrimitives.ReadInt64BigEndian(data.Slice(ep + 8, 8));
+                    if (U32(data, ep + entrySize - 4) != 0x00010000)
+                        throw Bad("Only rate-1 edit entries are supported.");
+                    parsedEdits.Add(new Mp4EditListEntry(segDur, medTime, 1, 0));
+                }
+                if (entryCount == 2 && parsedEdits[0] is not { SegmentDuration: > 0, MediaTime: -1 })
+                    throw Bad("Only a positive empty edit may precede the media edit.");
+                Mp4EditListEntry mediaEdit = parsedEdits[^1];
+                if (mediaEdit.MediaTime < 0)
                     throw Bad("Only a nonnegative rate-1 media edit is supported.");
                 // CMAF initialization commonly describes an open-ended media edit
                 // (duration zero, e.g. a composition offset). The original init
                 // and contiguous fragments already preserve that presentation.
-                if (!captureSamples && editDuration != 0)
+                if (!captureSamples && mediaEdit.SegmentDuration != 0)
                     throw Bad("Finite edit-list timelines require remuxing.");
                 mediaTrack.MovieTimescale = movieScale;
                 mediaTrack.EditMovieTimescale = movieScale;
-                mediaTrack.EditMediaTime = editStart;
-                mediaTrack.EditList = [new Mp4EditListEntry(editDuration, editStart, 1, 0)];
+                mediaTrack.EditMediaTime = mediaEdit.MediaTime;
+                mediaTrack.EditList = parsedEdits;
             }
             Mp4Demuxer.ParseSampleEntry(mediaTrack, sampleEntry, 0, sampleEntry.Length);
             if (handler == "vide" && (mediaTrack.Width <= 0 || mediaTrack.Height <= 0))
@@ -367,7 +378,8 @@ internal sealed class FragmentedMp4
                 Mp4Demuxer.ResolveOpenEndedFragmentEdit(track.Media);
         else
             foreach (var track in _tracks.Values)
-                if (track.Media.EditList is [{ SegmentDuration: 0, MediaTime: >= 0 } edit]
+                if (track.Media.EditList is { Count: > 0 } edits
+                    && edits[^1] is { SegmentDuration: 0, MediaTime: >= 0 } edit
                     && (track.Next is not ulong end || (ulong)edit.MediaTime >= end))
                     throw Bad("An open-ended edit begins outside the captured media timeline.");
     }

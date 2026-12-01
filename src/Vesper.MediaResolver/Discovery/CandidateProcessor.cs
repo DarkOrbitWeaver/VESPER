@@ -214,7 +214,8 @@ internal sealed class CandidateProcessor
             {
                 if (Mp4HeaderFacts.DirectFileProblem(c.Url, probe, start, out layoutUnverified, completeLayout) is { } problem)
                     return new(null, null, problem);
-                if (start is not null) facts = await ReadMp4FactsAsync(c.Url, ctx, probe, start, headerToken, ct).ConfigureAwait(false);
+                if (start is not null) facts = await Mp4HeaderFacts.ReadAsync(_http, c.Url, ctx, probe, start,
+                    HeaderBytes, headerToken, ct).ConfigureAwait(false);
                 if (facts is null && completeTail is not null) facts = Mp4HeaderFacts.ReadTail(completeTail);
                 if (Mp4HeaderFacts.SamplesOutsideExtent(facts, probe.ContentLength))
                     return new(null, null, MediaErrors.NoMedia("MP4 sample offsets refer to bytes outside the resource.", true));
@@ -347,22 +348,6 @@ internal sealed class CandidateProcessor
     private static bool IsMp4(ProbeResult p, MediaCandidate c) =>
         (CodecInfo.ContainerFromMime(p.ContentType?.ToLowerInvariant()) ?? ExtensionOf(p, c)) is "mp4" or "m4v" or "m4a" or "mov";
 
-    // The header is extra detail. A server that will not serve it leaves the file's details unknown, nothing more.
-    private async Task<DirectMediaFacts?> ReadMp4FactsAsync(Uri url, MediaRequestContext ctx, ProbeResult probe,
-        byte[] start, CancellationToken headerToken, CancellationToken ct)
-    {
-        if (Mp4HeaderFacts.Read(start, probe.ContentLength) is { } facts) return facts;
-        if (probe.StrongETag is null || probe.ContentLength is not long total
-            || Mp4HeaderFacts.TailOffset(start, total, HeaderBytes) is not long offset) return null;
-        try
-        {
-            byte[]? tail = await _http.ReadBoundedRangeAsync(url, ctx, probe, offset, HeaderBytes, headerToken).ConfigureAwait(false);
-            return tail is null ? null : Mp4HeaderFacts.ReadTail(tail);
-        }
-        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return null; }
-        catch (MediaResolverException) { return null; }
-    }
-
     private static bool IsMedia(ProbeResult p, MediaCandidate c)
     {
         string ctype = p.ContentType?.ToLowerInvariant() ?? "";
@@ -428,6 +413,7 @@ internal sealed class CandidateProcessor
             Container = container,
             Width = facts?.Width ?? c.Width,
             Height = facts?.Height ?? c.Height,
+            Hdr = facts?.Hdr ?? HdrKind.Sdr,
             VideoCodec = audio ? null : facts?.VideoCodec,
             AudioCodec = facts is { HasAudio: true } ? facts.AudioCodec : audio && ctype is "audio/mpeg" or "audio/mp3" ? "mp3" : null,
             BitrateKbps = c.Bitrate is { } b ? (int)Math.Min(int.MaxValue, b / 1000) : null,

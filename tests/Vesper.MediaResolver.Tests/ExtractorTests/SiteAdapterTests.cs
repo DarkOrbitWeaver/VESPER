@@ -241,6 +241,66 @@ public class SiteAdapterTests
         Assert.Single(h.Requests);
     }
 
+    [Fact]
+    public async Task Instagram_ReelsFeedLayoutSkipsConfigScriptsAndExtractsExactShortcodeRecord()
+    {
+        const string reelsPage = "https://www.instagram.com/reels/DgYHJYnixZa/";
+        const string exactVideo = "https://scontent.cdninstagram.com/v/exact-reel.mp4";
+        const string neighborVideo = "https://scontent.cdninstagram.com/v/neighbor-reel.mp4";
+        string filler = string.Concat(Enumerable.Range(0, 24)
+            .Select(i => $"<script type=\"application/json\" data-sjs>{{\"qpl\":{i},\"theme\":\"dark\"}}</script>"));
+        string relayStore = """
+            <script type="application/json" data-sjs>
+            {"require":[["ScheduledServerJS","handle",null,[{"__bbox":{"result":{"data":{"xdt_api__v1__clips__home__connection_v2":{"edges":[
+              {"node":{"media":{"code":"NeighborBefore","pk":"111","video_versions":[{"url":"https://scontent.cdninstagram.com/v/neighbor-reel.mp4","width":720,"height":1280}]}}},
+              {"node":{"media":{"code":"DgYHJYnixZa","pk":"987654321","video_duration":14.5,"caption":{"text":"Exact reel"},"user":{"username":"creator"},"video_versions":[{"url":"https://scontent.cdninstagram.com/v/exact-reel.mp4","width":1080,"height":1920}]}}}
+            ]}}}}}] ]]}
+            </script>
+            """;
+        var h = new FakeHttpHandler()
+            .Add(reelsPage, "<html>" + filler + relayStore + "</html>")
+            .AddMedia(exactVideo, "video/mp4", 240_000)
+            .AddMedia(neighborVideo, "video/mp4", 240_000);
+
+        MediaDiscoveryResult result = await Resolve(h, reelsPage);
+
+        Assert.True(result.IsSuccess, result.Error?.Diagnostic);
+        Assert.Equal("DgYHJYnixZa", result.Item!.VerifiedPostId);
+        Assert.Equal("987654321", result.Item.MediaId);
+        Assert.Equal(exactVideo, Assert.Single(result.Item.Representations).Url.AbsoluteUri);
+        Assert.Equal(0, h.Count(neighborVideo));
+    }
+
+    [Fact]
+    public async Task Instagram_PluralReelsCanonicalLinkUsesSingularReelPublicEmbedAndClassifiesHttpErrorPage()
+    {
+        const string reelsPage = "https://www.instagram.com/reels/DgYHJYnixZa/";
+        const string embed = "https://www.instagram.com/reel/DgYHJYnixZa/embed/";
+        const string video = "https://scontent.cdninstagram.com/v/embed-reel.mp4";
+        string inner = JsonSerializer.Serialize(new
+        {
+            context = new { shortcode = "DgYHJYnixZa", copyright_blocked = false },
+            gql_data = new { shortcode_media = new { shortcode = "DgYHJYnixZa", is_video = true, is_private = false, video_url = video } }
+        });
+        string embedBody = "<script>s.handle(" + JsonSerializer.Serialize(new { records = new[] { new { contextJSON = inner } } }) + ");</script>";
+        var h = new FakeHttpHandler()
+            .Add(reelsPage, $"<html><link rel=\"canonical\" href=\"{reelsPage}\"></html>")
+            .Add(embed, embedBody)
+            .AddMedia(video, "video/mp4", 180_000);
+
+        MediaDiscoveryResult resolved = await Resolve(h, reelsPage);
+        Assert.True(resolved.IsSuccess, resolved.Error?.Diagnostic);
+        Assert.Equal("DgYHJYnixZa", resolved.Item!.VerifiedPostId);
+        Assert.Equal(video, Assert.Single(resolved.Item.Representations).Url.AbsoluteUri);
+
+        // Soft-404 PolarisErrorRoot shell on HTTP 200 is classified as VideoUnavailable, not BrowserContextRequired.
+        var unavailableHandler = new FakeHttpHandler().Add(reelsPage,
+            "<html><script type=\"application/json\" data-sjs>{\"entryPoint\":{\"__dr\":\"PolarisErrorRoot.entrypoint\"},\"polarisRouteConfig\":{\"pageID\":\"httpErrorPage\"}}</script></html>");
+        MediaDiscoveryResult unavailable = await Resolve(unavailableHandler, reelsPage);
+        Assert.False(unavailable.IsSuccess);
+        Assert.Equal(MediaErrorCode.VideoUnavailable, unavailable.Error!.Code);
+    }
+
     [Theory]
     [InlineData("exact", true)]
     [InlineData("neighbor", false)]
@@ -1518,8 +1578,9 @@ public class SiteAdapterTests
         var bytes = new byte[length];
         new byte[] { 0, 0, 0, 24, (byte)'f', (byte)'t', (byte)'y', (byte)'p', (byte)'i', (byte)'s', (byte)'o', (byte)'m', 0, 0, 2, 0,
             (byte)'i', (byte)'s', (byte)'o', (byte)'m', (byte)'m', (byte)'p', (byte)'4', (byte)'2' }.CopyTo(bytes, 0);
-        System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(24), 30_000);
-        "mdat"u8.CopyTo(bytes.AsSpan(28));
+        new byte[] { 0, 0, 0, 8, (byte)'m', (byte)'o', (byte)'o', (byte)'v' }.CopyTo(bytes, 24);
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32BigEndian(bytes.AsSpan(32), (uint)(length - 32));
+        "mdat"u8.CopyTo(bytes.AsSpan(36));
         return bytes;
     }
 

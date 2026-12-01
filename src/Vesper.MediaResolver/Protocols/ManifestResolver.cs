@@ -147,6 +147,7 @@ public sealed class ManifestResolver
             Content = content, AudioUnverified = false,
             Width = facts.HasVideo ? facts.Width ?? rep.Width : null,
             Height = facts.HasVideo ? facts.Height ?? rep.Height : null,
+            Hdr = facts.HasVideo ? facts.Hdr ?? rep.Hdr : HdrKind.Sdr,
             VideoCodec = facts.HasVideo ? facts.VideoCodec ?? rep.VideoCodec : null,
             AudioCodec = facts.HasAudio ? facts.AudioCodec ?? rep.AudioCodec : null,
             RawCodecs = content == rep.Content ? rep.RawCodecs : null,

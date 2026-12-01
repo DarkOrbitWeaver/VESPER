@@ -12,7 +12,7 @@ namespace Vesper.MediaResolver.Discovery;
 /// </summary>
 internal sealed record DirectMediaFacts(bool HasVideo, bool HasAudio, int? Width, int? Height,
     string? VideoCodec, string? AudioCodec, double? DurationSeconds, bool Encrypted, bool CompleteFileCandidate = true,
-    long? MaxChunkOffset = null, bool Fragmented = false);
+    long? MaxChunkOffset = null, bool Fragmented = false, HdrKind? Hdr = null);
 
 internal static class Mp4HeaderFacts
 {
@@ -204,12 +204,31 @@ internal static class Mp4HeaderFacts
         if (!result.Contains(digest, StringComparer.Ordinal)) result.Add(digest);
     }
 
+    // Enrich metadata from the same validated HTTP path. A tail response is
+    // combined with the prefix only when its strong validator is unchanged.
+    internal static async Task<DirectMediaFacts?> ReadAsync(SecureHttpClient http, Uri url, MediaRequestContext ctx,
+        ProbeResult probe, byte[] start, int maxBytes, CancellationToken budget, CancellationToken ct)
+    {
+        if (Read(start, probe.ContentLength) is { } facts) return facts;
+        if (probe.StrongETag is null || probe.ContentLength is not long total
+            || TailOffset(start, total, maxBytes) is not long offset) return null;
+        try
+        {
+            byte[]? tail = await http.ReadBoundedRangeAsync(url, ctx, probe, offset, maxBytes, budget).ConfigureAwait(false);
+            return tail is null ? null : ReadTail(tail);
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return null; }
+        catch (MediaResolverException) { return null; }
+    }
+
     internal static DirectMediaFacts? ReadTail(ReadOnlySpan<byte> tail)
     {
         while (TryBox(tail, out string type, out _, out int size))
         {
             if (type == "moov") return Read(tail[..size]);
-            if (type is not ("free" or "skip" or "wide")) return null;
+            // A bounded tail may begin with another small media box. Skip its
+            // declared extent; never search an unbounded mdat payload for moov.
+            if (type is not ("free" or "skip" or "wide" or "mdat")) return null;
             tail = tail[size..];
         }
         return null;
@@ -223,6 +242,7 @@ internal static class Mp4HeaderFacts
         bool video = false, audio = false, encrypted = false, fragmented = false;
         int? width = null, height = null;
         string? videoCodec = null, audioCodec = null;
+        HdrKind? hdr = null;
         double? duration = null;
         ulong? mehdTicks = null;
         uint movieScale = 0;
@@ -261,8 +281,8 @@ internal static class Mp4HeaderFacts
             }
             else if (type == "trak")
             {
-                if (!ReadTrack(body, out string? handler, out string? format, out int? w, out int? h, out bool protectedTrack, out long? trackChunk))
-                    return null;
+                if (!ReadTrack(body, out string? handler, out string? format, out int? w, out int? h,
+                    out bool protectedTrack, out long? trackChunk, out HdrKind? trackHdr)) return null;
                 encrypted |= protectedTrack;
                 if (trackChunk is long chunk && (maxChunk is null || chunk > maxChunk)) maxChunk = chunk;
                 if (handler == "vide" && !video)
@@ -271,6 +291,7 @@ internal static class Mp4HeaderFacts
                     width = w;
                     height = h;
                     videoCodec = CodecInfo.NormalizeVideo(format);
+                    hdr = trackHdr;
                 }
                 else if (handler == "soun" && !audio)
                 {
@@ -294,7 +315,7 @@ internal static class Mp4HeaderFacts
         if (duration is > 31_536_000) duration = null;
         bool complete = !fragmented || sidxCoversResource;
         return video || audio ? new(video, audio, width, height, videoCodec, audioCodec, duration, encrypted,
-            CompleteFileCandidate: complete, MaxChunkOffset: maxChunk, Fragmented: fragmented) : null;
+            CompleteFileCandidate: complete, MaxChunkOffset: maxChunk, Fragmented: fragmented, Hdr: hdr) : null;
     }
 
     // ISO/IEC 14496-12 §8.16.3 Segment Index Box (sidx). Proves a DASH OnDemand self-initializing
@@ -357,12 +378,13 @@ internal static class Mp4HeaderFacts
     }
 
     private static bool ReadTrack(ReadOnlySpan<byte> trak, out string? handler, out string? format,
-        out int? width, out int? height, out bool encrypted, out long? maxChunkOffset)
+        out int? width, out int? height, out bool encrypted, out long? maxChunkOffset, out HdrKind? hdr)
     {
         handler = format = null;
         width = height = null;
         encrypted = false;
         maxChunkOffset = null;
+        hdr = null;
         if (TryFind(trak, "tkhd", out ReadOnlySpan<byte> tkhd) && tkhd.Length >= 8)
         {
             // Width and height close the box as 16.16 fixed-point numbers.
@@ -383,13 +405,37 @@ internal static class Mp4HeaderFacts
         ReadOnlySpan<byte> descriptions = stsd[8..];
         for (uint i = 0; i < entries; i++)
         {
-            if (!TryBox(descriptions, out string entry, out _, out int size)) return false;
+            if (!TryBox(descriptions, out string entry, out ReadOnlySpan<byte> entryBody, out int size)) return false;
             format ??= entry;
             encrypted |= entry is "encv" or "enca";
+            if (i == 0 && handler == "vide") hdr = VideoDynamicRange(entry, entryBody);
             descriptions = descriptions[size..];
         }
         maxChunkOffset = MaxChunkOffset(stbl);
         return true;
+    }
+
+    private static HdrKind? VideoDynamicRange(string format, ReadOnlySpan<byte> sampleEntry)
+    {
+        HdrKind? hdr = format.StartsWith("dvh", StringComparison.OrdinalIgnoreCase) ? HdrKind.DolbyVision : null;
+        if (sampleEntry.Length < 78) return hdr; // VisualSampleEntry children start after 78 payload bytes.
+        ReadOnlySpan<byte> children = sampleEntry[78..];
+        while (TryBox(children, out string type, out ReadOnlySpan<byte> body, out int size))
+        {
+            if (type == "colr" && body.Length >= 8
+                && (body[..4].SequenceEqual("nclx"u8) || body[..4].SequenceEqual("nclc"u8)))
+            {
+                // ISO/IEC 14496-12 colour_information_box: transfer 16 is PQ and 18 is HLG.
+                hdr = BinaryPrimitives.ReadUInt16BigEndian(body[6..8]) switch
+                {
+                    16 => HdrKind.Hdr10,
+                    18 => HdrKind.Hlg,
+                    _ => hdr
+                };
+            }
+            children = children[size..];
+        }
+        return hdr;
     }
 
     // Chunk offsets are absolute file positions. An offset at or beyond the

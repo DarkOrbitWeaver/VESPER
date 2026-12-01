@@ -10,6 +10,8 @@ namespace Vesper.MediaResolver.Extractors;
 /// <summary>Reads public player state. No signature generation, challenge execution or authentication bypass.</summary>
 internal sealed class TikTokAdapter : AdapterBase
 {
+    private const int MediaHeaderBytes = 256 * 1024;
+
     public static readonly AdapterDescriptor Descriptor = new(
         "tiktok", "TikTok", Matches, svc => new TikTokAdapter(svc),
         new AdapterCapabilities(
@@ -151,7 +153,7 @@ internal sealed class TikTokAdapter : AdapterBase
                             problems.Add(MediaErrors.Expired("TikTok supplied an already expired media URL"));
                             continue;
                         }
-                        (probe, start) = await Http.ProbeWithStartAsync(url, ctx, 16 * 1024, probeDeadline.Token).ConfigureAwait(false);
+                        (probe, start) = await Http.ProbeWithStartAsync(url, ctx, MediaHeaderBytes, probeDeadline.Token).ConfigureAwait(false);
                     }
                     catch (OperationCanceledException) when (!ct.IsCancellationRequested && probeDeadline.IsCancellationRequested)
                     {
@@ -199,7 +201,8 @@ internal sealed class TikTokAdapter : AdapterBase
                         problems.Add(problem);
                         continue;
                     }
-                    var facts = start is null ? null : Mp4HeaderFacts.Read(start);
+                    var facts = start is null ? null : await Mp4HeaderFacts.ReadAsync(Http, url, ctx, probe, start,
+                        MediaHeaderBytes, probeDeadline.Token, ct).ConfigureAwait(false);
                     if (Mp4HeaderFacts.SamplesOutsideExtent(facts, probe.ContentLength))
                     {
                         problems.Add(MediaErrors.NoMedia("TikTok returned a byte slice rather than the complete MP4.", true));
@@ -236,6 +239,7 @@ internal sealed class TikTokAdapter : AdapterBase
                         Mp4LayoutVerified = facts is not null && !layoutUnverified,
                         StandaloneVideo = facts is { HasVideo: true, HasAudio: false, CompleteFileCandidate: true } && !layoutUnverified,
                         Container = "mp4", VideoCodec = facts?.VideoCodec ?? normalized, AudioCodec = facts?.AudioCodec,
+                        Hdr = facts?.Hdr ?? HdrKind.Sdr,
                         DeliveryId = url.GetLeftPart(UriPartial.Authority),
                         Width = facts?.Width ?? (address.P("Width") ?? address.P("width")).Int() ?? (bitrate is null ? video.P("width").Int() : null),
                         Height = facts?.Height ?? (address.P("Height") ?? address.P("height")).Int() ?? (bitrate is null ? video.P("height").Int() : null),

@@ -114,6 +114,8 @@ async Task<Dictionary<string, object?>> RunAsync(string platform, string scenari
     }
     row["discovery"] = "pass";
     row["title"] = item.Title;
+    row["mediaId"] = item.MediaId;
+    row["verifiedPostId"] = item.VerifiedPostId;
     row["formats"] = item.Representations.Count;
     row["maxHeight"] = item.Representations.Max(r => r.Height ?? 0);
     row["hdr"] = item.Representations.Any(r => r.Hdr != HdrKind.Sdr);

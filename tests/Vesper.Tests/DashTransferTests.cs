@@ -126,6 +126,63 @@ public sealed class DashTransferTests
         Assert.Throws<MediaContainerException>(() => FragmentedMp4.Open(edited, captureSamples: true));
     }
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    public void FragmentedLeadingEmptyEditPreservesCompleteMediaTimeline(int version)
+    {
+        byte[] init = Fixture("audio-init.mp4");
+        int moov = Tag(init, "moov") - 4;
+        int trak = Tag(init, "trak") - 4;
+        int trakSize = checked((int)BinaryPrimitives.ReadUInt32BigEndian(init.AsSpan(trak)));
+        int insert = trak + trakSize;
+        int entrySize = version == 0 ? 12 : 20;
+        byte[] edits = new byte[24 + 2 * entrySize];
+        BinaryPrimitives.WriteUInt32BigEndian(edits, (uint)edits.Length);
+        "edts"u8.CopyTo(edits.AsSpan(4));
+        BinaryPrimitives.WriteUInt32BigEndian(edits.AsSpan(8), (uint)(edits.Length - 8));
+        "elst"u8.CopyTo(edits.AsSpan(12));
+        edits[16] = (byte)version;
+        BinaryPrimitives.WriteUInt32BigEndian(edits.AsSpan(20), 2);
+        int durationBytes = version == 0 ? 4 : 8;
+        edits[24 + durationBytes - 1] = 100;
+        edits.AsSpan(24 + durationBytes, durationBytes).Fill(0xff);
+        edits[24 + entrySize - 3] = 1;
+        edits[24 + 2 * entrySize - 5] = 1;
+        edits[24 + 2 * entrySize - 3] = 1;
+        byte[] edited = [.. init.AsSpan(0, insert), .. edits, .. init.AsSpan(insert)];
+        BinaryPrimitives.WriteUInt32BigEndian(edited.AsSpan(trak), (uint)(trakSize + edits.Length));
+        BinaryPrimitives.WriteUInt32BigEndian(edited.AsSpan(moov),
+            BinaryPrimitives.ReadUInt32BigEndian(init.AsSpan(moov)) + (uint)edits.Length);
+        byte[] fragment = Fixture("audio-1.m4s");
+        var copy = FragmentedMp4.Open(edited);
+        copy.ValidateFragment(fragment, edited.Length);
+        copy.Finish(true, false);
+        var original = Assert.Single(copy.GetTracks());
+        Assert.Equal(2, original.EditList!.Count);
+        Assert.Equal(new Mp4EditListEntry(100, -1, 1, 0), original.EditList[0]);
+        Assert.Equal(new Mp4EditListEntry(0, 1, 1, 0), original.EditList[1]);
+
+        var remux = FragmentedMp4.Open(edited, captureSamples: true);
+        remux.ValidateFragment(fragment, edited.Length);
+        remux.Finish(true, false);
+        var track = Assert.Single(remux.GetTracks());
+        Assert.Equal(2, track.EditList!.Count);
+        Assert.Equal(100.0 / original.EditMovieTimescale,
+            track.EditList[0].SegmentDuration / (double)track.EditMovieTimescale, 8);
+        Assert.Equal(1, track.EditList[1].MediaTime);
+        Assert.True(track.EditList[1].SegmentDuration > 0);
+        using var source = new MemoryStream([.. edited, .. fragment]);
+        using var output = new MemoryStream();
+        var inputs = new[] { (Track: track, Source: (Stream)source) };
+        MediaMerger.Merge(inputs, "mp4", output, default);
+        MediaMerger.ValidateRemux(output, output.Length, inputs, default);
+
+        // A second ordinary edit is not a leading empty edit.
+        edited.AsSpan(insert + 24 + durationBytes, durationBytes).Clear();
+        Assert.Throws<MediaContainerException>(() => FragmentedMp4.Open(edited));
+    }
+
     [Fact]
     public void FragmentMetadataReaderPreservesEverySampleWithoutReadingPayloads()
     {

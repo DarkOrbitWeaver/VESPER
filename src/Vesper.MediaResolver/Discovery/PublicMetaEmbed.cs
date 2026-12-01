@@ -25,10 +25,11 @@ internal static class PublicMetaEmbed
         {
             if (tag.Name != "link" || !string.Equals(tag.Attr("rel"), "canonical", StringComparison.OrdinalIgnoreCase)
                 || UrlUtil.TryAbsolute(tag.Attr("href")) is not { } canonical
-                || !TryPost(canonical, out string canonicalId, out bool canonicalInstagram)
+                || !TryPost(canonical, out string canonicalId, out bool canonicalInstagram, out string canonicalKind)
                 || canonicalId != id || canonicalInstagram != instagram) continue;
+            string instagramEmbedKind = canonicalKind == "reels" ? "reel" : canonicalKind;
             Uri embed = instagram
-                ? new Uri("https://www.instagram.com" + canonical.AbsolutePath.TrimEnd('/') + "/embed/")
+                ? new Uri($"https://www.instagram.com/{instagramEmbedKind}/{canonicalId}/embed/")
                 : new Uri("https://www.facebook.com/plugins/video.php?href=" +
                     Uri.EscapeDataString(requested.GetLeftPart(UriPartial.Path)));
             return new(id, embed, instagram);
@@ -153,9 +154,13 @@ internal static class PublicMetaEmbed
         candidates.Add(new MediaCandidate(uri, CandidateKind.Direct, "video/mp4"));
     }
 
-    private static bool TryPost(Uri uri, out string id, out bool instagram)
+    private static bool TryPost(Uri uri, out string id, out bool instagram) =>
+        TryPost(uri, out id, out instagram, out _);
+
+    private static bool TryPost(Uri uri, out string id, out bool instagram, out string kind)
     {
         id = "";
+        kind = "";
         instagram = uri.IdnHost is "www.instagram.com" or "instagram.com";
         if (uri.Scheme != "https" || !uri.IsDefaultPort || uri.UserInfo.Length != 0
             || !instagram && uri.IdnHost is not ("www.facebook.com" or "facebook.com")) return false;
@@ -165,10 +170,12 @@ internal static class PublicMetaEmbed
             string? v = UrlUtil.QueryValue(uri, "v") ?? UrlUtil.QueryValue(uri, "video_id");
             if (v is not { Length: >= 5 and <= 32 } || !v.All(char.IsAsciiDigit)) return false;
             id = v;
+            kind = "watch";
             return true;
         }
         if (path.Length is < 2 or > 3) return false;
-        string kind = path[^2], value = path[^1];
+        kind = path[^2];
+        string value = path[^1];
         if (instagram)
         {
             if (kind is not ("p" or "reel" or "reels" or "tv") || value.Length is < 2 or > 64

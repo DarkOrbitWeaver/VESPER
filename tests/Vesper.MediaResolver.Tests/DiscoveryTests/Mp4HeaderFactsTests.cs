@@ -45,6 +45,35 @@ public sealed class Mp4HeaderFactsTests
         Assert.False(facts.Encrypted);
     }
 
+    [Fact]
+    public void Tail_track_table_can_follow_a_second_bounded_media_box()
+    {
+        byte[] tail = Join(Box("mdat", new byte[60]), Box("moov", Mvhd(1000, 1000),
+            Track("vide", "hvc1", 1920, 3840, Colour("nclx", 18))));
+
+        DirectMediaFacts facts = Assert.IsType<DirectMediaFacts>(Mp4HeaderFacts.ReadTail(tail));
+
+        Assert.Equal(HdrKind.Hlg, facts.Hdr);
+        Assert.Equal(3840, facts.Height);
+        Assert.Null(Mp4HeaderFacts.ReadTail(tail.AsSpan(0, 64)));
+    }
+
+    [Theory]
+    [InlineData("nclx", 16, HdrKind.Hdr10)]
+    [InlineData("nclx", 18, HdrKind.Hlg)]
+    [InlineData("nclc", 18, HdrKind.Hlg)]
+    [InlineData("nclx", 1, null)]
+    public void Explicit_mp4_colour_transfer_reports_only_confirmed_dynamic_range(string colourType, int transfer, HdrKind? expected)
+    {
+        byte[] file = Join(Box("ftyp", Ascii("isom")), Box("moov", Mvhd(1000, 1000),
+            Track("vide", "hvc1", 1920, 3840, Colour(colourType, transfer))));
+
+        DirectMediaFacts facts = Assert.IsType<DirectMediaFacts>(Mp4HeaderFacts.Read(file));
+
+        Assert.Equal(expected, facts.Hdr);
+        Assert.Equal("h265", facts.VideoCodec);
+    }
+
     [Theory]
     [InlineData(true, false, StreamContent.VideoOnly)]
     [InlineData(false, true, StreamContent.AudioOnly)]
@@ -52,7 +81,7 @@ public sealed class Mp4HeaderFactsTests
     public async Task Bare_hls_manifest_checks_initialization_track_layout(bool video, bool audio, StreamContent expected)
     {
         var tracks = new List<byte[]> { Mvhd(1000, 0), Box("mvex") };
-        if (video) tracks.Add(Track("vide", "avc1", 1280, 720));
+        if (video) tracks.Add(Track("vide", "avc1", 1280, 720, Colour("nclx", 18)));
         if (audio) tracks.Add(Track("soun", "mp4a", 0, 0));
         byte[] init = Join(Box("ftyp", Ascii("iso5")), Box("moov", tracks.ToArray()));
         var options = new ResolverOptions();
@@ -63,6 +92,7 @@ public sealed class Mp4HeaderFactsTests
         var rep = Assert.Single(result.Representations);
         Assert.Equal(expected, rep.Content);
         Assert.False(rep.AudioUnverified);
+        Assert.Equal(video ? HdrKind.Hlg : HdrKind.Sdr, rep.Hdr);
     }
 
     [Theory]
@@ -187,6 +217,7 @@ public sealed class Mp4HeaderFactsTests
     [InlineData("binary-tail", true)]
     [InlineData("binary-html", false)]
     [InlineData("binary-type-changed", false)]
+    [InlineData("hlg", true)]
     [InlineData("no-tag", true)]
     [InlineData("no-tag-tail", true)]
     [InlineData("no-tag-conflict", false)]
@@ -201,7 +232,8 @@ public sealed class Mp4HeaderFactsTests
         bool tail = mode.StartsWith("tail-", StringComparison.Ordinal) || mode == "binary-tail" || mode is "no-tag-tail" or "no-tag-changed" or "no-tag-large-tail";
         bool binary = mode.StartsWith("binary-", StringComparison.Ordinal);
         byte[] moov = Box("moov", Mvhd(1000, mode == "init-only" ? 0u : 15_000u),
-            Track("vide", mode == "tail-muxed" ? "hvc1" : "avc1", 1280, 720),
+            Track("vide", mode == "tail-muxed" ? "hvc1" : "avc1", 1280, 720,
+                mode == "hlg" ? Colour("nclx", 18) : null),
             mode == "tail-silent" ? [] : Track("soun", "mp4a", 0, 0),
             mode == "tail-fragmented" ? Box("mvex") : []);
         byte[] file = tail ? Join(Box("ftyp", Ascii("isom")), Box("mdat", new byte[mode == "no-tag-large-tail" ? 9 * 1024 * 1024 : 300_000]), moov)
@@ -236,6 +268,7 @@ public sealed class Mp4HeaderFactsTests
         Assert.True(rep.HasVideo);
         Assert.Equal(mode != "tail-silent", rep.HasAudio);
         Assert.Equal(mode == "tail-silent", rep.StandaloneVideo);
+        Assert.Equal(mode == "hlg" ? HdrKind.Hlg : HdrKind.Sdr, rep.Hdr);
     }
 
     [Fact]
@@ -458,19 +491,32 @@ public sealed class Mp4HeaderFactsTests
         return Box("mvhd", body);
     }
 
-    private static byte[] Track(string handler, string format, uint width, uint height)
+    private static byte[] Track(string handler, string format, uint width, uint height, byte[]? sampleChildren = null)
     {
         byte[] tkhd = new byte[84];
         BinaryPrimitives.WriteUInt32BigEndian(tkhd.AsSpan(76), width << 16);
         BinaryPrimitives.WriteUInt32BigEndian(tkhd.AsSpan(80), height << 16);
         byte[] hdlr = new byte[25];
         Ascii(handler).CopyTo(hdlr, 8);
-        byte[] stsd = new byte[8 + 86];
+        byte[] sampleEntry = new byte[86 + (sampleChildren?.Length ?? 0)];
+        BinaryPrimitives.WriteUInt32BigEndian(sampleEntry, (uint)sampleEntry.Length);
+        Ascii(format).CopyTo(sampleEntry, 4);
+        sampleChildren?.CopyTo(sampleEntry, 86);
+        byte[] stsd = new byte[8 + sampleEntry.Length];
         BinaryPrimitives.WriteUInt32BigEndian(stsd.AsSpan(4), 1);
-        BinaryPrimitives.WriteUInt32BigEndian(stsd.AsSpan(8), 86);
-        Ascii(format).CopyTo(stsd, 12);
+        sampleEntry.CopyTo(stsd, 8);
         return Box("trak", Box("tkhd", tkhd),
             Box("mdia", Box("hdlr", hdlr), Box("minf", Box("stbl", Box("stsd", stsd)))));
+    }
+
+    private static byte[] Colour(string type, int transfer)
+    {
+        byte[] body = new byte[type == "nclx" ? 11 : 10];
+        Ascii(type).CopyTo(body, 0);
+        BinaryPrimitives.WriteUInt16BigEndian(body.AsSpan(4), 9); // BT.2020 primaries
+        BinaryPrimitives.WriteUInt16BigEndian(body.AsSpan(6), (ushort)transfer);
+        BinaryPrimitives.WriteUInt16BigEndian(body.AsSpan(8), 9); // BT.2020 non-constant matrix
+        return Box("colr", body);
     }
 
     [Fact]
