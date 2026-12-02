@@ -35,7 +35,7 @@ internal sealed class BrowserBodyReceiver : IDisposable
 
     internal sealed record Reply(bool Ok, string Code, long Offset = 0, Guid? JobId = null);
 
-    private sealed record JournalEntry(string Id, string Path, string State, string? Identity = null);
+    internal sealed record JournalEntry(string Id, string Path, string State, string? Identity = null);
 
     internal sealed class Transfer(
         Guid jobId,
@@ -178,7 +178,7 @@ internal sealed class BrowserBodyReceiver : IDisposable
             try
             {
                 identity = file.CaptureIdentity();
-                if (OperatingSystem.IsWindows() && identity is null)
+                if (PathSafety.HasFileIdentity && identity is null)
                     throw new IOException("Cannot establish the browser file identity.");
                 RememberJournal(new JournalEntry(id, path, "receiving", identity));
                 if (expectedLength is long knownLength) file.EnsureLength(knownLength);
@@ -307,7 +307,7 @@ internal sealed class BrowserBodyReceiver : IDisposable
     private static List<JournalEntry> ReadJournal(string path)
     {
         if (!System.IO.File.Exists(path)) return [];
-        var entries = JsonSerializer.Deserialize<List<JournalEntry>>(System.IO.File.ReadAllText(path)) ?? [];
+        var entries = EngineJson.Decode<List<JournalEntry>>(System.IO.File.ReadAllText(path)) ?? [];
         return entries.Where(entry => entry is { Id.Length: > 0, Path.Length: > 0, State: "receiving" or "committing" }).ToList();
     }
 
@@ -321,7 +321,7 @@ internal sealed class BrowserBodyReceiver : IDisposable
         string temporary = _journal + ".tmp";
         using (var stream = new FileStream(temporary, FileMode.Create, FileAccess.Write, FileShare.None))
         {
-            JsonSerializer.Serialize(stream, entries);
+            EngineJson.Encode(stream, entries);
             stream.Flush(flushToDisk: true);
         }
         System.IO.File.Move(temporary, _journal, overwrite: true);

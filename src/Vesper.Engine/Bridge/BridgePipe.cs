@@ -194,7 +194,7 @@ public sealed class BridgeServer : IDisposable
                         if (body.Operation != "begin")
                         {
                             await BridgeProtocol.WriteFrameAsync(pipe,
-                                JsonSerializer.Serialize(BridgeResponse.Fail(id, "invalid", "Start a browser body session first."), BridgeProtocol.Json),
+                                BridgeProtocol.Serialize(BridgeResponse.Fail(id, "invalid", "Start a browser body session first.")),
                                 timeout.Token).ConfigureAwait(false);
                             return;
                         }
@@ -204,7 +204,7 @@ public sealed class BridgeServer : IDisposable
                     try { response = await _handler(request, timeout.Token).ConfigureAwait(false); }
                     catch (OperationCanceledException) { response = BridgeResponse.Fail(id, "cancelled", "The request timed out."); }
                 }
-                await BridgeProtocol.WriteFrameAsync(pipe, JsonSerializer.Serialize(response, BridgeProtocol.Json), timeout.Token).ConfigureAwait(false);
+                await BridgeProtocol.WriteFrameAsync(pipe, BridgeProtocol.Serialize(response), timeout.Token).ConfigureAwait(false);
             }
             catch (Exception ex) when (ex is IOException or InvalidDataException or OperationCanceledException or ObjectDisposedException)
             {
@@ -223,7 +223,7 @@ public sealed class BridgeServer : IDisposable
         {
             BridgeResponse initial = await _handler(begin, firstToken).ConfigureAwait(false);
             opened = initial.Ok;
-            await BridgeProtocol.WriteFrameAsync(pipe, JsonSerializer.Serialize(initial, BridgeProtocol.Json), firstToken).ConfigureAwait(false);
+            await BridgeProtocol.WriteFrameAsync(pipe, BridgeProtocol.Serialize(initial), firstToken).ConfigureAwait(false);
             if (!opened) return;
             while (true)
             {
@@ -236,14 +236,14 @@ public sealed class BridgeServer : IDisposable
                     || body.TransferId != transferId || body.Operation is not ("append" or "finish" or "abort"))
                 {
                     await BridgeProtocol.WriteFrameAsync(pipe,
-                        JsonSerializer.Serialize(BridgeResponse.Fail("invalid000", "invalid", "Browser body session changed."), BridgeProtocol.Json),
+                        BridgeProtocol.Serialize(BridgeResponse.Fail("invalid000", "invalid", "Browser body session changed.")),
                         timeout.Token).ConfigureAwait(false);
                     return;
                 }
                 if (body.Operation == "finish") timeout.CancelAfter(TimeSpan.FromMinutes(10));
                 BridgeResponse response = await _handler(request, timeout.Token).ConfigureAwait(false);
                 ended = response.Ok && body.Operation is "finish" or "abort";
-                await BridgeProtocol.WriteFrameAsync(pipe, JsonSerializer.Serialize(response, BridgeProtocol.Json), timeout.Token).ConfigureAwait(false);
+                await BridgeProtocol.WriteFrameAsync(pipe, BridgeProtocol.Serialize(response), timeout.Token).ConfigureAwait(false);
                 if (ended || !response.Ok) return;
             }
         }

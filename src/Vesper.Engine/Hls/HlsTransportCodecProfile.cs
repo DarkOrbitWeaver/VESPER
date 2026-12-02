@@ -1,12 +1,11 @@
 using System.Security.Cryptography;
-using System.Text.Json;
 
 namespace Vesper.Engine;
 
 /// <summary>Small fingerprint of the decoder configurations carried by a clear HLS TS segment.</summary>
 internal static class HlsTransportCodecProfile
 {
-    private sealed record TrackProfile(TrackKind Kind, string Codec, string Language, int Width, int Height,
+    internal sealed record TrackProfile(TrackKind Kind, string Codec, string Language, int Width, int Height,
         int SampleRate, int Channels, string CodecPrivate);
 
     internal static string? TryRead(ReadOnlyMemory<byte> bytes, CancellationToken ct)
@@ -28,7 +27,7 @@ internal static class HlsTransportCodecProfile
             if (profiles.Count == 0) return null;
             TrackProfile[] ordered = [.. profiles.OrderBy(track => track.Kind)
                 .ThenBy(track => track.Language, StringComparer.Ordinal).ThenBy(track => track.Codec, StringComparer.Ordinal)];
-            return Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(ordered)));
+            return Convert.ToHexString(SHA256.HashData(EngineJson.EncodeBytes(ordered)));
         }
         catch (MediaContainerException ex) when (ex.Message is
             "The H.264 stream has no complete sequence and picture configuration."

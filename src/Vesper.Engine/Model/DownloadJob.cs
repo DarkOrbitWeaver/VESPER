@@ -27,11 +27,14 @@ public static class DirectMediaPlan
 {
     public const string AudioIfPresent = """{"audio":"if-present"}""";
 
+    internal sealed record WebmRange(MediaTimeRange webmClip);
+    internal sealed record Mp4Range(MediaTimeRange mp4Clip, bool requireAudio);
+
     public static string WebmClip(MediaTimeRange range) =>
-        System.Text.Json.JsonSerializer.Serialize(new { webmClip = range });
+        EngineJson.Encode(new WebmRange(range));
 
     public static string Mp4Clip(MediaTimeRange range, bool requireAudio) =>
-        System.Text.Json.JsonSerializer.Serialize(new { mp4Clip = range, requireAudio });
+        EngineJson.Encode(new Mp4Range(range, requireAudio));
 
     internal static bool TryMp4Clip(string? json, out MediaTimeRange range, out bool requireAudio)
     {

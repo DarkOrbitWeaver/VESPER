@@ -271,7 +271,7 @@ public sealed class DiagnosticsTests
         }
     }
 
-    [Fact]
+    [WindowsFact]
     public void ExportBundle_keeps_the_previous_archive_if_replacement_fails()
     {
         string root = Path.Combine(Path.GetTempPath(), "vesper-diagnostics-" + Guid.NewGuid().ToString("N"));

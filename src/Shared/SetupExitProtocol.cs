@@ -2,10 +2,11 @@ using System.Buffers.Binary;
 using System.IO.Pipes;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace Vesper.Shared;
 
-public static class SetupExitProtocol
+public static partial class SetupExitProtocol
 {
     public const int Version = 2;
     public const int MaxMessageBytes = 1024 * 1024;
@@ -69,12 +70,18 @@ public static class SetupExitProtocol
         }
     }
 
+    internal sealed record ExitRequest(int v, string id, string type);
+    internal sealed record ExitResponse(int v, string id, bool accepted);
+    [JsonSerializable(typeof(ExitRequest))]
+    [JsonSerializable(typeof(ExitResponse))]
+    internal sealed partial class ExitJson : JsonSerializerContext;
+
     public static string CreateRequest(string id) => CreateRequest(id, Version);
 
     private static string CreateRequest(string id, int version) =>
-        JsonSerializer.Serialize(new { v = version, id, type = RequestType });
+        JsonSerializer.Serialize(new ExitRequest(version, id, RequestType), ExitJson.Default.ExitRequest);
 
-    public static string CreateResponse(string id, bool accepted) => JsonSerializer.Serialize(new { v = Version, id, accepted });
+    public static string CreateResponse(string id, bool accepted) => JsonSerializer.Serialize(new ExitResponse(Version, id, accepted), ExitJson.Default.ExitResponse);
 
     public static bool TryReadResponse(string json, string expectedId, out bool accepted)
     {

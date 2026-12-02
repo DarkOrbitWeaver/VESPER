@@ -34,7 +34,7 @@ public sealed record MediaMergeMetadata
     public int? DiscNumber { get; init; }
     public string? ReleaseDate { get; init; }
     public TimeSpan? Duration { get; init; }
-    public IReadOnlyList<MediaMergeChapter> Chapters { get; init; } = [];
+    public IReadOnlyList<MediaMergeChapter> Chapters { get; set; } = [];
 }
 
 /// <summary>
@@ -46,12 +46,12 @@ public sealed record MediaMergePlan
     public const long MaxTrackBytes = 256L * 1024 * 1024 * 1024;
     private static readonly string[] Outputs = ["mp4", "m4a", "webm", "mkv"];
 
-    public int Version { get; init; } = 1;
+    public int Version { get; set; } = 1;
     public string? Provider { get; init; }
     public string? MediaId { get; init; }
     public required string OutputContainer { get; init; }
     public required IReadOnlyList<MergeTrack> Tracks { get; init; }
-    public bool RequireAudio { get; init; } = true;
+    public bool RequireAudio { get; set; } = true;
     public bool RequireVideo { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public long? ExpectedPlaybackMs { get; init; }
@@ -61,9 +61,9 @@ public sealed record MediaMergePlan
     public MediaTimeRange? ClipRange { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public MediaTimeRange? OutputRange { get; init; }
-    public IReadOnlyList<MergeSubtitle> Subtitles { get; init; } = [];
+    public IReadOnlyList<MergeSubtitle> Subtitles { get; set; } = [];
 
-    public string ToJson() => JsonSerializer.Serialize(this);
+    public string ToJson() => EngineJson.Encode(this);
     public long TotalBytes => Tracks.Where(t => t.Source is null).Sum(t => t.Size);
 
     internal bool IsSegmented => Tracks.Any(track => track.Source is not null);
@@ -102,8 +102,8 @@ public sealed record MediaMergePlan
             sb.Append(Version).Append('|').Append(Provider).Append('|').Append(MediaId).Append('|').Append(OutputContainer)
               .Append('|').Append(RequireAudio).Append('|').Append(RequireVideo);
             if (ExpectedPlaybackMs is long expected) sb.Append("|P:").Append(expected);
-            if (OutputRange is not null) sb.Append("|O:").Append(JsonSerializer.Serialize(OutputRange));
-            if (ClipRange is not null) sb.Append("|C:").Append(JsonSerializer.Serialize(ClipRange));
+            if (OutputRange is not null) sb.Append("|O:").Append(EngineJson.Encode(OutputRange));
+            if (ClipRange is not null) sb.Append("|C:").Append(EngineJson.Encode(ClipRange));
             foreach (var t in Tracks)
             {
                 sb.Append("|T:").Append(t.Role).Append(',').Append(t.FormatId).Append(',').Append(t.Size).Append(',')
@@ -112,14 +112,14 @@ public sealed record MediaMergePlan
                     sb.Append(",R:").Append(t.ResourceUrlSha256).Append(',')
                         .Append(Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(t.ResourceETag))));
                 if (t.Source is not null)
-                    sb.Append(",S:").Append(Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(JsonSerializer.Serialize(t.Source)))));
+                    sb.Append(",S:").Append(Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(EngineJson.Encode(t.Source)))));
             }
             foreach (MergeSubtitle subtitle in Subtitles)
             {
                 if (!Uri.TryCreate(subtitle.Url, UriKind.Absolute, out Uri? uri)) continue;
                 // Preserve the existing subtitle fingerprint; the query is hashed separately below.
                 sb.Append("|S:").Append(HttpTransport.LegacyResourceIdentity(uri)).Append(',')
-                    .Append(JsonSerializer.Serialize(new[] { subtitle.Format, subtitle.Language, subtitle.Name ?? "" }))
+                    .Append(EngineJson.Encode(new[] { subtitle.Format, subtitle.Language, subtitle.Name ?? "" }))
                     .Append(',').Append(Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(uri.Query))));
             }
             return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(sb.ToString())));
@@ -154,7 +154,7 @@ public sealed record MediaMergePlan
         if (json is null || json.Length > 24 * 1024 * 1024) return false;
         try
         {
-            var value = JsonSerializer.Deserialize<MediaMergePlan>(json, new JsonSerializerOptions { MaxDepth = 12 });
+            var value = EngineJson.Decode<MediaMergePlan>(json, 12);
             if (value is null || value.Version is not (1 or 2 or 3) || !Outputs.Contains(value.OutputContainer)
                 || value.Tracks is not { Count: >= 1 and <= 4 }
                 || value.Subtitles is not { Count: <= 25 }
@@ -238,8 +238,7 @@ public sealed record MediaMergePlan
         if (json is not { Length: > 0 and <= 16_384 }) return false;
         try
         {
-            MediaMergeMetadata? value = JsonSerializer.Deserialize<MediaMergeMetadata>(json,
-                new JsonSerializerOptions { MaxDepth = 8 });
+            MediaMergeMetadata? value = EngineJson.Decode<MediaMergeMetadata>(json, 8);
             if (value is null || !ValidMetadata(value)) return false;
             metadata = value;
             return true;
@@ -270,7 +269,7 @@ public sealed record MediaMergePlan
             || dash.RepresentationId != track.FormatId
             || dash.RequireAudio != (track.Role == "audio")
             || dash.RequireVideo != (track.Role == "video")) return false;
-        return DashDownloadPlan.TryParse(JsonSerializer.Serialize(dash), allowPrivate, out _, out _);
+        return DashDownloadPlan.TryParse(EngineJson.Encode(dash), allowPrivate, out _, out _);
     }
 
     internal static bool ValidMetadata(MediaMergeMetadata metadata)

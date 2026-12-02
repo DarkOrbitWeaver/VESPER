@@ -6,7 +6,7 @@ internal sealed class HlsTransportTimeline
     private const int PacketBytes = 188;
     private const ulong TimestampModulus = 1UL << 33;
     private const ulong PcrModulus = TimestampModulus * 300;
-    private sealed record CounterState(int Version, bool Normalize, Dictionary<int, byte> Output,
+    internal sealed record CounterState(int Version, bool Normalize, Dictionary<int, byte> Output,
         Dictionary<int, byte> Input, Dictionary<int, byte> Offsets);
 
     private readonly Dictionary<int, byte> _lastOutputCounter = [];
@@ -53,7 +53,7 @@ internal sealed class HlsTransportTimeline
         }
     }
 
-    internal string SnapshotCounters() => System.Text.Json.JsonSerializer.Serialize(new CounterState(1,
+    internal string SnapshotCounters() => EngineJson.Encode(new CounterState(1,
         _normalizeCounters, new Dictionary<int, byte>(_lastOutputCounter),
         new Dictionary<int, byte>(_lastInputCounter), new Dictionary<int, byte>(_counterOffset)));
 
@@ -61,7 +61,7 @@ internal sealed class HlsTransportTimeline
     {
         if (json is not { Length: > 0 and <= 16_384 }) return false;
         CounterState? state;
-        try { state = System.Text.Json.JsonSerializer.Deserialize<CounterState>(json); }
+        try { state = EngineJson.Decode<CounterState>(json); }
         catch (System.Text.Json.JsonException) { return false; }
         if (state is not { Version: 1, Output: not null, Input: not null, Offsets: not null }
             || state.Output.Count > 8192 || state.Input.Count > 8192 || state.Offsets.Count > 8192

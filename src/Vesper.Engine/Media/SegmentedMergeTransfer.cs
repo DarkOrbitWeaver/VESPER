@@ -110,7 +110,7 @@ internal sealed class SegmentedMergeTransfer(DownloadEngine engine, JobSession s
             var saved = new Cursor(2, fingerprint, "download", savedTrack, savedNext, offset,
                 Convert.ToHexString(hash.GetCurrentHash()), completed, [.. lengths], sourceFingerprints,
                 KeyFingerprints: keys.Fingerprints.ToArray(), SourceShapeFingerprints: sourceShapes);
-            session.SavePendingMediaState(JsonSerializer.Serialize(saved));
+            session.SavePendingMediaState(EngineJson.Encode(saved));
             savedOffset = offset;
         }
 
@@ -250,56 +250,35 @@ internal sealed class SegmentedMergeTransfer(DownloadEngine engine, JobSession s
     private Cursor? ReadCursor()
     {
         if (string.IsNullOrEmpty(Job.MediaState)) return null;
-        try { return JsonSerializer.Deserialize<Cursor>(Job.MediaState, new JsonSerializerOptions { MaxDepth = 16 }); }
+        try { return EngineJson.Decode<Cursor>(Job.MediaState, 16); }
         catch (JsonException) { return null; }
     }
 
-    internal static string HlsShapeFingerprint(HlsMedia media) => Hash(JsonSerializer.SerializeToUtf8Bytes(new
-    {
-        media.IsVod,
-        media.MediaSequence,
-        media.DiscontinuitySequence,
-        media.TargetDuration,
-        media.PlaylistType,
-        Segments = media.Segments.Select(segment => new
-        {
-            segment.Sequence,
-            segment.Duration,
-            segment.RangeLength,
-            segment.RangeOffset,
-            segment.DiscontinuityBefore,
-            segment.IsGap,
-            segment.DiscontinuitySequence,
-            KeyIv = segment.Key?.Iv is { } keyIv ? Convert.ToHexString(keyIv) : null,
-            Map = segment.Map is { } map ? new
-            {
-                map.Length,
-                map.Offset,
-                KeyIv = map.Key?.Iv is { } mapIv ? Convert.ToHexString(mapIv) : null
-            } : null
-        })
-    }));
+    internal sealed record HlsMapShape(long? Length, long? Offset, string? KeyIv);
+    internal sealed record HlsSegmentShape(long Sequence, double Duration, long? RangeLength, long? RangeOffset,
+        bool DiscontinuityBefore, bool IsGap, long DiscontinuitySequence, string? KeyIv, HlsMapShape? Map);
+    internal sealed record HlsShape(bool IsVod, long MediaSequence, long DiscontinuitySequence, int TargetDuration,
+        string? PlaylistType, IEnumerable<HlsSegmentShape> Segments);
+    internal sealed record DashFragmentShape(long? Offset, long? Length, double? DurationSeconds, double? StartSeconds);
+    internal sealed record DashShape(int Version, string RepresentationId, string? Provider, string? MediaId,
+        bool RequireAudio, bool RequireVideo, MediaTimeRange? ClipRange, DashFragmentShape Initialization,
+        IEnumerable<DashFragmentShape> Fragments);
+    internal sealed record PlaylistFingerprint(string Base, List<HlsSegment> Segments);
 
-    private static string DashShapeFingerprint(DashDownloadPlan plan) => Hash(JsonSerializer.SerializeToUtf8Bytes(new
-    {
-        plan.Version,
-        plan.RepresentationId,
-        plan.Provider,
-        plan.MediaId,
-        plan.RequireAudio,
-        plan.RequireVideo,
-        plan.ClipRange,
-        Initialization = DashFragmentShape(plan.Initialization),
-        Fragments = plan.Fragments.Select(DashFragmentShape)
-    }));
+    internal static string HlsShapeFingerprint(HlsMedia media) => Hash(EngineJson.EncodeBytes(new HlsShape(
+        media.IsVod, media.MediaSequence, media.DiscontinuitySequence, media.TargetDuration, media.PlaylistType,
+        media.Segments.Select(segment => new HlsSegmentShape(segment.Sequence, segment.Duration, segment.RangeLength,
+            segment.RangeOffset, segment.DiscontinuityBefore, segment.IsGap, segment.DiscontinuitySequence,
+            HexIv(segment.Key?.Iv), segment.Map is { } map ? new HlsMapShape(map.Length, map.Offset, HexIv(map.Key?.Iv)) : null)))));
 
-    private static object DashFragmentShape(DashFragment fragment) => new
-    {
-        fragment.Offset,
-        fragment.Length,
-        fragment.DurationSeconds,
-        fragment.StartSeconds
-    };
+    private static string? HexIv(byte[]? bytes) => bytes is null ? null : Convert.ToHexString(bytes);
+
+    private static string DashShapeFingerprint(DashDownloadPlan plan) => Hash(EngineJson.EncodeBytes(new DashShape(
+        plan.Version, plan.RepresentationId, plan.Provider, plan.MediaId, plan.RequireAudio, plan.RequireVideo,
+        plan.ClipRange, FragmentShape(plan.Initialization), plan.Fragments.Select(FragmentShape))));
+
+    private static DashFragmentShape FragmentShape(DashFragment fragment) =>
+        new(fragment.Offset, fragment.Length, fragment.DurationSeconds, fragment.StartSeconds);
 
     private static string Hash(ReadOnlySpan<byte> data) => Convert.ToHexString(SHA256.HashData(data));
 
@@ -435,7 +414,7 @@ internal sealed class SegmentedMergeTransfer(DownloadEngine engine, JobSession s
             KeyFingerprints = keys.Fingerprints.ToArray(),
             SourceShapeFingerprints = tracks.Select(track => (string?)track.SourceShapeFingerprint).ToArray()
         };
-        return (true, JsonSerializer.Serialize(rebased), "");
+        return (true, EngineJson.Encode(rebased), "");
     }
 
     private async Task<PreparedTrack> PrepareTrackAsync(MergeTrack track, MediaTimeRange? clipRange, CancellationToken ct)
@@ -477,7 +456,7 @@ internal sealed class SegmentedMergeTransfer(DownloadEngine engine, JobSession s
         foreach (HlsSegment segment in media.Segments)
             hlsParts.Add(new Part(segment.Uri, segment.RangeOffset, segment.RangeLength, segment.Key,
                 segment.Sequence, false, segment.Duration));
-        byte[] fingerprintBytes = JsonSerializer.SerializeToUtf8Bytes(new { Base = baseUri.AbsoluteUri, media.Segments });
+        byte[] fingerprintBytes = EngineJson.EncodeBytes(new PlaylistFingerprint(baseUri.AbsoluteUri, media.Segments));
         string identity = Convert.ToHexString(SHA256.HashData(fingerprintBytes));
         return SelectClip(new PreparedTrack(track, hlsParts, fragmented, identity, HlsShapeFingerprint(media)), clipRange);
     }
@@ -619,7 +598,7 @@ internal sealed class SegmentedMergeTransfer(DownloadEngine engine, JobSession s
         bool preserveStageForCrash = false;
         Cursor staging = ReadCursor() ?? throw new MediaContainerException("The committed rendition cursor is missing.");
         void RecordStage() => engine.UpdateJob(Job, job => job.MediaState =
-            JsonSerializer.Serialize(staging with { MuxIdentity = mergingIdentity, SamplesIdentity = samplesIdentity }));
+            EngineJson.Encode(staging with { MuxIdentity = mergingIdentity, SamplesIdentity = samplesIdentity }));
         try
         {
             long length;
@@ -734,7 +713,7 @@ internal sealed class SegmentedMergeTransfer(DownloadEngine engine, JobSession s
             var swap = new Cursor(1, fingerprint, "swapping", MuxLength: length, MuxSha256: sha,
                 TracksLength: partLengths.Sum(), TracksSha256: ReadCursor()?.PrefixHash, MuxIdentity: mergingIdentity,
                 TracksIdentity: tracksIdentity, SamplesIdentity: samplesIdentity);
-            string swapState = JsonSerializer.Serialize(swap);
+            string swapState = EngineJson.Encode(swap);
             try
             {
                 engine.UpdateJob(Job, job => job.MediaState = swapState);
@@ -767,7 +746,7 @@ internal sealed class SegmentedMergeTransfer(DownloadEngine engine, JobSession s
             cursor.TracksLength, cursor.TracksSha256, cursor.MuxIdentity, cursor.TracksIdentity, ct).ConfigureAwait(false);
         var extents = new ExtentSet();
         extents.Add(new ByteRange(0, cursor.MuxLength));
-        DownloadJob committed = engine.CommitCheckpoint(Job, extents, JsonSerializer.Serialize(cursor with { Phase = "muxed" }),
+        DownloadJob committed = engine.CommitCheckpoint(Job, extents, EngineJson.Encode(cursor with { Phase = "muxed" }),
             totalBytes: cursor.MuxLength, partialIdentity: verified.Identity);
         engine.WriteManifest(committed, verified.File.SafeFileHandle);
         return await PublishAsync(ct, verified).ConfigureAwait(false);

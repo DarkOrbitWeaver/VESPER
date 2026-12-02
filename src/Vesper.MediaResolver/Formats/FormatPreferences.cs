@@ -23,22 +23,22 @@ public enum FallbackPolicy
 
 public enum HdrPreference { Any, SdrOnly, PreferHdr, HdrOnly }
 
-/// <summary>Immutable, JSON-serialisable quality preference. Used per batch, per site and per item.</summary>
+/// <summary>JSON-serialisable quality preference. Used per batch, per site and per item.</summary>
 public sealed record FormatPreferences
 {
-    public QualityMode Mode { get; init; } = QualityMode.Best;
+    public QualityMode Mode { get; set; } = QualityMode.Best;
 
     /// <summary>Custom mode: wanted height (e.g. 1080, 2160, 4320).</summary>
     public int? TargetHeight { get; init; }
     public int? MaxHeight { get; init; }
     public double? MaxFrameRate { get; init; }
     public double? TargetFrameRate { get; init; }
-    public HdrPreference Hdr { get; init; } = HdrPreference.Any;
+    public HdrPreference Hdr { get; set; } = HdrPreference.Any;
 
     /// <summary>Ordered preference (h264, h265, vp9, av1). With <see cref="RestrictVideoCodecs"/> it becomes a hard filter.</summary>
-    public IReadOnlyList<string> VideoCodecs { get; init; } = [];
+    public IReadOnlyList<string> VideoCodecs { get; set; } = [];
     public bool RestrictVideoCodecs { get; init; }
-    public IReadOnlyList<string> AudioCodecs { get; init; } = [];
+    public IReadOnlyList<string> AudioCodecs { get; set; } = [];
 
     public string? AudioLanguage { get; init; }
     /// <summary>Exact source audio track to select; null keeps the normal language/default ranking.</summary>
@@ -50,7 +50,7 @@ public sealed record FormatPreferences
     public bool ContainerStrict { get; init; }
 
     /// <summary>False = only single-stream (already muxed) representations may be chosen.</summary>
-    public bool AllowMuxing { get; init; } = true;
+    public bool AllowMuxing { get; set; } = true;
 
     /// <summary>Pair video with audio only when VESPER's native remuxer can execute it (see <see cref="MergeCapability"/>).</summary>
     public bool NativeMergeOnly { get; init; }
@@ -60,17 +60,17 @@ public sealed record FormatPreferences
 
     public long? MaxFileSizeBytes { get; init; }
 
-    public IReadOnlyList<string> SubtitleLanguages { get; init; } = [];
+    public IReadOnlyList<string> SubtitleLanguages { get; set; } = [];
     public bool IncludeAutoSubtitles { get; init; }
     /// <summary>Request embedding compatible selected subtitles in a supported native video remux.</summary>
     public bool EmbedSubtitles { get; init; }
 
-    public FallbackPolicy Fallback { get; init; } = FallbackPolicy.NearestLowerThenHigher;
+    public FallbackPolicy Fallback { get; set; } = FallbackPolicy.NearestLowerThenHigher;
 
     /// <summary>"Smallest suitable" never goes below this height when something at/above it exists.</summary>
-    public int SuitableMinHeight { get; init; } = 480;
-    public int BalancedMaxHeight { get; init; } = 1080;
-    public double BalancedMaxFrameRate { get; init; } = 30;
+    public int SuitableMinHeight { get; set; } = 480;
+    public int BalancedMaxHeight { get; set; } = 1080;
+    public double BalancedMaxFrameRate { get; set; } = 30;
 
     // ---- convenience presets ----
     public static FormatPreferences BestQuality => new() { Mode = QualityMode.Best };
@@ -85,13 +85,11 @@ public sealed record FormatPreferences
 /// In-memory preference resolution: per-item override > per-site > default. The host application decides where
 /// (and whether) to persist it via <see cref="ToJson"/>/<see cref="FromJson"/>; the resolver has no database.
 /// </summary>
-public sealed class PreferenceStore
+public sealed partial class PreferenceStore
 {
-    private static readonly JsonSerializerOptions JsonOpts = new()
-    {
-        WriteIndented = true,
-        Converters = { new JsonStringEnumConverter() }
-    };
+    [JsonSourceGenerationOptions(WriteIndented = true, UseStringEnumConverter = true)]
+    [JsonSerializable(typeof(Snapshot))]
+    internal sealed partial class PreferenceJson : JsonSerializerContext;
 
     private readonly Dictionary<string, FormatPreferences> _sites = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, FormatPreferences> _items = new(StringComparer.OrdinalIgnoreCase);
@@ -119,13 +117,13 @@ public sealed class PreferenceStore
         return Default;
     }
 
-    private sealed record Snapshot(FormatPreferences Default, Dictionary<string, FormatPreferences> Sites, Dictionary<string, FormatPreferences> Items);
+    internal sealed record Snapshot(FormatPreferences Default, Dictionary<string, FormatPreferences> Sites, Dictionary<string, FormatPreferences> Items);
 
-    public string ToJson() => JsonSerializer.Serialize(new Snapshot(Default, new(_sites), new(_items)), JsonOpts);
+    public string ToJson() => JsonSerializer.Serialize(new Snapshot(Default, new(_sites), new(_items)), PreferenceJson.Default.Snapshot);
 
     public static PreferenceStore FromJson(string json)
     {
-        var snap = JsonSerializer.Deserialize<Snapshot>(json, JsonOpts) ?? throw new JsonException("Empty preference document");
+        var snap = JsonSerializer.Deserialize(json, PreferenceJson.Default.Snapshot) ?? throw new JsonException("Empty preference document");
         var store = new PreferenceStore { Default = snap.Default ?? new() };
         foreach (var kv in snap.Sites ?? new()) store._sites[kv.Key] = kv.Value;
         foreach (var kv in snap.Items ?? new()) store._items[kv.Key] = kv.Value;

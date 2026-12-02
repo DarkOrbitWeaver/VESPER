@@ -174,11 +174,11 @@ internal static class MediaTransferBridge
             var range = new MediaTimeRange(first, end!.Value);
             if (choice.Kind == JobKind.Merge)
             {
-                var merge = JsonSerializer.Deserialize<MediaMergePlan>(plan ?? "null");
+                var merge = EngineJson.Decode<MediaMergePlan>(plan ?? "null");
                 if (merge is null) return (null, "The audio source plan is invalid.");
                 plan = (merge with { OutputRange = range }).ToJson();
             }
-            else plan = JsonSerializer.Serialize(range);
+            else plan = EngineJson.Encode(range);
         }
         return (choice with { Output = opus ? MediaOutput.Opus : MediaOutput.Wav, MediaPlanJson = plan,
             MediaMetadataJson = choice.Kind == JobKind.Http ? SerializeAudioMetadata(item) : null }, null);
@@ -472,7 +472,7 @@ internal static class MediaTransferBridge
             return (new MediaDownloadChoice(step.Url.AbsoluteUri, Path.ChangeExtension(plan.SuggestedFileName, ".m4a"),
                 JobKind.Http, step.Context.Referer, step.Context.UserAgent, item.SourceUrl.AbsoluteUri,
                 item.Provider, item.MediaId, selection.Summary, item.Thumbnail?.AbsoluteUri, plan.ExpiresAt,
-                JsonSerializer.Serialize(new MediaTimeRange(audioStart, clipEndSeconds!.Value)), selection.Audio!.Id,
+                EngineJson.Encode(new MediaTimeRange(audioStart, clipEndSeconds!.Value)), selection.Audio!.Id,
                 Output: MediaOutput.M4a, Secrets: TransferSecrets(step.Context, step.Url),
                 HostCookies: TransferHostCookies(selection.Streams), OriginHeader: step.Context.Origin), null);
         }
@@ -726,7 +726,7 @@ internal static class MediaTransferBridge
         if (metadata.Title is null && metadata.Artist is null && metadata.Album is null && metadata.AlbumArtist is null
             && metadata.TrackNumber is null && metadata.DiscNumber is null && metadata.ReleaseDate is null
             && item.Thumbnail is null) return null;
-        return JsonSerializer.Serialize(metadata);
+        return EngineJson.Encode(metadata);
     }
 
     private static bool ValidChapters(IReadOnlyList<MediaMergeChapter> chapters, TimeSpan? duration)
@@ -861,12 +861,7 @@ internal static class MediaTransferBridge
                     Quality = $"Subtitle · {language}",
                     ThumbnailUrl = null,
                     ExpiresAt = null,
-                    MediaPlanJson = segmented ? JsonSerializer.Serialize(new
-                    {
-                        Version = 1,
-                        Type = "hls-webvtt",
-                        OutputFormat = "srt"
-                    }) : null,
+                    MediaPlanJson = segmented ? new HlsWebVttPlan { OutputFormat = "srt" }.ToJson() : null,
                     FormatId = segmented ? $"subtitle:{language}" : null,
                     Output = MediaOutput.Original,
                     ConvertedVideoQuality = null,
@@ -892,12 +887,12 @@ internal static class MediaTransferBridge
         {
             if (choice.Kind == JobKind.Dash)
             {
-                DashDownloadPlan? dash = JsonSerializer.Deserialize<DashDownloadPlan>(choice.MediaPlanJson);
+                DashDownloadPlan? dash = EngineJson.Decode<DashDownloadPlan>(choice.MediaPlanJson);
                 return dash is { Fragments.Count: > 0 }
                     && dash.Fragments.All(fragment => fragment.DurationSeconds is > 0 and <= 31_536_000);
             }
             if (choice.Kind != JobKind.Merge) return false;
-            MediaMergePlan? plan = JsonSerializer.Deserialize<MediaMergePlan>(choice.MediaPlanJson);
+            MediaMergePlan? plan = EngineJson.Decode<MediaMergePlan>(choice.MediaPlanJson);
             if (plan is { Version: 2, Tracks.Count: 2 }
                 && plan.Tracks.All(track => track.Source?.Protocol is "hls" or "dash"))
                 return true;

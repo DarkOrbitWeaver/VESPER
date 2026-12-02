@@ -1,4 +1,3 @@
-using System.Text.Json;
 using System.Threading.Channels;
 
 namespace Vesper.Engine;
@@ -28,14 +27,16 @@ internal sealed class DevelopmentTraceWriter : IDisposable
         if (!_queue.Writer.TryWrite(new(observation, DateTime.UtcNow))) Interlocked.Increment(ref _dropped);
     }
 
+    internal sealed record TraceRow(int SchemaVersion, string? Build, Guid SessionId, long Sequence,
+        DateTime ReceivedUtc, bool ObservedBeforeSession, AcquisitionTimelineEvent Observation, bool TrainingEligible);
+
     private string Line(Pending pending)
     {
         var row = pending.Observation;
         row = row with { Detail = Diagnostics.Scrub(row.Detail) };
-        return JsonSerializer.Serialize(new { schemaVersion = 2, build = _build, sessionId = _session,
-            sequence = ++_sequence, receivedUtc = pending.ReceivedUtc,
-            observedBeforeSession = DateTime.TryParse(row.Utc, out DateTime utc) && utc.ToUniversalTime() < _started.AddSeconds(-2),
-            observation = row, trainingEligible = false }, BridgeProtocol.Json);
+        bool observedBeforeSession = DateTime.TryParse(row.Utc, out DateTime utc) && utc.ToUniversalTime() < _started.AddSeconds(-2);
+        return BridgeJson.Encode(new TraceRow(2, _build, _session, ++_sequence, pending.ReceivedUtc,
+            observedBeforeSession, row, false));
     }
 
     private async Task DrainAsync()

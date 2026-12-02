@@ -27,10 +27,10 @@ public sealed partial class DownloadEngine
         && job.State is not (JobState.Completed or JobState.Verifying or JobState.Finalizing or JobState.Converting)
         && job.FinalPath is null && job.PendingFinalPath is null && job.PublicationCopyIdentity is null;
 
-    private sealed record MergeSwapProof(int Version, string Fingerprint, string Phase, long MuxLength,
+    internal sealed record MergeSwapProof(int Version, string Fingerprint, string Phase, long MuxLength,
         string? MuxSha256, long TracksLength, string? TracksSha256, string? MuxIdentity, string? TracksIdentity);
-    private sealed record RecoveryManifestEnvelope(string? Check, string? Body);
-    private sealed record RecoveryManifestBody(int V, Guid JobId, long Generation, string? Url, string? FileName, long? Total,
+    internal sealed record RecoveryManifestEnvelope(string? Check, string? Body);
+    internal sealed record RecoveryManifestBody(int V, Guid JobId, long Generation, string? Url, string? FileName, long? Total,
         string? Extents, string? ETag, string? LastModified, int Identity, string? Destination, int Kind = 0,
         string? MediaMetadataJson = null, string? MediaThumbnailUrl = null, string? PartialIdentity = null,
         string? FinalResourceIdentity = null);
@@ -290,7 +290,7 @@ public sealed partial class DownloadEngine
             return null;
 
         MergeSwapProof? cursor;
-        try { cursor = JsonSerializer.Deserialize<MergeSwapProof>(state, new JsonSerializerOptions { MaxDepth = 8 }); }
+        try { cursor = EngineJson.Decode<MergeSwapProof>(state, 8); }
         catch (JsonException) { return null; }
 
         if (cursor is null || cursor.Phase is not ("swapping" or "muxed") || cursor.Fingerprint != plan.Fingerprint
@@ -352,12 +352,12 @@ public sealed partial class DownloadEngine
         {
             string manifestJson = Encoding.UTF8.GetString(bytes);
             if (manifestJson.StartsWith('\uFEFF')) manifestJson = manifestJson[1..];
-            RecoveryManifestEnvelope? envelope = JsonSerializer.Deserialize<RecoveryManifestEnvelope>(manifestJson);
+            RecoveryManifestEnvelope? envelope = EngineJson.Decode<RecoveryManifestEnvelope>(manifestJson);
             if (envelope?.Body is not { Length: > 0 } bodyJson || envelope.Check is not { Length: > 0 } check
                 || !Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(bodyJson))).Equals(check, StringComparison.Ordinal))
                 return false;
 
-            RecoveryManifestBody? body = JsonSerializer.Deserialize<RecoveryManifestBody>(bodyJson);
+            RecoveryManifestBody? body = EngineJson.Decode<RecoveryManifestBody>(bodyJson);
             if (body is null || body.V is not (1 or 2) || body.JobId != job.Id || body.Kind != (int)job.Kind
                 || body.Generation < 0 || body.Generation > job.Generation || body.Total is < 0
                 || body.FileName is not { Length: > 0 } || body.Url is not { Length: > 0 }
@@ -378,7 +378,7 @@ public sealed partial class DownloadEngine
 
     private static bool ManifestPartialIdentityMatches(string? manifestIdentity, DownloadJob job, MergeSwapProof? swap)
     {
-        if (!OperatingSystem.IsWindows())
+        if (!PathSafety.HasFileIdentity)
             return string.Equals(manifestIdentity, job.PartialIdentity, StringComparison.Ordinal);
         if (job.PartialIdentity is null) return false;
         if (string.Equals(manifestIdentity, job.PartialIdentity, StringComparison.Ordinal)) return true;
@@ -408,7 +408,7 @@ public sealed partial class DownloadEngine
 
     private static void RequireOneTemporaryIdentity(SafeFileHandle handle, params string?[] expectedIdentities)
     {
-        if (!OperatingSystem.IsWindows()) return;
+        if (!PathSafety.HasFileIdentity) return;
         string? actual = PathSafety.TemporaryFileIdentity(handle);
         if (actual is null || !expectedIdentities.Any(expected =>
                 expected is not null && string.Equals(expected, actual, StringComparison.Ordinal)))

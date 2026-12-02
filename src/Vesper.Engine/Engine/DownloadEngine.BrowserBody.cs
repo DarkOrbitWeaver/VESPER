@@ -1,4 +1,3 @@
-using System.Text.Json;
 
 namespace Vesper.Engine;
 
@@ -54,8 +53,7 @@ public sealed partial class DownloadEngine
                         && plan.Provider == "browser" && plan.MediaId == request.TransferId
                         ? plan.Tracks.Sum(track => track.Size) : null;
                 }
-                return BridgeResponse.Success(requestId, data: new { accepted = true, jobId = id, offset = received,
-                    state = accepted.State.ToString() });
+                return BridgeResponse.Success(requestId, data: BridgeJson.Element(new BodyReceipt(true, id, received, accepted.State.ToString())));
             }
             if (request.Operation == "status")
                 return BridgeResponse.Fail(requestId, "missing", "No durable browser receipt was found.");
@@ -92,9 +90,10 @@ public sealed partial class DownloadEngine
             return BridgeResponse.Fail(requestId, reply.Code, "The browser returned an invalid or incomplete media container. No file was accepted.");
         if (!reply.Ok)
             return BridgeResponse.Fail(requestId, reply.Code, "The browser stream could not be accepted. No completed file was claimed.");
-        return BridgeResponse.Success(requestId, data: new { offset = reply.Offset, accepted = reply.JobId is not null, jobId = reply.JobId,
-            mediaCheck = request.Operation == "begin" ? request.VerifyMp4 ? "mp4" : request.VerifyWebm ? "webm" : null : null,
-            expectedPlaybackMs = request.Operation == "begin" ? request.ExpectedPlaybackMs : null });
+        return BridgeResponse.Success(requestId, data: BridgeJson.Element(new BodyProgress(
+            reply.Offset, reply.JobId is not null, reply.JobId,
+            request.Operation == "begin" ? request.VerifyMp4 ? "mp4" : request.VerifyWebm ? "webm" : null : null,
+            request.Operation == "begin" ? request.ExpectedPlaybackMs : null)));
     }
 
     private string? BrowserBodyDestination(string name, long length)
@@ -155,7 +154,7 @@ public sealed partial class DownloadEngine
                 ExpectedPlaybackMs = body.ExpectedPlaybackMs,
                 Tracks = mergeTracks
             };
-            string cursorState = JsonSerializer.Serialize(new MergeTransfer.Cursor(1, mergePlan.Fingerprint, "download"));
+            string cursorState = EngineJson.Encode(new MergeTransfer.Cursor(1, mergePlan.Fingerprint, "download"));
             job = new DownloadJob
             {
                 Id = id,

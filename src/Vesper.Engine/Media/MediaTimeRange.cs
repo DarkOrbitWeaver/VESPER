@@ -16,7 +16,7 @@ public sealed record MediaTimeRange(double StartSeconds, double EndSeconds, int 
         if (json is null || json.Length > 1024) return false;
         try
         {
-            MediaTimeRange? value = JsonSerializer.Deserialize<MediaTimeRange>(json);
+            MediaTimeRange? value = EngineJson.Decode<MediaTimeRange>(json);
             if (value is not { IsValid: true }) return false;
             range = value;
             return true;

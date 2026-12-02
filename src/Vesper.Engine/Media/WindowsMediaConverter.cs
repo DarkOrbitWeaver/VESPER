@@ -1,4 +1,5 @@
 using System.Runtime.InteropServices;
+using System.Runtime.InteropServices.Marshalling;
 using System.Runtime.Versioning;
 using Microsoft.Win32.SafeHandles;
 
@@ -6,7 +7,7 @@ namespace Vesper.Engine;
 
 /// <summary>Streams through the Windows Media Foundation reader and MP4 writer. No codecs are shipped by VESPER.</summary>
 [SupportedOSPlatform("windows")]
-internal static class WindowsMediaConverter
+internal static partial class WindowsMediaConverter
 {
     private const uint AllStreams = 0xfffffffe, AnyStream = 0xfffffffe;
     private const uint EndOfStream = 2, StreamChanged = 0x30, StreamTick = 0x100;
@@ -367,34 +368,34 @@ internal static class WindowsMediaConverter
 
     private static void Release(object? value)
     {
-        if (value is not null) Marshal.ReleaseComObject(value);
+        if (value is ComObject wrapper) wrapper.FinalRelease();
     }
 
     [DllImport("ole32.dll", ExactSpelling = true)] private static extern int CoInitializeEx(IntPtr reserved, uint mode);
     [DllImport("ole32.dll", ExactSpelling = true)] private static extern void CoUninitialize();
     [DllImport("mfplat.dll", ExactSpelling = true)] private static extern int MFStartup(uint version, uint flags);
     [DllImport("mfplat.dll", ExactSpelling = true)] private static extern int MFShutdown();
-    [DllImport("mfplat.dll", ExactSpelling = true)] private static extern int MFCreateMediaType(out IMediaType type);
-    [DllImport("mfplat.dll", ExactSpelling = true)] private static extern int MFCreateAttributes(out IAttributes attributes, uint capacity);
-    [DllImport("mfplat.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
-    private static extern int MFCreateFile(int accessMode, int openMode, int flags, string path, out IByteStream stream);
-    [DllImport("mfreadwrite.dll", ExactSpelling = true)]
-    private static extern int MFCreateSourceReaderFromByteStream(IByteStream stream, IAttributes? attributes, out ISourceReader reader);
-    [DllImport("mfreadwrite.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
-    private static extern int MFCreateSinkWriterFromURL(string url, IByteStream stream, IAttributes? attributes, out ISinkWriter writer);
+    [LibraryImport("mfplat.dll")] private static partial int MFCreateMediaType([MarshalUsing(typeof(UniqueComInterfaceMarshaller<IMediaType>))] out IMediaType type);
+    [LibraryImport("mfplat.dll")] private static partial int MFCreateAttributes([MarshalUsing(typeof(UniqueComInterfaceMarshaller<IAttributes>))] out IAttributes attributes, uint capacity);
+    [LibraryImport("mfplat.dll", StringMarshalling = StringMarshalling.Utf16)]
+    private static partial int MFCreateFile(int accessMode, int openMode, int flags, string path, [MarshalUsing(typeof(UniqueComInterfaceMarshaller<IByteStream>))] out IByteStream stream);
+    [LibraryImport("mfreadwrite.dll")]
+    private static partial int MFCreateSourceReaderFromByteStream(IByteStream stream, IAttributes? attributes, [MarshalUsing(typeof(UniqueComInterfaceMarshaller<ISourceReader>))] out ISourceReader reader);
+    [LibraryImport("mfreadwrite.dll", StringMarshalling = StringMarshalling.Utf16)]
+    private static partial int MFCreateSinkWriterFromURL(string url, IByteStream stream, IAttributes? attributes, [MarshalUsing(typeof(UniqueComInterfaceMarshaller<ISinkWriter>))] out ISinkWriter writer);
 
-    [ComImport, Guid("ad4c1b00-4bf7-422f-9175-756693d9130d"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface IByteStream { }
+    [GeneratedComInterface(Options = ComInterfaceOptions.ComObjectWrapper, StringMarshalling = StringMarshalling.Utf16), Guid("ad4c1b00-4bf7-422f-9175-756693d9130d")]
+    internal partial interface IByteStream { }
 
-    [ComImport, Guid("44ae0fa8-ea31-4109-8d2e-4cae4997c555"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface IMediaType : IAttributes { }
+    [GeneratedComInterface(Options = ComInterfaceOptions.ComObjectWrapper, StringMarshalling = StringMarshalling.Utf16), Guid("44ae0fa8-ea31-4109-8d2e-4cae4997c555")]
+    internal partial interface IMediaType : IAttributes { }
 
-    [ComImport, Guid("c40a00f2-b93a-4d80-ae8c-5a1c634f58e4"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface ISample : IAttributes { }
+    [GeneratedComInterface(Options = ComInterfaceOptions.ComObjectWrapper, StringMarshalling = StringMarshalling.Utf16), Guid("c40a00f2-b93a-4d80-ae8c-5a1c634f58e4")]
+    internal partial interface ISample : IAttributes { }
 
     // Unused methods only reserve their slots in the native COM vtables.
-    [ComImport, Guid("2cd2d921-c447-44a7-a13c-4adabfc247e3"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface IAttributes
+    [GeneratedComInterface(Options = ComInterfaceOptions.ComObjectWrapper, StringMarshalling = StringMarshalling.Utf16), Guid("2cd2d921-c447-44a7-a13c-4adabfc247e3")]
+    internal partial interface IAttributes
     {
         void GetItem();
         void GetItemType();
@@ -418,23 +419,23 @@ internal static class WindowsMediaConverter
         [PreserveSig] int SetUINT64(in Guid key, ulong value);
         void SetDouble();
         [PreserveSig] int SetGUID(in Guid key, in Guid value);
-        [PreserveSig] int SetString(in Guid key, [MarshalAs(UnmanagedType.LPWStr)] string value);
+        [PreserveSig] int SetString(in Guid key, string value);
     }
 
-    [ComImport, Guid("70ae66f2-c809-4e4f-8915-bdcb406b7993"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface ISourceReader
+    [GeneratedComInterface(Options = ComInterfaceOptions.ComObjectWrapper, StringMarshalling = StringMarshalling.Utf16), Guid("70ae66f2-c809-4e4f-8915-bdcb406b7993")]
+    internal partial interface ISourceReader
     {
         void GetStreamSelection();
         [PreserveSig] int SetStreamSelection(uint index, [MarshalAs(UnmanagedType.Bool)] bool selected);
-        [PreserveSig] int GetNativeMediaType(uint index, uint typeIndex, out IMediaType type);
-        [PreserveSig] int GetCurrentMediaType(uint index, out IMediaType type);
+        [PreserveSig] int GetNativeMediaType(uint index, uint typeIndex, [MarshalUsing(typeof(UniqueComInterfaceMarshaller<IMediaType>))] out IMediaType type);
+        [PreserveSig] int GetCurrentMediaType(uint index, [MarshalUsing(typeof(UniqueComInterfaceMarshaller<IMediaType>))] out IMediaType type);
         [PreserveSig] int SetCurrentMediaType(uint index, IntPtr reserved, IMediaType type);
         void SetCurrentPosition();
-        [PreserveSig] int ReadSample(uint index, uint flags, out uint actual, out uint resultFlags, out long timestamp, out ISample? sample);
+        [PreserveSig] int ReadSample(uint index, uint flags, out uint actual, out uint resultFlags, out long timestamp, [MarshalUsing(typeof(UniqueComInterfaceMarshaller<ISample>))] out ISample? sample);
     }
 
-    [ComImport, Guid("3137f1cd-fe5e-4805-a5d8-fb477448cb3d"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface ISinkWriter
+    [GeneratedComInterface(Options = ComInterfaceOptions.ComObjectWrapper, StringMarshalling = StringMarshalling.Utf16), Guid("3137f1cd-fe5e-4805-a5d8-fb477448cb3d")]
+    internal partial interface ISinkWriter
     {
         [PreserveSig] int AddStream(IMediaType type, out uint index);
         [PreserveSig] int SetInputMediaType(uint index, IMediaType type, IntPtr attributes);

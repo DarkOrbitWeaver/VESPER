@@ -54,7 +54,9 @@ public sealed class PieceMap
         }
     }
 
-    public string ToJson() => JsonSerializer.Serialize(new { pieceLength = PieceLength, totalLength = TotalLength, sha256 = Sha256 });
+    internal sealed record Document(long pieceLength, long totalLength, IReadOnlyList<string> sha256);
+
+    public string ToJson() => EngineJson.Encode(new Document(PieceLength, TotalLength, Sha256));
 
     public bool Matches(int index, ReadOnlySpan<byte> digest) =>
         Convert.ToHexString(digest).Equals(Sha256[index], StringComparison.OrdinalIgnoreCase);

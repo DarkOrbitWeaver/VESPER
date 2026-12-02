@@ -1,13 +1,14 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace Vesper.Intelligence;
 
 /// <summary>
 /// Bounded local route-health estimates with a decaying Beta-Bernoulli UCB posterior.
 /// </summary>
-public sealed class OnlineLearner
+public sealed partial class OnlineLearner
 {
     private const int MaxArms = 512;
     private const double HalfLifeHours = 168.0; // 7-day exponential half-life so site changes heal automatically
@@ -20,7 +21,10 @@ public sealed class OnlineLearner
         public double UcbScore(double exploration = 1.25) => Mean + exploration * Math.Sqrt(Variance);
     }
 
-    private sealed class PersistedState
+    [JsonSerializable(typeof(PersistedState))]
+    internal sealed partial class LearnerJson : JsonSerializerContext;
+
+    internal sealed class PersistedState
     {
         public string Salt { get; set; } = Guid.NewGuid().ToString("N");
         public Dictionary<string, ArmPosterior> Arms { get; set; } = new(StringComparer.Ordinal);
@@ -130,7 +134,7 @@ public sealed class OnlineLearner
         {
             FileInfo info = new(_persistencePath);
             if (info.Length is <= 0 or > 1024 * 1024) return;
-            var loaded = JsonSerializer.Deserialize<PersistedState>(File.ReadAllText(_persistencePath, Encoding.UTF8));
+            var loaded = JsonSerializer.Deserialize(File.ReadAllText(_persistencePath, Encoding.UTF8), LearnerJson.Default.PersistedState);
             if (loaded is not { Salt.Length: >= 8 and <= 64 } || loaded.Arms is null)
                 return;
             // A corrupt or edited local file must not inject arbitrary keys,
@@ -159,7 +163,7 @@ public sealed class OnlineLearner
             string? dir = Path.GetDirectoryName(_persistencePath);
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
             string tmp = _persistencePath + ".tmp";
-            File.WriteAllText(tmp, JsonSerializer.Serialize(_state), Encoding.UTF8);
+            File.WriteAllText(tmp, JsonSerializer.Serialize(_state, LearnerJson.Default.PersistedState), Encoding.UTF8);
             File.Move(tmp, _persistencePath, overwrite: true);
         }
         catch { }

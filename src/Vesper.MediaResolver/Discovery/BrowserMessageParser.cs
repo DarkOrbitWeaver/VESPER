@@ -1,18 +1,17 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using Vesper.MediaResolver.Models;
 
 namespace Vesper.MediaResolver.Discovery;
 
 /// <summary>Parses the native-messaging payload (schema "vesper.discovery/1"). Size- and depth-bounded.</summary>
-public static class BrowserMessageParser
+public static partial class BrowserMessageParser
 {
     public const int MaxMessageChars = 256 * 1024;
 
-    private static readonly JsonSerializerOptions Options = new(JsonSerializerDefaults.Web)
-    {
-        MaxDepth = 16,
-        AllowTrailingCommas = false
-    };
+    [JsonSourceGenerationOptions(JsonSerializerDefaults.Web, MaxDepth = 16)]
+    [JsonSerializable(typeof(BrowserDiscoveryMessage))]
+    internal sealed partial class BrowserJson : JsonSerializerContext;
 
     public static BrowserDiscoveryMessage Parse(string json)
     {
@@ -28,7 +27,7 @@ public static class BrowserMessageParser
         if (json.Length > MaxMessageChars) { error = MediaErrors.TooLarge("Browser message exceeds the size limit"); return false; }
         try
         {
-            message = JsonSerializer.Deserialize<BrowserDiscoveryMessage>(json, Options);
+            message = JsonSerializer.Deserialize(json, BrowserJson.Default.BrowserDiscoveryMessage);
             if (message is null) error = MediaErrors.Invalid("Browser message is null");
         }
         catch (JsonException ex)

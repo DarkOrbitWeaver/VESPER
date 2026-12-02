@@ -16,15 +16,15 @@ internal static class RecoveryManifest
     internal const int MaxManifestBytes = 4 * 1024 * 1024;
     private const string PreviousSuffix = ".previous";
 
-    private sealed record Body(int V, Guid JobId, long Generation, string Url, string FileName, long? Total,
+    internal sealed record Body(int V, Guid JobId, long Generation, string Url, string FileName, long? Total,
         string Extents, string? ETag, string? LastModified, int Identity, string Destination, int Kind = 0,
         string? MediaMetadataJson = null, string? MediaThumbnailUrl = null, string? PartialIdentity = null,
         string? FinalResourceIdentity = null, string? ManifestIdentity = null,
         string? ExpectedSha256 = null, string? PieceMapJson = null, bool RescueCandidate = false,
         bool UnverifiedResumeApproved = false, int RescueMode = 0, bool IntegrityUnavailable = false);
 
-    private sealed record Envelope(string? Check, string? Body);
-    private sealed record MergeSwapProof(int Version, string Fingerprint, string Phase, long MuxLength,
+    internal sealed record Envelope(string? Check, string? Body);
+    internal sealed record MergeSwapProof(int Version, string Fingerprint, string Phase, long MuxLength,
         string? MuxSha256, long TracksLength, string? TracksSha256, string? MuxIdentity, string? TracksIdentity);
 
     public static string PathFor(string partialPath) => partialPath + Extension;
@@ -52,14 +52,14 @@ internal static class RecoveryManifest
                         (int)job.Kind, job.MediaMetadataJson, ResourcePath(job.MediaThumbnailUrl), job.PartialIdentity,
                         job.FinalResourceIdentity, tempIdentity, job.ExpectedSha256, job.PieceMapJson,
                         job.RescueCandidate, job.UnverifiedResumeApproved, (int)job.RescueMode);
-                    string bodyJson = JsonSerializer.Serialize(body);
-                    string json = JsonSerializer.Serialize(new Envelope(Hash(bodyJson), bodyJson));
+                    string bodyJson = EngineJson.Encode(body);
+                    string json = EngineJson.Encode(new Envelope(Hash(bodyJson), bodyJson));
                     if (Encoding.UTF8.GetByteCount(json) + 3 > MaxManifestBytes)
                     {
                         // Keep the sidecar readable but never import an incomplete integrity obligation.
                         body = body with { PieceMapJson = null, IntegrityUnavailable = true };
-                        bodyJson = JsonSerializer.Serialize(body);
-                        json = JsonSerializer.Serialize(new Envelope(Hash(bodyJson), bodyJson));
+                        bodyJson = EngineJson.Encode(body);
+                        json = EngineJson.Encode(new Envelope(Hash(bodyJson), bodyJson));
                         if (Encoding.UTF8.GetByteCount(json) + 3 > MaxManifestBytes)
                             throw new IOException("The recovery record exceeds its size limit.");
                     }
@@ -122,7 +122,7 @@ internal static class RecoveryManifest
             if (File.Exists(previous) || Directory.Exists(previous))
                 throw new IOException("A previous recovery replacement is still waiting to be recovered.");
 
-            if (OperatingSystem.IsWindows())
+            if (PathSafety.HasFileIdentity)
             {
                 if (!PathSafety.TryMoveTemporaryFile(path, previous, priorIdentity, out string moveError))
                     throw new IOException("The existing recovery file could not be staged safely: " + moveError);
@@ -136,7 +136,7 @@ internal static class RecoveryManifest
             {
                 MoveManifestStage(temp, path, tempIdentity);
                 using SafeFileHandle installed = VerifyInstalledManifest(path, job, tempIdentity);
-                if (OperatingSystem.IsWindows())
+                if (PathSafety.HasFileIdentity)
                     _ = PathSafety.TryDeleteTemporaryFile(previous, priorIdentity, out _);
                 else
                 {
@@ -150,7 +150,7 @@ internal static class RecoveryManifest
                 {
                     try
                     {
-                        if (OperatingSystem.IsWindows())
+                        if (PathSafety.HasFileIdentity)
                         {
                             if (!PathSafety.TryMoveTemporaryFile(previous, path, priorIdentity, out string restoreError))
                                 throw new IOException(restoreError);
@@ -166,7 +166,7 @@ internal static class RecoveryManifest
                 throw;
             }
 
-            if (OperatingSystem.IsWindows())
+            if (PathSafety.HasFileIdentity)
                 _ = PathSafety.TryDeleteTemporaryFile(previous, priorIdentity, out _);
             else
             {
@@ -184,7 +184,7 @@ internal static class RecoveryManifest
     private static void MoveManifestStage(string temp, string path, string? tempIdentity)
     {
         RequireFileIdentity(temp, tempIdentity, "The recovery stage changed before it could be installed.");
-        if (OperatingSystem.IsWindows())
+        if (PathSafety.HasFileIdentity)
         {
             if (tempIdentity is null)
                 throw new IOException("The recovery stage has no stable file identity.");
@@ -361,14 +361,14 @@ internal static class RecoveryManifest
                 }
 
                 string? identity = PathSafety.TemporaryFileIdentity(previousHandle);
-                if (OperatingSystem.IsWindows() && identity is null)
+                if (PathSafety.HasFileIdentity && identity is null)
                 {
                     report?.Invoke("A previous recovery file was kept because it has no stable file identity.");
                     continue;
                 }
 
                 beforeRestore?.Invoke(backup);
-                if (OperatingSystem.IsWindows())
+                if (PathSafety.HasFileIdentity)
                 {
                     if (!PathSafety.TryMoveTemporaryFile(backup, primary, identity, out string error))
                         report?.Invoke("A previous recovery file was kept because it could not be restored: " + error);
@@ -416,12 +416,12 @@ internal static class RecoveryManifest
 
             string json = Encoding.UTF8.GetString(bytes);
             if (json.StartsWith('\uFEFF')) json = json[1..];
-            Envelope? envelope = JsonSerializer.Deserialize<Envelope>(json);
+            Envelope? envelope = EngineJson.Decode<Envelope>(json);
             if (envelope?.Body is not { Length: > 0 } bodyJson || envelope.Check is not { Length: > 0 } check
                 || !Hash(bodyJson).Equals(check, StringComparison.Ordinal))
                 return false;
 
-            body = JsonSerializer.Deserialize<Body>(bodyJson)!;
+            body = EngineJson.Decode<Body>(bodyJson)!;
             return body is not null && ManifestIdentityMatches(body, handle);
         }
         catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException
@@ -471,7 +471,7 @@ internal static class RecoveryManifest
             return false;
 
         MergeSwapProof? proof;
-        try { proof = JsonSerializer.Deserialize<MergeSwapProof>(state, new JsonSerializerOptions { MaxDepth = 8 }); }
+        try { proof = EngineJson.Decode<MergeSwapProof>(state, 8); }
         catch (JsonException) { return false; }
 
         return proof is { Phase: "muxed", MuxLength: > 0, TracksLength: > 0 }
@@ -519,11 +519,11 @@ internal static class RecoveryManifest
             }
             string manifestJson = Encoding.UTF8.GetString(manifestBytes);
             if (manifestJson.StartsWith('\uFEFF')) manifestJson = manifestJson[1..];
-            Envelope? envelope = JsonSerializer.Deserialize<Envelope>(manifestJson);
+            Envelope? envelope = EngineJson.Decode<Envelope>(manifestJson);
             if (envelope?.Body is not { Length: > 0 } bodyJson || envelope.Check is not { Length: > 0 } check)
             { problem = "malformed recovery file"; return false; }
             if (Hash(bodyJson) != check) { problem = "checksum mismatch"; return false; }
-            Body? body = JsonSerializer.Deserialize<Body>(bodyJson);
+            Body? body = EngineJson.Decode<Body>(bodyJson);
             if (body is null || body.V is not (1 or 2)) { problem = "unsupported version"; return false; }
             if (!ManifestIdentityMatches(body, manifestSource))
             { problem = "recovery file identity mismatch"; return false; }
@@ -605,7 +605,7 @@ internal static class RecoveryManifest
                 string? mediaMetadataJson = MediaMergePlan.SupportsAudioMetadataFile(body.FileName)
                     && MediaMergePlan.TryParseMetadata(body.MediaMetadataJson, out MediaMergeMetadata? metadata)
                     && (MediaMergePlan.HasAudioTagValues(metadata!) || thumbnailUrl is not null)
-                    ? JsonSerializer.Serialize(metadata) : null;
+                    ? EngineJson.Encode(metadata) : null;
 
                 job = new DownloadJob
                 {

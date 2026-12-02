@@ -4,6 +4,7 @@
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
     <Nullable>enable</Nullable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
     <ImplicitUsings>enable</ImplicitUsings>
     <RootNamespace>Vesper.Engine</RootNamespace>
     <AssemblyName>Vesper.Engine</AssemblyName>
@@ -24,7 +25,9 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="Vesper.Tests" />
-    <InternalsVisibleTo Include="Vesper.Windows.Tests" />
+    <InternalsVisibleTo Include="Vesper.MediaPlanning" />
+    <InternalsVisibleTo Include="VESPER" />
+    <InternalsVisibleTo Include="Vesper.Desktop.Tests" />
     <InternalsVisibleTo Include="Vesper.MediaResolver.Benchmarks" />
     <InternalsVisibleTo Include="Vesper.LiveCheck" />
   </ItemGroup>

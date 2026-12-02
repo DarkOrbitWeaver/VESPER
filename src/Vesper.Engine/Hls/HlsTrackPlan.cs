@@ -16,8 +16,10 @@ public static class HlsTrackPlan
     {
         if (!audio && !video) throw new ArgumentException("A track selection must include media.");
         return range is null ? audio ? video ? Muxed : Audio : Video
-            : JsonSerializer.Serialize(new { Version = 1, Tracks = audio ? video ? "av" : "a" : "v", range.StartSeconds, range.EndSeconds });
+            : EngineJson.Encode(new Document(1, audio ? video ? "av" : "a" : "v", range.StartSeconds, range.EndSeconds));
     }
+
+    internal sealed record Document(int Version, string Tracks, double? StartSeconds, double? EndSeconds);
 
     internal readonly record struct Selection(bool RequireAudio, bool RequireVideo, bool AudioOnly, MediaTimeRange? Range)
     {

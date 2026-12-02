@@ -8,11 +8,11 @@ namespace Vesper.Engine;
 
 internal sealed record HlsWebVttPlan
 {
-    public int Version { get; init; } = 1;
-    public string Type { get; init; } = "hls-webvtt";
-    public string OutputFormat { get; init; } = "vtt";
+    public int Version { get; set; } = 1;
+    public string Type { get; set; } = "hls-webvtt";
+    public string OutputFormat { get; set; } = "vtt";
 
-    public string ToJson() => JsonSerializer.Serialize(this);
+    public string ToJson() => EngineJson.Encode(this);
 
     internal static bool TryParse(string? json, out HlsWebVttPlan plan)
     {
@@ -28,7 +28,7 @@ internal sealed record HlsWebVttPlan
                 || !TryProperty(root, "Type", out JsonElement type)
                 || type.ValueKind != JsonValueKind.String
                 || type.GetString() != "hls-webvtt") return false;
-            HlsWebVttPlan? parsed = JsonSerializer.Deserialize<HlsWebVttPlan>(json, new JsonSerializerOptions { MaxDepth = 8 });
+            HlsWebVttPlan? parsed = EngineJson.Decode<HlsWebVttPlan>(json, 8);
             if (parsed is not { Version: 1, Type: "hls-webvtt" }
                 || parsed.OutputFormat is not ("vtt" or "srt")) return false;
             plan = parsed;
@@ -52,7 +52,7 @@ internal sealed class HlsWebVttTransfer(DownloadEngine engine, JobSession sessio
     private const int MaxCues = 100_000;
     private const int ChunkSize = 128 * 1024;
 
-    private sealed record Cursor(int Version, string Fingerprint, string Phase, long Length, string Sha256);
+    internal sealed record Cursor(int Version, string Fingerprint, string Phase, long Length, string Sha256);
     private DownloadJob Job => session.Job;
 
     internal async Task<RunOutcome> RunAsync(CancellationToken ct)
@@ -109,7 +109,7 @@ internal sealed class HlsWebVttTransfer(DownloadEngine engine, JobSession sessio
                 int count = Math.Min(ChunkSize, output.Length - offset);
                 await session.WriteAsync(output.AsMemory(offset, count), offset, report: false, ct).ConfigureAwait(false);
             }
-            session.Report(new ByteRange(0, output.LongLength), JsonSerializer.Serialize(ready));
+            session.Report(new ByteRange(0, output.LongLength), EngineJson.Encode(ready));
             await session.CheckpointAsync(force: true, ct).ConfigureAwait(false);
             if (!HashOutput(file, ready.Length, ct).Equals(ready.Sha256, StringComparison.Ordinal))
                 return NeedsAttention("subtitle-integrity", "The saved subtitle output failed SHA-256 validation. Saved data was kept.");
@@ -340,7 +340,7 @@ internal sealed class HlsWebVttTransfer(DownloadEngine engine, JobSession sessio
     private Cursor? ReadCursor()
     {
         if (string.IsNullOrEmpty(Job.MediaState)) return null;
-        try { return JsonSerializer.Deserialize<Cursor>(Job.MediaState, new JsonSerializerOptions { MaxDepth = 8 }); }
+        try { return EngineJson.Decode<Cursor>(Job.MediaState, 8); }
         catch (JsonException) { return null; }
     }
 

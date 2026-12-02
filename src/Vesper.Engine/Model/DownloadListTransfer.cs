@@ -42,12 +42,12 @@ public static class DownloadListTransfer
         "password", "cookie", "session", "apikey", "privatekey", "secretkey", "bearer"
     ];
 
-    private sealed record JsonList(
+    internal sealed record JsonList(
         [property: JsonPropertyName("format")] string Format,
         [property: JsonPropertyName("version")] int Version,
         [property: JsonPropertyName("downloads")] IReadOnlyList<JsonEntry> Downloads);
 
-    private sealed record JsonEntry(
+    internal sealed record JsonEntry(
         [property: JsonPropertyName("url")] string Url,
         [property: JsonPropertyName("kind")] string Kind,
         [property: JsonPropertyName("state")] string State);
@@ -121,7 +121,7 @@ public static class DownloadListTransfer
     {
         DownloadListEntry[] checkedEntries = ValidateForWrite(entries);
         var file = new JsonList(Format, Version, checkedEntries.Select(ToJsonEntry).ToArray());
-        return JsonSerializer.Serialize(file, new JsonSerializerOptions { WriteIndented = true });
+        return EngineJson.EncodeIndented(file);
     }
 
     public static string WriteCsv(IEnumerable<DownloadListEntry> entries)

@@ -19,13 +19,16 @@ internal sealed class PartialFile : IDisposable
     internal static string StagingFolder(string destination) => System.IO.Path.Combine(destination, StagingFolderName);
 
     internal static bool IsStagingFolder(string folder, string destination) =>
-        string.Equals(folder, StagingFolder(destination), StringComparison.OrdinalIgnoreCase);
+        string.Equals(folder, StagingFolder(destination), PathSafety.PathComparison);
 
     internal static string PrivateFolder(string dataDirectory) => System.IO.Path.Combine(System.IO.Path.GetFullPath(dataDirectory), "partials");
 
     internal static void PreparePrivateFolder(string folder)
     {
-        Directory.CreateDirectory(folder);
+        if (OperatingSystem.IsLinux())
+            Directory.CreateDirectory(folder, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        else
+            Directory.CreateDirectory(folder);
         if (!PathSafety.TryCheckUnlinkedDirectory(folder, out string error)) throw new IOException(error);
     }
 

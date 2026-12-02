@@ -273,7 +273,7 @@ public sealed partial class DownloadEngine
 
             string? sourceIdentity = TryGetPublishedFileIdentity(file.SafeFileHandle);
             string? expectedSourceIdentity = prepared?.Identity ?? job.PartialIdentity;
-            if (OperatingSystem.IsWindows()
+            if (PathSafety.HasFileIdentity
                 && (sourceIdentity is null || expectedSourceIdentity is null
                     || !sourceIdentity.Equals(expectedSourceIdentity, StringComparison.Ordinal)))
                 return RunOutcome.NeedsAttention("publication-file", "The file waiting to be published no longer has its saved identity.");
@@ -290,7 +290,7 @@ public sealed partial class DownloadEngine
             }
             try
             {
-                if (OperatingSystem.IsWindows() && !PathSafety.IsOnSameVolume(file.SafeFileHandle, job.DestinationFolder))
+                if (PathSafety.HasFileIdentity && !PathSafety.IsOnSameVolume(file.SafeFileHandle, job.DestinationFolder))
                 {
                     source = PublicationCopyPath(job);
                     copy = await CopyForPublicationAsync(job, source, file, digest, ct).ConfigureAwait(false);
@@ -320,7 +320,7 @@ public sealed partial class DownloadEngine
                 if (!PathSafety.PathStillNamesFile(source, delivery, digest))
                     return RunOutcome.NeedsAttention("publication-pending", "The path to the file waiting to be published changed.");
 
-                if (OperatingSystem.IsWindows())
+                if (PathSafety.HasFileIdentity)
                 {
                     if (!PathSafety.TryPublishTemporaryFile(source, target, expectedSourceIdentity, PartialsFolder, out string moveError))
                     {
@@ -412,7 +412,7 @@ public sealed partial class DownloadEngine
         using SafeFileHandle directory = PathSafety.OpenTemporaryDirectoryHandle(job.DestinationFolder);
         using (SafeFileHandle handle = PathSafety.OpenTemporaryHandle(path, FileMode.CreateNew, FileAccess.ReadWrite,
             FileShare.Read, FileOptions.Asynchronous | FileOptions.SequentialScan, allowDelete: true))
-        using (var output = new FileStream(handle, FileAccess.Write, 1 << 16, isAsync: true))
+        using (var output = new FileStream(handle, FileAccess.Write, 1 << 16, isAsync: handle.IsAsync))
         {
             try
             {
@@ -706,7 +706,7 @@ public sealed partial class DownloadEngine
             expectedIdentity = job.PublishedFileIdentity
                 ?? (job.PendingConversionBytes is not null ? job.PendingConversionIdentity : job.PartialIdentity);
         }
-        if (OperatingSystem.IsWindows() && (isConversionStage || isPendingTarget || isCompletedTarget)
+        if (PathSafety.HasFileIdentity && (isConversionStage || isPendingTarget || isCompletedTarget)
             && expectedIdentity is null) return null;
 
         FileStream? file = null;

@@ -1,6 +1,5 @@
 using System.Globalization;
 using System.Text;
-using System.Text.Json;
 using Microsoft.Data.Sqlite;
 
 namespace Vesper.Engine;
@@ -68,6 +67,9 @@ public sealed class StoreTooNewException(int found, int supported)
 /// </summary>
 public sealed class JobStore : IDisposable
 {
+    internal sealed record StateObservation(string State, string Kind, string? Host, long CommittedBytes,
+        long? TotalBytes, int RetryCount, string Identity, string Message);
+
     private static readonly string[] JournalSuffixes = ["-wal", "-shm", "-journal"];
     // Index + 1 is the schema version. Append only; never edit a shipped migration.
     private static readonly string[] Migrations =
@@ -460,9 +462,8 @@ public sealed class JobStore : IDisposable
             if (traceTransition)
             {
                 string? host = Uri.TryCreate(job.SourceUrl, UriKind.Absolute, out var uri) ? uri.Host : null;
-                string detail = JsonSerializer.Serialize(new { state = job.State.ToString(), kind = job.Kind.ToString(), host,
-                    committedBytes = job.Extents.TotalBytes, totalBytes = job.TotalBytes, retryCount = job.RetryCount,
-                    identity = job.Identity.ToString(), message = job.Message }, BridgeProtocol.Json);
+                string detail = BridgeJson.Encode(new StateObservation(job.State.ToString(), job.Kind.ToString(), host,
+                    job.Extents.TotalBytes, job.TotalBytes, job.RetryCount, job.Identity.ToString(), job.Message));
                 TraceEvent(null, caseId, attemptId, job.Id, DateTime.UtcNow, "job-state", detail, job.Reason,
                     "native-state", AcquisitionTimelineEvent.NativeOutcome(job.State));
             }
@@ -587,7 +588,7 @@ public sealed class JobStore : IDisposable
         yield return ("partial_identity", j.PartialIdentity);
         yield return ("final_resource_identity", j.FinalResourceIdentity);
         yield return ("published_file_identity", j.PublishedFileIdentity);
-        yield return ("browser_proof", j.BrowserProof is null ? null : JsonSerializer.Serialize(j.BrowserProof));
+        yield return ("browser_proof", j.BrowserProof is null ? null : EngineJson.Encode(j.BrowserProof));
         yield return ("media_metadata_json", ProtectedMediaState.Protect(j.MediaMetadataJson));
         yield return ("generation", j.Generation);
         yield return ("original_page_url", ProtectedMediaState.Protect(j.OriginalPageUrl));
@@ -627,7 +628,7 @@ public sealed class JobStore : IDisposable
             PartialIdentity = NStr("partial_identity"),
             FinalResourceIdentity = NStr("final_resource_identity"),
             PublishedFileIdentity = NStr("published_file_identity"),
-            BrowserProof = NStr("browser_proof") is { } proof ? JsonSerializer.Deserialize<BrowserTransferProof>(proof) : null,
+            BrowserProof = NStr("browser_proof") is { } proof ? EngineJson.Decode<BrowserTransferProof>(proof) : null,
             TotalBytes = NInt("total_bytes"),
             Extents = extents,
             State = (JobState)Int("state"),

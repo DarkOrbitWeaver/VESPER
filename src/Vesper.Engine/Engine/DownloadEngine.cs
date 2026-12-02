@@ -59,14 +59,17 @@ public sealed partial class DownloadEngine : IDisposable
     private DownloadEngine(EngineOptions options)
     {
         Options = options;
-        Directory.CreateDirectory(options.DataDirectory);
+        if (OperatingSystem.IsLinux())
+            Directory.CreateDirectory(options.DataDirectory, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        else
+            Directory.CreateDirectory(options.DataDirectory);
         PartialsFolder = PartialFile.PrivateFolder(options.DataDirectory);
         JobStore store = JobStore.Open(Path.Combine(options.DataDirectory, "vesper.db"));
         HttpTransport? http = null;
         try
         {
             http = new HttpTransport(options, options.EnableDevelopmentTrace
-                ? (jobId, code, outcome, facts) => RecordDevelopmentStep("http", code, outcome, facts, jobId: jobId) : null);
+                ? (jobId, code, outcome, facts) => RecordDevelopmentStep("http", code, outcome, BridgeJson.Element(facts), jobId: jobId) : null);
             _store = store;
             if (options.EnableDevelopmentTrace) store.EnableDevelopmentTrace(options.DiagnosticBuild);
             _http = http;
@@ -291,17 +294,19 @@ public sealed partial class DownloadEngine : IDisposable
     }
 
     // This path never inserts verbose development steps into the operational database.
-    public void RecordDevelopmentStep<T>(string stage, string code, string outcome, T facts,
+    public void RecordDevelopmentStep(string stage, string code, string outcome, JsonElement facts,
         Guid? caseId = null, Guid? attemptId = null, Guid? jobId = null)
     {
         if (!Options.EnableDevelopmentTrace) return;
         try { _store.TraceDevelopmentStep(caseId, attemptId, jobId, stage, code, outcome,
-            JsonSerializer.Serialize(facts, BridgeProtocol.Json)); }
+            facts.GetRawText()); }
         catch (Exception) { /* optional instrumentation cannot affect acquisition */ }
     }
 
     private string LogDetail(string detail) =>
         Diagnostics.Scrub(Options.DiagnosticBuild is { Length: > 0 } build ? $"build={build} {detail}" : detail);
+
+    internal sealed record BrowserObservation(Guid Id, string Extension, string Code, string? Page, string? Resource, JsonElement Facts);
 
     public bool RecordBrowserDiagnostics(IReadOnlyList<BrowserDiagnostic> entries)
     {
@@ -311,10 +316,7 @@ public sealed partial class DownloadEngine : IDisposable
             {
                 // A mismatched development extension must not activate verbose logging in a stable desktop.
                 if (entry.Kind == "development-step" && !Options.EnableDevelopmentTrace) continue;
-                string detail = JsonSerializer.Serialize(new
-                {
-                    entry.Id, extension = entry.Build, entry.Code, entry.Page, entry.Resource, entry.Facts
-                }, BridgeProtocol.Json);
+                string detail = BridgeJson.Encode(new BrowserObservation(entry.Id, entry.Build, entry.Code, entry.Page, entry.Resource, entry.Facts));
                 Guid? FactId(string key) => entry.Facts.TryGetProperty(key, out JsonElement value)
                     && value.ValueKind == JsonValueKind.String && Guid.TryParseExact(value.GetString(), "D", out Guid id) ? id : null;
                 string? FactText(string key) => entry.Facts.TryGetProperty(key, out JsonElement value)
@@ -361,9 +363,8 @@ public sealed partial class DownloadEngine : IDisposable
                     Write(result.Status, outcome, job);
                 }
             }
-            else if (reply.Ok && request.Type is "browser-body" or "browser-transfer" && reply.Data is not null)
+            else if (reply.Ok && request.Type is "browser-body" or "browser-transfer" && reply.Data is { } data)
             {
-                JsonElement data = JsonSerializer.SerializeToElement(reply.Data, BridgeProtocol.Json);
                 Guid? job = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("jobId", out var value)
                     && value.ValueKind == JsonValueKind.String && Guid.TryParseExact(value.GetString(), "D", out Guid id) ? id : null;
                 bool accepted = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("accepted", out var flag) && flag.ValueKind == JsonValueKind.True;

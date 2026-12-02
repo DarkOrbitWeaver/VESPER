@@ -32,10 +32,10 @@ public sealed record BridgeResult(string Url, string Status, string? JobId, stri
     string? TransferReason = null, bool? Subtitle = null);
 
 public sealed record BridgeResponse(int V, string Id, bool Ok, string Code, string Message,
-    IReadOnlyList<BridgeResult>? Results = null, object? Data = null, string? AppVersion = null)
+    IReadOnlyList<BridgeResult>? Results = null, JsonElement? Data = null, string? AppVersion = null)
 {
     public static BridgeResponse Fail(string id, string code, string message) => new(BridgeProtocol.Version, id, false, code, message);
-    public static BridgeResponse Success(string id, string message = "", IReadOnlyList<BridgeResult>? results = null, object? data = null, string? version = null)
+    public static BridgeResponse Success(string id, string message = "", IReadOnlyList<BridgeResult>? results = null, JsonElement? data = null, string? version = null)
         => new(BridgeProtocol.Version, id, true, "ok", message, results, data, version);
 }
 
@@ -53,6 +53,11 @@ public static class BridgeProtocol
     {
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
     };
+
+    public static string Serialize(BridgeResponse response) => BridgeJson.Encode(response);
+
+    public static BridgeResponse SessionReady(string id, int limit) =>
+        BridgeResponse.Success(id, data: BridgeJson.Element(new SessionCapabilities(true, limit)));
 
     public static Task<string?> ReadFrameAsync(Stream stream, CancellationToken ct) => SetupExitProtocol.ReadFrameAsync(stream, ct);
 

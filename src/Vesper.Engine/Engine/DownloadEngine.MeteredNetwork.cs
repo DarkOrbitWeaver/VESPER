@@ -1,6 +1,5 @@
 using System.Runtime.InteropServices;
-using System.Runtime.InteropServices.ComTypes;
-using System.Reflection;
+using System.Runtime.InteropServices.Marshalling;
 using System.Runtime.Versioning;
 
 namespace Vesper.Engine;
@@ -142,8 +141,8 @@ public sealed partial class DownloadEngine
 
     private static string MeteredNetworkMessage(NetworkCostStatus status) => status switch
     {
-        NetworkCostStatus.Metered => "Windows reports a metered connection. Choose Start now for this download or turn off the metered-network setting.",
-        _ => "Windows cannot report this connection's cost. Choose Start now for this download or turn off the metered-network setting."
+        NetworkCostStatus.Metered => "The system reports a metered connection. Choose Start now for this download or turn off the metered-network setting.",
+        _ => "The system cannot report this connection's cost. Choose Start now for this download or turn off the metered-network setting."
     };
 
     internal RunOutcome MeteredNetworkStopOutcome()
@@ -152,7 +151,7 @@ public sealed partial class DownloadEngine
         if (!Options.PauseOnMeteredNetwork)
             return new RunOutcome(JobState.Queued, "network-policy-disabled", "The metered-network pause was turned off. The download will resume.");
         if (status == NetworkCostStatus.Unmetered)
-            return new RunOutcome(JobState.Queued, "network-cost-changed", "Windows reports an unmetered connection. The download will resume.");
+            return new RunOutcome(JobState.Queued, "network-cost-changed", "The system reports an unmetered connection. The download will resume.");
 
         string reason = status == NetworkCostStatus.Metered ? "metered-network" : "network-cost-unknown";
         return new RunOutcome(JobState.WaitingForNetwork, reason, MeteredNetworkMessage(status));
@@ -165,12 +164,14 @@ public sealed partial class DownloadEngine
     }
 
     [SupportedOSPlatform("windows")]
-    private sealed class NetworkCostWatcher : IDisposable
+    internal sealed partial class NetworkCostWatcher : IDisposable
     {
         private static readonly Guid NetworkListManagerClassId = new("DCB00C01-570F-4A9B-8D69-199FDBA5723B");
         private static readonly Guid CostEventsId = new("DCB00009-570F-4A9B-8D69-199FDBA5723B");
         private readonly INetworkCostManager _manager;
-        private readonly IConnectionPoint _connectionPoint;
+        private static readonly Guid NetworkCostManagerId = new("DCB00008-570F-4A9B-8D69-199FDBA5723B");
+        private static readonly StrategyBasedComWrappers Com = new();
+        private readonly ICostConnectionPoint _connectionPoint;
         private readonly CostEventSink _sink;
         private readonly int _cookie;
         private readonly Action<NetworkCostStatus> _changed;
@@ -183,22 +184,28 @@ public sealed partial class DownloadEngine
         public NetworkCostWatcher(Action<NetworkCostStatus> changed)
         {
             _changed = changed;
-            Type managerType = Type.GetTypeFromCLSID(NetworkListManagerClassId, throwOnError: true)!;
-            object instance = Activator.CreateInstance(managerType)
-                ?? throw new COMException("Network List Manager could not be created.");
-            IConnectionPoint? point = null;
+            const uint inProcessOrLocalServer = 5;
+            Marshal.ThrowExceptionForHR(CoCreateInstance(NetworkListManagerClassId, 0, inProcessOrLocalServer, NetworkCostManagerId, out nint pointer));
+            object instance;
+            try { instance = Com.GetOrCreateObjectForComInstance(pointer, CreateObjectFlags.UniqueInstance); }
+            finally { Marshal.Release(pointer); }
+            ICostConnectionPoint? point = null;
             CostEventSink? sink = null;
             int cookie = 0;
             bool advised = false;
             try
             {
                 _manager = (INetworkCostManager)instance;
-                Guid eventsId = CostEventsId;
-                ((IConnectionPointContainer)instance).FindConnectionPoint(ref eventsId, out point);
+                ((ICostConnectionPointContainer)instance).FindConnectionPoint(CostEventsId, out point);
                 if (point is null) throw new COMException("Network cost notifications are unavailable.");
                 sink = new CostEventSink(QueueRefresh);
                 RefreshStatus(out _);
-                point.Advise(sink, out cookie);
+                unsafe
+                {
+                    void* callback = ComInterfaceMarshaller<INetworkCostManagerEvents>.ConvertToUnmanaged(sink);
+                    try { point.Advise((nint)callback, out cookie); }
+                    finally { ComInterfaceMarshaller<INetworkCostManagerEvents>.Free(callback); }
+                }
                 advised = true;
                 _connectionPoint = point;
                 _sink = sink;
@@ -214,9 +221,9 @@ public sealed partial class DownloadEngine
                         try { point.Unadvise(cookie); }
                         catch (COMException) { }
                     }
-                    if (Marshal.IsComObject(point)) Marshal.ReleaseComObject(point);
+                    if ((object?)point is ComObject wrapper) wrapper.FinalRelease();
                 }
-                if (Marshal.IsComObject(instance)) Marshal.ReleaseComObject(instance);
+                if (instance is ComObject manager) manager.FinalRelease();
                 throw;
             }
         }
@@ -270,8 +277,8 @@ public sealed partial class DownloadEngine
             {
                 try { _connectionPoint.Unadvise(_cookie); }
                 catch (COMException) { }
-                if (Marshal.IsComObject(_connectionPoint)) Marshal.ReleaseComObject(_connectionPoint);
-                if (Marshal.IsComObject(_manager)) Marshal.ReleaseComObject(_manager);
+                if ((object)_connectionPoint is ComObject point) point.FinalRelease();
+                if ((object)_manager is ComObject manager) manager.FinalRelease();
             }
         }
 
@@ -289,18 +296,35 @@ public sealed partial class DownloadEngine
             return (cost & unrestricted) != 0 ? NetworkCostStatus.Unmetered : NetworkCostStatus.Unknown;
         }
 
-        [ComVisible(true)]
-        [Guid("DCB00009-570F-4A9B-8D69-199FDBA5723B")]
-        [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-        private interface INetworkCostManagerEvents
+        [DllImport("ole32.dll", ExactSpelling = true)]
+        private static extern int CoCreateInstance(in Guid classId, nint outer, uint context, in Guid interfaceId, out nint instance);
+
+        [GeneratedComInterface(Options = ComInterfaceOptions.ComObjectWrapper), Guid("B196B284-BAB4-101A-B69C-00AA00341D07")]
+        internal partial interface ICostConnectionPointContainer
+        {
+            void EnumConnectionPoints();
+            void FindConnectionPoint(in Guid interfaceId,
+                [MarshalUsing(typeof(UniqueComInterfaceMarshaller<ICostConnectionPoint>))] out ICostConnectionPoint point);
+        }
+
+        [GeneratedComInterface(Options = ComInterfaceOptions.ComObjectWrapper), Guid("B196B286-BAB4-101A-B69C-00AA00341D07")]
+        internal partial interface ICostConnectionPoint
+        {
+            void GetConnectionInterface();
+            void GetConnectionPointContainer();
+            void Advise(nint callback, out int cookie);
+            void Unadvise(int cookie);
+        }
+
+        [GeneratedComInterface(Options = ComInterfaceOptions.ManagedObjectWrapper), Guid("DCB00009-570F-4A9B-8D69-199FDBA5723B")]
+        internal partial interface INetworkCostManagerEvents
         {
             [PreserveSig] int CostChanged(uint newCost, IntPtr destinationAddress);
             [PreserveSig] int DataPlanStatusChanged(IntPtr destinationAddress);
         }
 
-        [ComVisible(true)]
-        [ClassInterface(ClassInterfaceType.None)]
-        private sealed class CostEventSink(Action refresh) : INetworkCostManagerEvents
+        [GeneratedComClass]
+        internal sealed partial class CostEventSink(Action refresh) : INetworkCostManagerEvents
         {
             public int CostChanged(uint newCost, IntPtr destinationAddress)
             {
@@ -315,14 +339,12 @@ public sealed partial class DownloadEngine
             }
         }
 
-        [ComImport]
-        [Guid("DCB00008-570F-4A9B-8D69-199FDBA5723B")]
-        [InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-        private interface INetworkCostManager
+        [GeneratedComInterface(Options = ComInterfaceOptions.ComObjectWrapper), Guid("DCB00008-570F-4A9B-8D69-199FDBA5723B")]
+        internal partial interface INetworkCostManager
         {
             [PreserveSig] int GetCost(out uint cost, IntPtr destinationAddress);
             [PreserveSig] int GetDataPlanStatus(IntPtr status, IntPtr destinationAddress);
-            [PreserveSig] int SetDestinationAddresses(uint count, IntPtr addresses, [MarshalAs(UnmanagedType.VariantBool)] bool append);
+            void SetDestinationAddresses();
         }
     }
 }

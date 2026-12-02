@@ -1,6 +1,5 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
-using System.Text.Json;
 
 namespace Vesper.Engine;
 
@@ -38,15 +37,18 @@ public static class ProcessingTiming
             if (_start == 0) return;
             long end = Stopwatch.GetTimestamp();
             IoCounts io = Counters();
-            Write(new { job = _job, phase = _phase.ToString(), startTicks = _start, endTicks = end,
-                frequency = Stopwatch.Frequency, elapsedMs = Stopwatch.GetElapsedTime(_start, end).TotalMilliseconds,
-                bytes = _bytes, processReadBytes = io.ReadBytes - _io.ReadBytes, processWriteBytes = io.WriteBytes - _io.WriteBytes });
+            Write(new TimingRow(_job, _phase.ToString(), _start, end, Stopwatch.Frequency,
+                Stopwatch.GetElapsedTime(_start, end).TotalMilliseconds, _bytes,
+                io.ReadBytes - _io.ReadBytes, io.WriteBytes - _io.WriteBytes));
         }
     }
 
     public static Scope Measure(Guid job, ProcessingPhase phase, long bytes = 0) => Enabled ? new(job, phase, bytes) : default;
 
-    private static void Write(object row)
+    internal sealed record TimingRow(Guid job, string phase, long startTicks, long endTicks, long frequency,
+        double elapsedMs, long bytes, ulong processReadBytes, ulong processWriteBytes);
+
+    private static void Write(TimingRow row)
     {
         lock (Gate)
         {
@@ -61,7 +63,7 @@ public static class ProcessingTiming
                         FileMode.CreateNew, FileAccess.Write, FileShare.Read);
                 }
                 if (_file.Length >= 8 * 1024 * 1024) { _file.Dispose(); _closed = true; return; }
-                JsonSerializer.Serialize(_file, row); _file.WriteByte(10); _file.Flush();
+                EngineJson.Encode(_file, row); _file.WriteByte(10); _file.Flush();
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
             { _closed = true; _file?.Dispose(); }

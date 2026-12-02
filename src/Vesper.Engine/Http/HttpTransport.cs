@@ -64,6 +64,13 @@ internal sealed class HttpTransport : IDisposable
         if (_developmentJob is not null) _developmentJob.Value = jobId;
     }
 
+    internal sealed record RequestTrace(Guid? RequestId, string Host, int Hop, long? RangeStart, long? RangeEnd,
+        bool Conditional, bool CredentialScope, string Protocol);
+    internal sealed record ResponseTrace(Guid? RequestId, string Host, int Hop, int Status, string Protocol, long? Length,
+        string? Mime, long? RangeStart, long? RangeEnd, long? Total, bool Etag, bool Redirected, long ElapsedMs);
+    internal sealed record ExceptionTrace(Guid? RequestId, string Host, int Hop, string Exception, string? Error, long ElapsedMs);
+    internal sealed record FallbackTrace(string Host, string Exception);
+
     private void TraceHttp(string code, string outcome, object facts)
     {
         try { _developmentTrace?.Invoke(_developmentJob?.Value, code, outcome, facts); }
@@ -184,19 +191,16 @@ internal sealed class HttpTransport : IDisposable
                 if (proxyAddress is not null)
                     _originAwareProxy!.PinRequest(request, current, proxyAddress);
                 if (_developmentTrace is not null)
-                    TraceHttp("request-started", "observation", new { requestId = traceId, host = current.Host,
-                        hop, rangeStart = spec.RangeStart, rangeEnd = spec.RangeEndInclusive,
-                        conditional = spec.IfRangeEtag is not null || spec.IfRangeDate.HasValue,
-                        credentialScope = sameCredentialOrigin, protocol = request.Version.ToString() });
+                    TraceHttp("request-started", "observation", new RequestTrace(traceId, current.Host, hop, spec.RangeStart, spec.RangeEndInclusive,
+                        spec.IfRangeEtag is not null || spec.IfRangeDate.HasValue, sameCredentialOrigin, request.Version.ToString()));
                 response = await SendOnceAsync(request, current, ct).ConfigureAwait(false);
                 if (_developmentTrace is not null)
-                    TraceHttp("response-headers", "observation", new { requestId = traceId, host = current.Host, hop,
-                        status = (int)response.StatusCode, protocol = response.Version.ToString(),
-                        length = response.Content.Headers.ContentLength, mime = response.Content.Headers.ContentType?.MediaType,
-                        rangeStart = response.Content.Headers.ContentRange?.From, rangeEnd = response.Content.Headers.ContentRange?.To,
-                        total = response.Content.Headers.ContentRange?.Length, etag = response.Headers.ETag is not null,
-                        redirected = IsRedirect(response.StatusCode),
-                        elapsedMs = (long)System.Diagnostics.Stopwatch.GetElapsedTime(traceStarted).TotalMilliseconds });
+                    TraceHttp("response-headers", "observation", new ResponseTrace(traceId, current.Host, hop,
+                        (int)response.StatusCode, response.Version.ToString(), response.Content.Headers.ContentLength,
+                        response.Content.Headers.ContentType?.MediaType, response.Content.Headers.ContentRange?.From,
+                        response.Content.Headers.ContentRange?.To, response.Content.Headers.ContentRange?.Length,
+                        response.Headers.ETag is not null, IsRedirect(response.StatusCode),
+                        (long)System.Diagnostics.Stopwatch.GetElapsedTime(traceStarted).TotalMilliseconds));
                 // Both the primary and fallback response must expose the actual
                 // validated resource, not the proxy-pinned numeric destination.
                 request.RequestUri = current;
@@ -207,9 +211,8 @@ internal sealed class HttpTransport : IDisposable
             {
                 if (_developmentTrace is not null)
                     TraceHttp("request-exception", ex is OperationCanceledException ? "cancelled" : "failure",
-                        new { requestId = traceId, host = current.Host, hop, exception = ex.GetType().Name,
-                            error = (ex as HttpRequestException)?.HttpRequestError.ToString(),
-                            elapsedMs = (long)System.Diagnostics.Stopwatch.GetElapsedTime(traceStarted).TotalMilliseconds });
+                        new ExceptionTrace(traceId, current.Host, hop, ex.GetType().Name, (ex as HttpRequestException)?.HttpRequestError.ToString(),
+                            (long)System.Diagnostics.Stopwatch.GetElapsedTime(traceStarted).TotalMilliseconds));
                 throw;
             }
             finally { lease?.Dispose(); }
@@ -284,7 +287,7 @@ internal sealed class HttpTransport : IDisposable
             {
                 _http2Cooldown.Remember(origin, DateTimeOffset.UtcNow.AddMinutes(30));
                 if (_developmentTrace is not null)
-                    TraceHttp("http2-fallback", "observation", new { host = origin.Host, exception = ex.GetType().Name });
+                    TraceHttp("http2-fallback", "observation", new FallbackTrace(origin.Host, ex.GetType().Name));
                 if (_options.Cooldown.RetryAt(origin) is { } retryAt) return Deferred(retryAt);
                 // GET only, before body exposure. Preserve the exact pinned URI
                 // and all conditional range / consent-scoped request headers.

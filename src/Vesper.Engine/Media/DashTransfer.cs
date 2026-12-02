@@ -12,7 +12,7 @@ internal sealed class DashTransfer(DownloadEngine engine, JobSession session, Ht
     internal const long MaxObjectBytes = 64L * 1024 * 1024;
     private const int MaxInitBytes = 8 * 1024 * 1024;
     private DownloadJob Job => session.Job;
-    private sealed record Cursor(int Version, string PlanFingerprint, int Next, long Offset, int InitLength,
+    internal sealed record Cursor(int Version, string PlanFingerprint, int Next, long Offset, int InitLength,
         string PrefixHash, Mp4Progress Progress);
 
     internal async Task<RunOutcome> RunAsync(CancellationToken ct)
@@ -42,7 +42,7 @@ internal sealed class DashTransfer(DownloadEngine engine, JobSession session, Ht
         Cursor? cursor = null;
         if (Job.MediaState is not null)
         {
-            try { cursor = JsonSerializer.Deserialize<Cursor>(Job.MediaState, new JsonSerializerOptions { MaxDepth = 12 }); }
+            try { cursor = EngineJson.Decode<Cursor>(Job.MediaState, 12); }
             catch (JsonException) { return Stop("The saved fragment cursor is invalid."); }
         }
         PartialFile file = session.OpenFile();
@@ -119,7 +119,7 @@ internal sealed class DashTransfer(DownloadEngine engine, JobSession session, Ht
                 offset = checked(offset + fragment.Length);
                 var saved = new Cursor(1, fingerprint, i + 1, offset, initLength,
                     Convert.ToHexString(hash.GetCurrentHash()), mp4.Snapshot());
-                session.Report(new ByteRange(start, offset), JsonSerializer.Serialize(saved));
+                session.Report(new ByteRange(start, offset), EngineJson.Encode(saved));
                 await session.MaybeCheckpointAsync(ct).ConfigureAwait(false);
                 if (DateTime.UtcNow - lastMessage >= TimeSpan.FromSeconds(1))
                 {
@@ -163,7 +163,7 @@ internal sealed class DashTransfer(DownloadEngine engine, JobSession session, Ht
         if (Job.MediaState is null)
             return offset == 0 ? (true, null, "") : (false, null, "The saved DASH data has no verified cursor.");
         Cursor? cursor;
-        try { cursor = JsonSerializer.Deserialize<Cursor>(Job.MediaState, new JsonSerializerOptions { MaxDepth = 12 }); }
+        try { cursor = EngineJson.Decode<Cursor>(Job.MediaState, 12); }
         catch (JsonException) { return (false, null, "The saved DASH cursor is invalid."); }
         IReadOnlyList<DashFragment> fragments = replacement.Fragments;
         if (replacement.ClipRange is { } range)
@@ -209,7 +209,7 @@ internal sealed class DashTransfer(DownloadEngine engine, JobSession session, Ht
                 return (false, null, "The refreshed DASH fragments differ from the saved prefix.");
         if (fetchedBytes != offset || Convert.ToHexString(fresh.GetCurrentHash()) != cursor.PrefixHash)
             return (false, null, "The refreshed DASH prefix differs from the saved bytes.");
-        return (true, JsonSerializer.Serialize(cursor with { PlanFingerprint = replacement.Fingerprint }), "");
+        return (true, EngineJson.Encode(cursor with { PlanFingerprint = replacement.Fingerprint }), "");
     }
 
     // Import a contiguous prefix from another acquisition route without rewriting any saved byte.
@@ -273,7 +273,7 @@ internal sealed class DashTransfer(DownloadEngine engine, JobSession session, Ht
             return (false, null, "The existing bytes do not end on a complete DASH fragment.");
         var cursor = new Cursor(1, plan.Fingerprint, next, retained, initLength,
             Convert.ToHexString(hash.GetCurrentHash()), mp4.Snapshot());
-        return (true, JsonSerializer.Serialize(cursor), "");
+        return (true, EngineJson.Encode(cursor), "");
     }
 
     private async Task LimitedWriteAsync(ReadOnlyMemory<byte> data, long offset, CancellationToken ct)

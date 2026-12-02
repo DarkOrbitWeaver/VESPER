@@ -306,7 +306,7 @@ public sealed partial class DownloadEngine
                 MediaFormatId = request.MediaFormatId is { Length: <= 256 } ? request.MediaFormatId : null,
                 MediaQuality = request.MediaQuality is { Length: <= 180 } ? request.MediaQuality : null,
                 MediaThumbnailUrl = request.MediaThumbnailUrl is { Length: <= 4096 } ? request.MediaThumbnailUrl : null,
-                MediaMetadataJson = mediaMetadata is null ? null : JsonSerializer.Serialize(mediaMetadata),
+                MediaMetadataJson = mediaMetadata is null ? null : EngineJson.Encode(mediaMetadata),
                 MediaExpiresAt = request.MediaExpiresAt,
                 Output = request.Output,
                 BrowserProof = request.BrowserProof,
@@ -809,7 +809,7 @@ public sealed partial class DownloadEngine
                 return new(null, "The saved file no longer matches the completed download.");
 
             string? currentIdentity = TryGetPublishedFileIdentity(file.SafeFileHandle);
-            if (OperatingSystem.IsWindows() && currentIdentity is null)
+            if (PathSafety.HasFileIdentity && currentIdentity is null)
                 return new(null, "VESPER could not verify this file's saved Windows identity. Check it in File Explorer.");
 
             if (savedIdentity is not null)
@@ -1060,6 +1060,10 @@ public sealed partial class DownloadEngine
 /// <summary>Redaction for anything that may be exported or shown in diagnostics.</summary>
 public static class Diagnostics
 {
+    internal sealed record FirstFailure(string Utc, string? Stage, string? Code, string? FailureClass, Guid? AttemptId);
+    internal sealed record CaseSummary(Guid? CaseId, int Observations, FirstFailure? FirstObservedFailure, Guid?[] LinkedJobs);
+    internal sealed record Acquisitions(int SchemaVersion, AcquisitionTimelineEvent[] Events, IEnumerable<CaseSummary> Cases);
+
     private static readonly Regex UrlPattern = new("""https?://[^\s<>"']+""", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
     private static readonly Regex HeaderPattern = new("""\b(?<name>Authorization|Proxy-Authorization|Cookie|Set-Cookie)\s*["']?\s*[:=]\s*["']?[^\r\n]*""",
         RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
@@ -1127,14 +1131,11 @@ public static class Diagnostics
                 var cases = acquisition.Where(row => row.CaseId.HasValue).GroupBy(row => row.CaseId).Select(group =>
                 {
                     var first = group.FirstOrDefault(row => row.FailureClass is not null);
-                    return new { caseId = group.Key, observations = group.Count(),
-                        firstObservedFailure = first is null ? null : new { first.Utc, first.Stage, first.Code, first.FailureClass, first.AttemptId },
-                        linkedJobs = group.Where(row => row.JobId.HasValue).Select(row => row.JobId).Distinct().ToArray() };
+                    return new CaseSummary(group.Key, group.Count(),
+                        first is null ? null : new FirstFailure(first.Utc, first.Stage, first.Code, first.FailureClass, first.AttemptId),
+                        group.Where(row => row.JobId.HasValue).Select(row => row.JobId).Distinct().ToArray());
                 });
-                AddText(archive, "acquisition-events.json", JsonSerializer.Serialize(new
-                {
-                    schemaVersion = 2, events = acquisition, cases
-                }, BridgeProtocol.Json));
+                AddText(archive, "acquisition-events.json", BridgeJson.Encode(new Acquisitions(2, acquisition, cases)));
                 bool developmentTrace = engine.Options.EnableDevelopmentTrace && AddDevelopmentTrace(archive,
                     Path.Combine(engine.Options.DataDirectory, "development-trace.jsonl"));
                 AddText(archive, "contents.txt", "This archive contains system details, the scrubbed event log and a bounded acquisition timeline. It excludes download files, settings, databases, cookies and authorization headers. Event details may include filenames; review before sharing."

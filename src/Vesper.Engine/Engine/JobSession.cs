@@ -64,7 +64,7 @@ internal sealed class JobSession : IDisposable
     public PartialFile OpenFile(bool create = true)
     {
         if (File is not null) return File;
-        if (!OperatingSystem.IsWindows()) return File = PartialFile.Open(Job.PartialPath, create);
+        if (!PathSafety.HasFileIdentity) return File = PartialFile.Open(Job.PartialPath, create);
         if (!create || Job.PartialIdentity is not null || !Job.Extents.IsEmpty)
             return File = PartialFile.OpenOwned(Job);
 

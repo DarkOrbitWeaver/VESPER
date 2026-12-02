@@ -11,6 +11,9 @@ public readonly record struct FileCheck(bool Exists, long Length, bool IsReparse
 /// <summary>Path validation and file inspection that precede every destructive or opening action.</summary>
 public static class PathSafety
 {
+    internal static bool HasFileIdentity => OperatingSystem.IsWindows() || OperatingSystem.IsLinux();
+    internal static StringComparison PathComparison => OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+
     private const FileAttributes RecallOnDataAccess = (FileAttributes)0x00400000;
     private const FileAttributes RecallOnOpen = (FileAttributes)0x00040000;
 
@@ -57,7 +60,7 @@ public static class PathSafety
     {
         string r = Path.GetFullPath(root).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
         string p = Path.GetFullPath(path);
-        return p.StartsWith(r, StringComparison.OrdinalIgnoreCase);
+        return p.StartsWith(r, PathComparison);
     }
 
     internal static bool TryGetBrowserDownload(BrowserCompletedFile file, out string path, out string? identity)
@@ -81,7 +84,7 @@ public static class PathSafety
             using SafeFileHandle saved = OpenTemporaryHandle(full, FileMode.Open, FileAccess.Read, FileShare.Read);
             if (RandomAccess.GetLength(saved) != file.Length) return false;
             identity = TemporaryFileIdentity(saved);
-            if (OperatingSystem.IsWindows() && identity is null) return false;
+            if (HasFileIdentity && identity is null) return false;
 
             using SafeFileHandle current = OpenTemporaryHandle(full, FileMode.Open, FileAccess.Read, FileShare.Read);
             if (RandomAccess.GetLength(current) != file.Length
@@ -140,6 +143,7 @@ public static class PathSafety
         FileMode openMode = mode == FileMode.Create ? FileMode.OpenOrCreate : mode;
         SafeFileHandle handle = OperatingSystem.IsWindows()
             ? OpenWindowsTemporaryHandle(path, openMode, access, share, options, allowDelete, writeAttributes)
+            : OperatingSystem.IsLinux() ? LinuxFiles.OpenFile(path, openMode, access)
             : File.OpenHandle(path, openMode, access, share, options);
         try
         {
@@ -168,7 +172,7 @@ public static class PathSafety
         int bufferSize, FileOptions options = FileOptions.None)
     {
         SafeFileHandle handle = OpenTemporaryHandle(path, mode, access, share, options);
-        try { return new FileStream(handle, access, bufferSize, (options & FileOptions.Asynchronous) != 0); }
+        try { return new FileStream(handle, access, bufferSize, handle.IsAsync); }
         catch { handle.Dispose(); throw; }
     }
 
@@ -224,6 +228,11 @@ public static class PathSafety
 
     internal static void DeleteOpenTemporaryFile(SafeFileHandle file, string path)
     {
+        if (OperatingSystem.IsLinux())
+        {
+            LinuxFiles.Delete(file, path);
+            return;
+        }
         if (!OperatingSystem.IsWindows())
         {
             File.Delete(path);
@@ -256,7 +265,7 @@ public static class PathSafety
     internal static bool TryDeleteTemporaryFile(string path, string? expectedIdentity, out string error)
     {
         error = "";
-        if (!OperatingSystem.IsWindows())
+        if (!HasFileIdentity)
         {
             error = "Stable temporary file identity is not supported on this platform.";
             return false;
@@ -299,9 +308,9 @@ public static class PathSafety
         out string error, Action? duringMove, string? stagingFolder = null)
     {
         error = "";
-        if (!OperatingSystem.IsWindows())
+        if (!HasFileIdentity)
         {
-            error = "Handle-bound temporary file moves are not supported on this platform.";
+            error = "Verified temporary file moves are not supported on this platform.";
             return false;
         }
         if (expectedSourceIdentity is not { Length: 64 } || !expectedSourceIdentity.All(Uri.IsHexDigit))
@@ -316,10 +325,10 @@ public static class PathSafety
         string? targetDirectory = Path.GetDirectoryName(target);
         string sourceName = Path.GetFileName(source);
         string targetName = Path.GetFileName(target);
-        bool sameDirectory = string.Equals(sourceDirectory, targetDirectory, StringComparison.OrdinalIgnoreCase);
+        bool sameDirectory = string.Equals(sourceDirectory, targetDirectory, PathComparison);
         if (sourceDirectory is null || targetDirectory is null
             || (!sameDirectory && (stagingFolder is null
-                || (!string.Equals(sourceDirectory, stagingFolder, StringComparison.OrdinalIgnoreCase)
+                || (!string.Equals(sourceDirectory, stagingFolder, PathComparison)
                     && !PartialFile.IsStagingFolder(sourceDirectory, targetDirectory))))
             || sourceName.Length == 0 || targetName.Length == 0
             || sourceName.Contains(':') || targetName.Contains(':'))
@@ -327,7 +336,7 @@ public static class PathSafety
             error = "The temporary file cannot be moved between these folders.";
             return false;
         }
-        if (sameDirectory && string.Equals(sourceName, targetName, StringComparison.OrdinalIgnoreCase))
+        if (sameDirectory && string.Equals(sourceName, targetName, PathComparison))
         {
             error = "The temporary source and target names are the same.";
             return false;
@@ -335,6 +344,12 @@ public static class PathSafety
 
         try
         {
+            if (OperatingSystem.IsLinux())
+            {
+                LinuxFiles.Move(source, target, expectedSourceIdentity, duringMove);
+                return true;
+            }
+
             using SafeFileHandle directory = OpenTemporaryDirectoryHandle(sourceDirectory);
             using SafeFileHandle? publishDirectory = sameDirectory ? null : OpenTemporaryDirectoryHandle(targetDirectory);
             using SafeFileHandle sourceFile = OpenTemporaryHandle(source, FileMode.Open, FileAccess.Read,
@@ -399,6 +414,7 @@ public static class PathSafety
 
     internal static SafeFileHandle OpenTemporaryDirectoryHandle(string path)
     {
+        if (OperatingSystem.IsLinux()) return LinuxFiles.OpenDirectory(path);
         if (!TryCheckUnlinkedDirectory(path, out string error)) throw new IOException(error);
         const uint fileTraverse = 0x00000020, fileReadAttributes = 0x00000080;
         const uint openExisting = 3;
@@ -453,9 +469,11 @@ public static class PathSafety
 
     internal static bool PathStillNamesFile(string path, FileStream verifiedFile, string digest)
     {
-        using SafeFileHandle current = File.OpenHandle(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
+        using SafeFileHandle current = OpenTemporaryHandle(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
         if (!OperatingSystem.IsWindows())
         {
+            if (OperatingSystem.IsLinux() && LinuxFiles.Identity(current) != LinuxFiles.Identity(verifiedFile.SafeFileHandle))
+                return false;
             using var reopened = new FileStream(current, FileAccess.Read);
             return reopened.Length == verifiedFile.Length
                 && Convert.ToHexString(SHA256.HashData(reopened)).Equals(digest, StringComparison.OrdinalIgnoreCase);
@@ -471,6 +489,7 @@ public static class PathSafety
 
     internal static string? TemporaryFileIdentity(SafeFileHandle handle)
     {
+        if (OperatingSystem.IsLinux()) return LinuxFiles.Identity(handle);
         if (!OperatingSystem.IsWindows()) return null;
         const int fileIdInfo = 18;
         if (!GetFileInformationByHandleEx(handle, fileIdInfo, out FileIdentity id, Marshal.SizeOf<FileIdentity>())
@@ -483,6 +502,7 @@ public static class PathSafety
     internal static bool IsOnSameVolume(SafeFileHandle file, string folder)
     {
         using SafeFileHandle directory = OpenTemporaryDirectoryHandle(folder);
+        if (OperatingSystem.IsLinux()) return LinuxFiles.SameVolume(file, directory);
         const int fileIdInfo = 18;
         int size = Marshal.SizeOf<FileIdentity>();
         if (!GetFileInformationByHandleEx(file, fileIdInfo, out FileIdentity source, size)
@@ -501,7 +521,7 @@ public static class PathSafety
     {
         string? actual = TemporaryFileIdentity(handle);
         if (string.Equals(expected, actual, StringComparison.Ordinal)) return;
-        if (!SameFileId(expected, actual)
+        if (!OperatingSystem.IsWindows() || !SameFileId(expected, actual)
             || !long.TryParse(expected.AsSpan(48), System.Globalization.NumberStyles.HexNumber,
                 System.Globalization.CultureInfo.InvariantCulture, out long ticks)
             || ticks < DateTime.MinValue.Ticks || ticks > DateTime.MaxValue.Ticks)
@@ -512,11 +532,11 @@ public static class PathSafety
 
     internal static void RequireTemporaryIdentity(SafeFileHandle handle, string? expected)
     {
-        if (!OperatingSystem.IsWindows()) return;
+        if (!HasFileIdentity) return;
         if (expected is null)
-            throw new IOException("This partial has no saved file identity. Move it to a safe location in File Explorer to start again.");
+            throw new IOException("This partial has no saved file identity. Move it to a safe location using your file manager to start again.");
         if (!string.Equals(expected, TemporaryFileIdentity(handle), StringComparison.Ordinal))
-            throw new IOException("The partial path now contains a different file. Move it to a safe location in File Explorer to start again.");
+            throw new IOException("The partial path now contains a different file. Move it to a safe location using your file manager to start again.");
     }
 
     [StructLayout(LayoutKind.Sequential)]

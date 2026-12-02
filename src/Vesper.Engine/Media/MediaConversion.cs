@@ -977,8 +977,7 @@ public sealed partial class DownloadEngine
         {
             identity = (identityReader ?? PathSafety.TemporaryFileIdentity)(handle)
                 ?? throw new IOException("The drive did not provide a stable temporary file ID.");
-            file = new FileStream(handle, FileAccess.ReadWrite, 1 << 16,
-                (options & FileOptions.Asynchronous) != 0);
+            file = new FileStream(handle, FileAccess.ReadWrite, 1 << 16, handle.IsAsync);
             return file;
         }
         catch (Exception creationError)

@@ -47,7 +47,7 @@ internal sealed class MergeTransfer(DownloadEngine engine, JobSession session, H
             if (PathExists(MergingPath(job))) return false;
             if (!PathExists(tracks)) return true;
             if (job.MediaState is null) return false;
-            Cursor? cursor = JsonSerializer.Deserialize<Cursor>(job.MediaState);
+            Cursor? cursor = EngineJson.Decode<Cursor>(job.MediaState);
             if (cursor is not { Phase: "muxed", TracksLength: > 0, TracksSha256: { Length: 64 } digest }) return false;
             string? identity = cursor.TracksIdentity;
             if (identity is not { Length: 64 } || !identity.All(Uri.IsHexDigit)) return false;
@@ -77,7 +77,7 @@ internal sealed class MergeTransfer(DownloadEngine engine, JobSession session, H
         Cursor? cursor = null;
         if (Job.MediaState is not null)
         {
-            try { cursor = JsonSerializer.Deserialize<Cursor>(Job.MediaState, new JsonSerializerOptions { MaxDepth = 8 }); }
+            try { cursor = EngineJson.Decode<Cursor>(Job.MediaState, 8); }
             catch (JsonException) { return Stop("The saved merge cursor is invalid."); }
             if (cursor is null || cursor.Version != 1 || cursor.Fingerprint != fingerprint)
                 return Stop("The saved data belongs to a different representation. Restart as a separate copy.");
@@ -96,7 +96,7 @@ internal sealed class MergeTransfer(DownloadEngine engine, JobSession session, H
         long total = plan.TotalBytes;
         if (Job.Extents.End > total) return Stop("Committed bytes extend past the planned tracks.");
         if (Job.TotalBytes != total) engine.UpdateJob(Job, j => j.TotalBytes = total);
-        string state = JsonSerializer.Serialize(new Cursor(1, fingerprint, "download"));
+        string state = EngineJson.Encode(new Cursor(1, fingerprint, "download"));
 
         session.OpenFile();
         session.SetPhase(JobState.Downloading);
@@ -403,7 +403,7 @@ internal sealed class MergeTransfer(DownloadEngine engine, JobSession session, H
                             $"The downloaded codecs ({string.Join(", ", expected.Select(t => t.Codec))}) cannot be stored in {plan.OutputContainer} without conversion. Nothing was published; saved data was kept.");
                     using var output = CreateNewSidecar(mergingPath);
                     mergingIdentity = CaptureSidecarIdentity(output);
-                    string staging = JsonSerializer.Serialize(new Cursor(1, fingerprint, "download", MuxIdentity: mergingIdentity));
+                    string staging = EngineJson.Encode(new Cursor(1, fingerprint, "download", MuxIdentity: mergingIdentity));
                     engine.UpdateJob(Job, job => job.MediaState = staging);
                     MergeResult merged = MediaMerger.Merge(inputs, container, output, ct, plan.Metadata, thumbnail);
                     output.Flush(flushToDisk: true);
@@ -439,7 +439,7 @@ internal sealed class MergeTransfer(DownloadEngine engine, JobSession session, H
                     + string.Join(" ", subtitleWarnings.Distinct(StringComparer.Ordinal));
             var swap = new Cursor(1, fingerprint, "swapping", length, sha, tracksLength, tracksSha,
                 mergingIdentity, tracksIdentity, subtitleNotice);
-            string swapState = JsonSerializer.Serialize(swap);
+            string swapState = EngineJson.Encode(swap);
             try
             {
                 engine.UpdateJob(Job, job => job.MediaState = swapState);
@@ -553,7 +553,7 @@ internal sealed class MergeTransfer(DownloadEngine engine, JobSession session, H
         verifiedTracks?.Dispose(); // release the saved-track handle before sidecar cleanup
         var next = new ExtentSet();
         next.Add(new ByteRange(0, cursor.MuxLength));
-        DownloadJob committed = engine.CommitCheckpoint(Job, next, JsonSerializer.Serialize(cursor with { Phase = "muxed" }),
+        DownloadJob committed = engine.CommitCheckpoint(Job, next, EngineJson.Encode(cursor with { Phase = "muxed" }),
             totalBytes: cursor.MuxLength, partialIdentity: verified.Identity);
         engine.WriteManifest(committed, verified.File.SafeFileHandle);
         return await PublishAsync(ct, cursor.SubtitleNotice, verified).ConfigureAwait(false);

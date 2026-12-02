@@ -16,18 +16,18 @@ public sealed record DashFragment(string Url, long? Offset = null, long? Length 
 /// </summary>
 public sealed record DashDownloadPlan
 {
-    public int Version { get; init; } = 1;
+    public int Version { get; set; } = 1;
     public required string RepresentationId { get; init; }
     public string? Provider { get; init; }
     public string? MediaId { get; init; }
     public required DashFragment Initialization { get; init; }
     public required IReadOnlyList<DashFragment> Fragments { get; init; }
-    public bool RequireAudio { get; init; } = true;
+    public bool RequireAudio { get; set; } = true;
     public bool RequireVideo { get; init; }
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public MediaTimeRange? ClipRange { get; init; }
 
-    public string ToJson() => JsonSerializer.Serialize(this);
+    public string ToJson() => EngineJson.Encode(this);
     internal string Fingerprint => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(ToJson())));
 
     internal static bool TryParse(string? json, bool allowPrivate, out DashDownloadPlan plan, out string error)
@@ -37,7 +37,7 @@ public sealed record DashDownloadPlan
         if (json is null || json.Length > 12 * 1024 * 1024) return false;
         try
         {
-            var value = JsonSerializer.Deserialize<DashDownloadPlan>(json, new JsonSerializerOptions { MaxDepth = 12 });
+            var value = EngineJson.Decode<DashDownloadPlan>(json, 12);
             if (value is null || value.Version != 1 || string.IsNullOrWhiteSpace(value.RepresentationId)
                 || value.RepresentationId.Length > 256 || value.Fragments is not { Count: > 0 and <= 50_000 }
                 || value.Initialization is null || (!value.RequireAudio && !value.RequireVideo)) return false;

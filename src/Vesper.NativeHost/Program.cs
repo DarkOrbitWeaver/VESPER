@@ -16,7 +16,7 @@ namespace Vesper.NativeHost;
 /// </summary>
 internal static class Program
 {
-    private const string AppFileName = "VESPER.exe";
+    private static string AppFileName => OperatingSystem.IsWindows() ? "VESPER.exe" : "VESPER";
     private const int MaxInFlight = 16;
     private static readonly TimeSpan LaunchWait = TimeSpan.FromSeconds(12);
     private static readonly TimeSpan RequestLimit = TimeSpan.FromMinutes(6);
@@ -51,7 +51,7 @@ internal static class Program
         // Answered locally: the handshake must not wake the desktop app.
         try
         {
-            await replies.WriteAsync(Serialize(BridgeResponse.Success(sessionId, data: new { mux = true, maxInFlight = MaxInFlight })),
+            await replies.WriteAsync(Serialize(BridgeProtocol.SessionReady(sessionId, MaxInFlight)),
                 CancellationToken.None);
         }
         catch (IOException) { return 0; }   // The browser gave up on the handshake and closed the port.
@@ -329,7 +329,8 @@ internal static class Program
         // The F5 helper lives under src/Vesper.NativeHost/bin/{Debug,Release}.
         // Resolve only the matching desktop build in that same checkout.
         var framework = new DirectoryInfo(AppContext.BaseDirectory);
-        if (framework.Name == "win-x64" && framework.Parent is { } parent) framework = parent;
+        string? rid = framework.Parent?.Name == "net10.0" ? framework.Name : null;
+        if (rid is not null) framework = framework.Parent!;
         var config = framework.Parent;
         var bin = config?.Parent;
         var project = bin?.Parent;
@@ -339,10 +340,10 @@ internal static class Program
             || project?.Name != "Vesper.NativeHost" || source?.Name != "src" || root is null
             || !File.Exists(Path.Combine(root.FullName, "VESPER.csproj")))
             return null;
-        string output = Path.Combine(root.FullName, "bin", config.Name, "net10.0-windows");
+        string output = Path.Combine(root.FullName, "bin", config.Name, "net10.0");
         string app = Path.Combine(output, AppFileName);
         if (File.Exists(app)) return app;
-        app = Path.Combine(output, "win-x64", AppFileName);
+        app = rid is null ? installed : Path.Combine(output, rid, AppFileName);
         return File.Exists(app) ? app : null;
     }
 
@@ -398,7 +399,7 @@ internal static class Program
     private static bool IsRequestId(string? id) =>
         id is { Length: >= 8 and <= 64 } && id.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_');
 
-    private static string Serialize(BridgeResponse response) => JsonSerializer.Serialize(response, BridgeProtocol.Json);
+    private static string Serialize(BridgeResponse response) => BridgeProtocol.Serialize(response);
 
     /// <summary>Frames from concurrent requests must never interleave on Chrome's stdin pipe.</summary>
     private sealed class ReplyWriter(Stream output)

@@ -19,14 +19,14 @@ public sealed record DeclarativeExtractorRule
     public string? UrlPattern { get; init; }
     // Optional exact-record contract. Paths are relative to the selected
     // object; a record must explicitly name the requested URL capture.
-    public IReadOnlyList<string> RecordJsonPaths { get; init; } = [];
-    public IReadOnlyList<string> RecordIdJsonPaths { get; init; } = [];
-    public IReadOnlyList<string> TitleJsonPaths { get; init; } = [];
-    public IReadOnlyList<string> StreamJsonPaths { get; init; } = [];
-    public IReadOnlyList<string> ManifestJsonPaths { get; init; } = [];
-    public IReadOnlyList<string> HtmlStreamRegexes { get; init; } = [];
-    public IReadOnlyList<string> ApiTemplates { get; init; } = [];
-    public IReadOnlyList<string> AllowedCdnDomains { get; init; } = [];
+    public IReadOnlyList<string> RecordJsonPaths { get; set; } = [];
+    public IReadOnlyList<string> RecordIdJsonPaths { get; set; } = [];
+    public IReadOnlyList<string> TitleJsonPaths { get; set; } = [];
+    public IReadOnlyList<string> StreamJsonPaths { get; set; } = [];
+    public IReadOnlyList<string> ManifestJsonPaths { get; set; } = [];
+    public IReadOnlyList<string> HtmlStreamRegexes { get; set; } = [];
+    public IReadOnlyList<string> ApiTemplates { get; set; } = [];
+    public IReadOnlyList<string> AllowedCdnDomains { get; set; } = [];
     public bool RequireOriginHeader { get; init; }
 }
 
@@ -44,18 +44,17 @@ public sealed record DeclarativeRulePack
 /// Hot-updatable, cryptographically verified declarative extractor rule-pack store.
 /// Allows site parser healing out-of-band without shipping a new desktop binary.
 /// </summary>
-public sealed class RulePackStore
+public sealed partial class RulePackStore
 {
     private const int MaxPackBytes = 1024 * 1024;
     private static readonly Lazy<DeclarativeRulePack> Baseline = new(LoadEmbeddedBaseline);
-    private sealed record SignedPack(string PayloadBase64, string SignatureBase64);
+    internal sealed record SignedPack(string PayloadBase64, string SignatureBase64);
 
-    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
-    {
-        ReadCommentHandling = JsonCommentHandling.Skip,
-        AllowTrailingCommas = true,
-        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull
-    };
+    [JsonSourceGenerationOptions(JsonSerializerDefaults.Web, ReadCommentHandling = JsonCommentHandling.Skip,
+        AllowTrailingCommas = true, DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
+    [JsonSerializable(typeof(SignedPack))]
+    [JsonSerializable(typeof(DeclarativeRulePack))]
+    internal sealed partial class PackJson : JsonSerializerContext;
 
     private readonly object _gate = new();
     private DeclarativeRulePack? _active;
@@ -89,7 +88,7 @@ public sealed class RulePackStore
             || json.Length > 2 * MaxPackBytes) return null;
         try
         {
-            var envelope = JsonSerializer.Deserialize<SignedPack>(json, JsonOptions);
+            var envelope = JsonSerializer.Deserialize(json, PackJson.Default.SignedPack);
             if (envelope?.PayloadBase64 is not { Length: > 0 } || envelope.SignatureBase64 is not { Length: 88 })
                 return null;
             byte[] payload = Convert.FromBase64String(envelope.PayloadBase64);
@@ -99,7 +98,7 @@ public sealed class RulePackStore
             if (read != key.Length || ecdsa.KeySize != 256 || payload.Length > MaxPackBytes
                 || !ecdsa.VerifyData(payload, Convert.FromBase64String(envelope.SignatureBase64), HashAlgorithmName.SHA256))
                 return null;
-            var pack = JsonSerializer.Deserialize<DeclarativeRulePack>(payload, JsonOptions);
+            var pack = JsonSerializer.Deserialize(payload, PackJson.Default.DeclarativeRulePack);
             return pack is not null && ValidateRules(pack) ? pack : null;
         }
         catch (Exception ex) when (ex is JsonException or CryptographicException or FormatException
@@ -197,7 +196,7 @@ public sealed class RulePackStore
         if (s is not null)
         {
             using var reader = new StreamReader(s, Encoding.UTF8);
-            var parsed = JsonSerializer.Deserialize<DeclarativeRulePack>(reader.ReadToEnd(), JsonOptions);
+            var parsed = JsonSerializer.Deserialize(reader.ReadToEnd(), PackJson.Default.DeclarativeRulePack);
             if (parsed is not null && ValidateRules(parsed)) return parsed;
         }
         return new DeclarativeRulePack

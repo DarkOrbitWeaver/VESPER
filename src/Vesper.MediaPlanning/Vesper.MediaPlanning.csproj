@@ -9,7 +9,7 @@
     <ProjectReference Include="../Vesper.MediaResolver/Vesper.MediaResolver.csproj" />
     <InternalsVisibleTo Include="VESPER" />
     <InternalsVisibleTo Include="Vesper.Tests" />
-    <InternalsVisibleTo Include="Vesper.Windows.Tests" />
+    <InternalsVisibleTo Include="Vesper.Desktop.Tests" />
     <InternalsVisibleTo Include="Vesper.LiveCheck" />
     <InternalsVisibleTo Include="Vesper.MediaResolver.Benchmarks" />
   </ItemGroup>
