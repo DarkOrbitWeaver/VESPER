@@ -31,6 +31,9 @@ public sealed class DesktopUiTests
             await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.Background);
             var list = window.FindControl<ListBox>("Downloads")!;
             var panel = Assert.Single(list.GetVisualDescendants().OfType<VirtualizingStackPanel>());
+            var header = window.FindControl<Grid>("DownloadColumns")!;
+            var viewport = Assert.Single(list.GetVisualDescendants().OfType<ScrollViewer>());
+            Assert.Equal(viewport.Viewport.Width, header.Bounds.Width, precision: 1);
             Assert.InRange(panel.LastRealizedIndex - panel.FirstRealizedIndex + 1, 1, 32);
             list.ScrollIntoView(1999);
             window.UpdateLayout();

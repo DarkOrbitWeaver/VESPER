@@ -55,6 +55,12 @@ internal sealed partial class MainWindow : Window
         Sort.ItemsSource = new[] { "Newest first", "Name", "Size", "Status" };
         Filter.SelectedIndex = Sort.SelectedIndex = 0;
         Downloads.ContextRequested += OpenRowMenu;
+        Downloads.AddHandler(ScrollViewer.ScrollChangedEvent, (_, e) =>
+        {
+            if (e.Source is not ScrollViewer viewport || viewport.Viewport.Width <= 0) return;
+            double gutter = Math.Max(0, Downloads.Bounds.Width - viewport.Viewport.Width);
+            DownloadColumns.Margin = new Thickness(0, 0, gutter, 0);
+        });
         QueueMenu.ContextRequested += (_, e) => { OpenQueueMenu(); e.Handled = true; };
         SizeChanged += (_, e) => SearchFrame.Width = Math.Max(0, Math.Min(e.NewSize.Width / 2, e.NewSize.Width - 402));
         SearchFrame.Width = 473;

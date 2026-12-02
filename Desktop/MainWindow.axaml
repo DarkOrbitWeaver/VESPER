@@ -149,7 +149,7 @@
 
     <Border Grid.Row="2" Background="{DynamicResource VesperSecondary}"
             BorderBrush="{DynamicResource VesperDivider}" BorderThickness="0,0,0,1">
-      <Grid ColumnDefinitions="48,*,220,154,89,44">
+      <Grid x:Name="DownloadColumns" ColumnDefinitions="48,*,220,154,89,34">
         <CheckBox x:Name="SelectAll" Theme="{StaticResource VesperRowCheck}" Width="32" Height="32"
                   HorizontalAlignment="Center" VerticalAlignment="Center"
                   IsThreeState="True" Click="SelectAllClicked" AutomationProperties.Name="Select all visible downloads" />
@@ -183,7 +183,7 @@
         <ListBox.ItemTemplate>
           <DataTemplate x:DataType="local:DownloadItem">
             <Border Classes="row-face">
-              <Grid Height="{DynamicResource VesperRowHeight}" ColumnDefinitions="48,*,220,154,89,44">
+              <Grid Height="{DynamicResource VesperRowHeight}" ColumnDefinitions="48,*,220,154,89,34">
                 <Border Classes="row-divider" Grid.ColumnSpan="6" Margin="12,0" Height="1" VerticalAlignment="Bottom"
                         Background="{DynamicResource VesperDivider}" IsHitTestVisible="False" />
                 <CheckBox Theme="{StaticResource VesperRowCheck}" Width="32" Height="32" IsChecked="{Binding IsSelected, Mode=TwoWay}"
@@ -221,7 +221,8 @@
                 <TextBlock Grid.Column="4" Text="{Binding Size}" TextTrimming="CharacterEllipsis" FontSize="11.5"
                            VerticalAlignment="Center" HorizontalAlignment="Right" Margin="0,0,15,0" />
                 <Button Grid.Column="5" Classes="quiet row-menu" Click="RowMenuClicked" Padding="0"
-                        AutomationProperties.Name="Open download actions" HorizontalAlignment="Center" VerticalAlignment="Center">
+                        AutomationProperties.Name="Open download actions" Margin="0,0,10,0"
+                        HorizontalAlignment="Right" VerticalAlignment="Center">
                   <local:VesperGlyph Symbol="More" Width="19" Height="19" Ink="{DynamicResource VesperMuted}" />
                 </Button>
               </Grid>
