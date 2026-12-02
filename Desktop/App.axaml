@@ -218,6 +218,7 @@
       </Style>
     </ControlTheme>
     <ControlTheme x:Key="VesperChoiceItem" TargetType="ComboBoxItem">
+      <Setter Property="Background" Value="Transparent" />
       <Setter Property="Padding" Value="9,0" />
       <Setter Property="MinHeight" Value="28" />
       <Setter Property="Cursor" Value="Arrow" />

@@ -226,6 +226,35 @@ public sealed class DesktopUiTests
         finally { window.Close(); }
     }
 
+    [AvaloniaTheory]
+    [InlineData(0)]
+    [InlineData(2)]
+    public async Task Dropdown_options_accept_pointer_input_across_the_row_immediately(int index)
+    {
+        App.ApplyAppearance(new VesperPreferences { Theme = ThemeChoice.Light });
+        var choice = new ComboBox { ItemsSource = new[] { "Extra compact", "Compact", "Comfortable" }, SelectedIndex = 1 };
+        var window = new Window { Content = new StackPanel { Children = { choice } }, Width = 420, Height = 300 };
+        window.Show();
+        try
+        {
+            Click(window, choice, MouseButton.Left);
+            await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.Background);
+            Assert.True(choice.IsDropDownOpen);
+            var option = Assert.IsAssignableFrom<ComboBoxItem>(choice.ContainerFromIndex(index));
+            var top = Assert.IsAssignableFrom<TopLevel>(TopLevel.GetTopLevel(option));
+            var point = option.TranslatePoint(new Point(option.Bounds.Width - 12, option.Bounds.Height / 2), top)!.Value;
+
+            top.MouseMove(point, RawInputModifiers.None);
+            Assert.True(option.IsPointerOver);
+            Assert.Same(App.PaletteBrush("VesperSecondary"), option.Background);
+            top.MouseDown(point, MouseButton.Left, RawInputModifiers.None);
+            top.MouseUp(point, MouseButton.Left, RawInputModifiers.None);
+            Assert.Equal(index, choice.SelectedIndex);
+            Assert.False(choice.IsDropDownOpen);
+        }
+        finally { window.Close(); }
+    }
+
     private static void Click(Window window, Control control, MouseButton button)
     {
         var center = new Point(control.Bounds.Width / 2, control.Bounds.Height / 2);
