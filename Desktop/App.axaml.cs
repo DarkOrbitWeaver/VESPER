@@ -198,6 +198,7 @@ internal sealed partial class App : Application
         var (_, surface, secondary, border, ink, _, green, hover, mutedGreen) =
             (colors[0], colors[1], colors[2], colors[3], colors[4], colors[5], colors[6], colors[7], colors[8]);
         Resources["VesperDivider"] = new SolidColorBrush(preferences.Botanical && !highContrast ? Mix(surface, border, .45) : border);
+        Resources["VesperButtonFace"] = new SolidColorBrush(highContrast ? surface : Mix(surface, secondary, .32));
         Resources["VesperSelection"] = new SolidColorBrush(preferences.Botanical && !highContrast
             ? Mix(surface, mutedGreen, dark ? .17 : .16) : secondary);
         Resources["VesperAudio"] = new SolidColorBrush(highContrast ? ink : Color.Parse(dark ? "#C1AECF" : "#735885"));

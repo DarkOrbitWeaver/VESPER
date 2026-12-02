@@ -12,28 +12,84 @@ internal sealed partial class MainWindow
 {
     private async void AddClicked(object? sender, RoutedEventArgs e) => await AddDownloadAsync();
     private async void SettingsClicked(object? sender, RoutedEventArgs e) => await OpenSettingsAsync();
+    private async void FileDetailsClicked(object? sender, RoutedEventArgs e)
+    {
+        if (sender is Button { DataContext: DownloadItem row }) await OpenDetailsAsync(row);
+    }
+
+    private void PrepareFileDrag(object? sender, PointerPressedEventArgs e)
+    {
+        _fileDrag = null;
+        if (!e.GetCurrentPoint(Downloads).Properties.IsLeftButtonPressed || e.Source is not Control source) return;
+        var cell = source.GetSelfAndVisualAncestors().OfType<Grid>().FirstOrDefault(grid => grid.Classes.Contains("file-cell"));
+        if (cell?.DataContext is DownloadItem { Snapshot: { } job } row && DownloadActionEligibility.CanOpenFile(job))
+            _fileDrag = (row, e.GetPosition(Downloads));
+    }
+
+    private async void StartFileDrag(object? sender, PointerEventArgs e)
+    {
+        if (_fileDrag is not { } drag || !e.GetCurrentPoint(Downloads).Properties.IsLeftButtonPressed) return;
+        var delta = e.GetPosition(Downloads) - drag.Start;
+        if (Math.Abs(delta.X) < 5 && Math.Abs(delta.Y) < 5) return;
+        _fileDrag = null;
+        if (_engine?.Snapshot(drag.Item.Id) is not { FinalPath: { Length: > 0 } path } job
+            || !DownloadActionEligibility.CanOpenFile(job) || _commands is not { } commands) return;
+        var fileCheck = PathSafety.Inspect(path);
+        if (!fileCheck.Exists || fileCheck.IsDirectory) return;
+        e.Handled = true;
+        await commands.Run("Drag download", async () =>
+        {
+            using var file = await StorageProvider.TryGetFileFromPathAsync(path);
+            if (file is null) return;
+            var data = new DataTransfer();
+            data.Add(DataTransferItem.CreateFile(file));
+            await DragDrop.DoDragDropAsync(e, data, DragDropEffects.Copy);
+        });
+    }
+
     private async void RowOpened(object? sender, TappedEventArgs e)
     {
         if (e.Source is Control control
             && control.FindAncestorOfType<Button>(includeSelf: true) is null
-            && control.FindAncestorOfType<CheckBox>(includeSelf: true) is null
-            && control.FindAncestorOfType<ListBoxItem>()?.DataContext is DownloadItem row)
-            await OpenDetailsAsync(row);
+            && control.FindAncestorOfType<ListBoxItem>()?.DataContext is DownloadItem { Snapshot: { } job }
+            && DownloadActionEligibility.CanOpenFile(job) && _commands is { } commands)
+            await commands.Run("Open file", () => commands.OpenAsync(job));
     }
 
     private async void ListKeyDown(object? sender, KeyEventArgs e)
     {
-        if (Downloads.SelectedItem is not DownloadItem row) return;
-        if (e.Key == Key.Enter)
+        if (e.Handled) return;
+        var container = (e.Source as Control)?.FindAncestorOfType<ListBoxItem>(includeSelf: true);
+        var row = container?.DataContext as DownloadItem;
+        if (e.Key is Key.Up or Key.Down or Key.Home or Key.End or Key.PageUp or Key.PageDown)
         {
-            e.Handled = true;
+            int index = container is null ? -1 : Downloads.IndexFromContainer(container);
+            int last = Downloads.ItemCount - 1;
+            if (last < 0) return;
+            int page = Math.Max(1, (int)(Downloads.Bounds.Height / ((container?.Bounds.Height ?? 46) + 1)));
+            int next = e.Key switch
+            {
+                Key.Home => 0,
+                Key.End => last,
+                Key.Up => index - 1,
+                Key.PageUp => index - page,
+                Key.PageDown => index + page,
+                _ => index + 1
+            };
+            next = Math.Clamp(next, 0, last);
+            Downloads.ScrollIntoView(next);
+            Downloads.UpdateLayout();
+            Downloads.ContainerFromIndex(next)?.Focus(NavigationMethod.Directional);
+        }
+        else if (e.Key == Key.Space && row is not null)
+            SetSelected(row, !row.IsSelected);
+        else if (e.Key == Key.Enter && row is not null)
             await OpenDetailsAsync(row);
-        }
-        else if (e.Key == Key.Delete)
-        {
-            e.Handled = true;
+        else if (e.Key == Key.Delete && Selected().Length > 0)
             await RemoveSelectedAsync();
-        }
+        else return;
+
+        e.Handled = true;
     }
 
     private void HandleWindowKeys(object? sender, KeyEventArgs e)
@@ -127,7 +183,7 @@ internal sealed partial class MainWindow
             "Pause" or "Pause all" => (Glyph.Pause, "VesperMuted"),
             "Start now" or "Resume" or "Resume all" or "Resume anyway…" => (Glyph.Play, "VesperMutedGreen"),
             "Start over…" => (Glyph.Refresh, "VesperMutedGreen"),
-            "Stop and keep" or "Verify integrity…" or "Expected SHA-256…" => (Glyph.Check, "VesperMutedGreen"),
+            "Stop and keep" => (Glyph.Check, "VesperMutedGreen"),
             "Copy source URL" => (Glyph.Clipboard, "VesperMuted"),
             "Rename entry…" => (Glyph.Pencil, "VesperMutedGreen"),
             "Remove from list…" => (Glyph.RemoveList, "VesperMutedGreen"),
@@ -151,7 +207,7 @@ internal sealed partial class MainWindow
     {
         if (_engine is not { } engine || _commands is not { } commands) return;
         var container = (e.Source as Control)?.FindAncestorOfType<ListBoxItem>(includeSelf: true);
-        if ((container?.DataContext ?? Downloads.SelectedItem) is not DownloadItem row)
+        if (container?.DataContext is not DownloadItem row)
         {
             OpenQueueMenu();
             e.Handled = true;
@@ -159,7 +215,8 @@ internal sealed partial class MainWindow
         }
         ContextMenu menu = CreateRowMenu(row, engine, commands);
         if (menu.Items.Count == 0) return;
-        menu.Open((Control?)container ?? Downloads);
+        menu.Placement = PlacementMode.Pointer;
+        menu.Open(container);
         e.Handled = true;
     }
 
@@ -204,21 +261,17 @@ internal sealed partial class MainWindow
                     menu.Items.Add(Menu(DownloadActionEligibility.ReplacementLabel(job) + "…", () => commands.RescueAsync(job)));
                 if (job.State == JobState.Suspect) menu.Items.Add(Menu("Resume anyway…", () => commands.ApproveAsync(job)));
                 if (DownloadActionEligibility.CanStartOver(job)) menu.Items.Add(Menu("Start over…", () => commands.RestartAsync(job)));
-                var bandwidth = new MenuItem { Header = "Bandwidth · " + Formatting.RateLimit(job.SpeedLimitBytes), Icon = VesperGlyph.Create(Glyph.Gauge, 15) };
+                var bandwidth = new MenuItem { Header = "Bandwidth · " + Formatting.RateLimit(job.SpeedLimitBytes), Classes = { "submenu" }, Icon = VesperGlyph.Create(Glyph.Gauge, 15) };
                 foreach (int kb in _preferences.BandwidthPresetsKbs.Prepend(0).Distinct().Order())
                     bandwidth.Items.Add(Command(kb == 0 ? "Unlimited" : $"{kb} KB/s", () => engine.SetSpeedLimit(job.Id, kb * 1000L)));
                 bandwidth.Items.Add(Menu("Custom limit…", () => commands.LimitAsync(job)));
                 menu.Items.Add(bandwidth);
-                var priority = new MenuItem { Header = "Priority · " + job.Priority, Icon = VesperGlyph.Create(Glyph.RemoveList, 15) };
+                var priority = new MenuItem { Header = "Priority · " + job.Priority, Classes = { "submenu" }, Icon = VesperGlyph.Create(Glyph.RemoveList, 15) };
                 foreach (JobPriority value in Enum.GetValues<JobPriority>())
                     priority.Items.Add(Command(value.ToString(), () => engine.SetPriority(job.Id, value)));
                 priority.Items.Add(Command("Move to top of queue", () => engine.MoveInQueue(job.Id, QueueMove.Top)));
                 menu.Items.Add(priority);
             }
-            if (job.State == JobState.Completed && !job.FileMissing && job.Kind != JobKind.BrowserFile)
-                menu.Items.Add(Menu("Verify integrity…", () => commands.VerifyAsync(job)));
-            if (job.State != JobState.Completed || !job.FileMissing && job.Kind != JobKind.BrowserFile)
-                menu.Items.Add(Menu("Expected SHA-256…", () => commands.SetChecksumAsync(job)));
             if (job.Kind != JobKind.BrowserFile)
                 menu.Items.Add(Menu("Copy source URL", () => Clipboard?.SetTextAsync(job.SourceUrl) ?? Task.CompletedTask));
             menu.Items.Add(Menu("Rename entry…", () => commands.RenameAsync(job)));
@@ -237,7 +290,7 @@ internal sealed partial class MainWindow
         var menu = new ContextMenu();
         menu.Items.Add(Command("Pause all", engine.PauseAll));
         menu.Items.Add(Command("Resume all", engine.ResumeAll));
-        var rate = new MenuItem { Header = "Queue bandwidth" };
+        var rate = new MenuItem { Header = "Queue bandwidth", Classes = { "submenu" }, Icon = VesperGlyph.Create(Glyph.Gauge, 15) };
         foreach (int kb in _preferences.BandwidthPresetsKbs.Prepend(0).Distinct().Order())
             rate.Items.Add(Menu(kb == 0 ? "Unlimited" : $"{kb} KB/s", () => commands.SetGlobalLimitAsync(kb)));
         menu.Items.Add(rate);

@@ -9,7 +9,7 @@ internal enum Glyph
 {
     None, Plus, Gear, Search, More, Audio, Video, Disc, Archive, Book, File, Check, Warning, Info, Link,
     Pause, Folder, Download, Close, ChevronDown, Play, Refresh, Clock, RemoveList, Storage, Quality,
-    Layers, Sort, Activity, Shield, Gauge, Minimize, Maximize, Restore, Clipboard, Pencil, Trash, Crown, Leaf, QueueAdd, Circle
+    Layers, Sort, Activity, Shield, Gauge, Minimize, Maximize, Restore, Clipboard, Pencil, Trash, Crown, Leaf, QueueAdd, Circle, ChevronRight
 }
 
 internal sealed class VesperGlyph : Control
@@ -68,6 +68,7 @@ internal sealed class VesperGlyph : Control
         Glyph.Folder => "M2 7H9L11 9H22V20H2Z",
         Glyph.Download => "M12 3V16 M7 11L12 16 17 11 M4 20H20",
         Glyph.Close => "M5 5L19 19 M19 5L5 19",
+        Glyph.ChevronRight => "M9 5L16 12L9 19",
         Glyph.ChevronDown => "M6 9L12 15 18 9",
         Glyph.Play => "M8 4L19 12 8 20Z",
         Glyph.Refresh => "M20 9A8 8 0 1 0 20 15 M20 3V9H14",

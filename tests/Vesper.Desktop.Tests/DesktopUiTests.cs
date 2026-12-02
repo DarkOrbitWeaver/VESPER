@@ -5,6 +5,11 @@ using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Headless;
 using Avalonia.Headless.XUnit;
 using Avalonia.Interactivity;
+using Avalonia.Input;
+using Avalonia.Input.Raw;
+using Avalonia.Layout;
+using Avalonia.Media;
+using Avalonia.Controls.Primitives;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using VESPER;
@@ -115,5 +120,123 @@ public sealed class DesktopUiTests
             finally { dialog.Close(); }
         }
         finally { Directory.Delete(directory, recursive: true); }
+    }
+
+    [AvaloniaFact]
+    public async Task Queue_clicks_and_arrow_keys_do_not_check_downloads()
+    {
+        var preferences = new VesperPreferences();
+        App.ApplyAppearance(preferences);
+        var window = new MainWindow(new ClassicDesktopStyleApplicationLifetime(), preferences, null);
+        window.ConfigurePreview(["--rows", "3"]);
+        window.Show();
+        try
+        {
+            await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.Background);
+            var list = window.FindControl<ListBox>("Downloads")!;
+            var container = Assert.IsAssignableFrom<ListBoxItem>(list.ContainerFromIndex(0));
+            var activity = Assert.Single(container.GetVisualDescendants().OfType<TextBlock>(),
+                view => view.Text is "Completed" or "Paused");
+            var check = Assert.Single(container.GetVisualDescendants().OfType<CheckBox>());
+            bool contextRequested = false;
+            list.AddHandler(Control.ContextRequestedEvent,
+                (_, _) => contextRequested = true, RoutingStrategies.Bubble, handledEventsToo: true);
+
+            Click(window, activity, MouseButton.Left);
+            Assert.Empty(list.SelectedItems!);
+            Click(window, activity, MouseButton.Right);
+            Assert.True(contextRequested);
+            Assert.Empty(list.SelectedItems!);
+            Click(window, check, MouseButton.Left);
+            Assert.Single(list.SelectedItems!);
+            Click(window, activity, MouseButton.Left);
+            PressKey(window, Key.Down);
+            Assert.True(list.ContainerFromIndex(1)!.IsFocused);
+            Assert.Single(list.SelectedItems!);
+            PressKey(window, Key.Space);
+            Assert.Equal(2, list.SelectedItems!.Count);
+        }
+        finally
+        {
+            window.Release();
+            window.Close();
+        }
+    }
+
+    [AvaloniaFact]
+    public async Task Add_download_centers_single_links_and_switches_the_inline_action()
+    {
+        var preferences = new VesperPreferences();
+        App.ApplyAppearance(preferences);
+        var dialog = new AddDownloadDialog(preferences, "https://example.com/forest.zip");
+        dialog.Show();
+        try
+        {
+            var input = Assert.Single(dialog.GetVisualDescendants().OfType<TextBox>(), item => item.Name == "downloadLinks");
+            Assert.Equal(VerticalAlignment.Center, input.VerticalContentAlignment);
+            Assert.Equal(43, Assert.IsType<Border>(input.Parent!.Parent).Height);
+            var inlineAction = Assert.Single(dialog.GetVisualDescendants().OfType<Button>(),
+                button => AutomationProperties.GetName(button) == "Clear links");
+            Assert.Same(input.Parent, inlineAction.Parent);
+            Click(dialog, inlineAction, MouseButton.Left);
+            await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.Background);
+            Assert.True(string.IsNullOrEmpty(input.Text));
+            Assert.Equal("Paste link from clipboard", AutomationProperties.GetName(inlineAction));
+            var multiple = Assert.Single(dialog.GetVisualDescendants().OfType<Button>(), button => Equals(button.Content, "Multiple links"));
+            Click(dialog, multiple, MouseButton.Left);
+            Assert.True(input.AcceptsReturn);
+            Assert.Equal(VerticalAlignment.Top, input.VerticalContentAlignment);
+        }
+        finally { dialog.Close(); }
+    }
+
+    [AvaloniaFact]
+    public async Task Dropdown_and_submenu_use_the_botanical_palette()
+    {
+        App.ApplyAppearance(new VesperPreferences { Theme = ThemeChoice.Light });
+        var choice = new ComboBox { ItemsSource = new[] { "All", "Paused", "Completed" }, SelectedIndex = 0 };
+        var launcher = new Button { Content = "Menu" };
+        var choices = new StackPanel { Children = { choice, launcher } };
+        var window = new Window { Content = choices, Width = 420, Height = 300 };
+        window.Show();
+        try
+        {
+            Click(window, choice, MouseButton.Left);
+            await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.Background);
+            Assert.True(choice.IsDropDownOpen);
+            var popup = Assert.Single(choice.GetVisualDescendants().OfType<Popup>());
+            var frame = Assert.IsType<Border>(popup.Child);
+            Assert.Same(App.PaletteBrush("VesperSurface"), frame.Background);
+            var firstChoice = Assert.IsAssignableFrom<ComboBoxItem>(choice.ContainerFromIndex(0));
+            Assert.Same(App.PaletteBrush("VesperSelection"), firstChoice.Background);
+            choice.IsDropDownOpen = false;
+
+            var item = new MenuItem { Header = "Bandwidth", Classes = { "submenu" } };
+            item.Items.Add(new MenuItem { Header = "Unlimited" });
+            var menu = new ContextMenu();
+            menu.Items.Add(item);
+            menu.Open(launcher);
+            item.IsSubMenuOpen = true;
+            await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.Background);
+            var submenu = Assert.Single(item.GetVisualDescendants().OfType<Popup>());
+            Assert.True(submenu.IsOpen);
+            Assert.Same(App.PaletteBrush("VesperSurface"), Assert.IsType<Border>(submenu.Child).Background);
+            menu.Close();
+        }
+        finally { window.Close(); }
+    }
+
+    private static void Click(Window window, Control control, MouseButton button)
+    {
+        var center = new Point(control.Bounds.Width / 2, control.Bounds.Height / 2);
+        Point point = control.TranslatePoint(center, window)!.Value;
+        window.MouseDown(point, button, RawInputModifiers.None);
+        window.MouseUp(point, button, RawInputModifiers.None);
+    }
+
+    private static void PressKey(Window window, Key key)
+    {
+        window.KeyPress(key, RawInputModifiers.None, PhysicalKey.None, "");
+        window.KeyRelease(key, RawInputModifiers.None, PhysicalKey.None, "");
     }
 }

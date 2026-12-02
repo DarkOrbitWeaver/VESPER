@@ -134,13 +134,6 @@ internal sealed class DownloadCommands(Window owner, DownloadEngine engine, Vesp
         await Dialogs.Message(owner, "Verify integrity", result.Message);
     }
 
-    internal async Task SetChecksumAsync(JobSnapshot job)
-    {
-        if (await Dialogs.Prompt(owner, "Expected checksum", "Enter the SHA-256 from a trusted source.", "", "Save") is { } checksum
-            && !engine.SetExpectedSha256(job.Id, checksum.Trim()))
-            await Dialogs.Message(owner, "Expected checksum", "Enter a valid SHA-256 checksum.");
-    }
-
     internal async Task RenameAsync(JobSnapshot job)
     {
         if (await Dialogs.Prompt(owner, "Rename entry", job.State == JobState.Completed

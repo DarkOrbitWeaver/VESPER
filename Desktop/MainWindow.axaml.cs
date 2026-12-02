@@ -36,6 +36,7 @@ internal sealed partial class MainWindow : Window
     private int _released;
     private string? _lastClipboard;
     private Action? _noticeAction;
+    private (DownloadItem Item, Point Start)? _fileDrag;
     private VesperDialog? _completionPrompt;
     private readonly DispatcherTimer _diskForecastTimer = new() { Interval = TimeSpan.FromMinutes(1) };
     private Dictionary<string, long?> _availableDiskSpace = new(StringComparer.OrdinalIgnoreCase);
@@ -55,6 +56,9 @@ internal sealed partial class MainWindow : Window
         Sort.ItemsSource = new[] { "Newest first", "Name", "Size", "Status" };
         Filter.SelectedIndex = Sort.SelectedIndex = 0;
         Downloads.ContextRequested += OpenRowMenu;
+        Downloads.AddHandler(PointerPressedEvent, PrepareFileDrag, RoutingStrategies.Tunnel);
+        Downloads.AddHandler(PointerMovedEvent, StartFileDrag, RoutingStrategies.Tunnel);
+        Downloads.AddHandler(PointerReleasedEvent, (_, _) => _fileDrag = null, RoutingStrategies.Tunnel);
         Downloads.AddHandler(ScrollViewer.ScrollChangedEvent, (_, e) =>
         {
             if (e.Source is not ScrollViewer viewport || viewport.Viewport.Width <= 0) return;
@@ -363,14 +367,14 @@ internal sealed partial class MainWindow : Window
     {
         if (item.Status == JobStatus.Completed && _preferences.NotifyOnFinish)
         {
-            Notify("Download finished", item.Name, "Details", () => { ShowFromTray(); Reveal(item.Id); });
+            Notify("Download finished", item.Name, "Details", () => ShowNoticeDetails(item), Glyph.Check);
             if (!IsActiveWindow()) DesktopPlatform.SendNotification("Download finished", item.Name);
             if (_preferences.PlayCompletionSound) DesktopPlatform.PlayCompletionSound();
             if (_preferences.FlashTaskbarOnCompletion && IsVisible && !IsActiveWindow()) DesktopPlatform.RequestAttention(this);
         }
         else if (item.Status is JobStatus.NeedsLink or JobStatus.NeedsAttention or JobStatus.Failed or JobStatus.Suspect)
         {
-            Notify(item.StatusText, item.Name, "Details", () => { ShowFromTray(); Reveal(item.Id); });
+            Notify(item.StatusText, item.Name, "Details", () => ShowNoticeDetails(item), Glyph.Warning);
             if (_preferences.NotifyOnFinish && !IsActiveWindow()) DesktopPlatform.SendNotification(item.StatusText, item.Name);
         }
     }
@@ -604,13 +608,24 @@ internal sealed partial class MainWindow : Window
         if (!_exiting) UpdateSummary();
     }
 
-    internal void Notify(string title, string detail, string? actionLabel = null, Action? action = null)
+    internal void Notify(string title, string detail, string? actionLabel = null, Action? action = null, Glyph symbol = Glyph.Info)
     {
-        NoticeText.Text = title + "  ·  " + detail;
+        NoticeIcon.Symbol = symbol;
+        NoticeTitle.Text = title;
+        NoticeText.Text = detail;
+        ToolTip.SetTip(NoticeText, detail);
         NoticePanel.IsVisible = true;
         NoticeAction.Content = actionLabel;
         NoticeAction.IsVisible = action is not null;
         _noticeAction = action;
+    }
+
+    private void ShowNoticeDetails(DownloadItem item)
+    {
+        NoticePanel.IsVisible = false;
+        ShowFromTray();
+        Reveal(item.Id);
+        _ = OpenDetailsAsync(item);
     }
 
     private void Reveal(Guid id)
@@ -621,8 +636,9 @@ internal sealed partial class MainWindow : Window
         int index = Array.IndexOf(Downloads.ItemsSource as DownloadItem[] ?? [], row);
         if (index >= 0)
         {
-            Downloads.SelectedItem = row;
             Downloads.ScrollIntoView(row);
+            Downloads.UpdateLayout();
+            Downloads.ContainerFromIndex(index)?.Focus();
         }
     }
 

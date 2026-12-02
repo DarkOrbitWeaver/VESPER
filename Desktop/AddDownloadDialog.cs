@@ -2,7 +2,11 @@ using Avalonia;
 using Avalonia.Automation;
 using Avalonia.Layout;
 using Avalonia.Controls;
+using Avalonia.Input;
 using Avalonia.Input.Platform;
+using Avalonia.Interactivity;
+using Avalonia.Markup.Xaml.MarkupExtensions;
+using Avalonia.Media;
 using Vesper.Engine;
 using static VESPER.Dialogs;
 
@@ -15,7 +19,12 @@ internal sealed class AddDownloadDialog : VesperDialog
     private readonly VesperPreferences _preferences;
     private readonly TextBox _links;
     private readonly TextBox _destination;
+    private readonly StackPanel _destinationPanel;
+    private readonly VesperGlyph _destinationChevron;
     private readonly TextBlock _status;
+    private readonly Border _linkFrame;
+    private readonly Button _linkAction;
+    private readonly VesperGlyph _linkActionIcon;
     private readonly Button _multiple;
     private readonly Button _discover;
     private readonly Button _queue;
@@ -44,8 +53,9 @@ internal sealed class AddDownloadDialog : VesperDialog
             Watermark = "Paste a download link…",
             AcceptsReturn = false,
             TextWrapping = Avalonia.Media.TextWrapping.NoWrap,
-            MinHeight = 38,
-            MaxHeight = 140
+            MinHeight = 0,
+            Padding = new Thickness(11, 0, 5, 0),
+            Classes = { "framed" }
         };
         AutomationProperties.SetName(_links, "Download link");
         _multiple = Button("Multiple links", ToggleMultipleLinks);
@@ -58,44 +68,96 @@ internal sealed class AddDownloadDialog : VesperDialog
         Grid.SetColumn(_multiple, 1);
         linkLabel.Children.Add(_multiple);
         Body.Children.Add(linkLabel);
-        Body.Children.Add(_links);
-        var paste = AsyncButton("Paste", PasteAsync);
-        var clear = Button("Clear", () => _links.Clear());
-        Body.Children.Add(Row(paste, clear));
+        _linkActionIcon = VesperGlyph.Create(Glyph.Clipboard, 17);
+        _linkAction = AsyncButton("Paste link", async () =>
+        {
+            if (string.IsNullOrEmpty(_links.Text)) await PasteAsync();
+            else _links.Clear();
+            _links.Focus();
+        });
+        _linkAction.Content = _linkActionIcon;
+        _linkAction.Classes.Add("quiet");
+        _linkAction.Classes.Add("field-action");
+        _linkAction.Margin = new Thickness(0, 5, 6, 0);
+        _linkAction.VerticalAlignment = VerticalAlignment.Top;
+        var linkEditor = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto") };
+        linkEditor.Children.Add(_links);
+        Grid.SetColumn(_linkAction, 1);
+        linkEditor.Children.Add(_linkAction);
+        _linkFrame = new Border
+        {
+            Classes = { "input-frame" }, Height = 43, CornerRadius = new CornerRadius(6),
+            BorderThickness = new Thickness(1), Child = linkEditor
+        };
+        _linkFrame[!Border.BorderBrushProperty] = new DynamicResourceExtension("VesperBorder");
+        _linkFrame[!Border.BackgroundProperty] = new DynamicResourceExtension("VesperSurface");
+        Body.Children.Add(_linkFrame);
 
-        Body.Children.Add(Text("Save to", true));
-        _destination = new TextBox { Name = "destinationFolder", Text = _preferences.DefaultFolder, MinHeight = 36 };
+        _status = Text("Enter a link to continue.", true);
+        _status.FontSize = 11.5;
+        _discover = Button("Find media", () => _ = DiscoverAsync());
+        _discover.Classes.Add("link");
+        var detection = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), ColumnSpacing = 10 };
+        _status.VerticalAlignment = VerticalAlignment.Center;
+        detection.Children.Add(_status);
+        Grid.SetColumn(_discover, 1);
+        detection.Children.Add(_discover);
+        Body.Children.Add(detection);
+
+        var path = new TextBlock { TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center };
+        path.Classes.Add("muted");
+        _destinationPanel = new StackPanel { IsVisible = false, Spacing = 7 };
+        _destinationChevron = VesperGlyph.Create(Glyph.ChevronDown, 17);
+        var destinationButton = Button("Save to", () => ShowDestinationEditor(!_destinationPanel.IsVisible));
+        destinationButton.HorizontalContentAlignment = HorizontalAlignment.Stretch;
+        destinationButton.Name = "saveToToggle";
+        AutomationProperties.SetName(destinationButton, "Choose download destination");
+        var destinationSummary = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,Auto,*,Auto"), ColumnSpacing = 8 };
+        destinationSummary.Children.Add(VesperGlyph.Create(Glyph.Folder, 16, "VesperAmber"));
+        var saveLabel = Text("Save to");
+        saveLabel.VerticalAlignment = VerticalAlignment.Center;
+        Grid.SetColumn(saveLabel, 1);
+        destinationSummary.Children.Add(saveLabel);
+        Grid.SetColumn(path, 2);
+        destinationSummary.Children.Add(path);
+        Grid.SetColumn(_destinationChevron, 3);
+        destinationSummary.Children.Add(_destinationChevron);
+        destinationButton.Content = destinationSummary;
+        Body.Children.Add(destinationButton);
+
+        _destination = new TextBox { Name = "destinationFolder", Text = _preferences.DefaultFolder, MinHeight = 34 };
         AutomationProperties.SetName(_destination, "Download destination folder");
+        void ShowDestination()
+        {
+            string folder = _destination.Text ?? "";
+            path.Text = folder.Length > 54 ? "…" + folder[^53..] : folder;
+            ToolTip.SetTip(destinationButton, folder);
+        }
         _destination.TextChanged += (_, _) =>
         {
             if (!_suggestingDestination) _destinationChosen = true;
+            ShowDestination();
         };
-        var destinationRow = new Grid
-        {
-            ColumnDefinitions = new ColumnDefinitions
-            {
-                new(new GridLength(1, GridUnitType.Star)), new(GridLength.Auto)
-            },
-            ColumnSpacing = 8
-        };
+        ShowDestination();
+        _destinationPanel.Children.Add(Text("Folder for this download", true));
+        var destinationRow = new Grid { ColumnDefinitions = new ColumnDefinitions("*,Auto"), ColumnSpacing = 8 };
         destinationRow.Children.Add(_destination);
         var browse = AsyncButton("Browse…", ChooseDestinationAsync);
         Grid.SetColumn(browse, 1);
         destinationRow.Children.Add(browse);
-        Body.Children.Add(destinationRow);
-        Body.Children.Add(Button("Use default folder", () =>
+        _destinationPanel.Children.Add(destinationRow);
+        var reset = Button("Use default folder", () =>
         {
             _destinationChosen = true;
             _destination.Text = _preferences.DefaultFolder;
-        }));
-
-        _status = Text("Enter a link to continue.", true);
-        Body.Children.Add(_status);
+        });
+        reset.Classes.Add("link");
+        reset.HorizontalAlignment = HorizontalAlignment.Left;
+        _destinationPanel.Children.Add(reset);
+        Body.Children.Add(_destinationPanel);
 
         Footer.Children.Add(CancelButton());
-        _discover = Button("Find media…", () => _ = DiscoverAsync());
-        Footer.Children.Add(_discover);
-        Footer.Children.Add(_queue = Button("Queue", () => Accept(true)));
+        Footer.Children.Add(_queue = Button("Add to queue", () => Accept(true)));
         Footer.Children.Add(_download = Button("Download", () => Accept(false), true));
         _download.IsDefault = true;
 
@@ -106,15 +168,23 @@ internal sealed class AddDownloadDialog : VesperDialog
             ApplySiteFolderSuggestion();
             InspectLinks();
         };
+        _links.AddHandler(KeyDownEvent, OnLinkKeyDown, RoutingStrategies.Tunnel);
         Opened += async (_, _) =>
         {
-            if (string.IsNullOrWhiteSpace(_links.Text) && await ReadClipboardAsync() is { } clipboard)
+            if (string.IsNullOrWhiteSpace(_links.Text) && await ReadClipboardAsync() is { } clipboard
+                && string.IsNullOrWhiteSpace(_links.Text))
                 SetLinkTextIfUseful(clipboard);
             _links.Focus();
             InspectLinks();
         };
         ApplySiteFolderSuggestion();
         InspectLinks();
+    }
+
+    private void ShowDestinationEditor(bool visible)
+    {
+        _destinationPanel.IsVisible = visible;
+        _destinationChevron.RenderTransform = visible ? new RotateTransform(180) : null;
     }
 
     private string[] Lines() => (_links.Text ?? "").Split(['\r', '\n'],
@@ -131,17 +201,30 @@ internal sealed class AddDownloadDialog : VesperDialog
             }
             _multipleLinks = false;
             _links.AcceptsReturn = false;
-            _links.MinHeight = 38;
+            _linkFrame.Height = 43;
+            _links.Padding = new Thickness(11, 0, 5, 0);
+            _links.VerticalContentAlignment = VerticalAlignment.Center;
             _multiple.Content = "Multiple links";
         }
         else
         {
             _multipleLinks = true;
             _links.AcceptsReturn = true;
-            _links.MinHeight = 102;
+            _linkFrame.Height = 102;
+            _links.Padding = new Thickness(11, 8, 5, 8);
+            _links.VerticalContentAlignment = VerticalAlignment.Top;
             _multiple.Content = "Single link";
         }
         InspectLinks();
+    }
+
+    private async void OnLinkKeyDown(object? sender, KeyEventArgs e)
+    {
+        if (_multipleLinks || e.Key != Key.V || !e.KeyModifiers.HasFlag(KeyModifiers.Control)) return;
+        e.Handled = true;
+        if (await ReadClipboardAsync() is not { } text || !IsVisible) return;
+        if (text.AsSpan().ContainsAny('\r', '\n')) ToggleMultipleLinks();
+        _links.SelectedText = text;
     }
 
     private async Task PasteAsync()
@@ -246,6 +329,11 @@ internal sealed class AddDownloadDialog : VesperDialog
         bool direct = valid && !hasMedia && parsed.All(IsDirectFileLink);
         bool canDiscover = valid && (hasMedia || parsed.Length == 1);
         _discover.IsVisible = canDiscover;
+        bool hasText = !string.IsNullOrEmpty(_links.Text);
+        _linkActionIcon.Symbol = hasText ? Glyph.Close : Glyph.Clipboard;
+        string actionName = hasText ? "Clear links" : "Paste link from clipboard";
+        AutomationProperties.SetName(_linkAction, actionName);
+        ToolTip.SetTip(_linkAction, actionName);
         _queue.IsVisible = _download.IsVisible = direct;
         _queue.IsEnabled = _download.IsEnabled = direct;
 
@@ -259,7 +347,7 @@ internal sealed class AddDownloadDialog : VesperDialog
             _status.Text = fileCount == 0
                 ? $"{mediaCount} media source{(mediaCount == 1 ? "" : "s")} ready to inspect."
                 : $"{mediaCount} media source{(mediaCount == 1 ? "" : "s")} and {fileCount} direct file link{(fileCount == 1 ? "" : "s")}.";
-            _discover.Content = "Find media…";
+            _discover.Content = "Find media";
         }
         else if (parsed.Length > 1)
         {
@@ -347,6 +435,7 @@ internal sealed class AddDownloadDialog : VesperDialog
         if (!PathSafety.TryGetFullPath(_destination.Text, out destination, out string problem))
         {
             _status.Text = problem;
+            ShowDestinationEditor(true);
             _destination.Focus();
             return false;
         }
@@ -354,6 +443,7 @@ internal sealed class AddDownloadDialog : VesperDialog
             && !problem.Contains("does not exist", StringComparison.OrdinalIgnoreCase))
         {
             _status.Text = problem;
+            ShowDestinationEditor(true);
             _destination.Focus();
             return false;
         }

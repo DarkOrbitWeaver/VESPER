@@ -204,7 +204,8 @@ internal sealed class DownloadDetailsDialog : VesperDialog
         AddDivider(new Thickness(0, 8, 0, 9));
         foreach ((string key, string value) in Fields()) AddField(key, value);
 
-        if (_job.MediaExpiresAt is not null)
+        bool canVerify = DownloadActionEligibility.CanOpenFile(_job);
+        if (_job.MediaExpiresAt is not null || canVerify || _showDiagnostics)
         {
             var details = new Button
             {
@@ -219,6 +220,13 @@ internal sealed class DownloadDetailsDialog : VesperDialog
             details.Click += (_, _) => { _showDiagnostics = !_showDiagnostics; Build(); };
             AutomationProperties.SetName(details, _showDiagnostics ? "Hide technical details" : "Show technical details");
             _content.Children.Add(details);
+            if (_showDiagnostics && canVerify)
+            {
+                var verify = CreateActionButton("Verify integrity", false,
+                    () => _commands.Run("Verify integrity", () => _commands.VerifyAsync(_job)));
+                verify.HorizontalAlignment = HorizontalAlignment.Left;
+                _content.Children.Add(verify);
+            }
         }
 
         BuildFooter();

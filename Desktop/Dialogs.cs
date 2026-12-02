@@ -47,6 +47,21 @@ internal static class Dialogs
         return button;
     }
 
+    internal static Button WithIcon(Button button, Glyph icon)
+    {
+        if (button.Content is string text)
+        {
+            TextBlock caption = Text(text);
+            caption.TextWrapping = TextWrapping.NoWrap;
+            caption.VerticalAlignment = VerticalAlignment.Center;
+            string ink = button.Classes.Contains("primary") ? "VesperActionInk"
+                : icon == Glyph.Trash ? "VesperRed" : "VesperMutedGreen";
+            button.Content = Row(VesperGlyph.Create(icon, 16, ink), caption);
+            AutomationProperties.SetName(button, text);
+        }
+        return button;
+    }
+
     internal static StackPanel Row(params Control[] controls)
     {
         var panel = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
@@ -100,8 +115,10 @@ internal static class Dialogs
 
     internal static async Task Message(Window owner, string title, string detail)
     {
-        var dialog = new VesperDialog(title);
-        dialog.Body.Children.Add(Text(detail));
+        var dialog = new VesperDialog(title) { Height = double.NaN, SizeToContent = SizeToContent.Height, MaxHeight = 560 };
+        var message = Text(detail);
+        message.TextWrapping = TextWrapping.Wrap;
+        dialog.Body.Children.Add(message);
         dialog.Footer.Children.Add(Button("Close", () => dialog.Close(), true));
         await Show<object?>(dialog, owner);
     }

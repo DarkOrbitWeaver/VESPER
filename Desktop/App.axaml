@@ -4,7 +4,7 @@
              x:Class="VESPER.App">
   <Application.Resources>
     <ControlTheme x:Key="VesperButton" TargetType="Button">
-      <Setter Property="Background" Value="{DynamicResource VesperSurface}" />
+      <Setter Property="Background" Value="{DynamicResource VesperButtonFace}" />
       <Setter Property="Foreground" Value="{DynamicResource VesperInk}" />
       <Setter Property="BorderBrush" Value="{DynamicResource VesperBorder}" />
       <Setter Property="BorderThickness" Value="1" />
@@ -15,7 +15,7 @@
       <Setter Property="FontWeight" Value="Normal" />
       <Setter Property="HorizontalContentAlignment" Value="Center" />
       <Setter Property="VerticalContentAlignment" Value="Center" />
-      <Setter Property="Cursor" Value="Hand" />
+      <Setter Property="Cursor" Value="Arrow" />
       <Setter Property="Template">
         <ControlTemplate>
           <Grid>
@@ -74,6 +74,28 @@
       <Style Selector="^.quiet /template/ Border#Highlight, ^.link /template/ Border#Highlight">
         <Setter Property="IsVisible" Value="False" />
       </Style>
+      <Style Selector="^.file-details">
+        <Setter Property="Width" Value="31" />
+        <Setter Property="Height" Value="31" />
+        <Setter Property="MinHeight" Value="0" />
+        <Setter Property="Padding" Value="0" />
+        <Setter Property="BorderBrush" Value="Transparent" />
+        <Setter Property="Background" Value="{DynamicResource VesperSecondary}" />
+        <Setter Property="Cursor" Value="Hand" />
+      </Style>
+      <Style Selector="^.file-details:pointerover">
+        <Setter Property="BorderBrush" Value="{DynamicResource VesperMutedGreen}" />
+        <Setter Property="Background" Value="{DynamicResource VesperSelection}" />
+      </Style>
+      <Style Selector="^.file-details /template/ Border#Highlight">
+        <Setter Property="IsVisible" Value="False" />
+      </Style>
+      <Style Selector="^.field-action">
+        <Setter Property="Padding" Value="0" />
+        <Setter Property="Width" Value="30" />
+        <Setter Property="Height" Value="28" />
+        <Setter Property="MinHeight" Value="0" />
+      </Style>
       <Style Selector="^.dialog-close">
         <Setter Property="Padding" Value="0" />
         <Setter Property="Width" Value="30" />
@@ -81,6 +103,7 @@
         <Setter Property="MinHeight" Value="28" />
       </Style>
       <Style Selector="^.link">
+        <Setter Property="Cursor" Value="Hand" />
         <Setter Property="Padding" Value="0" />
         <Setter Property="MinHeight" Value="24" />
         <Setter Property="HorizontalContentAlignment" Value="Left" />
@@ -107,7 +130,7 @@
     <ControlTheme x:Key="VesperRowCheck" TargetType="CheckBox">
       <Setter Property="HorizontalContentAlignment" Value="Center" />
       <Setter Property="VerticalContentAlignment" Value="Center" />
-      <Setter Property="Cursor" Value="Hand" />
+      <Setter Property="Cursor" Value="Arrow" />
       <Setter Property="Template">
         <ControlTemplate>
           <Grid Background="Transparent" ColumnDefinitions="Auto,*">
@@ -126,6 +149,9 @@
           </Grid>
         </ControlTemplate>
       </Setter>
+      <Style Selector="^.check-only">
+        <Setter Property="Cursor" Value="Hand" />
+      </Style>
       <Style Selector="^.check-only /template/ Grid#CheckLayout">
         <Setter Property="Grid.ColumnSpan" Value="2" />
         <Setter Property="HorizontalAlignment" Value="Center" />
@@ -154,6 +180,95 @@
       </Style>
       <Style Selector="^:pointerover /template/ Border#CheckFace">
         <Setter Property="BorderBrush" Value="{DynamicResource VesperInk}" />
+      </Style>
+    </ControlTheme>
+    <ControlTheme x:Key="VesperChoice" TargetType="ComboBox">
+      <Setter Property="Cursor" Value="Arrow" />
+      <Setter Property="Template">
+        <ControlTemplate>
+          <Panel>
+            <Border x:Name="ChoiceFace" Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
+                    BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="{TemplateBinding CornerRadius}">
+              <Grid ColumnDefinitions="*,26">
+                <ContentPresenter Content="{TemplateBinding SelectionBoxItem}" ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}"
+                                  Margin="{TemplateBinding Padding}" VerticalAlignment="Center" IsHitTestVisible="False" />
+                <local:VesperGlyph Grid.Column="1" Symbol="ChevronDown" Ink="{DynamicResource VesperMutedGreen}"
+                                  Width="15" Height="15" HorizontalAlignment="Center" VerticalAlignment="Center" />
+              </Grid>
+            </Border>
+            <Popup x:Name="PART_Popup" Placement="Bottom" VerticalOffset="2" IsLightDismissEnabled="True"
+                   IsOpen="{TemplateBinding IsDropDownOpen, Mode=TwoWay}"
+                   MinWidth="{Binding Bounds.Width, RelativeSource={RelativeSource TemplatedParent}}">
+              <Border Background="{DynamicResource VesperSurface}" BorderBrush="{DynamicResource VesperBorder}"
+                      BorderThickness="1" CornerRadius="6" Padding="3">
+                <ScrollViewer MaxHeight="{TemplateBinding MaxDropDownHeight}" HorizontalScrollBarVisibility="Disabled">
+                  <ItemsPresenter x:Name="PART_ItemsPresenter" ItemsPanel="{TemplateBinding ItemsPanel}" />
+                </ScrollViewer>
+              </Border>
+            </Popup>
+          </Panel>
+        </ControlTemplate>
+      </Setter>
+      <Style Selector="^:pointerover /template/ Border#ChoiceFace, ^:dropdownopen /template/ Border#ChoiceFace, ^:focus-visible /template/ Border#ChoiceFace">
+        <Setter Property="BorderBrush" Value="{DynamicResource VesperMutedGreen}" />
+      </Style>
+      <Style Selector="^:disabled">
+        <Setter Property="Foreground" Value="{DynamicResource VesperMuted}" />
+        <Setter Property="Background" Value="{DynamicResource VesperBack}" />
+      </Style>
+    </ControlTheme>
+    <ControlTheme x:Key="VesperChoiceItem" TargetType="ComboBoxItem">
+      <Setter Property="Padding" Value="9,0" />
+      <Setter Property="MinHeight" Value="28" />
+      <Setter Property="Cursor" Value="Arrow" />
+      <Setter Property="Template">
+        <ControlTemplate>
+          <ContentPresenter x:Name="PART_ContentPresenter" Padding="{TemplateBinding Padding}" CornerRadius="4"
+                            Content="{TemplateBinding Content}" ContentTemplate="{TemplateBinding ContentTemplate}"
+                            VerticalContentAlignment="Center" Background="{TemplateBinding Background}" />
+        </ControlTemplate>
+      </Setter>
+      <Style Selector="^:selected">
+        <Setter Property="Background" Value="{DynamicResource VesperSelection}" />
+      </Style>
+      <Style Selector="^:pointerover, ^:focus-visible">
+        <Setter Property="Background" Value="{DynamicResource VesperSecondary}" />
+      </Style>
+    </ControlTheme>
+    <ControlTheme x:Key="VesperMenuItem" TargetType="MenuItem">
+      <Setter Property="Template">
+        <ControlTemplate>
+          <Panel>
+            <Border x:Name="MenuFace" Background="Transparent" CornerRadius="5" Padding="{TemplateBinding Padding}">
+              <Grid ColumnDefinitions="18,*,Auto" ColumnSpacing="9">
+                <ContentPresenter Content="{TemplateBinding Icon}" VerticalAlignment="Center"
+                                  HorizontalContentAlignment="Left" />
+                <ContentPresenter Grid.Column="1" Content="{TemplateBinding Header}" ContentTemplate="{TemplateBinding HeaderTemplate}"
+                                  RecognizesAccessKey="True" VerticalAlignment="Center" />
+                <local:VesperGlyph x:Name="SubmenuArrow" Grid.Column="2" IsVisible="False" Symbol="ChevronRight"
+                                  Width="14" Height="14" Ink="{DynamicResource VesperMutedGreen}" VerticalAlignment="Center" />
+              </Grid>
+            </Border>
+            <Popup x:Name="PART_Popup" Placement="Right" HorizontalOffset="-2"
+                   IsOpen="{TemplateBinding IsSubMenuOpen, Mode=TwoWay}">
+              <Border Background="{DynamicResource VesperSurface}" BorderBrush="{DynamicResource VesperBorder}"
+                      BorderThickness="1" CornerRadius="8" Padding="4" MinWidth="135">
+                <ScrollViewer MaxHeight="470" HorizontalScrollBarVisibility="Disabled">
+                  <ItemsPresenter x:Name="PART_ItemsPresenter" ItemsPanel="{TemplateBinding ItemsPanel}" />
+                </ScrollViewer>
+              </Border>
+            </Popup>
+          </Panel>
+        </ControlTemplate>
+      </Setter>
+      <Style Selector="^:selected /template/ Border#MenuFace, ^:pointerover /template/ Border#MenuFace, ^:submenuopen /template/ Border#MenuFace">
+        <Setter Property="Background" Value="{DynamicResource VesperSelection}" />
+      </Style>
+      <Style Selector="^.submenu /template/ local|VesperGlyph#SubmenuArrow">
+        <Setter Property="IsVisible" Value="True" />
+      </Style>
+      <Style Selector="^:disabled">
+        <Setter Property="Foreground" Value="{DynamicResource VesperMuted}" />
       </Style>
     </ControlTheme>
   </Application.Resources>
@@ -195,6 +310,8 @@
       </Setter>
     </Style>
     <Style Selector="MenuItem">
+      <Setter Property="Theme" Value="{StaticResource VesperMenuItem}" />
+      <Setter Property="Cursor" Value="Arrow" />
       <Setter Property="FontFamily" Value="{DynamicResource VesperUIFont}" />
       <Setter Property="Foreground" Value="{DynamicResource VesperInk}" />
       <Setter Property="Background" Value="{DynamicResource VesperSurface}" />
@@ -204,16 +321,14 @@
       <Setter Property="Padding" Value="8,0,12,0" />
       <Setter Property="CornerRadius" Value="5" />
     </Style>
-    <Style Selector="MenuItem:pointerover /template/ ContentPresenter, MenuItem:selected /template/ ContentPresenter">
-      <Setter Property="Background" Value="{DynamicResource VesperSelection}" />
-      <Setter Property="Foreground" Value="{DynamicResource VesperInk}" />
-    </Style>
     <Style Selector="ContextMenu Separator">
       <Setter Property="Background" Value="{DynamicResource VesperDivider}" />
       <Setter Property="Height" Value="1" />
       <Setter Property="Margin" Value="5,4" />
     </Style>
     <Style Selector="ComboBox">
+      <Setter Property="Theme" Value="{StaticResource VesperChoice}" />
+      <Setter Property="ItemContainerTheme" Value="{StaticResource VesperChoiceItem}" />
       <Setter Property="FontWeight" Value="Normal" />
       <Setter Property="Background" Value="{DynamicResource VesperSurface}" />
       <Setter Property="BorderBrush" Value="{DynamicResource VesperBorder}" />
@@ -225,15 +340,58 @@
       <Setter Property="VerticalContentAlignment" Value="Center" />
       <Setter Property="Padding" Value="12,0,5,0" />
     </Style>
-    <Style Selector="ComboBox:pointerover /template/ Border">
-      <Setter Property="BorderBrush" Value="{DynamicResource VesperMutedGreen}" />
-      <Setter Property="Background" Value="{DynamicResource VesperSecondary}" />
-    </Style>
     <Style Selector="TextBox">
+      <Setter Property="Cursor" Value="Ibeam" />
+      <Setter Property="CaretBrush" Value="{DynamicResource VesperInk}" />
+      <Setter Property="SelectionBrush" Value="{DynamicResource VesperSelection}" />
+      <Setter Property="SelectionForegroundBrush" Value="{DynamicResource VesperInk}" />
+      <Setter Property="VerticalContentAlignment" Value="Center" />
       <Setter Property="Background" Value="{DynamicResource VesperSurface}" />
       <Setter Property="Foreground" Value="{DynamicResource VesperInk}" />
       <Setter Property="BorderBrush" Value="{DynamicResource VesperBorder}" />
       <Setter Property="CornerRadius" Value="5" />
+    </Style>
+    <Style Selector="TextBox /template/ TextBlock#PART_Watermark">
+      <Setter Property="Foreground" Value="{DynamicResource VesperMuted}" />
+    </Style>
+    <Style Selector="TextBox:pointerover /template/ Border#PART_BorderElement, TextBox:focus-within /template/ Border#PART_BorderElement">
+      <Setter Property="Background" Value="{DynamicResource VesperSurface}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource VesperMutedGreen}" />
+      <Setter Property="BorderThickness" Value="1" />
+    </Style>
+    <Style Selector="TextBox.framed /template/ Border#PART_BorderElement">
+      <Setter Property="Background" Value="Transparent" />
+      <Setter Property="BorderThickness" Value="0" />
+    </Style>
+    <Style Selector="Border.input-frame:focus-within">
+      <Setter Property="BorderBrush" Value="{DynamicResource VesperMutedGreen}" />
+    </Style>
+    <Style Selector="ListBox.settings-list">
+      <Setter Property="Background" Value="{DynamicResource VesperSurface}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource VesperBorder}" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="CornerRadius" Value="5" />
+    </Style>
+    <Style Selector="ListBox.settings-list ListBoxItem">
+      <Setter Property="Template">
+        <ControlTemplate>
+          <ContentPresenter x:Name="PART_ContentPresenter" Content="{TemplateBinding Content}"
+                            ContentTemplate="{TemplateBinding ContentTemplate}" Background="{TemplateBinding Background}"
+                            Foreground="{DynamicResource VesperInk}" Padding="8,5" />
+        </ControlTemplate>
+      </Setter>
+    </Style>
+    <Style Selector="ListBox.settings-list ListBoxItem:pointerover">
+      <Setter Property="Background" Value="{DynamicResource VesperSecondary}" />
+    </Style>
+    <Style Selector="ListBox.settings-list ListBoxItem:selected">
+      <Setter Property="Background" Value="{DynamicResource VesperSelection}" />
+    </Style>
+    <Style Selector="FlyoutPresenter">
+      <Setter Property="Background" Value="{DynamicResource VesperSurface}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource VesperBorder}" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="CornerRadius" Value="8" />
     </Style>
     <Style Selector="TabItem">
       <Setter Property="Foreground" Value="{DynamicResource VesperMuted}" />
