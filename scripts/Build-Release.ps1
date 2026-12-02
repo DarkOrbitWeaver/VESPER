@@ -88,8 +88,8 @@ $manifestPath = Join-Path $package "payload.json"
 $payload = $null
 
 try {
-    Run "Publish desktop app" { dotnet publish VESPER.csproj -c Release -r win-x64 --self-contained @buildArgs -o $stage }
-    Run "Publish native-messaging host" { dotnet publish src/Vesper.NativeHost/Vesper.NativeHost.csproj -c Release -r win-x64 --self-contained @buildArgs -o $stage }
+    Run "Publish desktop app" { dotnet publish VESPER.csproj -c Release -r win-x64 -p:PublishAot=true @buildArgs -o $stage }
+    Run "Publish native-messaging host" { dotnet publish src/Vesper.NativeHost/Vesper.NativeHost.csproj -c Release -r win-x64 -p:PublishAot=true @buildArgs -o $stage }
 
     Sign-ReleaseFile (Join-Path $stage 'VESPER.exe')
     Sign-ReleaseFile (Join-Path $stage 'vesper-host.exe')

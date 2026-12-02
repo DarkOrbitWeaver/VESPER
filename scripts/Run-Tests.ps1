@@ -15,11 +15,11 @@ dotnet test tests/Vesper.Intelligence.Tests/Vesper.Intelligence.Tests.csproj -c 
 $intelligence = $LASTEXITCODE
 dotnet test tests/Vesper.Setup.Tests/Vesper.Setup.Tests.csproj -c Release --nologo --logger "trx;LogFileName=vesper-setup-tests.trx" --results-directory release\test-results
 $setupDotnet = $LASTEXITCODE
-dotnet test tests/Vesper.Windows.Tests/Vesper.Windows.Tests.csproj -c Release --nologo --logger "trx;LogFileName=vesper-windows-tests.trx" --results-directory release\test-results
-$windowsDotnet = $LASTEXITCODE
+dotnet test tests/Vesper.Desktop.Tests/Vesper.Desktop.Tests.csproj -c Release --nologo --logger "trx;LogFileName=vesper-desktop-tests.trx" --results-directory release\test-results
+$desktopDotnet = $LASTEXITCODE
 node --test --test-reporter=dot @testFiles
 $node = $LASTEXITCODE
-if ($dotnet -ne 0 -or $mediaDotnet -ne 0 -or $setupDotnet -ne 0 -or $windowsDotnet -ne 0 -or $intelligence -ne 0 -or $node -ne 0) {
+if ($dotnet -ne 0 -or $mediaDotnet -ne 0 -or $setupDotnet -ne 0 -or $desktopDotnet -ne 0 -or $intelligence -ne 0 -or $node -ne 0) {
     Write-Host "TESTS FAILED" -ForegroundColor Red
     exit 1
 }

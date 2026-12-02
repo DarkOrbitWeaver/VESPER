@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=VESPER
+Comment=Download manager
+Exec=VESPER
+Icon=vesper
+Terminal=false
+Categories=Network;FileTransfer;
+StartupNotify=true
+StartupWMClass=VESPER

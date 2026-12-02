@@ -4,6 +4,40 @@ on:
   pull_request:
   workflow_dispatch:
 jobs:
+  linux-regression:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install Linux AOT and X11 dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y binutils clang libfontconfig1 libx11-6 libx11-xcb1 libxext6 libxrender1 libxcb1 xvfb xauth zlib1g-dev
+      - name: Build Linux desktop and helper projects
+        run: dotnet build VESPER.csproj -c Release --nologo -m:1 -warnaserror
+      - name: Focused engine file and recovery checks
+        run: >-
+          dotnet test tests/Vesper.Tests/Vesper.Tests.csproj -c Release --nologo -m:1
+          --filter "FullyQualifiedName~CompletedFileOpenTests|FullyQualifiedName~TransferMutationAtomicityTests|FullyQualifiedName~RecoveryManifestInputTests"
+      - name: Media resolver and intelligence tests
+        run: |
+          dotnet test tests/Vesper.MediaResolver.Tests/Vesper.MediaResolver.Tests.csproj -c Release --nologo -m:1
+          dotnet test tests/Vesper.Intelligence.Tests/Vesper.Intelligence.Tests.csproj -c Release --nologo -m:1
+      - name: Avalonia desktop tests
+        run: dotnet test tests/Vesper.Desktop.Tests/Vesper.Desktop.Tests.csproj -c Release --nologo -m:1
+      - name: Extension tests
+        run: node --test --test-reporter=dot tests/extension/*.test.mjs
+      - name: Publish Linux x64 AOT package
+        run: ./scripts/Build-Linux.sh
+      - name: Native messaging and download smoke test
+        run: xvfb-run -a python3 tests/linux-native-smoke.py release/vesper-linux-x64
+
   windows-regression:
     runs-on: windows-latest
     timeout-minutes: 20
