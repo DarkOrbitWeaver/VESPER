@@ -12,6 +12,42 @@ Setup installs under `$XDG_DATA_HOME/vesper-app`, usually `~/.local/share/vesper
 
 Build the bundle with `./scripts/Build-Linux.sh`. It writes `release/vesper-linux-x64/`. VESPER uses X11 or XWayland and includes the Native AOT desktop, native browser helper, and extension. A .NET runtime is not required.
 
+### Flatpak Chrome (Bazzite/Fedora)
+
+Flatpak Chrome uses its own native messaging manifest directory and cannot access
+the desktop's private native messaging helper or its internal Unix socket. On
+a systemd-based Linux desktop, run the following once from the source checkout
+after installing VESPER:
+
+```bash
+./scripts/Connect-Flatpak-Chrome.sh
+```
+
+For a non-default installation, pass the absolute path to its `vesper-host`.
+The command registers the same extension ID in Flatpak Chrome and uses a
+user-owned, mode-0600 Unix socket with systemd socket activation to start the
+real native helper outside the sandbox. There is no TCP listener, privileged
+service, or Flatpak permission override. It requires Python 3 on the host and
+in the Chrome runtime. The listener persists across logins and ordinary
+VESPER updates at the same installation path. Reload the extension if its
+existing connection does not retry. The preview's graphical installer and
+Browser settings still manage the conventional browser registration separately.
+
+To remove only the Flatpak bridge:
+
+```bash
+systemctl --user disable --now vesper-flatpak-native.socket
+rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/vesper-flatpak-native.socket" \
+      "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/vesper-flatpak-native@.service" \
+      "$HOME/.var/app/com.google.Chrome/vesper-native-relay" \
+      "$HOME/.var/app/com.google.Chrome/config/google-chrome/NativeMessagingHosts/com.vesper.downloader.json"
+systemctl --user daemon-reload
+```
+
+Verified on Bazzite with the installed Chrome Flatpak: the sandboxed relay
+returned successful native protocol session-open and desktop hello responses.
+This verifies the running bridge, not every browser download workflow.
+
 ## Windows install
 
 Run the standalone `VESPER-Setup.exe` on Windows 11 x64. To connect an unpacked development extension, open Browser settings in VESPER, choose **Open extension files**, then use **Load unpacked** at `chrome://extensions` with Developer mode enabled. Select the extension folder VESPER opened.
