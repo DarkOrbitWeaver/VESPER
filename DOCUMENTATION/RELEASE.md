@@ -16,7 +16,7 @@ The installer runs per user. Ordinary uninstall keeps downloads and app data.
 
 ## Development preview versioning
 
-The current preview is `2.0.1-aaa.74`. Every user-testable change milestone must increment the shared release version in `Directory.Build.props` and keep the numeric `version` and display `version_name` in `extension/manifest.json` in sync. Increment the numeric patch version even for previews; changing only the preview suffix does not trigger a Chromium extension version increase.
+The current preview is `2.0.2-aaa.75`. Every user-testable change milestone must increment the shared release version in `Directory.Build.props` and keep the numeric `version` and display `version_name` in `extension/manifest.json` in sync. Increment the numeric patch version even for previews; changing only the preview suffix does not trigger a Chromium extension version increase.
 
 Package the desktop, native helper and extension together after verification. Report the exact package path and extension version. Pushing source alone does not update an installed extension. For an unpacked installation, install the matching desktop build, reload the existing extension at `chrome://extensions`, then refresh the pages being tested. Preserve the extension manifest key and existing browser integration identity. Never claim an installed build has been updated without checking it.
 

@@ -18,13 +18,15 @@ internal class QuickDownloadDialog : VesperDialog
     private readonly long? _size;
     private readonly string _reviewMessage = "Review the file details and destination before accepting this browser download.";
 
-    internal QuickDownloadDialog(VesperPreferences preferences, string title, string detail, long? size, double height = 365)
-        : base("Quick download", 560, height)
+    internal QuickDownloadDialog(VesperPreferences preferences, string title, string detail, long? size,
+        double height = 345, bool batch = false)
+        : base(batch ? "Review files" : "Quick download", batch ? 680 : 508, height, Glyph.Download,
+            batch ? "VESPER  /  Review files" : "VESPER  /  Quick download")
     {
         _size = size;
         Destination = preferences.DefaultFolder;
         var heading = Text(title);
-        heading.FontSize = 16;
+        heading.FontSize = 14;
         heading.FontWeight = Avalonia.Media.FontWeight.SemiBold;
         Body.Children.Add(heading);
         if (detail.Length > 0) Body.Children.Add(Text(detail, true));
@@ -127,7 +129,7 @@ internal sealed class BatchReviewDialog : QuickDownloadDialog
 
     internal BatchReviewDialog(VesperPreferences preferences, IReadOnlyList<BridgeItem> items)
         : base(preferences, $"Review {items.Count} proposed downloads",
-            "Choose which files VESPER may add. Each page supplied checksum is shown in full and starts unchecked.", null, 620)
+            "Choose which files VESPER may add. Each page supplied checksum is shown in full and starts unchecked.", null, 573, batch: true)
     {
         _items = items;
         var list = new StackPanel { Spacing = 10 };

@@ -200,6 +200,7 @@ internal sealed partial class App : Application
         Resources["VesperDivider"] = new SolidColorBrush(preferences.Botanical && !highContrast ? Mix(surface, border, .45) : border);
         Resources["VesperSelection"] = new SolidColorBrush(preferences.Botanical && !highContrast
             ? Mix(surface, mutedGreen, dark ? .17 : .16) : secondary);
+        Resources["VesperAudio"] = new SolidColorBrush(highContrast ? ink : Color.Parse(dark ? "#C1AECF" : "#735885"));
         Resources["VesperLink"] = new SolidColorBrush(highContrast ? ink : Color.Parse(dark ? "#99C2DD" : "#2B5B82"));
         Resources["VesperActionInk"] = new SolidColorBrush(dark && !preferences.Botanical && !highContrast
             ? Color.Parse("#19271B") : Color.Parse("#FFFBF0"));
@@ -210,7 +211,7 @@ internal sealed partial class App : Application
         Resources["VesperPrimaryFace"] = PrimaryFace(green, preferences.Botanical && !highContrast);
         Resources["VesperPrimaryHoverFace"] = PrimaryFace(hover, preferences.Botanical && !highContrast);
         Resources["VesperButtonHighlight"] = new SolidColorBrush(Color.FromArgb(highContrast ? (byte)0 : dark ? (byte)25 : (byte)100, 255, 255, 255));
-        Resources["VesperUIFont"] = new FontFamily(OperatingSystem.IsWindows() ? "Segoe UI" : "Noto Sans");
+        Resources["VesperUIFont"] = new FontFamily("Segoe UI, Lato, Noto Sans");
         Resources["VesperHeadingFont"] = new FontFamily(OperatingSystem.IsWindows() ? "Georgia" : "Liberation Serif");
         Resources["VesperBotanical"] = preferences.Botanical && !highContrast;
     }

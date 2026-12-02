@@ -12,6 +12,7 @@
       <Setter Property="Padding" Value="13,4" />
       <Setter Property="MinHeight" Value="32" />
       <Setter Property="FontSize" Value="12" />
+      <Setter Property="FontWeight" Value="Normal" />
       <Setter Property="HorizontalContentAlignment" Value="Center" />
       <Setter Property="VerticalContentAlignment" Value="Center" />
       <Setter Property="Cursor" Value="Hand" />
@@ -89,6 +90,19 @@
         <Setter Property="Background" Value="Transparent" />
         <Setter Property="Foreground" Value="{DynamicResource VesperInk}" />
       </Style>
+      <Style Selector="^.format-choice, ^.settings-page">
+        <Setter Property="Height" Value="35" />
+        <Setter Property="Padding" Value="10,0" />
+        <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+        <Setter Property="CornerRadius" Value="6" />
+      </Style>
+      <Style Selector="^.format-choice.current, ^.settings-page.current">
+        <Setter Property="Background" Value="{DynamicResource VesperSelection}" />
+        <Setter Property="BorderBrush" Value="{DynamicResource VesperBorder}" />
+      </Style>
+      <Style Selector="^.format-choice.current:pointerover, ^.settings-page.current:pointerover">
+        <Setter Property="BorderBrush" Value="{DynamicResource VesperMutedGreen}" />
+      </Style>
     </ControlTheme>
     <ControlTheme x:Key="VesperRowCheck" TargetType="CheckBox">
       <Setter Property="HorizontalContentAlignment" Value="Center" />
@@ -96,18 +110,35 @@
       <Setter Property="Cursor" Value="Hand" />
       <Setter Property="Template">
         <ControlTemplate>
-          <Grid Background="Transparent">
-            <Border x:Name="CheckFace" Width="16" Height="16" CornerRadius="4" HorizontalAlignment="Center"
-                    VerticalAlignment="Center" Background="{DynamicResource VesperSurface}"
-                    BorderBrush="{DynamicResource VesperMutedGreen}" BorderThickness="1" />
-            <local:VesperGlyph x:Name="Mark" Symbol="Check" Width="12" Height="12"
-                              HorizontalAlignment="Center" VerticalAlignment="Center"
-                              Ink="{DynamicResource VesperActionInk}" IsVisible="False" />
-            <Border x:Name="Dash" Width="7" Height="1" HorizontalAlignment="Center" VerticalAlignment="Center"
-                    Background="{DynamicResource VesperActionInk}" IsVisible="False" />
+          <Grid Background="Transparent" ColumnDefinitions="Auto,*">
+            <Grid x:Name="CheckLayout" Width="16" Height="16" VerticalAlignment="Center">
+              <Border x:Name="CheckFace" CornerRadius="4" Background="{DynamicResource VesperSurface}"
+                      BorderBrush="{DynamicResource VesperMutedGreen}" BorderThickness="1" />
+              <local:VesperGlyph x:Name="Mark" Symbol="Check" Width="12" Height="12"
+                                HorizontalAlignment="Center" VerticalAlignment="Center"
+                                Ink="{DynamicResource VesperActionInk}" IsVisible="False" />
+              <Border x:Name="Dash" Width="7" Height="1" HorizontalAlignment="Center" VerticalAlignment="Center"
+                      Background="{DynamicResource VesperActionInk}" IsVisible="False" />
+            </Grid>
+            <ContentPresenter x:Name="PART_ContentPresenter" Grid.Column="1" Margin="8,0,0,0"
+                              Content="{TemplateBinding Content}" ContentTemplate="{TemplateBinding ContentTemplate}"
+                              VerticalAlignment="Center" />
           </Grid>
         </ControlTemplate>
       </Setter>
+      <Style Selector="^.check-only /template/ Grid#CheckLayout">
+        <Setter Property="Grid.ColumnSpan" Value="2" />
+        <Setter Property="HorizontalAlignment" Value="Center" />
+      </Style>
+      <Style Selector="^.check-only /template/ ContentPresenter#PART_ContentPresenter">
+        <Setter Property="IsVisible" Value="False" />
+      </Style>
+      <Style Selector="^:disabled /template/ Border#CheckFace">
+        <Setter Property="BorderBrush" Value="{DynamicResource VesperBorder}" />
+      </Style>
+      <Style Selector="^:focus-visible /template/ Border#CheckFace">
+        <Setter Property="BorderBrush" Value="{DynamicResource VesperInk}" />
+      </Style>
       <Style Selector="^:checked /template/ Border#CheckFace">
         <Setter Property="Background" Value="{DynamicResource VesperGreen}" />
         <Setter Property="BorderBrush" Value="{DynamicResource VesperGreen}" />
@@ -135,6 +166,81 @@
     </Style>
     <Style Selector="Button">
       <Setter Property="Theme" Value="{StaticResource VesperButton}" />
+    </Style>
+    <Style Selector="CheckBox">
+      <Setter Property="Theme" Value="{StaticResource VesperRowCheck}" />
+      <Setter Property="FontWeight" Value="Normal" />
+      <Setter Property="MinHeight" Value="28" />
+      <Setter Property="HorizontalContentAlignment" Value="Left" />
+    </Style>
+    <Style Selector="ContextMenu">
+      <Setter Property="Background" Value="{DynamicResource VesperSurface}" />
+      <Setter Property="Foreground" Value="{DynamicResource VesperInk}" />
+      <Setter Property="FontFamily" Value="{DynamicResource VesperUIFont}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource VesperBorder}" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="CornerRadius" Value="11" />
+      <Setter Property="Padding" Value="4" />
+      <Setter Property="MinWidth" Value="207" />
+      <Setter Property="Template">
+        <ControlTemplate>
+          <Border Background="{TemplateBinding Background}" BorderBrush="{TemplateBinding BorderBrush}"
+                  BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="{TemplateBinding CornerRadius}"
+                  Padding="{TemplateBinding Padding}" ClipToBounds="True">
+            <ScrollViewer MaxHeight="470" HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
+              <ItemsPresenter x:Name="PART_ItemsPresenter" ItemsPanel="{TemplateBinding ItemsPanel}" />
+            </ScrollViewer>
+          </Border>
+        </ControlTemplate>
+      </Setter>
+    </Style>
+    <Style Selector="MenuItem">
+      <Setter Property="FontFamily" Value="{DynamicResource VesperUIFont}" />
+      <Setter Property="Foreground" Value="{DynamicResource VesperInk}" />
+      <Setter Property="Background" Value="{DynamicResource VesperSurface}" />
+      <Setter Property="FontSize" Value="12" />
+      <Setter Property="FontWeight" Value="Normal" />
+      <Setter Property="MinHeight" Value="33" />
+      <Setter Property="Padding" Value="8,0,12,0" />
+      <Setter Property="CornerRadius" Value="5" />
+    </Style>
+    <Style Selector="MenuItem:pointerover /template/ ContentPresenter, MenuItem:selected /template/ ContentPresenter">
+      <Setter Property="Background" Value="{DynamicResource VesperSelection}" />
+      <Setter Property="Foreground" Value="{DynamicResource VesperInk}" />
+    </Style>
+    <Style Selector="ContextMenu Separator">
+      <Setter Property="Background" Value="{DynamicResource VesperDivider}" />
+      <Setter Property="Height" Value="1" />
+      <Setter Property="Margin" Value="5,4" />
+    </Style>
+    <Style Selector="ComboBox">
+      <Setter Property="FontWeight" Value="Normal" />
+      <Setter Property="Background" Value="{DynamicResource VesperSurface}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource VesperBorder}" />
+      <Setter Property="Foreground" Value="{DynamicResource VesperInk}" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="CornerRadius" Value="5" />
+      <Setter Property="MinHeight" Value="26" />
+      <Setter Property="HorizontalAlignment" Value="Stretch" />
+      <Setter Property="VerticalContentAlignment" Value="Center" />
+      <Setter Property="Padding" Value="12,0,5,0" />
+    </Style>
+    <Style Selector="ComboBox:pointerover /template/ Border">
+      <Setter Property="BorderBrush" Value="{DynamicResource VesperMutedGreen}" />
+      <Setter Property="Background" Value="{DynamicResource VesperSecondary}" />
+    </Style>
+    <Style Selector="TextBox">
+      <Setter Property="Background" Value="{DynamicResource VesperSurface}" />
+      <Setter Property="Foreground" Value="{DynamicResource VesperInk}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource VesperBorder}" />
+      <Setter Property="CornerRadius" Value="5" />
+    </Style>
+    <Style Selector="TabItem">
+      <Setter Property="Foreground" Value="{DynamicResource VesperMuted}" />
+      <Setter Property="FontWeight" Value="Normal" />
+    </Style>
+    <Style Selector="TabItem:selected">
+      <Setter Property="Foreground" Value="{DynamicResource VesperInk}" />
     </Style>
     <Style Selector="TextBlock.muted">
       <Setter Property="Foreground" Value="{DynamicResource VesperMuted}" />

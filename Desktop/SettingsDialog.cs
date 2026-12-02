@@ -1,5 +1,8 @@
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Automation;
+using Avalonia.Layout;
+using Avalonia.Markup.Xaml.MarkupExtensions;
 using Vesper.Engine;
 using static VESPER.Dialogs;
 
@@ -8,19 +11,54 @@ namespace VESPER;
 internal sealed class SettingsDialog : VesperDialog
 {
     internal SettingsDialog(VesperPreferences preferences, DownloadEngine engine,
-        Func<Window, Task> import, Func<Window, Task> export) : base("Settings", 680, 660)
+        Func<Window, Task> import, Func<Window, Task> export) : base("Settings", 746, 633, Glyph.Gear, "VESPER  /  Settings")
     {
         VesperPreferences draft = preferences.Clone();
         var status = Text("", true);
-        var tabs = new TabControl();
-        Body.Children.Add(tabs);
-        Body.Children.Add(status);
+        var navigation = new StackPanel { Spacing = 6, Margin = new Thickness(10, 22, 10, 0) };
+        TextBlock heading = Heading("Settings");
+        heading.Margin = new Thickness(10, 0, 0, 29);
+        navigation.Children.Add(heading);
+        var sidebar = new Border { Child = navigation, BorderThickness = new Thickness(0, 0, 1, 0) };
+        sidebar[!Border.BackgroundProperty] = new DynamicResourceExtension("VesperBack");
+        sidebar[!Border.BorderBrushProperty] = new DynamicResourceExtension("VesperDivider");
+        var pageHost = new ScrollViewer { HorizontalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled };
+        var content = new Grid { RowDefinitions = new RowDefinitions("*,Auto") };
+        content.Children.Add(pageHost);
+        status.Margin = new Thickness(24, 0, 24, 7);
+        Grid.SetRow(status, 1);
+        content.Children.Add(status);
+        var layout = new Grid { ColumnDefinitions = new ColumnDefinitions("166,*") };
+        layout.Children.Add(sidebar);
+        Grid.SetColumn(content, 1);
+        layout.Children.Add(content);
+        BodyHost.VerticalScrollBarVisibility = Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled;
+        BodyHost.Content = layout;
         var validators = new List<Func<string?>>();
+        Button? activePage = null;
 
-        StackPanel Page(string title)
+        StackPanel Page(string title, Glyph symbol)
         {
-            var panel = new StackPanel { Spacing = 9, Margin = new Thickness(8, 14) };
-            tabs.Items.Add(new TabItem { Header = title, Content = panel });
+            var panel = new StackPanel { Spacing = 9, Margin = new Thickness(24, 20, 25, 14) };
+            panel.Children.Add(Heading(title));
+            var item = new Button
+            {
+                Content = Row(VesperGlyph.Create(symbol, 17), Text(title)),
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                Classes = { "quiet", "settings-page" }
+            };
+            AutomationProperties.SetName(item, title);
+            void ShowPage()
+            {
+                activePage?.Classes.Remove("current");
+                activePage = item;
+                item.Classes.Add("current");
+                pageHost.Content = panel;
+                pageHost.Offset = default;
+            }
+            item.Click += (_, _) => ShowPage();
+            navigation.Children.Add(item);
+            if (activePage is null) ShowPage();
             return panel;
         }
         void Check(Panel panel, string label, bool initial, Action<bool> change)
@@ -53,7 +91,7 @@ internal sealed class SettingsDialog : VesperDialog
                 return null;
             });
 
-        var general = Page("General");
+        var general = Page("Downloads", Glyph.Download);
         var folder = Input(general, "Default download folder", draft.DefaultFolder, value =>
         {
             if (!PathSafety.TryGetFullPath(value, out string full, out string error)) return error;
@@ -98,7 +136,7 @@ internal sealed class SettingsDialog : VesperDialog
         Check(general, "Offer to sleep when the queue finishes", draft.SleepWhenQueueFinishes, value => draft.SleepWhenQueueFinishes = value);
         Check(general, "Offer to shut down when the queue finishes", draft.ShutdownWhenQueueFinishes, value => draft.ShutdownWhenQueueFinishes = value);
 
-        var transfers = Page("Transfers");
+        var transfers = Page("Transfers", Glyph.Gauge);
         Number(transfers, "Simultaneous downloads", draft.ConcurrentTransfers, 1, 16, value => draft.ConcurrentTransfers = value);
         Number(transfers, "Maximum connections per download", draft.MaxConnectionsPerJob, 1, 8, value => draft.MaxConnectionsPerJob = value);
         Number(transfers, "Queue cap in KB/s (0 for unlimited)", draft.GlobalRateLimitKbs, 0, 10_000_000, value => draft.GlobalRateLimitKbs = value);
@@ -131,7 +169,7 @@ internal sealed class SettingsDialog : VesperDialog
         });
         Check(transfers, "Keep the computer awake during active downloads", draft.PreventSleep, value => draft.PreventSleep = value);
 
-        var network = Page("Network");
+        var network = Page("Network", Glyph.Link);
         Choice(network, "Proxy", draft.ProxyMode, ["Direct", "System", "Custom"], value => draft.ProxyMode = value);
         Input(network, "Custom proxy address", draft.ProxyAddress, value =>
         {
@@ -143,7 +181,13 @@ internal sealed class SettingsDialog : VesperDialog
         Check(network, "Pause on metered or unknown networks", draft.PauseOnMeteredNetwork, value => draft.PauseOnMeteredNetwork = value);
         Check(network, "Adaptive HTTP/2 (experimental)", draft.EnableAdaptiveHttp2, value => draft.EnableAdaptiveHttp2 = value);
 
-        var browser = Page("Browser");
+        var appearance = Page("Appearance", Glyph.Leaf);
+        Choice(appearance, "Theme", draft.Theme, Enum.GetValues<ThemeChoice>(), value => draft.Theme = value);
+        Choice(appearance, "Download list density", draft.Density, Enum.GetValues<Density>(), value => draft.Density = value);
+        Choice(appearance, "Motion", draft.Motion, Enum.GetValues<MotionChoice>(), value => draft.Motion = value);
+        Check(appearance, "Botanical illustrations", draft.Botanical, value => draft.Botanical = value);
+
+        var browser = Page("Browser", Glyph.Shield);
         Choice(browser, "When the browser sends a download", draft.BrowserAction, Enum.GetValues<BrowserAction>(), value => draft.BrowserAction = value);
         browser.Children.Add(Text("Ask lets you review each browser download. Download and Queue accept it automatically.", true));
         var registration = Text("", true);
@@ -200,7 +244,7 @@ internal sealed class SettingsDialog : VesperDialog
         browser.Children.Add(openExtension);
         browser.Children.Add(Text("Enable Developer mode in your Chromium browser's extensions page, then choose Load unpacked and select the extension folder.", true));
 
-        var rules = Page("Site rules");
+        var rules = Page("Site rules", Glyph.Layers);
         var ruleList = new ListBox { MaxHeight = 210 };
         var ruleDraft = new List<SiteRule>(draft.SiteRules);
         void RenderRules() => ruleList.ItemsSource = ruleDraft.Select(rule => rule.Host +
@@ -251,15 +295,8 @@ internal sealed class SettingsDialog : VesperDialog
             RenderRules();
         }
 
-        var appearance = Page("Appearance");
-        Choice(appearance, "Theme", draft.Theme, Enum.GetValues<ThemeChoice>(), value => draft.Theme = value);
-        Choice(appearance, "Download list density", draft.Density, Enum.GetValues<Density>(), value => draft.Density = value);
-        Choice(appearance, "Motion", draft.Motion, Enum.GetValues<MotionChoice>(), value => draft.Motion = value);
-        Check(appearance, "Botanical illustrations", draft.Botanical, value => draft.Botanical = value);
-
-        var support = Page("Support");
+        var support = Page("About", Glyph.Info);
         string version = Vesper.Shared.BuildInfo.Version(typeof(SettingsDialog).Assembly);
-        support.Children.Add(Heading("VESPER"));
         support.Children.Add(Text(version, true));
         support.Children.Add(Row(AsyncButton("Import download list…", () => import(this)), AsyncButton("Export download list…", () => export(this))));
         support.Children.Add(AsyncButton("Export support bundle…", async () =>
@@ -288,7 +325,6 @@ internal sealed class SettingsDialog : VesperDialog
             catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException) { status.Text = ex.Message; }
         }
 
-        tabs.SelectedIndex = 0;
         Footer.Children.Add(CancelButton());
         Footer.Children.Add(Button("Save settings", () =>
         {

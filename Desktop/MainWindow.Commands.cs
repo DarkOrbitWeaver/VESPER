@@ -119,6 +119,24 @@ internal sealed partial class MainWindow
     private MenuItem Menu(string label, Func<Task> action)
     {
         var item = new MenuItem { Header = label };
+        (Glyph glyph, string ink) = label switch
+        {
+            "Details" => (Glyph.Info, "VesperLink"),
+            "Open file" => (Glyph.File, "VesperMuted"),
+            "Open containing folder" or "Locate file…" => (Glyph.Folder, "VesperAmber"),
+            "Pause" or "Pause all" => (Glyph.Pause, "VesperMuted"),
+            "Start now" or "Resume" or "Resume all" or "Resume anyway…" => (Glyph.Play, "VesperMutedGreen"),
+            "Start over…" => (Glyph.Refresh, "VesperMutedGreen"),
+            "Stop and keep" or "Verify integrity…" or "Expected SHA-256…" => (Glyph.Check, "VesperMutedGreen"),
+            "Copy source URL" => (Glyph.Clipboard, "VesperMuted"),
+            "Rename entry…" => (Glyph.Pencil, "VesperMutedGreen"),
+            "Remove from list…" => (Glyph.RemoveList, "VesperMutedGreen"),
+            "Delete downloaded file…" => (Glyph.Trash, "VesperRed"),
+            "Cancel download…" or "Exit VESPER" => (Glyph.Close, "VesperMuted"),
+            "Import download list…" or "Export download list…" => (Glyph.Download, "VesperMutedGreen"),
+            _ => (Glyph.None, "VesperMuted")
+        };
+        if (glyph != Glyph.None) item.Icon = VesperGlyph.Create(glyph, 15, ink);
         item.Click += async (_, _) =>
         {
             if (_commands is { } commands) await commands.Run(label, action);
@@ -166,12 +184,12 @@ internal sealed partial class MainWindow
         else if (engine.Snapshot(row.Id) is { } job)
         {
             menu.Items.Add(Menu("Details", () => commands.DetailsAsync(job)));
-            if (job.State == JobState.Completed)
-            {
-                menu.Items.Add(job.FileMissing ? Menu("Locate file…", () => commands.LocateAsync(job)) : Menu("Open file", () => commands.OpenAsync(job)));
-                menu.Items.Add(Menu("Verify integrity…", () => commands.VerifyAsync(job)));
-            }
-            menu.Items.Add(Command("Open containing folder", () => commands.ShowFolder(job)));
+            if (DownloadActionEligibility.CanOpenFile(job))
+                menu.Items.Add(Menu("Open file", () => commands.OpenAsync(job)));
+            if (!job.FileMissing && DownloadActionEligibility.CanShowFolder(job))
+                menu.Items.Add(Command("Open containing folder", () => commands.ShowFolder(job)));
+            if (DownloadActionEligibility.CanLocateFile(job))
+                menu.Items.Add(Menu("Locate file…", () => commands.LocateAsync(job)));
             if (job.State != JobState.Completed)
             {
                 if (job.IsActive || job.State is JobState.Queued or JobState.WaitingForNetwork or JobState.WaitingForRetry)
@@ -186,19 +204,23 @@ internal sealed partial class MainWindow
                     menu.Items.Add(Menu(DownloadActionEligibility.ReplacementLabel(job) + "…", () => commands.RescueAsync(job)));
                 if (job.State == JobState.Suspect) menu.Items.Add(Menu("Resume anyway…", () => commands.ApproveAsync(job)));
                 if (DownloadActionEligibility.CanStartOver(job)) menu.Items.Add(Menu("Start over…", () => commands.RestartAsync(job)));
-                var bandwidth = new MenuItem { Header = "Bandwidth · " + Formatting.RateLimit(job.SpeedLimitBytes) };
+                var bandwidth = new MenuItem { Header = "Bandwidth · " + Formatting.RateLimit(job.SpeedLimitBytes), Icon = VesperGlyph.Create(Glyph.Gauge, 15) };
                 foreach (int kb in _preferences.BandwidthPresetsKbs.Prepend(0).Distinct().Order())
                     bandwidth.Items.Add(Command(kb == 0 ? "Unlimited" : $"{kb} KB/s", () => engine.SetSpeedLimit(job.Id, kb * 1000L)));
                 bandwidth.Items.Add(Menu("Custom limit…", () => commands.LimitAsync(job)));
                 menu.Items.Add(bandwidth);
-                var priority = new MenuItem { Header = "Priority · " + job.Priority };
+                var priority = new MenuItem { Header = "Priority · " + job.Priority, Icon = VesperGlyph.Create(Glyph.RemoveList, 15) };
                 foreach (JobPriority value in Enum.GetValues<JobPriority>())
                     priority.Items.Add(Command(value.ToString(), () => engine.SetPriority(job.Id, value)));
                 priority.Items.Add(Command("Move to top of queue", () => engine.MoveInQueue(job.Id, QueueMove.Top)));
                 menu.Items.Add(priority);
             }
-            menu.Items.Add(Menu("Expected SHA-256…", () => commands.SetChecksumAsync(job)));
-            menu.Items.Add(Menu("Copy source URL", () => Clipboard?.SetTextAsync(job.SourceUrl) ?? Task.CompletedTask));
+            if (job.State == JobState.Completed && !job.FileMissing && job.Kind != JobKind.BrowserFile)
+                menu.Items.Add(Menu("Verify integrity…", () => commands.VerifyAsync(job)));
+            if (job.State != JobState.Completed || !job.FileMissing && job.Kind != JobKind.BrowserFile)
+                menu.Items.Add(Menu("Expected SHA-256…", () => commands.SetChecksumAsync(job)));
+            if (job.Kind != JobKind.BrowserFile)
+                menu.Items.Add(Menu("Copy source URL", () => Clipboard?.SetTextAsync(job.SourceUrl) ?? Task.CompletedTask));
             menu.Items.Add(Menu("Rename entry…", () => commands.RenameAsync(job)));
             menu.Items.Add(new Separator());
             if (DownloadCommands.CanCancel(job)) menu.Items.Add(Menu("Cancel download…", () => commands.CancelAsync([job])));

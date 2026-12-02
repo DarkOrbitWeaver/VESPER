@@ -7,8 +7,13 @@ namespace VESPER;
 
 internal sealed class RescueDialog : VesperDialog
 {
-    internal RescueDialog(DownloadEngine engine, JobSnapshot job) : base("Replace download link", 620, 500)
+    internal RescueDialog(DownloadEngine engine, JobSnapshot job)
+        : base("Replace download link", 520, 430, Glyph.Link, DownloadActionEligibility.IsRefreshOnly(job)
+            ? "VESPER  /  Refresh original media link" : "VESPER  /  Replace link")
     {
+        Height = double.NaN;
+        SizeToContent = SizeToContent.Height;
+        MaxHeight = 570;
         var lifetime = new CancellationTokenSource();
         CancellationToken ct = lifetime.Token;
         Closed += (_, _) =>
@@ -25,7 +30,7 @@ internal sealed class RescueDialog : VesperDialog
         separate.IsVisible = false;
 
         var fileName = Text(job.FileName);
-        fileName.FontSize = 16;
+        fileName.FontSize = 14;
         fileName.FontWeight = Avalonia.Media.FontWeight.SemiBold;
         Body.Children.Add(fileName);
         string saved = job.CommittedBytes > 0

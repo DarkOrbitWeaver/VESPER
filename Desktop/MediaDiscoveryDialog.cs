@@ -23,26 +23,25 @@ internal sealed class MediaDiscoveryDialog : VesperDialog
     private readonly CancellationTokenSource _lifetime = new();
     private readonly Uri _url;
     private readonly BrowserDiscoveryMessage? _browser;
-    private readonly TextBlock _title = new() { Text = "Checking link…", FontSize = 15, FontWeight = FontWeight.Bold, TextWrapping = TextWrapping.Wrap };
+    private readonly TextBlock _title = new() { Text = "Checking link…", FontSize = 14, FontWeight = FontWeight.Medium, TextTrimming = TextTrimming.CharacterEllipsis };
     private readonly TextBlock _host = Text("", true);
     private readonly TextBlock _help = Text("", true);
     private readonly TextBlock _status = Text("", true);
     private readonly TextBlock _plan = Text("", true);
     private readonly Image _poster = new() { IsVisible = false, Stretch = Stretch.UniformToFill };
-    private readonly StackPanel _formats = new() { Spacing = 10, IsVisible = false };
+    private readonly StackPanel _formats = new() { Spacing = 4, IsVisible = false };
     private readonly StackPanel _collectionActions = new() { Spacing = 6, IsVisible = false };
     private readonly StackPanel _subtitles = new() { Spacing = 3 };
     private readonly StackPanel _entries = new() { Spacing = 3 };
-    private readonly TextBlock _qualityLabel = Text("Quality");
-    private readonly TextBlock _outputLabel = Text("File format");
-    private readonly TextBlock _subtitleLabel = Text("Subtitles");
-    private readonly ComboBox _quality = new() { MinWidth = 180, SelectedIndex = 0,
-        ItemsSource = new[] { "Best quality", "Balanced", "Smallest suitable", "Audio only", "Specific source" } };
     private readonly ComboBox _exact = new() { MinWidth = 240, IsVisible = false };
-    private readonly ComboBox _output = new() { MinWidth = 150 };
-    private readonly ComboBox _audio = new() { MinWidth = 170, IsVisible = false };
+    private readonly ComboBox _output = new() { MinWidth = 154 };
+    private readonly ComboBox _audio = new() { IsVisible = false };
+    private readonly Button _subtitleOptions = new() { Content = "Subtitles: Off", Height = 26, MinHeight = 26 };
+    private readonly MediaPresetRow[] _presets;
+    private readonly Button _close;
+    private int _quality;
     private readonly CheckBox _embed = new() { Content = "Embed compatible subtitles", IsVisible = false };
-    private readonly CheckBox _trim = new() { Content = "Trim to a time range" };
+    private readonly CheckBox _trim = new() { Content = "Time range", Margin = new Thickness(0, 10, 0, 0) };
     private readonly TextBox _start = new() { Text = "00:00", Watermark = "Start", Width = 110 };
     private readonly TextBox _end = new() { Watermark = "End", Width = 110 };
     private readonly StackPanel _times;
@@ -119,14 +118,39 @@ internal sealed class MediaDiscoveryDialog : VesperDialog
         _related.IsVisible = false;
         Body.Children.Add(_related);
         Body.Children.Add(_formats);
-        _formats.Children.Add(Row(_qualityLabel, _quality));
+        AutomationProperties.SetName(_audio, "Audio track");
+        AutomationProperties.SetName(_output, "File format");
+        AutomationProperties.SetName(_exact, "Specific media format");
+        var subtitleTracks = new StackPanel { Spacing = 7, MinWidth = 215 };
+        subtitleTracks.Children.Add(_subtitles);
+        subtitleTracks.Children.Add(_embed);
+        var subtitleList = new ScrollViewer { Content = subtitleTracks, MaxHeight = 280 };
+        _subtitleOptions.Flyout = new Flyout { Content = subtitleList };
+        var outputOptions = new Grid { ColumnDefinitions = new ColumnDefinitions("*,*,154"), ColumnSpacing = 10 };
+        outputOptions.Children.Add(_audio);
+        Grid.SetColumn(_subtitleOptions, 1);
+        outputOptions.Children.Add(_subtitleOptions);
+        Grid.SetColumn(_output, 2);
+        outputOptions.Children.Add(_output);
+        _formats.Children.Add(outputOptions);
+        _presets = [CreatePreset(0, "Best quality", Glyph.Crown, "VesperAmber"),
+            CreatePreset(1, "Balanced", Glyph.Quality, "VesperLink"),
+            CreatePreset(2, "Smallest", Glyph.Leaf, "VesperMutedGreen"),
+            CreatePreset(3, "Audio only", Glyph.Audio, "VesperAudio"),
+            CreatePreset(4, "More formats…", Glyph.Layers, "VesperMutedGreen")];
+        var presets = new StackPanel();
+        for (int index = 0; index < _presets.Length; index++)
+        {
+            if (index is > 1 and < 5)
+            {
+                var separator = new Border { Height = 1, Margin = new Thickness(11, 0) };
+                separator[!Border.BackgroundProperty] = new DynamicResourceExtension("VesperDivider");
+                presets.Children.Add(separator);
+            }
+            presets.Children.Add(_presets[index].Button);
+        }
+        _formats.Children.Add(presets);
         _formats.Children.Add(_exact);
-        _formats.Children.Add(Row(_outputLabel, _output));
-        _formats.Children.Add(_audio);
-        _subtitleLabel.IsVisible = false;
-        _formats.Children.Add(_subtitleLabel);
-        _formats.Children.Add(_subtitles);
-        _formats.Children.Add(_embed);
         _formats.Children.Add(_trim);
         _times = Row(Text("Start"), _start, Text("End"), _end);
         _times.IsVisible = false;
@@ -141,29 +165,34 @@ internal sealed class MediaDiscoveryDialog : VesperDialog
         Body.Children.Add(_collectionActions);
         Body.Children.Add(_entries);
         var footer = new Grid { ColumnDefinitions = new ColumnDefinitions("Auto,*,Auto") };
-        Button close = CancelButton("Close");
-        close.MinWidth = 86;
-        footer.Children.Add(close);
+        _close = CancelButton("Close");
+        _close.MinWidth = 86;
+        footer.Children.Add(_close);
         Footer.Children.Add(_retry);
-        Footer.Children.Add(_queue = Button("Queue", () => _ = SubmitAsync(true)));
+        Footer.Children.Add(_queue = Button("Add to queue", () => _ = SubmitAsync(true)));
+        _queue.Content = Row(VesperGlyph.Create(Glyph.QueueAdd, 17), Text("Add to queue"));
+        AutomationProperties.SetName(_queue, "Add to queue");
         Footer.Children.Add(_download = Button("Download", () => _ = SubmitAsync(false), true));
+        _download.Content = Row(VesperGlyph.Create(Glyph.Download, 17, "VesperActionInk"), Text("Download"));
+        _download.MinWidth = 126;
+        AutomationProperties.SetName(_download, "Download");
         FooterHost.Margin = new Thickness(24, 13, 24, 14);
         FooterHost.Content = null;
         Grid.SetColumn(Footer, 2);
         footer.Children.Add(Footer);
         FooterHost.Content = footer;
 
-        foreach (var combo in new[] { _quality, _exact, _output, _audio })
+        foreach (var combo in new[] { _exact, _output, _audio })
             combo.SelectionChanged += (_, _) =>
             {
                 if (!_configuring) ClearEntryAvailability();
-                UpdateChoice();
+                UpdateChoice(refreshPresets: true);
             };
         _trim.IsCheckedChanged += (_, _) => UpdateChoice();
-        _embed.IsCheckedChanged += (_, _) => UpdateChoice();
+        _embed.IsCheckedChanged += (_, _) => UpdateChoice(refreshPresets: true);
         _start.TextChanged += (_, _) => ClipTextChanged();
         _end.TextChanged += (_, _) => ClipTextChanged();
-        _quality.SelectedIndex = SiteRule.ForPage(preferences.SiteRules, url.AbsoluteUri)?.AlwaysAudio == true ? 3 : 0;
+        _quality = SiteRule.ForPage(preferences.SiteRules, url.AbsoluteUri)?.AlwaysAudio == true ? 3 : 0;
         Opened += async (_, _) =>
         {
             if (urls is null) await DiscoverAsync(url, false);
@@ -179,7 +208,7 @@ internal sealed class MediaDiscoveryDialog : VesperDialog
             _poster.Source = null;
             _bitmap?.Dispose();
         };
-        UpdateChoice();
+        UpdateChoice(refreshPresets: true);
     }
 
     private async Task DiscoverAsync(Uri url, bool collection)
@@ -238,6 +267,7 @@ internal sealed class MediaDiscoveryDialog : VesperDialog
             _entries.Children.Clear();
             _collectionActions.IsVisible = _related.IsVisible = _formats.IsVisible = _poster.IsVisible = false;
             _title.Text = "Could not check this page";
+            _host.Text = _url.Host;
             Height = 366;
         }
         _status.Text = message;
@@ -255,7 +285,7 @@ internal sealed class MediaDiscoveryDialog : VesperDialog
         _entryStatus = [];
         _formats.IsVisible = true;
         _poster.IsVisible = false;
-        Height = 630;
+        Height = 610;
         _title.Text = string.IsNullOrWhiteSpace(item.Title) ? "Media source" : item.Title;
         _related.IsVisible = item.Related is not null;
         MediaItem playable = MediaTransferBridge.PlayableOnly(item);
@@ -278,23 +308,24 @@ internal sealed class MediaDiscoveryDialog : VesperDialog
             _configuring = false;
             return;
         }
-        _status.Text = item.Provider + (item.IsLive ? "  ·  Live" :
-            item.Duration is { } duration ? "  ·  " + ClipSelection.TimeText(duration) : "")
-            + $"  ·  {_available.Length} playable format{(_available.Length == 1 ? "" : "s")}";
+        _host.Text = item.Provider + (item.IsLive ? "  ·  Live" :
+            item.Duration is { } duration ? "  ·  " + ClipSelection.TimeText(duration) : "");
+        _status.Text = $"{_available.Length} format{(_available.Length == 1 ? "" : "s")} available.";
         _exact.ItemsSource = _available.Select(rep => MediaTransferBridge.Prepare(item, FormatPreferences.BestQuality, rep)
             .Choice?.DisplayDetail ?? rep.Id).ToArray();
         _exact.SelectedIndex = _available.Length > 0 ? 0 : -1;
         _audioTracks = item.AudioTracks.ToArray();
-        _audio.ItemsSource = new[] { "Automatic audio track" }.Concat(_audioTracks.Select(track => track.Name ?? track.Language ?? track.Id)).ToArray();
+        _audio.ItemsSource = new[] { "Automatic" }.Concat(_audioTracks.Select(track => track.Name ?? track.Language ?? track.Id)).ToArray();
         _audio.SelectedIndex = 0;
-        _audio.IsVisible = _audioTracks.Length > 1;
+        _audio.IsVisible = true;
+        _audio.IsEnabled = _audioTracks.Length > 0;
         _subtitleTracks = MediaTransferBridge.SelectableSubtitleTracks(item.Subtitles);
-        _subtitleLabel.IsVisible = _subtitleTracks.Length > 0;
+        _subtitleOptions.IsEnabled = _subtitleTracks.Length > 0;
         _subtitles.Children.Clear();
         _subtitleChecks = _subtitleTracks.Select(track =>
         {
             var check = new CheckBox { Content = (track.Name ?? track.Language) + (track.IsAutoGenerated ? " (automatic)" : "") };
-            check.IsCheckedChanged += (_, _) => UpdateChoice();
+            check.IsCheckedChanged += (_, _) => UpdateChoice(refreshPresets: true);
             _subtitles.Children.Add(check);
             return check;
         }).ToArray();
@@ -307,6 +338,7 @@ internal sealed class MediaDiscoveryDialog : VesperDialog
         _clipRange.SetRange(0, clipLength);
         if (item.Thumbnail is { Scheme: "https" } thumbnail) _ = LoadThumbnailAsync(thumbnail);
         _configuring = false;
+        UpdateChoice(refreshPresets: true);
     }
 
     private void ShowCollection(string title, CollectionEntry[] entries, bool truncated)
@@ -317,17 +349,19 @@ internal sealed class MediaDiscoveryDialog : VesperDialog
         _poster.IsVisible = false;
         Height = entries.Length > 0 ? 630 : 366;
         _title.Text = string.IsNullOrWhiteSpace(title) ? "Media collection" : title;
+        _host.Text = _url.Host;
         _status.Text = truncated ? "Choose from the first 200 available entries." : "Choose the entries to prepare.";
         _related.IsVisible = false;
         _collectionActions.IsVisible = entries.Length > 0;
         _entries.Children.Clear();
         _subtitles.Children.Clear();
         _subtitleChecks = [];
-        _subtitleLabel.IsVisible = false;
+        _subtitleTracks = [];
+        _subtitleOptions.IsEnabled = false;
         _audio.IsVisible = _embed.IsVisible = false;
         _trim.IsChecked = false;
         _formats.IsVisible = entries.Length > 0;
-        if (_quality.SelectedIndex == 4) _quality.SelectedIndex = 0;
+        if (_quality == 4) _quality = 0;
         var rowStatuses = new List<TextBlock>(entries.Length);
         _selection = entries.Select(entry =>
         {
@@ -343,12 +377,12 @@ internal sealed class MediaDiscoveryDialog : VesperDialog
         }).ToArray();
         _entryStatus = rowStatuses.ToArray();
         _configuring = false;
-        UpdateChoice();
+        UpdateChoice(refreshPresets: true);
     }
 
-    private FormatPreferences Preferences()
+    private FormatPreferences Preferences(int quality)
     {
-        FormatPreferences preferences = _quality.SelectedIndex switch
+        FormatPreferences preferences = quality switch
         {
             1 => FormatPreferences.BalancedQuality, 2 => FormatPreferences.SmallestSuitable,
             3 => FormatPreferences.AudioOnly, _ => FormatPreferences.BestQuality
@@ -365,16 +399,19 @@ internal sealed class MediaDiscoveryDialog : VesperDialog
         };
     }
 
-    private void UpdateChoice()
+    private void UpdateChoice(bool refreshPresets = false)
     {
         if (_configuring || _closed) return;
         _configuring = true;
         try
         {
-            bool exact = _quality.SelectedIndex == 4;
-            bool audio = _quality.SelectedIndex == 3 || _item is { } item && item.Representations.All(rep => !rep.HasVideo);
+            bool exact = _quality == 4;
+            bool audio = _quality == 3 || _item is { } item && item.Representations.All(rep => !rep.HasVideo);
             _exact.IsVisible = exact && _item is not null;
-            _output.IsEnabled = !exact;
+            _output.IsEnabled = !exact && !_busy;
+            _exact.IsEnabled = !_busy;
+            _audio.IsEnabled = !_busy && _audioTracks.Length > 0;
+            foreach (MediaPresetRow row in _presets) row.Button.IsEnabled = !_busy;
             var selectedSubtitles = _subtitleChecks.Select((check, index) => (check, index))
                 .Where(row => row.check.IsChecked == true)
                 .Select(row => _subtitleTracks[row.index]).ToArray();
@@ -392,12 +429,19 @@ internal sealed class MediaDiscoveryDialog : VesperDialog
                     : new[] { "MP4 (compatible)", "Original format" };
                 _output.SelectedIndex = 0;
             }
-            _qualityLabel.Text = _collection.Length > 0 ? "Quality for selected items" : "Quality";
-            _outputLabel.Text = audio ? "Audio format" : "File format";
+            _subtitleOptions.Content = selectedSubtitles.Length == 0 ? "Subtitles: Off" : $"Subtitles: {selectedSubtitles.Length}";
+            _subtitleOptions.IsEnabled = !_busy && _subtitleTracks.Length > 0;
+            _retry.IsVisible = !_formats.IsVisible;
             _retry.IsEnabled = !_busy;
+            _close.Content = _formats.IsVisible ? "Cancel" : "Close";
+            if (refreshPresets) UpdatePresets(audio, exact);
             _related.IsEnabled = !_busy;
             var full = !_busy && _item is { } single ? Prepare(single, false) : default;
-            var range = _trim.IsChecked == true;
+            string? unavailable = _item is { } media && full.Choice is { } format
+                ? ClipSelection.UnavailableReason(media.IsLive, media.Duration, ClipSelection.ModeFor(format)) : null;
+            _trim.IsEnabled = !_busy && full.Choice is not null && unavailable is null;
+            if (!_trim.IsEnabled && !_busy) _trim.IsChecked = false;
+            bool range = _trim.IsChecked == true;
             _trim.IsVisible = _item is not null;
             _times.IsVisible = _trim.IsVisible && range;
             _clipRange.IsVisible = _trim.IsVisible && range && _clipRange.EndSeconds > 0;
@@ -406,12 +450,11 @@ internal sealed class MediaDiscoveryDialog : VesperDialog
             if (_item is null && _collection.Length > 0)
             {
                 int selectedCount = _selection.Count(check => check.IsChecked == true);
-                _plan.Text = $"{selectedCount} selected  ·  {QualityName(_quality.SelectedIndex)}  ·  {_output.SelectedItem ?? "MP4 (compatible)"}. Each item is matched independently.";
+                _plan.Text = $"{selectedCount} selected  ·  {QualityName(_quality)}  ·  {_output.SelectedItem ?? "MP4 (compatible)"}. Each item is matched independently.";
             }
             else
             {
-                _plan.Text = current.Choice is { } plan
-                    ? string.Join("  ·  ", new[] { plan.DisplayContainer, plan.DisplayDetail, plan.SubtitleNotice }.OfType<string>()) : current.Error ?? "";
+                _plan.Text = current.Error ?? unavailable ?? current.Choice?.SubtitleNotice ?? "";
             }
             bool allowed = !_busy && (current.Choice is not null || _collection.Length > 0 && !exact && _selection.Any(check => check.IsChecked == true));
             _download.IsVisible = _queue.IsVisible = _formats.IsVisible;
@@ -420,7 +463,90 @@ internal sealed class MediaDiscoveryDialog : VesperDialog
         finally { _configuring = false; }
     }
 
-    private MediaOutputPreference Output() => _quality.SelectedIndex == 4 || _output.SelectedIndex < 0
+    private MediaPresetRow CreatePreset(int quality, string label, Glyph symbol, string ink)
+    {
+        var content = new Grid { ColumnDefinitions = new ColumnDefinitions("18,111,*,Auto,20"), ColumnSpacing = 9 };
+        VesperGlyph icon = VesperGlyph.Create(symbol, 17, ink);
+        icon.VerticalAlignment = VerticalAlignment.Center;
+        content.Children.Add(icon);
+        var name = new TextBlock { Text = label, FontWeight = FontWeight.SemiBold, VerticalAlignment = VerticalAlignment.Center };
+        Grid.SetColumn(name, 1);
+        content.Children.Add(name);
+
+        TextBlock details = Text("", true);
+        details.FontSize = 11.5;
+        details.TextWrapping = TextWrapping.NoWrap;
+        details.TextTrimming = TextTrimming.CharacterEllipsis;
+        details.VerticalAlignment = VerticalAlignment.Center;
+        Grid.SetColumn(details, 2);
+        content.Children.Add(details);
+
+        var container = new TextBlock { FontSize = 11, HorizontalAlignment = HorizontalAlignment.Center };
+        container[!TextBlock.ForegroundProperty] = new DynamicResourceExtension(ink);
+        var badge = new Border
+        {
+            Child = container, Padding = new Thickness(7, 2), MinWidth = 40, CornerRadius = new CornerRadius(5),
+            VerticalAlignment = VerticalAlignment.Center, IsVisible = false
+        };
+        badge[!Border.BackgroundProperty] = new DynamicResourceExtension("VesperSecondary");
+        Grid.SetColumn(badge, 3);
+        content.Children.Add(badge);
+
+        VesperGlyph marker = VesperGlyph.Create(Glyph.None, 16);
+        marker.HorizontalAlignment = HorizontalAlignment.Center;
+        marker.VerticalAlignment = VerticalAlignment.Center;
+        var indicator = new Border { Width = 16, Height = 16, CornerRadius = new CornerRadius(8), Child = marker, VerticalAlignment = VerticalAlignment.Center };
+        Grid.SetColumn(indicator, 4);
+        content.Children.Add(indicator);
+
+        Button button = Button(label, () =>
+        {
+            _quality = quality;
+            ClearEntryAvailability();
+            UpdateChoice(refreshPresets: true);
+            if (quality == 4 && _exact.IsVisible) _exact.IsDropDownOpen = true;
+        });
+        button.Content = content;
+        button.Classes.Add("quiet");
+        button.Classes.Add("format-choice");
+        AutomationProperties.SetName(button, label);
+        return new MediaPresetRow(button, details, badge, container, indicator, marker);
+    }
+
+    private void UpdatePresets(bool currentAudio, bool exact)
+    {
+        for (int index = 0; index < _presets.Length; index++)
+        {
+            MediaPresetRow row = _presets[index];
+            bool chosen = index == _quality;
+            row.Button.Classes.Set("current", chosen);
+            AutomationProperties.SetItemStatus(row.Button, chosen ? "Selected" : "");
+            row.Button.IsVisible = index < 4 || _item is not null;
+            if (chosen && index < 4) row.Indicator[!Border.BackgroundProperty] = new DynamicResourceExtension("VesperGreen");
+            else row.Indicator.Background = Brushes.Transparent;
+            row.Marker.Symbol = index == 4 ? Glyph.ChevronDown : chosen ? Glyph.Check : Glyph.Circle;
+            row.Marker[!VesperGlyph.InkProperty] = new DynamicResourceExtension(chosen && index < 4 ? "VesperActionInk" : "VesperBorder");
+            if (index == 4 || _item is not { } media)
+            {
+                row.Details.Text = "";
+                row.Badge.IsVisible = false;
+                continue;
+            }
+
+            bool audio = index == 3 || media.Representations.All(rep => !rep.HasVideo);
+            MediaOutputPreference output = audio == currentAudio && !exact ? Output()
+                : audio ? MediaOutputPreference.M4a : MediaOutputPreference.CompatibleVideo;
+            var preview = MediaTransferBridge.Prepare(media, Preferences(index), output: output);
+            row.Details.Text = preview.Choice?.DisplayDetail ?? "Unavailable";
+            row.Container.Text = preview.Choice?.DisplayContainer ?? "";
+            row.Badge.IsVisible = row.Container.Text.Length > 0;
+        }
+    }
+
+    private sealed record MediaPresetRow(Button Button, TextBlock Details, Border Badge, TextBlock Container,
+        Border Indicator, VesperGlyph Marker);
+
+    private MediaOutputPreference Output() => _quality == 4 || _output.SelectedIndex < 0
         ? MediaOutputPreference.Original : _outputs[_output.SelectedIndex];
 
     private static string QualityName(int index) => index switch
@@ -461,7 +587,7 @@ internal sealed class MediaDiscoveryDialog : VesperDialog
 
     private (MediaDownloadChoice? Choice, string? Error) Prepare(MediaItem item, bool trim)
     {
-        var preferences = Preferences();
+        var preferences = Preferences(_quality);
         var exact = _exact.IsVisible && _exact.SelectedIndex >= 0 ? _available[_exact.SelectedIndex] : null;
         if (_exact.IsVisible && exact is null) return (null, "Choose an available source.");
         var full = MediaTransferBridge.Prepare(item, preferences, exact, Output());
@@ -492,7 +618,7 @@ internal sealed class MediaDiscoveryDialog : VesperDialog
                 int[] selectedIndices = Enumerable.Range(0, _collection.Length)
                     .Where(index => _selection[index].IsChecked == true).ToArray();
                 var entries = selectedIndices.Select(index => _collection[index]).ToArray();
-                var preferences = Preferences();
+                var preferences = Preferences(_quality);
                 var output = Output();
                 var results = new (MediaDownloadChoice? Choice, string? Error)[entries.Length];
                 _status.Text = $"Preparing {entries.Length} selected entries…";
@@ -511,7 +637,7 @@ internal sealed class MediaDiscoveryDialog : VesperDialog
                 });
                 if (_closed) return;
                 jobs.AddRange(results.Select(row => row.Choice).OfType<MediaDownloadChoice>());
-        var errors = results.Select((row, index) => (row, index)).Where(x => x.row.Choice is null)
+                var errors = results.Select((row, index) => (row, index)).Where(x => x.row.Choice is null)
                     .Select(x => (entries[x.index].Title ?? entries[x.index].MediaId) + " — " + x.row.Error).ToArray();
                 for (int i = 0; i < results.Length; i++)
                 {

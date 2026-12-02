@@ -135,6 +135,7 @@ internal static class Dialogs
 internal class VesperDialog : Window
 {
     internal StackPanel Body { get; } = new() { Spacing = 12, Margin = new Thickness(22, 12) };
+    internal ScrollViewer BodyHost { get; } = new();
     internal StackPanel Footer { get; } = new()
     {
         Orientation = Orientation.Horizontal, Spacing = 8,
@@ -184,7 +185,7 @@ internal class VesperDialog : Window
 
         var caption = new TextBlock
         {
-            Text = captionText ?? title, FontSize = 12, FontWeight = FontWeight.SemiBold,
+            Text = captionText ?? title, FontSize = 12, FontWeight = FontWeight.Medium,
             VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis,
             IsHitTestVisible = false, Margin = new Thickness(0, 0, 10, 0)
         };
@@ -220,7 +221,8 @@ internal class VesperDialog : Window
         DockPanel.SetDock(footer, Dock.Bottom);
         layout.Children.Add(header);
         layout.Children.Add(footer);
-        layout.Children.Add(new ScrollViewer { Content = Body });
+        BodyHost.Content = Body;
+        layout.Children.Add(BodyHost);
         surface.Child = layout;
         shell.Child = surface;
         Content = shell;

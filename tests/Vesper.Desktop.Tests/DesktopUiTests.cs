@@ -1,8 +1,10 @@
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Automation;
 using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Headless;
 using Avalonia.Headless.XUnit;
+using Avalonia.Interactivity;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using VESPER;
@@ -54,7 +56,7 @@ public sealed class DesktopUiTests
         var dialog = new MediaDiscoveryDialog(preferences, new Uri("https://example.com/video"));
         try
         {
-            Assert.Contains(dialog.Footer.Children.OfType<Button>(), button => Equals(button.Content, "Download"));
+            Assert.Contains(dialog.Footer.Children.OfType<Button>(), button => AutomationProperties.GetName(button) == "Download");
             Assert.IsType<Grid>(dialog.FooterHost.Content);
         }
         finally { dialog.Close(); }
@@ -84,6 +86,31 @@ public sealed class DesktopUiTests
                 var scroll = Assert.Single(dialog.GetVisualDescendants().OfType<ScrollViewer>());
                 Assert.True(scroll.Extent.Height <= scroll.Viewport.Height + 1);
                 Assert.Contains(dialog.GetVisualDescendants().OfType<Button>(), button => Equals(button.Content, "Start over…"));
+            }
+            finally { dialog.Close(); }
+        }
+        finally { Directory.Delete(directory, recursive: true); }
+    }
+
+    [AvaloniaFact]
+    public void Settings_sidebar_changes_the_visible_page()
+    {
+        string directory = Directory.CreateTempSubdirectory("vesper-settings-page-").FullName;
+        try
+        {
+            using var engine = DownloadEngine.Start(new EngineOptions { DataDirectory = directory });
+            var preferences = new VesperPreferences();
+            App.ApplyAppearance(preferences);
+            var dialog = new SettingsDialog(preferences, engine, _ => Task.CompletedTask, _ => Task.CompletedTask);
+            dialog.Show();
+            try
+            {
+                var appearance = Assert.Single(dialog.GetVisualDescendants().OfType<Button>(),
+                    item => AutomationProperties.GetName(item) == "Appearance");
+                appearance.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                dialog.UpdateLayout();
+                Assert.Contains(dialog.GetVisualDescendants().OfType<CheckBox>(),
+                    item => Equals(item.Content, "Botanical illustrations"));
             }
             finally { dialog.Close(); }
         }

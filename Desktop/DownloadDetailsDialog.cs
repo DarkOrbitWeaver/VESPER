@@ -154,9 +154,9 @@ internal sealed class DownloadDetailsDialog : VesperDialog
         Grid.SetColumn(posterFrame, 0);
         summary.Children.Add(posterFrame);
 
-        _fileName = new TextBlock { FontSize = 13.5, FontWeight = FontWeight.Bold, TextTrimming = TextTrimming.CharacterEllipsis };
+        _fileName = new TextBlock { FontSize = 13.5, FontWeight = FontWeight.SemiBold, TextTrimming = TextTrimming.CharacterEllipsis };
         _fileType = new TextBlock { FontSize = 11, TextTrimming = TextTrimming.CharacterEllipsis };
-        _statusText = new TextBlock { FontSize = 12, FontWeight = FontWeight.SemiBold, VerticalAlignment = VerticalAlignment.Center };
+        _statusText = new TextBlock { FontSize = 12, FontWeight = FontWeight.Medium, VerticalAlignment = VerticalAlignment.Center };
         var heading = new StackPanel { Spacing = 5, Margin = new Thickness(0, 2, 0, 0), VerticalAlignment = VerticalAlignment.Top };
         _fileName.Text = _job.FileName;
         _fileType.Text = FileTypeText();
