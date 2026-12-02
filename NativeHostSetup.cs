@@ -103,7 +103,7 @@ internal static class NativeHostSetup
     {
         try
         {
-            if (!OperatingSystem.IsWindows()) return LinuxRegistrationStatus();
+            if (!OperatingSystem.IsWindows()) return LinuxRegistrationStatus(HostExecutable);
             string?[] registeredPaths = ReadRegisteredManifestPaths();
             bool usesCurrentManifest = registeredPaths.Any(path => PathsEqual(path, ManifestPath));
             string? manifestContents = usesCurrentManifest && File.Exists(ManifestPath)
@@ -152,7 +152,14 @@ internal static class NativeHostSetup
         return registeredPaths;
     }
 
-    private static NativeHostRegistrationStatus LinuxRegistrationStatus()
+    internal static NativeHostRegistrationStatus LinuxRegistrationStatus(string executable)
+    {
+        try { return InspectLinuxRegistration(executable); }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        { return NativeHostRegistrationStatus.Unknown; }
+    }
+
+    private static NativeHostRegistrationStatus InspectLinuxRegistration(string executable)
     {
         int valid = 0;
         int existing = 0;
@@ -162,13 +169,31 @@ internal static class NativeHostSetup
             if (!File.Exists(path)) continue;
             existing++;
             string contents = File.ReadAllText(path);
-            if (NativeHostRegistration.IsCurrentManifest(contents, HostExecutable) && HostPresent) valid++;
+            if (NativeHostRegistration.IsCurrentManifest(contents, executable) && File.Exists(executable)) valid++;
             else if (NativeHostRegistration.TryReadManifestPath(contents, out string? registered)
-                && !PathsEqual(registered, HostExecutable) && File.Exists(registered))
+                && !PathsEqual(registered, executable) && File.Exists(registered))
                 return NativeHostRegistrationStatus.AnotherCopyRegistered;
         }
         if (valid == paths.Length) return NativeHostRegistrationStatus.Registered;
         return existing == 0 ? NativeHostRegistrationStatus.NotRegistered : NativeHostRegistrationStatus.RepairRequired;
+    }
+
+    internal static string? ConnectInstalledLinuxHost(string executable, bool replaceExisting)
+    {
+        if (!File.Exists(executable)) return "The installed browser helper could not be found.";
+        var status = LinuxRegistrationStatus(executable);
+        if (status == NativeHostRegistrationStatus.Unknown) return "The browser registration could not be read.";
+        if (status == NativeHostRegistrationStatus.Registered) return null;
+        if (status == NativeHostRegistrationStatus.AnotherCopyRegistered && !replaceExisting)
+            return "Another copy is connected. Use Settings → Browser to switch to this installation.";
+
+        try
+        {
+            WriteLinuxRegistration(executable);
+            return null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        { return ex.Message; }
     }
 
     /// <summary>Registers the helper only when no other copy needs to be replaced.</summary>
@@ -200,13 +225,13 @@ internal static class NativeHostSetup
     {
         try
         {
-            string contents = NativeHostRegistration.Manifest(HostExecutable);
+            string executable = HostExecutable;
             if (!OperatingSystem.IsWindows())
             {
-                foreach (string path in LinuxManifestPaths()) WriteManifest(path, contents);
+                WriteLinuxRegistration(executable);
                 return null;
             }
-            WriteManifest(ManifestPath, contents);
+            WriteManifest(ManifestPath, NativeHostRegistration.Manifest(executable));
             foreach (string subKey in BrowserKeys)
             {
                 using RegistryKey key = Registry.CurrentUser.CreateSubKey(subKey);
@@ -220,7 +245,13 @@ internal static class NativeHostSetup
         }
     }
 
-    private static void WriteManifest(string path, string contents)
+    private static void WriteLinuxRegistration(string executable)
+    {
+        string contents = NativeHostRegistration.Manifest(executable);
+        foreach (string path in LinuxManifestPaths()) WriteManifest(path, contents);
+    }
+
+    internal static void WriteManifest(string path, string contents)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";

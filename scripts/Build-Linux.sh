@@ -35,6 +35,8 @@ fi
 dotnet publish VESPER.csproj "${build[@]}" -o "$stage/app"
 dotnet publish src/Vesper.NativeHost/Vesper.NativeHost.csproj "${build[@]}" -o "$stage/helper"
 install -m 755 "$stage/helper/vesper-host" "$stage/app/vesper-host"
+# Both names share the same Native AOT executable in the bundle.
+ln "$stage/app/VESPER" "$stage/app/VESPER-Setup"
 find "$stage/app" -maxdepth 1 -type f '(' -name '*.dbg' -o -name '*.pdb' -o -name '*.xml' ')' -delete
 cp -R extension "$stage/app/extension"
 cp LICENSE "$stage/app/extension/LICENSE"

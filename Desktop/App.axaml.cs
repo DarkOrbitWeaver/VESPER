@@ -19,17 +19,21 @@ internal static class Program
     internal static string ShowEventName => @"Local\" + BridgePipe.NameForCurrentUser("VESPER.Show");
     private static string ShowPipeName => BridgePipe.NameForCurrentUser("VESPER.Show");
 
+    internal static bool IsSetupLaunch(string[] args) => OperatingSystem.IsLinux()
+        && (args.Contains("--install", StringComparer.Ordinal) || Path.GetFileName(Environment.ProcessPath) == "VESPER-Setup");
+
     [STAThread]
     public static int Main(string[] args)
     {
+        bool installer = IsSetupLaunch(args);
         bool preview = args.Contains("--ui-preview", StringComparer.OrdinalIgnoreCase);
         bool background = args.Contains("--background", StringComparer.OrdinalIgnoreCase);
         using var windowsSignal = !preview && OperatingSystem.IsWindows()
             ? new EventWaitHandle(false, EventResetMode.AutoReset, ShowEventName) : null;
-        using var instance = preview ? null : new Mutex(false, InstanceMutexName);
+        using var instance = preview ? null : new Mutex(false, installer ? InstanceMutexName + ".Setup" : InstanceMutexName);
         if (instance is not null && !Own(instance))
         {
-            if (!background)
+            if (!background && !installer)
             {
                 if (windowsSignal is not null) windowsSignal.Set();
                 else SignalExistingInstance();
@@ -58,7 +62,7 @@ internal static class Program
         }
     }
 
-    private static bool Own(Mutex instance)
+    internal static bool Own(Mutex instance)
     {
         try { return instance.WaitOne(0); }
         catch (AbandonedMutexException) { return true; }
@@ -100,6 +104,13 @@ internal sealed partial class App : Application
         ActualThemeVariantChanged += (_, _) => ApplyPalette(preferences);
         if (PlatformSettings is { } settings)
             settings.ColorValuesChanged += (_, _) => Dispatcher.UIThread.Post(() => ApplyPalette(preferences));
+
+        if (OperatingSystem.IsLinux() && Program.IsSetupLaunch(args))
+        {
+            desktop.MainWindow = new LinuxSetupWindow(preferences, () => desktop.Shutdown());
+            base.OnFrameworkInitializationCompleted();
+            return;
+        }
 
         try
         {
