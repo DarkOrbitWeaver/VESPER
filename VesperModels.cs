@@ -1,7 +1,8 @@
-using System.Drawing;
+using System.ComponentModel;
 using System.Globalization;
 using System.Net;
 using System.Text.Json.Serialization;
+using Avalonia.Media;
 using Vesper.Engine;
 
 namespace VESPER;
@@ -20,8 +21,11 @@ internal enum BrowserAction { Ask, Download, Queue }
 /// What one list row shows. Built from an engine snapshot on the UI thread; every value is either taken from
 /// the engine or left empty. Nothing here is persisted and nothing is estimated.
 /// </summary>
-internal sealed class DownloadItem
+internal sealed class DownloadItem : INotifyPropertyChanged
 {
+    private static readonly PropertyChangedEventArgs IsSelectedChanged = new(nameof(IsSelected));
+    private bool _isSelected;
+
     public Guid Id { get; init; }
     public JobSnapshot? Snapshot { get; private set; }
     public BrowserActiveFile? BrowserFile { get; private set; }
@@ -36,10 +40,21 @@ internal sealed class DownloadItem
     public int? Percent { get; set; }
     public string Transfer { get; set; } = "";
     public string Eta { get; set; } = "";
+    public bool ShowEta => !string.IsNullOrWhiteSpace(Eta);
     public string Detail { get; set; } = "";
     public string RateCap { get; set; } = "Unlimited";
     public DateTime CreatedUtc { get; private set; } = DateTime.UtcNow;
     public long SizeBytes { get; private set; }
+    public bool IsSelected
+    {
+        get => _isSelected;
+        set
+        {
+            if (_isSelected == value) return;
+            _isSelected = value;
+            PropertyChanged?.Invoke(this, IsSelectedChanged);
+        }
+    }
     private string _searchAddress = "";
     private SearchFields _indexedSearchFields;
     private string[] _searchTerms = [];
@@ -48,6 +63,69 @@ internal sealed class DownloadItem
     private readonly record struct SearchFields(string Name, string Extension, string FileType, JobStatus Status,
         string? Category, string? Provider, string? MediaId, string? Quality, string? FormatId,
         string? ContentType, string? Reason, string SearchAddress);
+
+    private static readonly PropertyChangedEventArgs RowChanged = new(null);
+    public event PropertyChangedEventHandler? PropertyChanged;
+    public int ProgressValue => Percent ?? (Status == JobStatus.Completed ? 100 : 0);
+    public string ProgressText => Percent is int percent ? $"{percent}%" : Status == JobStatus.Completed ? "100%" : "";
+    public bool ShowProgress
+    {
+        get
+        {
+            if (!Percent.HasValue) return false;
+            if (Status == JobStatus.NeedsAttention && Snapshot?.Reason is
+                ("media-validation" or "publication-pending" or "publication-file" or "finalize-lost")) return false;
+            return Status is (JobStatus.Downloading or JobStatus.Paused or JobStatus.NeedsLink or JobStatus.NeedsAttention
+                or JobStatus.WaitingRetry or JobStatus.Waiting or JobStatus.Failed);
+        }
+    }
+    public string ActivityProgressText => Percent is not int percent ? "" : Status switch
+    {
+        JobStatus.Paused => $"{percent}% saved",
+        JobStatus.NeedsLink or JobStatus.NeedsAttention or JobStatus.Failed => $"{percent}% retained",
+        _ => $"{percent}%"
+    };
+    public string FileKindLabel => string.IsNullOrWhiteSpace(Extension) ? FileType : FileType + " · " + Extension;
+    public double NameOpacity => Status == JobStatus.Missing ? 0.68 : 1;
+    public TextDecorationCollection? NameDecorations => Status == JobStatus.Missing ? TextDecorations.Strikethrough : null;
+    public Glyph FileGlyph => VesperGlyph.ForFile(FileType);
+    public IBrush FileBrush => FileGlyph switch
+    {
+        Glyph.Archive => App.PaletteBrush("VesperAmber"),
+        Glyph.Video or Glyph.Audio or Glyph.Layers => App.PaletteBrush("VesperMutedGreen"),
+        _ => App.PaletteBrush("VesperMuted")
+    };
+    public Glyph ActivityGlyph => Status switch
+    {
+        JobStatus.Completed or JobStatus.Verifying => Glyph.Check,
+        JobStatus.Missing or JobStatus.NeedsLink or JobStatus.NeedsAttention or JobStatus.Suspect or JobStatus.Failed => Glyph.Warning,
+        JobStatus.Downloading => Glyph.Download,
+        JobStatus.Paused => Glyph.Pause,
+        JobStatus.Queued => Glyph.RemoveList,
+        JobStatus.Waiting or JobStatus.WaitingRetry => Glyph.Clock,
+        JobStatus.Resolving => Glyph.Link,
+        JobStatus.Converting => Glyph.Refresh,
+        JobStatus.Processing => Glyph.Gear,
+        _ => Glyph.None
+    };
+    public IBrush StatusBrush => Status switch
+    {
+        JobStatus.Completed or JobStatus.Downloading or JobStatus.Resolving or JobStatus.Verifying
+            or JobStatus.Processing or JobStatus.Converting => App.PaletteBrush("VesperMutedGreen"),
+        JobStatus.Missing or JobStatus.Paused or JobStatus.NeedsLink
+            or JobStatus.Suspect or JobStatus.WaitingRetry => App.PaletteBrush("VesperAmber"),
+        JobStatus.Failed or JobStatus.NeedsAttention => App.PaletteBrush("VesperRed"),
+        _ => App.PaletteBrush("VesperMuted")
+    };
+    public string StatusText => Status switch
+    {
+        JobStatus.NeedsLink => "Needs a new link",
+        JobStatus.NeedsAttention => "Needs attention",
+        JobStatus.WaitingRetry => "Waiting to retry",
+        JobStatus.Waiting => "Waiting for network",
+        JobStatus.Missing => "File missing",
+        _ => Status.ToString()
+    };
 
     public static DownloadItem From(JobSnapshot s) => From(s, PublicSearchAddress(s));
 
@@ -80,6 +158,7 @@ internal sealed class DownloadItem
             = (n.Snapshot, n.Name, n.Extension, n.FileType, n.Size, n.SizeBytes, n.SourceUrl, n.Destination, n.Status, n.Percent, n.Transfer, n.Eta, n.Detail, n.RateCap);
         _searchAddress = n._searchAddress;
         RefreshSearchIndex();
+        PropertyChanged?.Invoke(this, RowChanged);
     }
 
     public bool MatchesSearch(string term)
@@ -134,6 +213,7 @@ internal sealed class DownloadItem
             ? file.Length is long expectedLength ? Formatting.Bytes(Math.Min(file.Received, expectedLength)) + " of " + Formatting.Bytes(expectedLength) : Formatting.Bytes(file.Received) + " received"
             : file.Received > 0 ? Formatting.Bytes(file.Received) + " received" : "Waiting for data…";
         RefreshSearchIndex();
+        PropertyChanged?.Invoke(this, RowChanged);
     }
 
     private static JobStatus Map(JobSnapshot s) => s.State switch
@@ -205,7 +285,7 @@ internal sealed class VesperPreferences
     public bool Botanical { get; set; } = true; // New installs start with the illustrated header.
     public bool ShowMissingCompleted { get; set; }
     public bool CategoryFolders { get; set; }
-    public string DefaultFolder { get; set; } = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
+    public string DefaultFolder { get; set; } = EngineHost.DownloadsFolder();
     public string FileNameTemplate { get; set; } = "";
     public int ConcurrentTransfers { get; set; } = 3;
     public int GlobalRateLimitKbs { get; set; }
@@ -313,12 +393,4 @@ internal sealed class SiteRule
         }
         return normalized;
     }
-}
-
-internal static partial class UiKit
-{
-    public static bool IsDark(VesperPreferences p) => p.Theme == ThemeChoice.Dark ||
-        (p.Theme == ThemeChoice.System && !SystemInformation.HighContrast && IsSystemDark());
-
-    public static VesperPalette Palette(VesperPreferences p) => Palette(IsDark(p), p.Botanical);
 }

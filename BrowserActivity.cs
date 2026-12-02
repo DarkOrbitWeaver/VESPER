@@ -4,7 +4,7 @@ namespace VESPER;
 
 internal sealed partial class BrowserBridgeHandler
 {
-    private sealed record BrowserCommand(string Id, string Action);
+    internal sealed record BrowserCommand(string Id, string Action);
     private sealed class ProfileWatch
     {
         internal readonly Dictionary<string, BrowserCommand> Commands = new(StringComparer.Ordinal);
@@ -104,10 +104,6 @@ internal sealed partial class BrowserBridgeHandler
         watch.Changed.TrySetResult();
     }
 
-    private object ManagedWatchData(IReadOnlyList<string> blocked, BrowserCommand[]? commands = null)
-    {
-        IReadOnlyList<string> neverCaptureHosts = SiteRule.Normalize(preferences().SiteRules)
-            .Where(rule => rule.NeverCapture).Select(rule => rule.Host).ToArray();
-        return new { managedDownloads = true, siteRules = new { neverCaptureHosts }, commands, blocked };
-    }
+    private System.Text.Json.JsonElement ManagedWatchData(IReadOnlyList<string> blocked, BrowserCommand[]? commands = null) =>
+        BrowserJson.Encode(new ManagedActivity(true, CurrentBrowserSiteRules(), commands, blocked));
 }

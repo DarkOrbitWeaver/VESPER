@@ -8,7 +8,7 @@ namespace VESPER;
 /// Turns validated browser requests into engine calls. VESPER chooses new download destinations.
 /// "Success" is reported only after the engine has actually accepted the job.
 /// </summary>
-internal sealed partial class BrowserBridgeHandler(Form1 owner, DownloadEngine engine, Func<VesperPreferences> preferences)
+internal sealed partial class BrowserBridgeHandler(MainWindow owner, DownloadEngine engine, Func<VesperPreferences> preferences)
 {
     // Network settings are fixed for the engine lifetime. Share the resolver's
     // bounded HTTP pool and metadata cache across concurrent picker requests.
@@ -18,7 +18,7 @@ internal sealed partial class BrowserBridgeHandler(Form1 owner, DownloadEngine e
     {
         BridgeRequest? request = _developmentRequest?.Value;
         engine.RecordDevelopmentStep("resolver", decision.Phase, "observation",
-            new { decision, requestId = Guid.TryParse(request?.Id, out var id) ? id : (Guid?)null },
+            BrowserJson.Encode(new ResolverObservation(decision, Guid.TryParse(request?.Id, out var id) ? id : null)),
             request?.CaseId, request?.AttemptId);
     }
     private DefaultMediaResolver? _sharedResolver;
@@ -85,20 +85,18 @@ internal sealed partial class BrowserBridgeHandler(Form1 owner, DownloadEngine e
             {
                 VesperPreferences current = preferences();
                 return BridgeResponse.Success(request.Id, "VESPER is running.",
-                    data: new { app = "VESPER", handoff = current.BrowserAction.ToString().ToLowerInvariant(),
-                        siteRules = CurrentBrowserSiteRules(),
-                        proofs = BrowserTransferProof.AcceptedBases,
-                        managedDownloads = true,
-                        build = Vesper.Shared.BuildInfo.Version(typeof(BrowserBridgeHandler).Assembly) },
+                    data: BrowserJson.Encode(new Hello("VESPER", current.BrowserAction.ToString().ToLowerInvariant(),
+                        CurrentBrowserSiteRules(), BrowserTransferProof.AcceptedBases, true,
+                        Vesper.Shared.BuildInfo.Version(typeof(BrowserBridgeHandler).Assembly))),
                     version: Vesper.Shared.BuildInfo.Number(typeof(BrowserBridgeHandler).Assembly));
             }
 
             case "capture-preflight":
                 return BridgeResponse.Success(request.Id, "VESPER is ready for a browser download.",
-                    data: new { ready = true, siteRules = CurrentBrowserSiteRules(), proofs = BrowserTransferProof.AcceptedBases });
+                    data: BrowserJson.Encode(new Preflight(true, CurrentBrowserSiteRules(), BrowserTransferProof.AcceptedBases)));
 
             case "probe":
-                return BridgeResponse.Success(request.Id, data: await engine.ProbeMediaAsync(request.Url!, ct));
+                return BridgeResponse.Success(request.Id, data: BridgeJson.Element(await engine.ProbeMediaAsync(request.Url!, ct)));
 
             case "media-picker":
                 return await NativeMediaPickerAsync(request, ct);
@@ -160,9 +158,9 @@ internal sealed partial class BrowserBridgeHandler(Form1 owner, DownloadEngine e
                 return BridgeResponse.Fail(request.Id, "site-capture-disabled", "This site is set to keep downloads in Chrome.");
             owner.RequestShow();
             await owner.ApplyBrowserActivityAsync(allowed, ct, reconcile: false);
-            IReadOnlyList<string> neverCaptureHosts = SiteRule.Normalize(preferences().SiteRules)
+            string[] neverCaptureHosts = SiteRule.Normalize(preferences().SiteRules)
                 .Where(rule => rule.NeverCapture).Select(rule => rule.Host).ToArray();
-            return BridgeResponse.Success(request.Id, data: new { managedDownloads = true, siteRules = new { neverCaptureHosts }, blocked });
+            return BridgeResponse.Success(request.Id, data: BrowserJson.Encode(new ManagedActivity(true, new SiteRules(neverCaptureHosts), null, blocked)));
         }
 
         return await WatchManagedBrowserActivityAsync(request.Id, allowed, blocked, ct);
@@ -206,17 +204,16 @@ internal sealed partial class BrowserBridgeHandler(Form1 owner, DownloadEngine e
         var finished = new TaskCompletionSource<(IReadOnlyList<MediaDownloadChoice> Jobs, bool Queue)>(TaskCreationOptions.RunContinuationsAsynchronously);
         try
         {
-            owner.BeginInvoke(() =>
+            owner.BeginInvoke(async () =>
             {
                 if (ct.IsCancellationRequested) { finished.TrySetCanceled(ct); return; }
                 try
                 {
                     owner.ShowFromTray();
-                    using var picker = new MediaDiscoveryForm(preferences(), page, hints);
-                    using var registration = ActivateReview(picker, ct);
-                    DialogResult outcome = picker.ShowDialog(owner);
-                    finished.TrySetResult(outcome == DialogResult.OK
-                        ? (picker.Selections, picker.QueueOnly)
+                    var picker = new MediaDiscoveryDialog(preferences(), page, hints);
+                    MediaSelection? outcome = await Dialogs.Show<MediaSelection?>(picker, owner, ct);
+                    finished.TrySetResult(outcome is not null
+                        ? (outcome.Jobs, outcome.QueueOnly)
                         : (Array.Empty<MediaDownloadChoice>(), false));
                 }
                 catch (Exception ex)
@@ -273,19 +270,19 @@ internal sealed partial class BrowserBridgeHandler(Form1 owner, DownloadEngine e
         if (requiresReview)
         {
             var reviewed = await ReviewBatchAsync(request, folder, ct);
-            if (reviewed.Outcome == QuickDownloadForm.Outcome.Cancel || reviewed.Selected.Count == 0)
+            if (reviewed.Outcome == QuickDownloadDialog.Outcome.Cancel || reviewed.Selected.Count == 0)
                 return BridgeResponse.Fail(request.Id, "cancelled", "No files were selected in VESPER.");
-            startNow = reviewed.Outcome == QuickDownloadForm.Outcome.Download;
+            startNow = reviewed.Outcome == QuickDownloadDialog.Outcome.Download;
             folder = reviewed.Folder;
             selected = reviewed.Selected;
             trustedChecksums = reviewed.TrustedChecksums;
         }
         else if (mode == "ask")
         {
-            (QuickDownloadForm.Outcome outcome, string chosen) = await AskUserAsync(request, folder, ct);
-            if (outcome == QuickDownloadForm.Outcome.Cancel)
+            (QuickDownloadDialog.Outcome outcome, string chosen) = await AskUserAsync(request, folder, ct);
+            if (outcome == QuickDownloadDialog.Outcome.Cancel)
                 return BridgeResponse.Fail(request.Id, "cancelled", "Cancelled in VESPER.");
-            startNow = outcome == QuickDownloadForm.Outcome.Download;
+            startNow = outcome == QuickDownloadDialog.Outcome.Download;
             folder = chosen;
         }
 
@@ -351,11 +348,8 @@ internal sealed partial class BrowserBridgeHandler(Form1 owner, DownloadEngine e
         || SiteRule.ForPage(siteRules, item.OriginalUrl)?.NeverCapture == true
         || SiteRule.ForPage(siteRules, item.Url)?.NeverCapture == true;
 
-    private object CurrentBrowserSiteRules() => new
-    {
-        neverCaptureHosts = SiteRule.Normalize(preferences().SiteRules)
-            .Where(rule => rule.NeverCapture).Select(rule => rule.Host).ToArray()
-    };
+    private SiteRules CurrentBrowserSiteRules() => new(SiteRule.Normalize(preferences().SiteRules)
+        .Where(rule => rule.NeverCapture).Select(rule => rule.Host).ToArray());
 
     internal string? SiteFolderFor(IReadOnlyList<BridgeItem> items)
     {
@@ -467,7 +461,7 @@ internal sealed partial class BrowserBridgeHandler(Form1 owner, DownloadEngine e
             finally { engine.JobChanged -= Changed; engine.JobRemoved -= Removed; }
             state = State();
         }
-        return BridgeResponse.Success(request.Id, data: new { state });
+        return BridgeResponse.Success(request.Id, data: BrowserJson.Encode(new TransferStatus(state)));
     }
 
     private static string BrowserTransferState(JobSnapshot? snapshot) => snapshot switch
@@ -479,11 +473,11 @@ internal sealed partial class BrowserBridgeHandler(Form1 owner, DownloadEngine e
     };
 
     /// <summary>Shows the compact Quick Download window on the UI thread and waits for the user's choice.</summary>
-    private async Task<(QuickDownloadForm.Outcome Outcome, string Folder, IReadOnlySet<int> Selected,
+    private async Task<(QuickDownloadDialog.Outcome Outcome, string Folder, IReadOnlySet<int> Selected,
         IReadOnlySet<int> TrustedChecksums)> ReviewBatchAsync(BridgeRequest request, string? siteFolder, CancellationToken ct)
     {
-        var done = new TaskCompletionSource<(QuickDownloadForm.Outcome, string, IReadOnlySet<int>, IReadOnlySet<int>)>(TaskCreationOptions.RunContinuationsAsynchronously);
-        owner.BeginInvoke(() =>
+        var done = new TaskCompletionSource<(QuickDownloadDialog.Outcome, string, IReadOnlySet<int>, IReadOnlySet<int>)>(TaskCreationOptions.RunContinuationsAsynchronously);
+        owner.BeginInvoke(async () =>
         {
             if (ct.IsCancellationRequested) { done.TrySetCanceled(ct); return; }
             try
@@ -491,9 +485,8 @@ internal sealed partial class BrowserBridgeHandler(Form1 owner, DownloadEngine e
                 owner.ShowFromTray();
                 VesperPreferences formPreferences = preferences().Clone();
                 if (siteFolder is not null) formPreferences.DefaultFolder = siteFolder;
-                using var form = new BatchReviewForm(formPreferences, request.Items);
-                using var registration = ActivateReview(form, ct);
-                form.ShowDialog(owner);
+                var form = new BatchReviewDialog(formPreferences, request.Items);
+                await Dialogs.Show<object?>(form, owner, ct);
                 done.TrySetResult((form.Result, form.Destination, form.SelectedIndices, form.TrustedChecksumIndices));
             }
             catch (Exception ex) { done.TrySetException(ex); }
@@ -501,7 +494,7 @@ internal sealed partial class BrowserBridgeHandler(Form1 owner, DownloadEngine e
         return await done.Task.WaitAsync(ct);
     }
 
-    private async Task<(QuickDownloadForm.Outcome, string)> AskUserAsync(BridgeRequest request, string? siteFolder, CancellationToken ct)
+    private async Task<(QuickDownloadDialog.Outcome, string)> AskUserAsync(BridgeRequest request, string? siteFolder, CancellationToken ct)
     {
         BridgeItem first = request.Items[0];
         string title, detail;
@@ -522,8 +515,8 @@ internal sealed partial class BrowserBridgeHandler(Form1 owner, DownloadEngine e
             detail = "Sent from your browser";
         }
 
-        var done = new TaskCompletionSource<(QuickDownloadForm.Outcome, string)>(TaskCreationOptions.RunContinuationsAsynchronously);
-        owner.BeginInvoke(() =>
+        var done = new TaskCompletionSource<(QuickDownloadDialog.Outcome, string)>(TaskCreationOptions.RunContinuationsAsynchronously);
+        owner.BeginInvoke(async () =>
         {
             if (ct.IsCancellationRequested) { done.TrySetCanceled(ct); return; }
             try
@@ -531,28 +524,13 @@ internal sealed partial class BrowserBridgeHandler(Form1 owner, DownloadEngine e
                 owner.ShowFromTray();
                 VesperPreferences formPreferences = preferences().Clone();
                 if (siteFolder is not null) formPreferences.DefaultFolder = siteFolder;
-                using var form = new QuickDownloadForm(formPreferences, title, detail, size);
-                using var registration = ActivateReview(form, ct);
-                form.ShowDialog(owner);
+                var form = new QuickDownloadDialog(formPreferences, title, detail, size);
+                await Dialogs.Show<object?>(form, owner, ct);
                 done.TrySetResult((form.Result, form.Destination));
             }
             catch (Exception ex) { done.TrySetException(ex); }
         });
         return await done.Task.WaitAsync(ct);
-    }
-
-    private static CancellationTokenRegistration ActivateReview(Form form, CancellationToken ct)
-    {
-        form.Shown += (_, _) =>
-        {
-            if (ct.IsCancellationRequested) form.BeginInvoke(() => form.Close());
-            else form.Activate();
-        };
-        return ct.Register(() =>
-        {
-            if (!form.IsDisposed && form.IsHandleCreated)
-                try { form.BeginInvoke(() => form.Close()); } catch (InvalidOperationException) { }
-        });
     }
 
     private static string DescribeProbe(MediaProbeResult probe)

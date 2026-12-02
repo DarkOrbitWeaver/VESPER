@@ -11,6 +11,23 @@ internal static class NativeHostSetup
     public const string HostName = NativeHostRegistration.HostName;
     public const string ExtensionId = NativeHostRegistration.ExtensionId;
     private static string[] BrowserKeys => NativeHostRegistration.BrowserKeys;
+    private static string HostFileName => OperatingSystem.IsWindows() ? "vesper-host.exe" : "vesper-host";
+    private static string[] LinuxManifestPaths()
+    {
+        string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        string config = Environment.GetEnvironmentVariable("XDG_CONFIG_HOME") is { } xdg && Path.IsPathFullyQualified(xdg)
+            ? xdg : Path.Combine(home, ".config");
+        string chrome = Environment.GetEnvironmentVariable("CHROME_CONFIG_HOME") is { } custom && Path.IsPathFullyQualified(custom)
+            ? custom : config;
+        string name = HostName + ".json";
+        return
+        [
+            Path.Combine(chrome, "google-chrome", "NativeMessagingHosts", name),
+            Path.Combine(config, "microsoft-edge", "NativeMessagingHosts", name),
+            Path.Combine(config, "BraveSoftware", "Brave-Browser", "NativeMessagingHosts", name),
+            Path.Combine(config, "chromium", "NativeMessagingHosts", name)
+        ];
+    }
 
     private static string? ProjectFolder
     {
@@ -27,16 +44,16 @@ internal static class NativeHostSetup
     {
         get
         {
-            string installed = Path.Combine(AppContext.BaseDirectory, "vesper-host.exe");
+            string installed = Path.Combine(AppContext.BaseDirectory, HostFileName);
             if (File.Exists(installed)) return installed;
             string? root = ProjectFolder;
             if (root is not null)
             {
                 // Known output layouts only: never run an executable found by an arbitrary recursive scan.
                 foreach (string configuration in new[] { "Debug", "Release" })
-                foreach (string target in new[] { "net10.0", Path.Combine("net10.0", "win-x64") })
+                foreach (string target in new[] { "net10.0", Path.Combine("net10.0", System.Runtime.InteropServices.RuntimeInformation.RuntimeIdentifier) })
                 {
-                    string candidate = Path.Combine(root, "src", "Vesper.NativeHost", "bin", configuration, target, "vesper-host.exe");
+                    string candidate = Path.Combine(root, "src", "Vesper.NativeHost", "bin", configuration, target, HostFileName);
                     if (File.Exists(candidate)) return candidate;
                 }
             }
@@ -54,7 +71,7 @@ internal static class NativeHostSetup
         }
     }
 
-    public static bool IsInstalledApp => Path.GetFullPath(AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar))
+    public static bool IsInstalledApp => OperatingSystem.IsWindows() && Path.GetFullPath(AppContext.BaseDirectory.TrimEnd(Path.DirectorySeparatorChar))
         .Equals(Path.GetFullPath(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
             "Programs", "VESPER")), StringComparison.OrdinalIgnoreCase);
 
@@ -86,6 +103,7 @@ internal static class NativeHostSetup
     {
         try
         {
+            if (!OperatingSystem.IsWindows()) return LinuxRegistrationStatus();
             string?[] registeredPaths = ReadRegisteredManifestPaths();
             bool usesCurrentManifest = registeredPaths.Any(path => PathsEqual(path, ManifestPath));
             string? manifestContents = usesCurrentManifest && File.Exists(ManifestPath)
@@ -105,6 +123,7 @@ internal static class NativeHostSetup
     {
         try
         {
+            if (!OperatingSystem.IsWindows()) return null;
             string?[] registeredPaths = ReadRegisteredManifestPaths();
             if (!registeredPaths.Any(path => PathsEqual(path, ManifestPath)) || !File.Exists(ManifestPath)) return null;
             return NativeHostRegistration.TryReadManifestPath(File.ReadAllText(ManifestPath), out string? hostPath)
@@ -118,6 +137,7 @@ internal static class NativeHostSetup
         }
     }
 
+    [System.Runtime.Versioning.SupportedOSPlatform("windows")]
     private static string?[] ReadRegisteredManifestPaths()
     {
         string?[] registeredPaths = new string?[BrowserKeys.Length];
@@ -130,6 +150,25 @@ internal static class NativeHostSetup
             registeredPaths[i] = value as string;
         }
         return registeredPaths;
+    }
+
+    private static NativeHostRegistrationStatus LinuxRegistrationStatus()
+    {
+        int valid = 0;
+        int existing = 0;
+        string[] paths = LinuxManifestPaths();
+        foreach (string path in paths)
+        {
+            if (!File.Exists(path)) continue;
+            existing++;
+            string contents = File.ReadAllText(path);
+            if (NativeHostRegistration.IsCurrentManifest(contents, HostExecutable) && HostPresent) valid++;
+            else if (NativeHostRegistration.TryReadManifestPath(contents, out string? registered)
+                && !PathsEqual(registered, HostExecutable) && File.Exists(registered))
+                return NativeHostRegistrationStatus.AnotherCopyRegistered;
+        }
+        if (valid == paths.Length) return NativeHostRegistrationStatus.Registered;
+        return existing == 0 ? NativeHostRegistrationStatus.NotRegistered : NativeHostRegistrationStatus.RepairRequired;
     }
 
     /// <summary>Registers the helper only when no other copy needs to be replaced.</summary>
@@ -161,8 +200,13 @@ internal static class NativeHostSetup
     {
         try
         {
-            Directory.CreateDirectory(Path.GetDirectoryName(ManifestPath)!);
-            File.WriteAllText(ManifestPath, NativeHostRegistration.Manifest(HostExecutable));
+            string contents = NativeHostRegistration.Manifest(HostExecutable);
+            if (!OperatingSystem.IsWindows())
+            {
+                foreach (string path in LinuxManifestPaths()) WriteManifest(path, contents);
+                return null;
+            }
+            WriteManifest(ManifestPath, contents);
             foreach (string subKey in BrowserKeys)
             {
                 using RegistryKey key = Registry.CurrentUser.CreateSubKey(subKey);
@@ -176,6 +220,18 @@ internal static class NativeHostSetup
         }
     }
 
+    private static void WriteManifest(string path, string contents)
+    {
+        Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+        string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            File.WriteAllText(temporary, contents);
+            File.Move(temporary, path, overwrite: true);
+        }
+        finally { File.Delete(temporary); }
+    }
+
     /// <summary>Disconnects a portable copy before it is moved or removed.</summary>
     public static string? Unregister()
     {
@@ -183,6 +239,13 @@ internal static class NativeHostSetup
             return $"The browser helper is not fully registered with this copy across {NativeHostRegistration.BrowserList}. No changes were made.";
         try
         {
+            if (!OperatingSystem.IsWindows())
+            {
+                foreach (string path in LinuxManifestPaths())
+                    if (File.Exists(path) && NativeHostRegistration.IsCurrentManifest(File.ReadAllText(path), HostExecutable))
+                        File.Delete(path);
+                return null;
+            }
             foreach (string subKey in BrowserKeys)
             {
                 using RegistryKey? key = Registry.CurrentUser.OpenSubKey(subKey, writable: true);
@@ -203,7 +266,7 @@ internal static class NativeHostSetup
         if (string.IsNullOrWhiteSpace(left)) return false;
         try
         {
-            return string.Equals(Path.GetFullPath(left), Path.GetFullPath(right), StringComparison.OrdinalIgnoreCase);
+            return string.Equals(Path.GetFullPath(left), Path.GetFullPath(right), OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
         }
         catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
         {

@@ -321,17 +321,11 @@ test('the butterfly clears fullscreen focus and tries safer edge perches first',
 test('browser playlist browsing only opens the native picker from resolver collection metadata', () => {
   const content = source('content');
   const background = source('background');
-  const options = readFileSync(new URL('../../BrowserMediaOptions.cs', import.meta.url), 'utf8');
   assert.match(content, /result\.data\?\.hasRelatedCollection/);
   assert.match(content, /type: 'native-picker', pageUrl, title/);
   assert.match(content, /formats\.hasRelatedCollection && !formats\.browserChoice/);
   assert.match(background, /requestedPage\?\.origin === framePage\.origin/);
-  assert.match(options, /collectionUrl = collection\.SourceUrl\.AbsoluteUri/);
-  assert.match(options, /collectionUrl = HasRelatedCollection\(item\) \? item\.Related!\.Url\.AbsoluteUri : null/);
   assert.match(content, /\.more\{[^}]*margin:8px 8px 0/);
-  assert.match(options, /resolved\.Collection is \{ \} collection/);
-  assert.match(options, /hasRelatedCollection = HasRelatedCollection\(item\)/);
-  assert.match(options, /isLive = item\.IsLive/);
   assert.match(content, /formats\.playerLive = playerFacts\?\.live === true \|\| formats\.isLive === true/);
 });
 

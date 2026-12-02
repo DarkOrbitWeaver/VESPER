@@ -27,14 +27,26 @@ internal static class NativeHostRegistration
     public static string ManifestPath(string dataDirectory) =>
         Path.Combine(dataDirectory, "native-host", HostName + ".json");
 
-    public static string Manifest(string executable) => JsonSerializer.Serialize(new
+    public static string Manifest(string executable)
     {
-        name = HostName,
-        description = "VESPER download manager",
-        path = executable,
-        type = "stdio",
-        allowed_origins = new[] { $"chrome-extension://{ExtensionId}/" }
-    }, new JsonSerializerOptions { WriteIndented = true });
+        using var buffer = new MemoryStream();
+        using (var json = new Utf8JsonWriter(buffer, new JsonWriterOptions { Indented = true }))
+        {
+            json.WriteStartObject();
+            json.WriteString("name", HostName);
+            json.WriteString("description", "VESPER download manager");
+            json.WriteString("path", executable);
+            json.WriteString("type", "stdio");
+            json.WriteStartArray("allowed_origins");
+            json.WriteStringValue($"chrome-extension://{ExtensionId}/");
+            json.WriteEndArray();
+            json.WriteEndObject();
+        }
+        return System.Text.Encoding.UTF8.GetString(buffer.GetBuffer(), 0, (int)buffer.Length);
+    }
+
+    public static bool IsCurrentManifest(string contents, string expectedExecutable) =>
+        IsValidManifest(contents, Path.GetFullPath(expectedExecutable));
 
     public static NativeHostRegistrationStatus GetRegistrationStatus(
         IReadOnlyList<string?> registeredManifestPaths,
@@ -147,5 +159,5 @@ internal static class NativeHostRegistration
     }
 
     private static bool PathEquals(string left, string right) =>
-        string.Equals(left, right, StringComparison.OrdinalIgnoreCase);
+        string.Equals(left, right, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
 }

@@ -20,11 +20,13 @@ internal static class EngineHost
     }
 
     private static EngineOptions? _activeNetwork;
+    private static LinuxNetworkCost? _linuxNetworkCost;
 
     public static DownloadEngine Start(VesperPreferences p)
     {
         var engine = DownloadEngine.Start(Build(p));
         Volatile.Write(ref _activeNetwork, engine.Options);
+        SetNetworkCostMonitoring(engine, p.PauseOnMeteredNetwork);
         return engine;
     }
 
@@ -59,12 +61,13 @@ internal static class EngineHost
             DataDirectory = DataDirectory,
             DiagnosticBuild = build,
             EnableDevelopmentTrace = build.Contains("-aaa.", StringComparison.Ordinal),
-            BrowserDownloadsFolder = WindowsDownloadsFolder(),
+            BrowserDownloadsFolder = DownloadsFolder(),
             AllowPrivateNetworks = p.AllowPrivateNetworks,
             PauseOnMeteredNetwork = p.PauseOnMeteredNetwork,
             EnableAdaptiveHttp2 = p.EnableAdaptiveHttp2,
             Proxy = Enum.TryParse(p.ProxyMode, out ProxyMode mode) ? mode : ProxyMode.Direct,
-            ProxyAddress = string.IsNullOrWhiteSpace(p.ProxyAddress) ? null : p.ProxyAddress
+            ProxyAddress = string.IsNullOrWhiteSpace(p.ProxyAddress) ? null : p.ProxyAddress,
+            NetworkCostProvider = OperatingSystem.IsLinux() ? ReadLinuxNetworkCost : null
         };
         ApplyLive(options, p);
         return options;
@@ -73,12 +76,31 @@ internal static class EngineHost
     [DllImport("shell32.dll", ExactSpelling = true)]
     private static extern int SHGetKnownFolderPath(in Guid folder, uint flags, IntPtr token, out IntPtr path);
 
-    private static string? WindowsDownloadsFolder()
+    internal static string DownloadsFolder()
     {
-        if (!OperatingSystem.IsWindows()) return null;
+        string fallback = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
+        if (!OperatingSystem.IsWindows())
+        {
+            string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+            string config = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+            try
+            {
+                foreach (string line in File.ReadLines(Path.Combine(config, "user-dirs.dirs")))
+                {
+                    const string key = "XDG_DOWNLOAD_DIR=";
+                    if (!line.StartsWith(key, StringComparison.Ordinal)) continue;
+                    string value = line[key.Length..].Trim().Trim('"');
+                    if (value == "$HOME") return home;
+                    if (value.StartsWith("$HOME/", StringComparison.Ordinal)) return Path.Combine(home, value[6..]);
+                    if (Path.IsPathFullyQualified(value)) return value;
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { }
+            return fallback;
+        }
         Guid downloads = new("374de290-123f-4565-9164-39c4925e467b");
         int result = SHGetKnownFolderPath(downloads, 0, IntPtr.Zero, out IntPtr path);
-        try { return result == 0 ? Marshal.PtrToStringUni(path) : null; }
+        try { return result == 0 ? Marshal.PtrToStringUni(path) ?? fallback : fallback; }
         finally { Marshal.FreeCoTaskMem(path); }
     }
 
@@ -101,9 +123,25 @@ internal static class EngineHost
     public static void Apply(DownloadEngine engine, VesperPreferences p)
     {
         ApplyLive(engine.Options, p);
+        SetNetworkCostMonitoring(engine, p.PauseOnMeteredNetwork);
         engine.MeteredNetworkPreferenceChanged();
         engine.SettingsChanged();
     }
+
+    private static NetworkCostStatus ReadLinuxNetworkCost() =>
+        Volatile.Read(ref _linuxNetworkCost)?.Status ?? NetworkCostStatus.Unknown;
+
+    private static void SetNetworkCostMonitoring(DownloadEngine engine, bool enabled)
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        if (!enabled) { StopNetworkCostMonitoring(); return; }
+        if (_linuxNetworkCost is not null) return;
+        var monitor = new LinuxNetworkCost(engine.RefreshMeteredNetworkStatus);
+        Volatile.Write(ref _linuxNetworkCost, monitor);
+        monitor.Start();
+    }
+
+    internal static void StopNetworkCostMonitoring() => Interlocked.Exchange(ref _linuxNetworkCost, null)?.Dispose();
 
     // sleep prevention: only while jobs run and only if the user asked for it
 
@@ -167,17 +205,22 @@ internal static class EngineHost
         uint bufferLength, IntPtr previousState, IntPtr returnLength);
 
     /// <summary>Must be called from one consistent thread (the UI thread).</summary>
-    public static void HoldAwake(bool hold) =>
-        SetThreadExecutionState(hold ? ExecutionState.Continuous | ExecutionState.SystemRequired : ExecutionState.Continuous);
+    public static void HoldAwake(bool hold)
+    {
+        if (OperatingSystem.IsWindows())
+            SetThreadExecutionState(hold ? ExecutionState.Continuous | ExecutionState.SystemRequired : ExecutionState.Continuous);
+        else
+            DesktopPlatform.InhibitSleep(hold);
+    }
 
     /// <summary>Requests normal Windows sleep. The caller must obtain an explicit user choice first.</summary>
     internal static bool SleepComputer() =>
-        OperatingSystem.IsWindows() && SetSuspendState(hibernate: false, forceCritical: false, disableWakeEvent: false);
+        OperatingSystem.IsWindows() ? SetSuspendState(hibernate: false, forceCritical: false, disableWakeEvent: false) : DesktopPlatform.RequestPower("suspend");
 
     /// <summary>Requests a normal Windows shutdown. The caller must obtain an explicit user choice first.</summary>
     internal static bool ShutdownComputer()
     {
-        if (!OperatingSystem.IsWindows()) return false;
+        if (!OperatingSystem.IsWindows()) return DesktopPlatform.RequestPower("poweroff");
         const uint tokenAdjustPrivileges = 0x0020;
         const uint tokenQuery = 0x0008;
         const uint privilegeEnabled = 0x00000002;
@@ -250,7 +293,36 @@ internal static class EngineHost
         Trace.WriteLine($"{operation} failed with Win32 error {Marshal.GetLastWin32Error()}.", "Queue completion shutdown");
 
     /// <summary>Moves a file to the Recycle Bin so an accidental delete can be undone.</summary>
-    public static void RecycleFile(string path) =>
-        Microsoft.VisualBasic.FileIO.FileSystem.DeleteFile(path, Microsoft.VisualBasic.FileIO.UIOption.OnlyErrorDialogs,
-            Microsoft.VisualBasic.FileIO.RecycleOption.SendToRecycleBin);
+    public static void RecycleFile(string path)
+    {
+        if (!OperatingSystem.IsWindows()) DesktopPlatform.Trash(path);
+        else MoveToRecycleBin(path);
+    }
+
+    private static void MoveToRecycleBin(string path)
+    {
+        var operation = new ShellFileOperation
+        {
+            Operation = 3, From = path + "\0", Flags = 0x0040 | 0x0010 | 0x0400 | 0x0004
+        };
+        int error = SHFileOperation(ref operation);
+        if (error != 0 || operation.Aborted)
+            throw new IOException($"Windows declined the recycle operation ({error}).");
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct ShellFileOperation
+    {
+        public nint Window;
+        public uint Operation;
+        public string From;
+        public nint To;
+        public ushort Flags;
+        [MarshalAs(UnmanagedType.Bool)] public bool Aborted;
+        public nint NameMappings;
+        public nint ProgressTitle;
+    }
+
+    [DllImport("shell32.dll", EntryPoint = "SHFileOperationW", CharSet = CharSet.Unicode)]
+    private static extern int SHFileOperation(ref ShellFileOperation operation);
 }

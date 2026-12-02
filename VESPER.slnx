@@ -17,7 +17,7 @@
     <Project Path="tests/Vesper.MediaResolver.Tests/Vesper.MediaResolver.Tests.csproj" />
     <Project Path="tests/Vesper.Intelligence.Tests/Vesper.Intelligence.Tests.csproj" />
     <Project Path="tests/Vesper.Setup.Tests/Vesper.Setup.Tests.csproj" />
-    <Project Path="tests/Vesper.Windows.Tests/Vesper.Windows.Tests.csproj" />
+    <Project Path="tests/Vesper.Desktop.Tests/Vesper.Desktop.Tests.csproj" />
     <Project Path="tests/Vesper.NativeHost.Qa/Vesper.NativeHost.Qa.csproj" />
   </Folder>
 </Solution>

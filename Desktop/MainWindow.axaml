@@ -1,0 +1,255 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        xmlns:local="using:VESPER"
+        x:Class="VESPER.MainWindow"
+        Title="VESPER — Download Manager" Width="950" Height="625" MinWidth="800" MinHeight="540"
+        WindowStartupLocation="CenterScreen"
+        Background="{DynamicResource VesperSurface}" Foreground="{DynamicResource VesperInk}">
+  <Window.Styles>
+    <Style Selector="ListBoxItem">
+      <Setter Property="Padding" Value="0" />
+      <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+      <Setter Property="Foreground" Value="{DynamicResource VesperInk}" />
+      <Setter Property="Template">
+        <ControlTemplate>
+          <ContentPresenter x:Name="PART_ContentPresenter" Content="{TemplateBinding Content}"
+                            ContentTemplate="{TemplateBinding ContentTemplate}"
+                            HorizontalContentAlignment="Stretch" />
+        </ControlTemplate>
+      </Setter>
+    </Style>
+    <Style Selector="ListBoxItem:pointerover Border.row-face">
+      <Setter Property="Background" Value="{DynamicResource VesperSecondary}" />
+    </Style>
+    <Style Selector="ListBoxItem:selected Border.row-face">
+      <Setter Property="Background" Value="{DynamicResource VesperSelection}" />
+    </Style>
+    <Style Selector="ListBoxItem:focus-visible Border.row-divider">
+      <Setter Property="Background" Value="{DynamicResource VesperMutedGreen}" />
+    </Style>
+    <Style Selector="Button.row-menu">
+      <Setter Property="Width" Value="30" />
+      <Setter Property="Height" Value="28" />
+      <Setter Property="MinHeight" Value="28" />
+      <Setter Property="Padding" Value="0" />
+    </Style>
+    <Style Selector="Button.selection-action">
+      <Setter Property="Height" Value="30" />
+      <Setter Property="MinHeight" Value="30" />
+      <Setter Property="Width" Value="101" />
+      <Setter Property="Padding" Value="4,0" />
+    </Style>
+    <Style Selector="Border.search-field:focus-within">
+      <Setter Property="BorderBrush" Value="{DynamicResource VesperMutedGreen}" />
+    </Style>
+    <Style Selector="ComboBox.queue-filter">
+      <Setter Property="Background" Value="{DynamicResource VesperSurface}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource VesperBorder}" />
+      <Setter Property="Foreground" Value="{DynamicResource VesperInk}" />
+      <Setter Property="CornerRadius" Value="5" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="Padding" Value="35,0,6,0" />
+      <Setter Property="Height" Value="30" />
+      <Setter Property="MinHeight" Value="30" />
+      <Setter Property="HorizontalAlignment" Value="Stretch" />
+      <Setter Property="VerticalContentAlignment" Value="Center" />
+    </Style>
+    <Style Selector="ComboBox.queue-filter:pointerover /template/ Border">
+      <Setter Property="Background" Value="{DynamicResource VesperSecondary}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource VesperMutedGreen}" />
+    </Style>
+    <Style Selector="TextBlock.warning">
+      <Setter Property="Foreground" Value="{DynamicResource VesperAmber}" />
+    </Style>
+  </Window.Styles>
+
+  <Grid RowDefinitions="76,57,36,*,Auto,48">
+    <Border Background="{DynamicResource VesperSurface}" ClipToBounds="True">
+      <Grid>
+        <local:BotanicalBackdrop x:Name="MastArt" Scene="Masthead" IsHitTestVisible="False" />
+        <Grid ColumnDefinitions="62,*,148,32" ColumnSpacing="10" Margin="20,0">
+          <Image x:Name="BrandButterfly" Width="62" Height="55" Stretch="Uniform" VerticalAlignment="Center" />
+          <StackPanel Grid.Column="1" VerticalAlignment="Center" Margin="4,0,0,2" Spacing="1">
+            <TextBlock Text="VESPER" LetterSpacing="0.7" FontFamily="{DynamicResource VesperHeadingFont}" FontSize="29" />
+            <TextBlock Text="DOWNLOAD MANAGER" FontSize="9.5" LetterSpacing="3.05" Classes="muted" />
+          </StackPanel>
+          <Button Grid.Column="2" Classes="primary" Click="AddClicked" Height="32" VerticalAlignment="Center">
+            <StackPanel Orientation="Horizontal" Spacing="10">
+              <local:VesperGlyph Symbol="Plus" Width="17" Height="17" Ink="{DynamicResource VesperActionInk}" />
+              <TextBlock Text="Add download" VerticalAlignment="Center" />
+            </StackPanel>
+          </Button>
+          <Button x:Name="QueueMenu" Grid.Column="3" Click="SettingsClicked" Padding="0" Height="32"
+                  ToolTip.Tip="Settings · right-click for queue options" AutomationProperties.Name="Settings" AutomationProperties.HelpText="Press Alt+Q for queue options."
+                  VerticalAlignment="Center">
+            <local:VesperGlyph Symbol="Gear" Width="16" Height="16" Ink="{DynamicResource VesperMutedGreen}" />
+          </Button>
+        </Grid>
+      </Grid>
+    </Border>
+
+    <Grid Grid.Row="1">
+      <Grid x:Name="NormalTools" ColumnDefinitions="*,154,147" Margin="24,0" ColumnSpacing="12" VerticalAlignment="Center">
+        <Border x:Name="SearchFrame" Classes="search-field" CornerRadius="5" Height="30" MaxWidth="473"
+                HorizontalAlignment="Left" BorderThickness="1" BorderBrush="{DynamicResource VesperBorder}">
+          <Grid ColumnDefinitions="35,*">
+            <local:VesperGlyph Symbol="Search" Width="14" Height="14" Ink="{DynamicResource VesperMutedGreen}"
+                              HorizontalAlignment="Center" VerticalAlignment="Center" />
+            <TextBox x:Name="Search" Grid.Column="1" Watermark="Search downloads" TextChanged="FilterChanged"
+                     AutomationProperties.Name="Search downloads" Background="Transparent" BorderThickness="0"
+                     MinHeight="0" Foreground="{DynamicResource VesperInk}" Padding="0,0,9,0" VerticalContentAlignment="Center" />
+          </Grid>
+        </Border>
+        <Grid Grid.Column="1">
+          <ComboBox x:Name="Filter" Classes="queue-filter" SelectionChanged="FilterChanged"
+                    AutomationProperties.Name="Download filter" />
+          <local:VesperGlyph Symbol="Layers" Width="16" Height="16" Ink="{DynamicResource VesperMutedGreen}"
+                            Margin="10,0,0,0" HorizontalAlignment="Left" VerticalAlignment="Center" />
+        </Grid>
+        <Grid Grid.Column="2">
+          <ComboBox x:Name="Sort" Classes="queue-filter" SelectionChanged="FilterChanged"
+                    AutomationProperties.Name="Sort downloads" />
+          <local:VesperGlyph Symbol="Sort" Width="16" Height="16" Ink="{DynamicResource VesperMutedGreen}"
+                            Margin="10,0,0,0" HorizontalAlignment="Left" VerticalAlignment="Center" />
+        </Grid>
+      </Grid>
+
+      <Border x:Name="SelectionBar" IsVisible="False" Background="{DynamicResource VesperSelection}">
+        <Grid ColumnDefinitions="92,Auto,Auto,Auto,*,Auto"
+              Margin="24,0" ColumnSpacing="9" VerticalAlignment="Center">
+          <TextBlock x:Name="SelectedCount" FontWeight="SemiBold" VerticalAlignment="Center"
+                     AutomationProperties.LiveSetting="Polite" />
+          <Button Grid.Column="1" Classes="selection-action" Click="PauseSelected" AutomationProperties.Name="Pause selected downloads">
+            <StackPanel Orientation="Horizontal" Spacing="9">
+              <local:VesperGlyph Symbol="Pause" Width="16" Height="16" Ink="{DynamicResource VesperMuted}" />
+              <TextBlock Text="Pause" VerticalAlignment="Center" />
+            </StackPanel>
+          </Button>
+          <Button Grid.Column="2" Classes="selection-action" Click="ResumeSelected" AutomationProperties.Name="Resume selected downloads">
+            <StackPanel Orientation="Horizontal" Spacing="9">
+              <local:VesperGlyph Symbol="Play" Width="17" Height="17" Ink="{DynamicResource VesperMuted}" />
+              <TextBlock Text="Resume" VerticalAlignment="Center" />
+            </StackPanel>
+          </Button>
+          <Button Grid.Column="3" Classes="selection-action" Click="RemoveSelected" AutomationProperties.Name="Remove selected downloads">
+            <StackPanel Orientation="Horizontal" Spacing="9">
+              <local:VesperGlyph Symbol="RemoveList" Width="17" Height="17" Ink="{DynamicResource VesperMuted}" />
+              <TextBlock Text="Remove" VerticalAlignment="Center" />
+            </StackPanel>
+          </Button>
+          <Button x:Name="ClearSelection" Grid.Column="5" Click="ClearSelectionClicked" Width="142" Height="30" MinHeight="30">
+            <StackPanel Orientation="Horizontal" Spacing="9">
+              <local:VesperGlyph Symbol="Close" Width="16" Height="16" Ink="{DynamicResource VesperMuted}" />
+              <TextBlock Text="Clear selection" VerticalAlignment="Center" />
+            </StackPanel>
+          </Button>
+        </Grid>
+      </Border>
+    </Grid>
+
+    <Border Grid.Row="2" Background="{DynamicResource VesperSecondary}"
+            BorderBrush="{DynamicResource VesperDivider}" BorderThickness="0,0,0,1">
+      <Grid ColumnDefinitions="48,*,220,154,89,44">
+        <CheckBox x:Name="SelectAll" Theme="{StaticResource VesperRowCheck}" Width="32" Height="32"
+                  HorizontalAlignment="Center" VerticalAlignment="Center"
+                  IsThreeState="True" Click="SelectAllClicked" AutomationProperties.Name="Select all visible downloads" />
+        <StackPanel Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center" Spacing="8" Margin="8,0,0,0">
+          <local:VesperGlyph Symbol="File" Width="15" Height="15" Ink="{DynamicResource VesperMuted}" />
+          <TextBlock Text="Name" Classes="muted" FontSize="11" FontWeight="SemiBold" VerticalAlignment="Center" />
+        </StackPanel>
+        <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center" Spacing="8">
+          <local:VesperGlyph Symbol="Activity" Width="15" Height="15" Ink="{DynamicResource VesperMutedGreen}" />
+          <TextBlock Text="Activity" Classes="muted" FontSize="11" FontWeight="SemiBold" VerticalAlignment="Center" />
+        </StackPanel>
+        <StackPanel Grid.Column="3" Orientation="Horizontal" VerticalAlignment="Center" Spacing="8">
+          <local:VesperGlyph Symbol="Gauge" Width="15" Height="15" Ink="{DynamicResource VesperMutedGreen}" />
+          <TextBlock Text="Transfer" Classes="muted" FontSize="11" FontWeight="SemiBold" VerticalAlignment="Center" />
+        </StackPanel>
+        <StackPanel Grid.Column="4" Orientation="Horizontal" VerticalAlignment="Center" Spacing="8">
+          <local:VesperGlyph Symbol="Storage" Width="15" Height="15" Ink="{DynamicResource VesperMutedGreen}" />
+          <TextBlock Text="Size" Classes="muted" FontSize="11" FontWeight="SemiBold" VerticalAlignment="Center" />
+        </StackPanel>
+      </Grid>
+    </Border>
+
+    <Grid Grid.Row="3" ClipToBounds="True">
+      <ListBox x:Name="Downloads" SelectionMode="Multiple" AutoScrollToSelectedItem="False" Background="Transparent" BorderThickness="0" Padding="0"
+               DoubleTapped="RowOpened" KeyDown="ListKeyDown" SelectionChanged="SelectionChanged"
+               ScrollViewer.HorizontalScrollBarVisibility="Disabled" ScrollViewer.VerticalScrollBarVisibility="Auto" ScrollViewer.AllowAutoHide="False"
+               AutomationProperties.Name="Downloads">
+        <ListBox.ItemsPanel>
+          <ItemsPanelTemplate><VirtualizingStackPanel /></ItemsPanelTemplate>
+        </ListBox.ItemsPanel>
+        <ListBox.ItemTemplate>
+          <DataTemplate x:DataType="local:DownloadItem">
+            <Border Classes="row-face">
+              <Grid Height="{DynamicResource VesperRowHeight}" ColumnDefinitions="48,*,220,154,89,44">
+                <Border Classes="row-divider" Grid.ColumnSpan="6" Margin="12,0" Height="1" VerticalAlignment="Bottom"
+                        Background="{DynamicResource VesperDivider}" IsHitTestVisible="False" />
+                <CheckBox Theme="{StaticResource VesperRowCheck}" Width="32" Height="32" IsChecked="{Binding IsSelected, Mode=TwoWay}"
+                          Click="RowSelectionClicked" HorizontalAlignment="Center" VerticalAlignment="Center"
+                          AutomationProperties.Name="Select download" />
+                <Grid Grid.Column="1" ColumnDefinitions="41,*" Margin="8,0,12,0">
+                  <Border Width="31" Height="31" CornerRadius="5" Background="{DynamicResource VesperSecondary}"
+                          HorizontalAlignment="Left" VerticalAlignment="Center">
+                    <local:VesperGlyph Symbol="{Binding FileGlyph}" Width="18" Height="18" Ink="{Binding FileBrush}"
+                                      HorizontalAlignment="Center" VerticalAlignment="Center" />
+                  </Border>
+                  <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
+                    <TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis" FontWeight="SemiBold"
+                               TextDecorations="{Binding NameDecorations}" Opacity="{Binding NameOpacity}" />
+                    <TextBlock Text="{Binding FileKindLabel}" FontSize="11" Classes="muted" TextTrimming="CharacterEllipsis" />
+                  </StackPanel>
+                </Grid>
+                <Grid Grid.Column="2" RowDefinitions="Auto,Auto" VerticalAlignment="Center" Margin="0,0,15,0">
+                  <StackPanel Orientation="Horizontal" VerticalAlignment="Center" Spacing="7">
+                    <local:VesperGlyph Symbol="{Binding ActivityGlyph}" Ink="{Binding StatusBrush}" Width="15" Height="15" />
+                    <TextBlock Text="{Binding StatusText}" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"
+                               Foreground="{Binding StatusBrush}" FontSize="11.5" />
+                    <TextBlock Text="{Binding ActivityProgressText}" IsVisible="{Binding ShowProgress}"
+                               Classes="muted" FontSize="10.5" VerticalAlignment="Center" />
+                  </StackPanel>
+                  <ProgressBar Grid.Row="1" IsVisible="{Binding ShowProgress}" Value="{Binding ProgressValue}"
+                               Maximum="100" Height="3" BorderThickness="0" Margin="0,3,0,0"
+                               Foreground="{Binding StatusBrush}" Background="{DynamicResource VesperSecondary}" />
+                </Grid>
+                <StackPanel Grid.Column="3" VerticalAlignment="Center" Margin="0,0,8,0" Spacing="1">
+                  <TextBlock Text="{Binding Transfer}" FontSize="11.5" TextTrimming="CharacterEllipsis" />
+                  <TextBlock Text="{Binding Eta}" IsVisible="{Binding ShowEta}" TextTrimming="CharacterEllipsis"
+                             FontSize="10.5" Classes="muted" />
+                </StackPanel>
+                <TextBlock Grid.Column="4" Text="{Binding Size}" TextTrimming="CharacterEllipsis" FontSize="11.5"
+                           VerticalAlignment="Center" HorizontalAlignment="Right" Margin="0,0,15,0" />
+                <Button Grid.Column="5" Classes="quiet row-menu" Click="RowMenuClicked" Padding="0"
+                        AutomationProperties.Name="Open download actions" HorizontalAlignment="Center" VerticalAlignment="Center">
+                  <local:VesperGlyph Symbol="More" Width="19" Height="19" Ink="{DynamicResource VesperMuted}" />
+                </Button>
+              </Grid>
+            </Border>
+          </DataTemplate>
+        </ListBox.ItemTemplate>
+      </ListBox>
+      <StackPanel x:Name="EmptyQueue" HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="2" IsHitTestVisible="False" Margin="0,0,0,14">
+        <Image x:Name="EmptyArt" Width="350" Height="222" Stretch="Uniform" Margin="0,0,0,6" />
+        <TextBlock x:Name="EmptyTitle" Text="No downloads yet" Classes="heading" FontSize="27" LetterSpacing="0.4" FontStyle="Italic"
+                   HorizontalAlignment="Center" />
+        <TextBlock x:Name="EmptyDetail" Text="Add a link or send one from your browser."
+                   Classes="muted" FontSize="11" HorizontalAlignment="Center" />
+      </StackPanel>
+    </Grid>
+
+    <Grid x:Name="NoticePanel" Grid.Row="4" IsVisible="False" Margin="16,8,16,0"
+          ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8">
+      <TextBlock x:Name="NoticeText" TextWrapping="Wrap" VerticalAlignment="Center" />
+      <Button x:Name="NoticeAction" Grid.Column="1" IsVisible="False" />
+      <Button Grid.Column="2" Content="Dismiss" Click="DismissNotice" />
+    </Grid>
+
+    <Grid Grid.Row="5" ClipToBounds="True">
+      <local:BotanicalBackdrop x:Name="FooterArt" Scene="Landscape" IsHitTestVisible="False" />
+      <TextBlock x:Name="Summary" Classes="muted" VerticalAlignment="Center" Margin="24,0"
+                 TextTrimming="CharacterEllipsis" FontSize="11" AutomationProperties.LiveSetting="Polite"
+                 AutomationProperties.Name="Download status" />
+    </Grid>
+  </Grid>
+</Window>

@@ -1,0 +1,147 @@
+<Application xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:local="using:VESPER"
+             x:Class="VESPER.App">
+  <Application.Resources>
+    <ControlTheme x:Key="VesperButton" TargetType="Button">
+      <Setter Property="Background" Value="{DynamicResource VesperSurface}" />
+      <Setter Property="Foreground" Value="{DynamicResource VesperInk}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource VesperBorder}" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="CornerRadius" Value="5" />
+      <Setter Property="Padding" Value="13,4" />
+      <Setter Property="MinHeight" Value="32" />
+      <Setter Property="FontSize" Value="12" />
+      <Setter Property="HorizontalContentAlignment" Value="Center" />
+      <Setter Property="VerticalContentAlignment" Value="Center" />
+      <Setter Property="Cursor" Value="Hand" />
+      <Setter Property="Template">
+        <ControlTemplate>
+          <Grid>
+            <ContentPresenter x:Name="PART_ContentPresenter"
+                              Content="{TemplateBinding Content}" ContentTemplate="{TemplateBinding ContentTemplate}"
+                              Background="{TemplateBinding Background}" Foreground="{TemplateBinding Foreground}"
+                              BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}"
+                              CornerRadius="{TemplateBinding CornerRadius}" Padding="{TemplateBinding Padding}"
+                              HorizontalContentAlignment="{TemplateBinding HorizontalContentAlignment}"
+                              VerticalContentAlignment="{TemplateBinding VerticalContentAlignment}" />
+            <Border x:Name="Highlight" IsHitTestVisible="False" Height="1" VerticalAlignment="Top" Margin="6,2,6,0"
+                    Background="{DynamicResource VesperButtonHighlight}" />
+            <Border x:Name="Focus" IsVisible="False" IsHitTestVisible="False" Margin="3" CornerRadius="3"
+                    BorderThickness="1" BorderBrush="{DynamicResource VesperMutedGreen}" />
+          </Grid>
+        </ControlTemplate>
+      </Setter>
+      <Style Selector="^:pointerover">
+        <Setter Property="Background" Value="{DynamicResource VesperSecondary}" />
+      </Style>
+      <Style Selector="^:pressed">
+        <Setter Property="Background" Value="{DynamicResource VesperBack}" />
+      </Style>
+      <Style Selector="^:focus-visible /template/ Border#Focus">
+        <Setter Property="IsVisible" Value="True" />
+      </Style>
+      <Style Selector="^:pressed /template/ Border#Highlight">
+        <Setter Property="IsVisible" Value="False" />
+      </Style>
+      <Style Selector="^.primary">
+        <Setter Property="Background" Value="{DynamicResource VesperPrimaryFace}" />
+        <Setter Property="Foreground" Value="{DynamicResource VesperActionInk}" />
+        <Setter Property="BorderBrush" Value="Transparent" />
+      </Style>
+      <Style Selector="^.primary:pointerover">
+        <Setter Property="Background" Value="{DynamicResource VesperPrimaryHoverFace}" />
+      </Style>
+      <Style Selector="^.primary:pressed">
+        <Setter Property="Background" Value="{DynamicResource VesperGreenHover}" />
+      </Style>
+      <Style Selector="^:disabled">
+        <Setter Property="Background" Value="{DynamicResource VesperSecondary}" />
+        <Setter Property="Foreground" Value="{DynamicResource VesperMuted}" />
+        <Setter Property="BorderBrush" Value="{DynamicResource VesperBorder}" />
+      </Style>
+      <Style Selector="^:disabled /template/ Border#Highlight">
+        <Setter Property="IsVisible" Value="False" />
+      </Style>
+      <Style Selector="^.quiet, ^.link">
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="BorderBrush" Value="Transparent" />
+      </Style>
+      <Style Selector="^.quiet:pointerover">
+        <Setter Property="Background" Value="{DynamicResource VesperSecondary}" />
+      </Style>
+      <Style Selector="^.quiet /template/ Border#Highlight, ^.link /template/ Border#Highlight">
+        <Setter Property="IsVisible" Value="False" />
+      </Style>
+      <Style Selector="^.dialog-close">
+        <Setter Property="Padding" Value="0" />
+        <Setter Property="Width" Value="30" />
+        <Setter Property="Height" Value="30" />
+        <Setter Property="MinHeight" Value="28" />
+      </Style>
+      <Style Selector="^.link">
+        <Setter Property="Padding" Value="0" />
+        <Setter Property="MinHeight" Value="24" />
+        <Setter Property="HorizontalContentAlignment" Value="Left" />
+        <Setter Property="Foreground" Value="{DynamicResource VesperLink}" />
+      </Style>
+      <Style Selector="^.link:pointerover">
+        <Setter Property="Background" Value="Transparent" />
+        <Setter Property="Foreground" Value="{DynamicResource VesperInk}" />
+      </Style>
+    </ControlTheme>
+    <ControlTheme x:Key="VesperRowCheck" TargetType="CheckBox">
+      <Setter Property="HorizontalContentAlignment" Value="Center" />
+      <Setter Property="VerticalContentAlignment" Value="Center" />
+      <Setter Property="Cursor" Value="Hand" />
+      <Setter Property="Template">
+        <ControlTemplate>
+          <Grid Background="Transparent">
+            <Border x:Name="CheckFace" Width="16" Height="16" CornerRadius="4" HorizontalAlignment="Center"
+                    VerticalAlignment="Center" Background="{DynamicResource VesperSurface}"
+                    BorderBrush="{DynamicResource VesperMutedGreen}" BorderThickness="1" />
+            <local:VesperGlyph x:Name="Mark" Symbol="Check" Width="12" Height="12"
+                              HorizontalAlignment="Center" VerticalAlignment="Center"
+                              Ink="{DynamicResource VesperActionInk}" IsVisible="False" />
+            <Border x:Name="Dash" Width="7" Height="1" HorizontalAlignment="Center" VerticalAlignment="Center"
+                    Background="{DynamicResource VesperActionInk}" IsVisible="False" />
+          </Grid>
+        </ControlTemplate>
+      </Setter>
+      <Style Selector="^:checked /template/ Border#CheckFace">
+        <Setter Property="Background" Value="{DynamicResource VesperGreen}" />
+        <Setter Property="BorderBrush" Value="{DynamicResource VesperGreen}" />
+      </Style>
+      <Style Selector="^:checked /template/ local|VesperGlyph#Mark">
+        <Setter Property="IsVisible" Value="True" />
+      </Style>
+      <Style Selector="^:indeterminate /template/ Border#CheckFace">
+        <Setter Property="Background" Value="{DynamicResource VesperGreen}" />
+      </Style>
+      <Style Selector="^:indeterminate /template/ Border#Dash">
+        <Setter Property="IsVisible" Value="True" />
+      </Style>
+      <Style Selector="^:pointerover /template/ Border#CheckFace">
+        <Setter Property="BorderBrush" Value="{DynamicResource VesperInk}" />
+      </Style>
+    </ControlTheme>
+  </Application.Resources>
+  <Application.Styles>
+    <FluentTheme DensityStyle="Compact" />
+    <Style Selector="Window">
+      <Setter Property="FontFamily" Value="{DynamicResource VesperUIFont}" />
+      <Setter Property="FontSize" Value="12" />
+      <Setter Property="UseLayoutRounding" Value="True" />
+    </Style>
+    <Style Selector="Button">
+      <Setter Property="Theme" Value="{StaticResource VesperButton}" />
+    </Style>
+    <Style Selector="TextBlock.muted">
+      <Setter Property="Foreground" Value="{DynamicResource VesperMuted}" />
+    </Style>
+    <Style Selector="TextBlock.heading">
+      <Setter Property="FontFamily" Value="{DynamicResource VesperHeadingFont}" />
+      <Setter Property="FontSize" Value="24" />
+    </Style>
+  </Application.Styles>
+</Application>

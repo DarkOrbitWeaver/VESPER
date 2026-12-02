@@ -1,3 +1,4 @@
+using System.Text.Json;
 using Vesper.Engine;
 using Vesper.MediaResolver.Core;
 using Vesper.MediaResolver.Formats;
@@ -10,7 +11,7 @@ internal sealed partial class BrowserBridgeHandler
 {
     private sealed record ChoiceRecipe(FormatPreferences Preferences, MediaRepresentation? Exact, MediaOutputPreference Output);
     private sealed record MediaSession(DateTimeOffset Expires, MediaDownloadChoice[] Choices, MediaItem Item, ChoiceRecipe[] Recipes);
-    private sealed record BrowserOption(int Index, string Label, string Detail, string? Container, bool CanClip, bool ClipUsesWholeFile,
+    internal sealed record BrowserOption(int Index, string Label, string Detail, string? Container, bool CanClip, bool ClipUsesWholeFile,
         int? Height = null, bool? HasVideo = null, bool? HasAudio = null, long? SizeBytes = null, bool SizeEstimated = false);
     private readonly Dictionary<Guid, MediaSession> _mediaSessions = [];
     private readonly object _mediaSessionsLock = new();
@@ -97,21 +98,14 @@ internal sealed partial class BrowserBridgeHandler
             }
         }, discovery.Token);
         if (resolved.Collection is { } collection)
-            return BridgeResponse.Success(request.Id, data: new
-            {
-                title = collection.Title,
-                provider = collection.Provider,
-                hasRelatedCollection = true,
-                collectionKind = collection.Kind.ToString().ToLowerInvariant(),
-                collectionUrl = collection.SourceUrl.AbsoluteUri,
-                collectionIsDynamic = collection.IsDynamic,
-                collectionIsComplete = collection.IsComplete
-            });
+            return BridgeResponse.Success(request.Id, data: BrowserJson.Encode(new CollectionOffer(
+                collection.Title, collection.Provider, true, collection.Kind.ToString().ToLowerInvariant(),
+                collection.SourceUrl.AbsoluteUri, collection.IsDynamic, collection.IsComplete)));
         if (resolved.Item is not { } item)
         {
             var error = resolved.Error;
-            object data = new { retryAt = error?.RetryAt, status = error?.HttpStatus, resolver = error?.Code.ToString(),
-                fragmentInsteadOfFile = error?.IsFragmentInsteadOfFile == true };
+            JsonElement data = BrowserJson.Encode(new MediaFailure(error?.RetryAt, error?.HttpStatus,
+                error?.Code.ToString(), error?.IsFragmentInsteadOfFile == true));
             if (request.Type is "media-source-options" or "media-range-options" or "media-group-options" && error?.Code == MediaErrorCode.NoDownloadableMedia)
                 return BridgeResponse.Fail(request.Id, "source-unavailable", "VESPER couldn't verify this source. Go back to try another source.") with { Data = data };
             string code = MapResolverError(error?.Code);
@@ -260,12 +254,12 @@ internal sealed partial class BrowserBridgeHandler
         BrowserOption? audioM4a = alternate != sourceAudio && presets.Any(c => c.Label == "Audio only")
             ? OptionFor(alternate, "Audio only", preset: true) : null;
 
-        var audioOutputs = new List<object>();
+        var audioOutputs = new List<AudioOutputOffer>();
         void AudioOutput(MediaOutputPreference output, string label)
         {
             var planned = Plan(FormatPreferences.AudioOnly, output: output).Choice;
             if (planned is null || output == MediaOutputPreference.M4a && planned.DisplayContainer != "M4A") return;
-            if (OptionFor(planned, "Audio only") is { } option) audioOutputs.Add(new { label, choice = option });
+            if (OptionFor(planned, "Audio only") is { } option) audioOutputs.Add(new AudioOutputOffer(label, option));
         }
         AudioOutput(MediaOutputPreference.M4a, "M4A (compatible)");
         AudioOutput(MediaOutputPreference.Original, "Original audio");
@@ -288,15 +282,9 @@ internal sealed partial class BrowserBridgeHandler
         if (jobs.Count == 0)
         {
             if (HasRelatedCollection(item))
-                return BridgeResponse.Success(requestId, data: new
-                {
-                    item.Title,
-                    item.Provider,
-                    hasRelatedCollection = true,
-                    collectionKind = item.Related!.Kind.ToString().ToLowerInvariant(),
-                    collectionUrl = item.Related!.Url.AbsoluteUri,
-                    collectionIsDynamic = item.Related!.IsDynamic
-                });
+                return BridgeResponse.Success(requestId, data: BrowserJson.Encode(new CollectionOffer(
+                    item.Title, item.Provider, true, item.Related!.Kind.ToString().ToLowerInvariant(),
+                    item.Related.Url.AbsoluteUri, item.Related.IsDynamic)));
             return BridgeResponse.Fail(requestId, "unavailable", playable.Representations.Count == 0
                 ? "The page supplied metadata but no supported clear media address. Play the video and refresh formats; sign-in, DRM or a changed provider response may prevent access."
                 : problems.FirstOrDefault() ?? "All source addresses have expired. Refresh the page and try again.");
@@ -337,18 +325,19 @@ internal sealed partial class BrowserBridgeHandler
         // Compare actual executable transfer recipes, not quality labels or
         // duration. Different URLs, track plans or outputs are not equivalent.
         // Only an opaque digest leaves the native resolver.
-        var deliveryRecipes = jobs.Select(job => System.Text.Json.JsonSerializer.Serialize(new
+        string[] deliveryRecipes = jobs.Select(job =>
         {
-            job.Url, job.Kind, job.MediaPlanJson, job.Output, job.FormatId,
-            job.Quality, job.Referer, job.UserAgent, job.MediaMetadataJson,
-            Subtitles = job.SubtitleTracks?.Select(track => new { track.Url, track.Language, track.Format })
-        })).Distinct(StringComparer.Ordinal).OrderBy(recipe => recipe, StringComparer.Ordinal).ToArray();
-        string deliveryFingerprint = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
-            System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(deliveryRecipes)));
-        var deliveryRecipeFingerprints = deliveryRecipes.Select(recipe =>
+            var recipe = new DeliveryRecipe(job.Url, job.Kind, job.MediaPlanJson, job.Output, job.FormatId,
+                job.Quality, job.Referer, job.UserAgent, job.MediaMetadataJson,
+                job.SubtitleTracks?.Select(track => new SubtitleRecipe(track.Url, track.Language, track.Format)));
+            return JsonSerializer.Serialize(recipe, RecipeJson.Default.DeliveryRecipe);
+        }).Distinct(StringComparer.Ordinal).Order(StringComparer.Ordinal).ToArray();
+        string deliveryFingerprint = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(EngineJson.EncodeBytes(deliveryRecipes)));
+        string[] deliveryRecipeFingerprints = deliveryRecipes.Select(recipe =>
             Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(recipe)))).ToArray();
+        var tracks = new TrackRecipe(item.AudioTracks, item.Subtitles, item.Duration, item.IsLive, item.Related);
         string deliveryTrackFingerprint = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
-            System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new { item.AudioTracks, item.Subtitles, item.Duration, item.IsLive, item.Related })));
+            JsonSerializer.SerializeToUtf8Bytes(tracks, RecipeJson.Default.TrackRecipe)));
         // A whole-object digest pins delivery bytes, not the player identity.
         bool DigestBound(string? identity) => identity is { Length: 74 }
             && identity.StartsWith("sha256-v1:", StringComparison.Ordinal) && identity[10..].All(Uri.IsHexDigit);
@@ -356,15 +345,12 @@ internal sealed partial class BrowserBridgeHandler
             && rep.FileSize is > 0 && DigestBound(rep.ContentIdentity))
             && jobs.All(job => job.Kind == JobKind.Merge
                 && job.MediaPlanJson is { } json
-                && System.Text.Json.JsonSerializer.Deserialize<MediaMergePlan>(json) is { } merge
+                && EngineJson.Decode<MediaMergePlan>(json) is { } merge
                 && merge.Tracks.Count > 0
                 && merge.Tracks.All(track => DigestBound(track.Identity)))
-            ? playable.Representations.Select(rep => new
-            {
-                urlDigest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
-                    System.Text.Encoding.UTF8.GetBytes(rep.Url.AbsoluteUri))),
-                bytes = rep.FileSize!.Value
-            }).Distinct().ToArray() : null;
+            ? playable.Representations.Select(rep => new ResourceDigest(
+                Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(rep.Url.AbsoluteUri))),
+                rep.FileSize!.Value)).Distinct().ToArray() : null;
         var playbackWitnesses = ManifestPlaybackEvidence.MatchingWitnesses(playable.Representations, playbackFingerprints, ct);
         bool playbackCatalogueComplete = playbackFingerprints is { Count: > 0 and <= ManifestPlaybackEvidence.MaxWitnesses }
             && item.Representations.Count == 1 && ManifestPlaybackEvidence.IsWholeSegmentCatalogue(playable.Representations);
@@ -373,30 +359,22 @@ internal sealed partial class BrowserBridgeHandler
             .Where(rep => rep.Protocol == StreamProtocol.Http && rep.HasVideo == video)
             .SelectMany(rep => rep.PlaybackPayloadFingerprints).Where(payloadSet.Contains)
             .Distinct(StringComparer.OrdinalIgnoreCase).Take(16).ToArray();
-        return BridgeResponse.Success(requestId, data: new
-        {
-            playbackVideoSamples = PayloadMatches(true), playbackAudioSamples = PayloadMatches(false),
-            playbackMatches = playbackWitnesses.Count, playbackCatalogueComplete,
-            playbackWitnesses = playbackCatalogueComplete ? playbackWitnesses : [], wholeObjectResources,
-            mediaSession = session.ToString("N"), formatsExpireAt = formatsExpire, deliveryFingerprint, deliveryRecipeFingerprints, deliveryTrackFingerprint, item.Title, item.Provider, item.MediaId, item.VerifiedPostId, duration = item.Duration?.TotalSeconds,
-            isLive = item.IsLive,
-            thumbnail = item.Thumbnail is { Scheme: "https" } thumb ? thumb.AbsoluteUri : null,
-            choices = presets, originalChoices = originalPresets.SequenceEqual(presets) ? [] : originalPresets, audioM4a, audioOutputs, more = exact,
-            hasRelatedCollection = HasRelatedCollection(item),
-            collectionKind = item.Related?.Kind.ToString().ToLowerInvariant(),
-            collectionUrl = HasRelatedCollection(item) ? item.Related!.Url.AbsoluteUri : null,
-            audioTracks = item.AudioTracks.Select((track, index) => new { track.Id,
-                label = (track.Name ?? track.Language ?? "Audio") + (track.IsDefault ? " · original" : "") + " · " + (index + 1) }),
-            subtitleOptions = SelectableSubtitleTracks(item.Subtitles)
-                .Select(track => new
-                {
-                    Language = Vesper.MediaResolver.Utilities.TextUtil.NormalizeLang(track.Language),
-                    label = string.IsNullOrWhiteSpace(track.Name) ? track.Language : track.Name,
-                    auto = track.IsAutoGenerated,
-                    format = track.Format.ToLowerInvariant(),
-                    embedSupported = IsEmbeddableSubtitle(track)
-                })
-        });
+        var offer = new MediaOffer(
+            PayloadMatches(true), PayloadMatches(false), playbackWitnesses.Count, playbackCatalogueComplete,
+            playbackCatalogueComplete ? playbackWitnesses : [], wholeObjectResources, session.ToString("N"),
+            formatsExpire, deliveryFingerprint, deliveryRecipeFingerprints, deliveryTrackFingerprint,
+            item.Title, item.Provider, item.MediaId, item.VerifiedPostId, item.Duration?.TotalSeconds, item.IsLive,
+            item.Thumbnail is { Scheme: "https" } thumb ? thumb.AbsoluteUri : null,
+            presets, originalPresets.SequenceEqual(presets) ? [] : originalPresets, audioM4a, audioOutputs, exact,
+            HasRelatedCollection(item), item.Related?.Kind.ToString().ToLowerInvariant(),
+            HasRelatedCollection(item) ? item.Related!.Url.AbsoluteUri : null,
+            item.AudioTracks.Select((track, index) => new AudioLabel(track.Id,
+                (track.Name ?? track.Language ?? "Audio") + (track.IsDefault ? " · original" : "") + " · " + (index + 1))),
+            SelectableSubtitleTracks(item.Subtitles).Select(track => new SubtitleLabel(
+                Vesper.MediaResolver.Utilities.TextUtil.NormalizeLang(track.Language),
+                string.IsNullOrWhiteSpace(track.Name) ? track.Language : track.Name,
+                track.IsAutoGenerated, track.Format.ToLowerInvariant(), IsEmbeddableSubtitle(track))));
+        return BridgeResponse.Success(requestId, data: BrowserJson.Encode(offer));
     }
 
     // A receipt query is read-only, even if the original session is still live.
@@ -482,8 +460,8 @@ internal sealed partial class BrowserBridgeHandler
         try
         {
             if (job.Kind == JobKind.Dash)
-                return System.Text.Json.JsonSerializer.Deserialize<DashDownloadPlan>(json) is not { } dash || DashBlocked(dash);
-            var merge = System.Text.Json.JsonSerializer.Deserialize<MediaMergePlan>(json);
+                return EngineJson.Decode<DashDownloadPlan>(json) is not { } dash || DashBlocked(dash);
+            var merge = EngineJson.Decode<MediaMergePlan>(json);
             return merge is null || merge.Tracks.Any(track => Blocked(track.Url) || Blocked(track.Source?.PlaylistUrl)
                 || track.Source?.Dash is { } nested && DashBlocked(nested)) || merge.Subtitles.Any(track => Blocked(track.Url));
         }
