@@ -1160,8 +1160,13 @@ public static class Diagnostics
                 {
                     schemaVersion = 2, events = acquisition, cases
                 }, BridgeProtocol.Json));
-                bool developmentTrace = engine.Options.EnableDevelopmentTrace && AddDevelopmentTrace(archive,
-                    Path.Combine(engine.Options.DataDirectory, "development-trace.jsonl"));
+                bool developmentTrace = false;
+                if (engine.Options.EnableDevelopmentTrace)
+                {
+                    string tracePath = Path.Combine(engine.Options.DataDirectory, "development-trace.jsonl");
+                    developmentTrace = AddDevelopmentTrace(archive, tracePath + ".previous", "development-trace.previous.jsonl");
+                    developmentTrace |= AddDevelopmentTrace(archive, tracePath, "development-trace.jsonl");
+                }
                 AddText(archive, "contents.txt", "This archive contains system details, the scrubbed event log and a bounded acquisition timeline. It excludes download files, settings, databases, cookies and authorization headers. Event details may include filenames; review before sharing."
                     + (developmentTrace ? " The development trace contains flushed diagnostic observations; review before sharing." : ""));
             }
@@ -1176,7 +1181,7 @@ public static class Diagnostics
         }
     }
 
-    private static bool AddDevelopmentTrace(ZipArchive archive, string path)
+    private static bool AddDevelopmentTrace(ZipArchive archive, string path, string entryName)
     {
         if (!File.Exists(path)) return false;
         FileStream source;
@@ -1185,7 +1190,7 @@ public static class Diagnostics
         catch (UnauthorizedAccessException) { return false; }
         using (source)
         using (var reader = new StreamReader(source, Encoding.UTF8))
-        using (var target = archive.CreateEntry("development-trace.jsonl", CompressionLevel.Fastest).Open())
+        using (var target = archive.CreateEntry(entryName, CompressionLevel.Fastest).Open())
         using (var writer = new StreamWriter(target, new UTF8Encoding(false)))
         {
             // A concurrent append may leave a partial final record. Include only complete JSON observations.

@@ -133,7 +133,8 @@ public sealed class BridgeServer : IDisposable
                 _connections.Add(connection);
                 _ = connection.ContinueWith(task =>
                 {
-                    _ = task.Exception;
+                    if (task.Exception is { } error)
+                        System.Diagnostics.Trace.TraceError("Browser bridge connection failed: {0}", error.GetBaseException().GetType().Name);
                     lock (_gate) _connections.Remove(task);
                 }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
             }
@@ -203,6 +204,11 @@ public sealed class BridgeServer : IDisposable
                     }
                     try { response = await _handler(request, timeout.Token).ConfigureAwait(false); }
                     catch (OperationCanceledException) { response = BridgeResponse.Fail(id, "cancelled", "The request timed out."); }
+                    catch (Exception ex)
+                    {
+                        System.Diagnostics.Trace.TraceError("Browser bridge request failed: {0} ({1})", request.Type, ex.GetType().Name);
+                        response = BridgeResponse.Fail(id, "internal-error", "VESPER could not process this request.");
+                    }
                 }
                 await BridgeProtocol.WriteFrameAsync(pipe, JsonSerializer.Serialize(response, BridgeProtocol.Json), timeout.Token).ConfigureAwait(false);
             }

@@ -9,6 +9,8 @@ internal sealed class DevelopmentTraceWriter : IDisposable
     private readonly record struct Pending(AcquisitionTimelineEvent Observation, DateTime ReceivedUtc);
     private readonly Channel<Pending> _queue = Channel.CreateBounded<Pending>(new BoundedChannelOptions(4096)
     { SingleReader = true, SingleWriter = false, FullMode = BoundedChannelFullMode.Wait });
+    private const long DefaultRotationBytes = 8 * 1024 * 1024;
+    private readonly long _rotationBytes;
     private readonly Task _worker;
     private readonly string? _build;
     private readonly Guid _session = Guid.NewGuid();
@@ -16,10 +18,12 @@ internal sealed class DevelopmentTraceWriter : IDisposable
     private long _dropped, _sequence;
     public string Path { get; }
 
-    public DevelopmentTraceWriter(string path, string? build)
+    public DevelopmentTraceWriter(string path, string? build, long rotationBytes = DefaultRotationBytes)
     {
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(rotationBytes);
         Path = path;
         _build = build;
+        _rotationBytes = rotationBytes;
         _worker = Task.Run(DrainAsync);
     }
 
@@ -49,11 +53,13 @@ internal sealed class DevelopmentTraceWriter : IDisposable
                 "trace-loss", $"Dropped {lost} diagnostic observations", "trace-overflow", "diagnostics", "failure"), DateTime.UtcNow));
             try
             {
+                if (File.Exists(Path) && new FileInfo(Path).Length >= _rotationBytes)
+                    File.Move(Path, Path + ".previous", overwrite: true);
                 await File.AppendAllLinesAsync(Path, batch.Select(Line)).ConfigureAwait(false);
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             {
-                Interlocked.Add(ref _dropped, batch.Count + lost);
+                Interlocked.Add(ref _dropped, batch.Count + Math.Max(0, lost - 1));
                 System.Diagnostics.Trace.WriteLine("VESPER development trace write failed: " + ex.GetType().Name);
             }
         }

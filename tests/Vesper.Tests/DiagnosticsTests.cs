@@ -57,6 +57,27 @@ public sealed class DiagnosticsTests
     }
 
     [Fact]
+    public void Development_trace_rotates_without_retaining_unbounded_old_files()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "vesper-trace-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        try
+        {
+            string path = Path.Combine(root, "development-trace.jsonl");
+            for (int i = 0; i < 3; i++)
+            {
+                using var trace = new DevelopmentTraceWriter(path, "test", rotationBytes: 1);
+                trace.Enqueue(new(null, null, null, null, DateTime.UtcNow.ToString("O"), "rotation", $"entry-{i}"));
+            }
+            Assert.Equal(2, Directory.GetFiles(root).Length);
+            Assert.Contains("entry-2", File.ReadAllText(path));
+            Assert.Contains("entry-1", File.ReadAllText(path + ".previous"));
+            Assert.DoesNotContain("entry-0", File.ReadAllText(path + ".previous"));
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
     public void New_job_is_linked_to_case_before_any_bridge_reply()
     {
         using var harness = new Harness();

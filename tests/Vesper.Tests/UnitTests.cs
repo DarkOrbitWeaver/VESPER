@@ -1036,6 +1036,25 @@ public class BridgeProtocolTests
     }
 
     [Fact]
+    public async Task Handler_failure_returns_a_safe_error_and_keeps_the_bridge_alive()
+    {
+        string pipe = "vesper-test-" + Guid.NewGuid().ToString("N")[..8];
+        int attempts = 0;
+        using var server = new BridgeServer(pipe, (request, _) =>
+        {
+            if (Interlocked.Increment(ref attempts) == 1) throw new IOException("PRIVATE-SECRET");
+            return Task.FromResult(BridgeResponse.Success(request.Id, "hi"));
+        });
+        server.Start();
+        string request = Msg("\"type\":\"hello\"");
+        string failure = await BridgePipe.RequestAsync(pipe, request, TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(5), CancellationToken.None);
+        Assert.Contains("\"code\":\"internal-error\"", failure);
+        Assert.DoesNotContain("PRIVATE-SECRET", failure);
+        string success = await BridgePipe.RequestAsync(pipe, request, TimeSpan.FromSeconds(5), TimeSpan.FromSeconds(5), CancellationToken.None);
+        Assert.Contains("\"ok\":true", success);
+    }
+
+    [Fact]
     public async Task The_pipe_server_answers_validated_requests_and_rejects_bad_ones()
     {
         string pipe = "vesper-test-" + Guid.NewGuid().ToString("N")[..8];
