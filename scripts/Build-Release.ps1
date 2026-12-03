@@ -88,8 +88,10 @@ $manifestPath = Join-Path $package "payload.json"
 $payload = $null
 
 try {
-    Run "Publish desktop app" { dotnet publish VESPER.csproj -c Release -r win-x64 --self-contained @buildArgs -o $stage }
-    Run "Publish native-messaging host" { dotnet publish src/Vesper.NativeHost/Vesper.NativeHost.csproj -c Release -r win-x64 --self-contained @buildArgs -o $stage }
+    # Both publishes share engine assemblies in the same payload; compile both
+    # for startup so the helper publish cannot replace precompiled engine code.
+    Run "Publish desktop app" { dotnet publish VESPER.csproj -c Release -r win-x64 --self-contained -p:PublishReadyToRun=true @buildArgs -o $stage }
+    Run "Publish native-messaging host" { dotnet publish src/Vesper.NativeHost/Vesper.NativeHost.csproj -c Release -r win-x64 --self-contained -p:PublishReadyToRun=true @buildArgs -o $stage }
 
     Sign-ReleaseFile (Join-Path $stage 'VESPER.exe')
     Sign-ReleaseFile (Join-Path $stage 'vesper-host.exe')

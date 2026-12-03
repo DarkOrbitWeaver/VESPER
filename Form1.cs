@@ -1971,8 +1971,6 @@ public partial class Form1 : Form
         Add("Remove from list…", VesperIcon.RemoveList, s => _actions?.Remove([s]));
         Add("Delete downloaded file…", VesperIcon.Trash, s => _actions?.DeleteFile(s));
         BuildRateOptions();
-        VesperMenuTheme.Apply(_rowMenu, _colors, withIcons: true);
-        RefreshMenuStyle();
     }
 
     private void BuildRateOptions()
@@ -1999,7 +1997,6 @@ public partial class Form1 : Form
         custom.Click += (_, _) => { if (_menuTarget?.Snapshot is { } s) _actions?.CustomLimit(s); };
         _menuSymbols[custom] = VesperIcon.Pencil;
         _bandwidthMenu.DropDownItems.Add(custom);
-        RefreshMenuStyle();
     }
 
     private void RefreshMenuStyle()
