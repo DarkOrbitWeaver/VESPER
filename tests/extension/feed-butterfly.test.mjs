@@ -62,7 +62,7 @@ function makeContentHarness({ href = 'https://www.tiktok.com/', videos = [], res
       this.isConnected = true;
       this.children = [];
       this.dataset = {};
-      this.style = { cssText: '' };
+      this.style = { cssText: '', setProperty(key, value) { this[key] = value; } };
       this.attributes = new Map();
       const set = new Set();
       this.classList = {
@@ -110,6 +110,14 @@ function makeContentHarness({ href = 'https://www.tiktok.com/', videos = [], res
     blur() {}
     setPointerCapture() {}
     replaceChildren(...nodes) { this.children = nodes; }
+    querySelector(selector) {
+      for (const child of this.children) {
+        if (selector.startsWith('.') && (String(child.className || '').split(/\s+/).includes(selector.slice(1)) || child.classList?.contains(selector.slice(1)))) return child;
+        const nested = child.querySelector?.(selector);
+        if (nested) return nested;
+      }
+      return null;
+    }
     querySelectorAll() { return []; }
   }
 
@@ -251,6 +259,7 @@ function makeContentHarness({ href = 'https://www.tiktok.com/', videos = [], res
   vm.runInContext(src('vesper-inference'), context);
   vm.runInContext(src('browser-preferences'), context);
   vm.runInContext(src('browser-body'), context);
+  vm.runInContext(src('vesper-evidence-graph'), context);
   vm.runInContext(src('content').replace(/\}\)\(\);\s*$/, 'globalThis.testWitness = playerFragmentWitness; globalThis.testCurrentVideo = () => video; globalThis.testButtonDisabled = () => !!button?.disabled; globalThis.testRecordPlacementMiss = () => { lastPlacementFailure = Date.now(); }; globalThis.testErrorMessage = errorMessage; globalThis.testLoad = loadFormats; globalThis.testClose = closePanel; globalThis.testPanel = () => panel; globalThis.testLookup = () => panelMedia; })();'), context);
 
   const flushRaf = () => {
@@ -873,6 +882,29 @@ async function recoveryFixture(respond, href = 'https://www.tiktok.com/@fixture/
   return {h,v,requests:()=>h.sentMessages.filter(m=>m.type==='media-options'&&!m.prefetch)};
 }
 const pickerText = node => [node?.textContent,...(node?.children||[]).map(pickerText)].filter(Boolean).join(' ');
+
+test('a region-restricted lookup does not hide a complete retained clear playback', async () => {
+  for (const mode of ['region', 'security', 'protected', 'incomplete']) {
+    const {h,v,requests}=await recoveryFixture(() => ({ok:false, code:mode==='protected'?'protected':'blocked',
+      data:{resolver:mode==='security'?'BlockedBySecurityPolicy':mode==='protected'?'DrmProtected':'RegionRestricted'}}));
+    const video={id:'video',revision:1,role:'video',mimeType:'video/mp4',bufferedComplete:mode!=='incomplete',
+      ended:true,timelineAdjusted:false,hasInit:true,initLength:100,retainedBytes:1200,totalAppendedBytes:1200};
+    const audio={...video,id:'audio',role:'audio',mimeType:'audio/mp4'};
+    v.dispatchEvent=event=>{
+      if(event.type==='vesper-media-provenance-request')
+        v.setAttribute('data-vesper-media-provenance',JSON.stringify({paths:[],tracks:[video,audio]}));
+      return true;
+    };
+    await h.context.testLoad();
+    const text=pickerText(h.context.testPanel());
+    if(mode==='region') assert.match(text,/Playback copy/);
+    else assert.doesNotMatch(text,/Playback copy/);
+    assert.equal(requests().length,1,mode);
+    assert.equal(h.fetchCalls.length,0,mode);
+    assert.equal(h.sentMessages.filter(m=>m.type==='media-select').length,0,mode);
+    h.context.testClose();
+  }
+});
 
 test('a transient discovery failure is refreshed once without a second click or submission',async()=>{
   for(const mode of ['recovered','exhausted','refused','rate-limited','closed']){

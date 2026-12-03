@@ -2472,6 +2472,10 @@
     let currentWitness = playerWitness;
     let attemptedBody = false;
     const missingFormats = !result?.ok || (!formats?.choices?.length && !formats?.sourceChoices?.length);
+    // A desktop page lookup can be region restricted while Chrome already
+    // holds the complete clear playback. This does not authorize a new HTTP request.
+    const localOnlyRefusal = result?.code === 'blocked' && result?.data?.resolver === 'RegionRestricted'
+        && current && player.readyState >= 2;
     const weakSources = result?.ok === true && formats?.weakSourceChoices === true
       && formats.sourceChoices?.length > 0 && formats.sourceChoices.every(source=>source.requiresConfirmation === true);
     // Acquisition is a delivery recipe, not a second download UI. Only fall
@@ -2481,10 +2485,10 @@
         && playerFacts?.live !== true) {
       let original = formats?.browserBodyAvailable === true ? formats.browserBodyFormat : null;
       let mseExportTracks = null, localMediaProof = null;
-      if (!original && (weakSources || missingFormats && ['no-media', 'no-reusable-source', 'browser-context', 'unavailable',
-          'site-refused', 'source-changed', 'source-expired', 'source-unavailable', 'sign-in', 'unsupported', 'network'].includes(result?.code))) {
+      if (!original && (weakSources || localOnlyRefusal || missingFormats && ['no-media', 'no-reusable-source', 'browser-context', 'unavailable',
+          'site-refused', 'source-changed', 'source-expired', 'source-unavailable', 'sign-in', 'unsupported', 'network', 'timeout'].includes(result?.code))) {
         attemptedBody = true;
-        if (!weakSources) original = await globalThis.VesperBrowserBody?.inspectLocalMedia(src, location.origin,undefined,
+        if (!weakSources && !localOnlyRefusal) original = await globalThis.VesperBrowserBody?.inspectLocalMedia(src, location.origin,undefined,
           player.readyState>=1 && playerFacts?.durationSeconds>0 ? playerFacts.kind : null);
         localMediaProof = original;
         if (!isCurrentRequest(request)) {
