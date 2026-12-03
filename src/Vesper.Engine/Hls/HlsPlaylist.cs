@@ -4,7 +4,15 @@ using System.Text.Json.Serialization;
 namespace Vesper.Engine;
 
 public sealed record HlsVariant(string Uri, long Bandwidth, int Width, int Height, string? Codecs, bool NeedsSeparateAudio, bool AudioOnly);
-public sealed record HlsKey(string? Uri, byte[]? Iv);
+public sealed record HlsKey(string? Uri, byte[]? Iv)
+{
+    internal static byte[] SequenceIv(long sequence)
+    {
+        var iv = new byte[16];
+        System.Buffers.Binary.BinaryPrimitives.WriteInt64BigEndian(iv.AsSpan(8), sequence);
+        return iv;
+    }
+}
 public sealed record HlsMap(string Uri, long? Length, long? Offset, HlsKey? Key = null);
 public sealed record HlsSegment(string Uri, double Duration, long? RangeLength, long? RangeOffset, HlsKey? Key, HlsMap? Map, long Sequence)
 {

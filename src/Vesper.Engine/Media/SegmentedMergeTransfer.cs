@@ -595,7 +595,7 @@ internal sealed class SegmentedMergeTransfer(DownloadEngine engine, JobSession s
         if (key.Uri is null) throw new RunnerStop(NeedsAttention("key", "An encrypted HLS rendition has no key address."));
         byte[] material = await cache.GetAsync(key.Uri,
             async (url, offset, length, limit, token) => (await FetchPartAsync(url, offset, length, limit, token).ConfigureAwait(false)).ToArray(), ct).ConfigureAwait(false);
-        byte[] iv = key.Iv ?? SequenceIv(sequence);
+        byte[] iv = key.Iv ?? HlsKey.SequenceIv(sequence);
         using Aes aes = Aes.Create();
         aes.Key = material;
         try { return aes.DecryptCbc(data.Span, iv, PaddingMode.PKCS7); }
@@ -913,13 +913,6 @@ internal sealed class SegmentedMergeTransfer(DownloadEngine engine, JobSession s
             HttpFacts.RetryAfter(response, DateTimeOffset.UtcNow)),
         _ => RunOutcome.NeedsAttention("http-status", $"The rendition server answered HTTP {status}. Saved data was kept.")
     });
-
-    private static byte[] SequenceIv(long sequence)
-    {
-        var iv = new byte[16];
-        for (int i = 0; i < 8; i++) iv[15 - i] = (byte)(sequence >> (8 * i));
-        return iv;
-    }
 
     private static RunOutcome NeedsAttention(string reason, string message) => RunOutcome.NeedsAttention(reason, message + " Saved data was kept.");
     private static RunOutcome Stop(string reason) => NeedsAttention("merge-integrity", reason);

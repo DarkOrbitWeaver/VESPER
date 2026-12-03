@@ -482,14 +482,6 @@ internal sealed class HlsTransfer(DownloadEngine engine, JobSession session, Htt
                     return RunOutcome.NeedsAttention("live-playlist", "The live playlist timing or type changed unexpectedly. Saved data was kept.");
             }
         }
-        catch (OperationCanceledException) when (session.Intent == StopIntent.LiveStop)
-        {
-            await session.CheckpointAsync(force: true, CancellationToken.None).ConfigureAwait(false);
-            Cursor latest = ParseCursor(Job.MediaState) ?? cursor;
-            latest = latest with { StopRequested = true };
-            engine.UpdateJob(Job, job => job.MediaState = JsonSerializer.Serialize(latest));
-            return await FinalizeStoppedLiveAsync(latest, CancellationToken.None).ConfigureAwait(false);
-        }
         catch (MediaContainerException ex)
         {
             return RunOutcome.NeedsAttention("invalid-container", ex.Message + " Saved data was kept.");
@@ -901,7 +893,7 @@ internal sealed class HlsTransfer(DownloadEngine engine, JobSession session, Htt
             keys.Add(key.Uri, material);
         }
 
-        byte[] iv = key.Iv ?? SequenceIv(sequence);
+        byte[] iv = key.Iv ?? HlsKey.SequenceIv(sequence);
         using Aes aes = Aes.Create();
         aes.Key = material;
         try { return aes.DecryptCbc(data.Span, iv, PaddingMode.PKCS7); }
@@ -1146,7 +1138,7 @@ internal sealed class HlsTransfer(DownloadEngine engine, JobSession session, Htt
             cache[key.Uri] = material;
         }
 
-        byte[] iv = key.Iv ?? SequenceIv(sequence);
+        byte[] iv = key.Iv ?? HlsKey.SequenceIv(sequence);
         using Aes aes = Aes.Create();
         aes.Key = material;
         try { return aes.DecryptCbc(data.Span, iv, PaddingMode.PKCS7); }
@@ -1173,13 +1165,6 @@ internal sealed class HlsTransfer(DownloadEngine engine, JobSession session, Htt
         if (left.Key.Uri != right.Key.Uri) return false;
         if (left.Key.Iv is null || right.Key.Iv is null) return left.Key.Iv is null && right.Key.Iv is null;
         return left.Key.Iv.AsSpan().SequenceEqual(right.Key.Iv);
-    }
-
-    private static byte[] SequenceIv(long sequence)
-    {
-        var iv = new byte[16];
-        for (int i = 0; i < 8; i++) iv[15 - i] = (byte)(sequence >> (8 * i));
-        return iv;
     }
 
     private RequestSpec Spec(long? start, long? end)
