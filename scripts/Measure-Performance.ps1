@@ -62,37 +62,6 @@ function Invoke-DotNet([string]$workingDirectory, [string[]]$arguments, [string]
     finally { Pop-Location }
 }
 
-function Copy-RestoreAssets([string]$source, [string]$destination) {
-    $projects = @(
-        [pscustomobject]@{ Directory = ''; Project = 'VESPER.csproj' },
-        [pscustomobject]@{ Directory = 'src\Vesper.Engine'; Project = 'Vesper.Engine.csproj' },
-        [pscustomobject]@{ Directory = 'src\Vesper.MediaResolver'; Project = 'Vesper.MediaResolver.csproj' },
-        [pscustomobject]@{ Directory = 'src\Vesper.NativeHost'; Project = 'Vesper.NativeHost.csproj' },
-        [pscustomobject]@{ Directory = 'tests\Vesper.Tests'; Project = 'Vesper.Tests.csproj' }
-    )
-
-    foreach ($project in $projects) {
-        $projectSource = if ($project.Directory) { Join-Path $source $project.Directory } else { $source }
-        $projectDestination = if ($project.Directory) { Join-Path $destination $project.Directory } else { $destination }
-        $sourceObj = Join-Path $projectSource 'obj'
-        $destinationObj = Join-Path $projectDestination 'obj'
-        [IO.Directory]::CreateDirectory($destinationObj) | Out-Null
-        $restoreFiles = @(
-            'project.assets.json',
-            'project.nuget.cache',
-            "$($project.Project).nuget.g.props",
-            "$($project.Project).nuget.g.targets"
-        )
-        foreach ($file in $restoreFiles) {
-            $sourceFile = Join-Path $sourceObj $file
-            if (-not (Test-Path -LiteralPath $sourceFile)) {
-                throw "Cached restore asset is missing: $sourceFile"
-            }
-            Copy-Item -LiteralPath $sourceFile -Destination (Join-Path $destinationObj $file) -Force
-        }
-    }
-}
-
 function Build-Version([string]$label, [string]$source, [string]$build) {
     $app = Join-Path $source 'VESPER.csproj'
     $tests = Join-Path $source 'tests\Vesper.Tests\Vesper.Tests.csproj'
@@ -100,10 +69,11 @@ function Build-Version([string]$label, [string]$source, [string]$build) {
     [IO.Directory]::CreateDirectory($build) | Out-Null
     [IO.Directory]::CreateDirectory($publish) | Out-Null
 
+    # Resolve each revision's own project graph. Restore assets contain source paths.
     Invoke-DotNet $source @('publish', $app, '-c', 'Release', '--self-contained', 'false',
-        '--no-restore', '--nologo', '-p:NuGetAudit=false', '-o', $publish) `
+        '--nologo', '-p:NuGetAudit=false', '-o', $publish) `
         (Join-Path $results "$label-publish.log")
-    Invoke-DotNet $source @('build', $tests, '-c', 'Release', '--no-restore', '--nologo', '-p:NuGetAudit=false') `
+    Invoke-DotNet $source @('build', $tests, '-c', 'Release', '--nologo', '-p:NuGetAudit=false') `
         (Join-Path $results "$label-tests-build.log")
     return [pscustomobject]@{ Source = $source; App = Join-Path $publish 'VESPER.exe'; Tests = $tests }
 }
@@ -553,8 +523,6 @@ try {
         throw 'The temporary baseline media benchmark source still requires the newer subtitle plan.'
     }
     [IO.File]::WriteAllText($baselineMediaTestsPath, $baselineMediaTests, [Text.UTF8Encoding]::new($false))
-    Copy-RestoreAssets $root $baselineSource
-
     $baselineEngineHost = Join-Path $baselineSource 'EngineHost.cs'
     $baselineText = [IO.File]::ReadAllText($baselineEngineHost)
     if ($baselineText -notmatch 'GetEnvironmentVariable\("VESPER_TEST_DATA_DIRECTORY"\)') {
