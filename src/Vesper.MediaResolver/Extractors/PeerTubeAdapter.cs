@@ -63,7 +63,7 @@ internal sealed partial class PeerTubeAdapter : AdapterBase
 
         bool apiError = root is { ValueKind: JsonValueKind.Object } r0 && (r0.P("detail") is not null || r0.P("error") is not null);
         if (resp.StatusCode is 401 or 403 && apiError) return Fail(MediaErrors.LoginRequired("PeerTube: video is private, internal or password-protected"));
-        if (resp.StatusCode == 404 && apiError) return Fail(MediaErrors.Unavailable("PeerTube: video not found"));
+        if (resp.StatusCode == 404 && IsPeerTubeError(root)) return Fail(MediaErrors.Unavailable("PeerTube: video not found"));
         if (resp.StatusCode is 429 or >= 500) return Fail(MediaErrors.FromHttpStatus(resp.StatusCode, resp.FinalUrl));
         if (resp.StatusCode != 200 || root is not { ValueKind: JsonValueKind.Object } v || v.P("uuid") is null)
             return Fail(MediaErrors.NotThisSite("Host does not look like a PeerTube instance"));
@@ -141,6 +141,10 @@ internal sealed partial class PeerTubeAdapter : AdapterBase
         return MediaDiscoveryResult.FromItem(item);
     }
 
+    private static bool IsPeerTubeError(JsonElement? root) =>
+        Uri.TryCreate(root.P("docs").Str(), UriKind.Absolute, out var docs)
+        && docs.Scheme == "https" && docs.Host.Equals("docs.joinpeertube.org", StringComparison.OrdinalIgnoreCase);
+
     private async Task<MediaDiscoveryResult> ResolvePlaylistAsync(MediaDiscoveryRequest request, string origin, string id, CancellationToken ct)
     {
         int start = 0;
@@ -152,7 +156,8 @@ internal sealed partial class PeerTubeAdapter : AdapterBase
 
         var head = await Http.GetStringAsync(new Uri($"{origin}/api/v1/video-playlists/{Uri.EscapeDataString(id)}"), null, ct, Options.MaxJsonBytes, "application/json").ConfigureAwait(false);
         using var headDoc = JsonExt.TryParse(head.Content);
-        if (head.StatusCode == 404 && headDoc?.RootElement.P("detail") is not null) return Fail(MediaErrors.Unavailable("PeerTube playlist not found"));
+        // A path-shaped match plus an arbitrary JSON 404 does not identify a PeerTube instance.
+        if (head.StatusCode == 404 && IsPeerTubeError(headDoc?.RootElement)) return Fail(MediaErrors.Unavailable("PeerTube playlist not found"));
         if (head.StatusCode is 401 or 403 && headDoc?.RootElement.P("detail") is not null) return Fail(MediaErrors.LoginRequired("PeerTube playlist is private"));
         if (head.StatusCode != 200 || headDoc is null || headDoc.RootElement.P("displayName") is null)
             return Fail(MediaErrors.NotThisSite("Host does not look like a PeerTube instance"));

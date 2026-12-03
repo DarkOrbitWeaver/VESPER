@@ -194,7 +194,7 @@ test('large complete MSE spills to storage and exports byte-exact slices, then r
     async removeEntry(name) { files.delete(name); }
   };
   const storage = { async getDirectory() { return { async getDirectoryHandle() { return directory; } }; } };
-  const b = setup('https://site.test',storage), {el,buffer} = b.player();
+  const b = setup('https://site.test',storage), {source,el,buffer} = b.player();
   el.duration = 10; el.buffered = buffer.buffered;
   const init = Uint8Array.of(0,0,0,8,102,116,121,112,0,0,0,8,109,111,111,118);
   buffer.appendBuffer(init);
@@ -220,7 +220,7 @@ test('large complete MSE spills to storage and exports byte-exact slices, then r
         part=JSON.parse(el.getAttribute('data-vesper-mse-export-chunk'));
       }
     }
-    assert.ok(part?.chunk);
+    assert.ok(part?.chunk, 'Export did not produce a chunk: ' + JSON.stringify(part));
     const bytes=globalThis.Buffer.from(part.chunk,'base64');
     for(let i=0;i<bytes.length;i++) {
       const pos=offset+i;
@@ -238,6 +238,8 @@ test('large complete MSE spills to storage and exports byte-exact slices, then r
   await new Promise(resolve=>setImmediate(resolve));
   assert.equal(files.size,0);
   assert.equal(b.provenance(el).tracks[0].bufferedComplete,false);
+  // The URL mock has no browser object-URL registry to retain the attached MediaSource.
+  assert.equal(source.activeSourceBuffers[0],buffer);
 });
 
 test('timeline-edited MSE releases unusable playback bytes but preserves source evidence', async () => {

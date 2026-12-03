@@ -1186,7 +1186,7 @@
     return btoa(binary);
   }
 
-  // Universal player identity inspection (replaces single-site youtube-player-witness.js)
+  // Universal player identity inspection.
   document.addEventListener('vesper-youtube-identity-request', event => {
     const video = event.composedPath?.()[0] || event.target;
     if (video?.tagName !== 'VIDEO') return;

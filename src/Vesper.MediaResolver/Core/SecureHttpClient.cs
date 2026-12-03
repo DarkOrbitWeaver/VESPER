@@ -468,7 +468,8 @@ public sealed class SecureHttpClient : IDisposable
         bool ranges = resp.StatusCode == HttpStatusCode.PartialContent ||
                       resp.Headers.AcceptRanges.Contains("bytes");
         return new ProbeResult(resp.RequestMessage?.RequestUri ?? fallbackUrl, (int)resp.StatusCode,
-            h.ContentType?.MediaType, length, ranges, h.ContentDisposition?.FileName?.Trim('"'))
+            h.ContentType?.MediaType, length, ranges,
+            (h.ContentDisposition?.FileNameStar ?? h.ContentDisposition?.FileName)?.Trim('"'))
         {
             StrongETag = resp.Headers.ETag is { IsWeak: false } tag && tag.Tag != "*" && tag.Tag.Length <= 256
                 && h.ContentEncoding.All(value => value.Equals("identity", StringComparison.OrdinalIgnoreCase))
@@ -569,6 +570,11 @@ public sealed class SecureHttpClient : IDisposable
                         throw new MediaResolverException(MediaErrors.Blocked("Redirect downgrades https to http"));
                     if (method != HttpMethod.Get && method != HttpMethod.Head && !HasSameOrigin(url, next))
                         throw new MediaResolverException(MediaErrors.Blocked("Refusing to forward a request body across origins"));
+                    if (status == HttpStatusCode.SeeOther && method != HttpMethod.Get && method != HttpMethod.Head)
+                    {
+                        method = HttpMethod.Get;
+                        configure = null; // The POST body and request-specific headers do not belong to the retrieval.
+                    }
                     crossedOrigin |= !HasSameOrigin(url, next);
                     url = next; // the next loop iteration re-validates it and re-filters credentials for the new host
                     continue;

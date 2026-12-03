@@ -822,6 +822,9 @@ internal sealed class JobRunner(DownloadEngine engine, JobSession session, HttpT
                     RejectHtmlBody(buffer.AsSpan(0, read), first.Response);
                     checkedBody = true;
                 }
+                // Replayed prefix bytes still consume network bandwidth, even though they are not written again.
+                await session.Limiter.AcquireAsync(read, ct).ConfigureAwait(false);
+                await engine.GlobalLimiter.AcquireAsync(read, ct).ConfigureAwait(false);
                 int skip = 0;
 
                 if (offset < prefix)
@@ -835,8 +838,6 @@ internal sealed class JobRunner(DownloadEngine engine, JobSession session, HttpT
                 }
 
                 int n = read - skip;
-                await session.Limiter.AcquireAsync(n, ct).ConfigureAwait(false);
-                await engine.GlobalLimiter.AcquireAsync(n, ct).ConfigureAwait(false);
                 await session.WriteAsync(buffer.AsMemory(skip, n), offset, report: true, ct).ConfigureAwait(false);
                 offset += n;
             }

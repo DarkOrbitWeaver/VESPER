@@ -206,8 +206,11 @@ async function recoverLateCapture(id, record) {
   if (!stopped?.ok || !['failed', 'complete'].includes(stopped.data?.state)) return false;
   if (record.resumeChrome) {
     const item = await getChromeDownload(id);
-    if (sameDownload(item, record) && item.paused && item.state === 'in_progress' && isSafe(item))
-      await chrome.downloads.resume(id);
+    if (sameDownload(item, record) && item.paused && item.state === 'in_progress' && isSafe(item)) {
+      // Publication cannot be undone. Resuming the parked original would create a second copy.
+      if (stopped.data.state === 'complete') await chrome.downloads.cancel(id);
+      else await chrome.downloads.resume(id);
+    }
   }
   return true;
 }

@@ -364,6 +364,8 @@ internal sealed class CandidateProcessor
     private static string? ExtensionOf(ProbeResult p, MediaCandidate c)
     {
         string? fromName = p.FileName is null ? null : Path.GetExtension(p.FileName).TrimStart('.').ToLowerInvariant();
+        // A download endpoint's .php/.ashx suffix is not the served file's format.
+        if (!string.IsNullOrEmpty(fromName) && MediaCandidate.MediaExtensions.Contains(fromName)) return fromName;
         return UrlUtil.Extension(p.FinalUrl) ?? UrlUtil.Extension(c.Url) ?? (string.IsNullOrEmpty(fromName) ? null : fromName);
     }
 

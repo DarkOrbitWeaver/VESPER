@@ -456,6 +456,44 @@ test('late capture recovery abandons a parked native copy before resuming Chrome
   } finally { app.stopWorker(); }
 });
 
+test('late capture recovery never resumes Chrome after native publication', async () => {
+  const file = { ...newLargeAttachment(), paused: true, canResume: true };
+  const app = load({ 'browser-transfer': transfer('complete') }, { download: file,
+    localData: { browserDownloads: { [file.id]: { startTime: file.startTime,
+      transferId: 'late-handoff-123', stage: 'late-accepting', resumeChrome: true } } } });
+  try {
+    await app.recover();
+    assert.deepEqual(app.actions, ['native', 'cancel']);
+    assert.equal(file.error, 'USER_CANCELED');
+    assert.equal(Object.keys(app.localData.browserDownloads || {}).length, 0);
+  } finally { app.stopWorker(); }
+});
+
+test('late capture recovery retains its receipt when completed-native Chrome cancellation fails', async () => {
+  const file = { ...newLargeAttachment(), paused: true, canResume: true };
+  const app = load({ 'browser-transfer': transfer('complete') }, { download: file, failDownloadCancel: true,
+    localData: { browserDownloads: { [file.id]: { startTime: file.startTime,
+      transferId: 'late-handoff-123', stage: 'late-accepting', resumeChrome: true } } } });
+  try {
+    await app.recover();
+    assert.equal(app.actions.includes('resume'), false);
+    assert.equal(file.paused, true);
+    assert.ok(app.localData.browserDownloads[file.id]);
+  } finally { app.stopWorker(); }
+});
+
+test('late capture recovery does not cancel a reused Chrome item ID', async () => {
+  const file = { ...newLargeAttachment(), paused: true, canResume: true };
+  const app = load({ 'browser-transfer': transfer('complete') }, { download: file,
+    localData: { browserDownloads: { [file.id]: { startTime: '2020-01-01T00:00:00.000Z',
+      transferId: 'late-handoff-123', stage: 'late-accepting', resumeChrome: true } } } });
+  try {
+    await app.recover();
+    assert.deepEqual(app.actions, ['native']);
+    assert.equal(file.paused, true);
+  } finally { app.stopWorker(); }
+});
+
 test('old automatic Chrome monitoring entries are not restored', async () => {
   const file = newLargeAttachment();
   const app = load({}, { download: file, activity: true, localData: {

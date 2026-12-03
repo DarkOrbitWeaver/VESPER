@@ -61,6 +61,8 @@ internal sealed class RedditAdapter : AdapterBase
             using var doc = await GetJsonAsync(new Uri($"https://www.reddit.com/comments/{target.Id}.json?raw_json=1&limit=1"), ctx, ct).ConfigureAwait(false);
             var post = doc.RootElement.At(0).P("data").P("children").At(0).P("data");
             if (post is null) return Fail(MediaErrors.SourceChanged("Reddit post JSON has an unexpected shape"));
+            if (post.P("id").Str() is { } returnedId && returnedId != target.Id)
+                return Fail(MediaErrors.SourceChanged("Reddit returned a different post; no media was accepted."));
 
             var rv = post.P("secure_media").P("reddit_video")
                   ?? post.P("media").P("reddit_video")

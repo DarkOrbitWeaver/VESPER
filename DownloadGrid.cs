@@ -306,7 +306,7 @@ public sealed class DownloadGrid : Control
                 }
                 if (next is null || key is null) break;
 
-                http ??= new SecureHttpClient(new ResolverOptions { MaxConcurrentRequests = 1 });
+                http ??= new SecureHttpClient(EngineHost.MediaNetwork(maxConcurrent: 1));
                 Bitmap? image = await MediaPoster.LoadAsync(http, next, 220, 124, token);
                 if (token.IsCancellationRequested || _density != Density.Gallery) { image?.Dispose(); break; }
                 if (_posters.Count == 32)
