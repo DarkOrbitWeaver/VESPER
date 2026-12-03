@@ -11,6 +11,13 @@
 
   function signedDownload(url) {
     const keys = [...url.searchParams.keys()];
+    // Microsoft software delivery signs GET URLs with t/P1/P2/P3/P4.
+    // Keep the query untouched and scope this ticket format to the delivery host.
+    if (url.origin === 'https://software.download.prss.microsoft.com'
+        && url.pathname.startsWith('/dbazure/') && concreteFile(url.href)
+        && keys.length === 5 && ['t','P1','P2','P3','P4'].every(key => url.searchParams.get(key))
+        && /^\d+$/.test(url.searchParams.get('P1')) && /^\d+$/.test(url.searchParams.get('P2'))
+        && /^\d+$/.test(url.searchParams.get('P3'))) return true;
     const signed = ['X-Amz-Signature', 'X-Goog-Signature', 'sig'].some(key => url.searchParams.has(key));
     return url.protocol === 'https:' && signed && keys.every(key => queryKeys.has(key.toLowerCase()) || signedKey.test(key));
   }

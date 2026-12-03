@@ -4389,6 +4389,32 @@ test('Chrome creation during native staging abandons before accepting', async ()
 function earlyHeaders(url=earlyUrl, changes={}) {
   return {status:200,url,headers:new Headers({'Content-Type':'application/octet-stream','Content-Length':'500000','ETag':'"v1"','Content-Disposition':'attachment',...changes})};
 }
+test('Microsoft signed ISO tickets retain their query and use the GET contract', async () => {
+  const url = 'https://software.download.prss.microsoft.com/dbazure/Windows11_Client_x64.iso?t=test-ticket&P1=1796392514&P2=602&P3=2&P4=opaque%2f%2b%3d';
+  const size = 8745431040;
+  const requests = [];
+  const app = load({'browser-capture':started,'browser-transfer':transfer('active')}, {
+    earlyFetch: async (address, opts) => {
+      requests.push([address, opts.method, opts.headers?.Range]);
+      return {...earlyHeaders(address, {'Content-Length':'1', 'Content-Range':'bytes 0-0/'+size,
+        'Content-Disposition':'', 'Accept-Ranges':'bytes'}), status:206};
+    }
+  });
+  try {
+    const candidate = app.evaluate('VesperEarlyDownload.candidate');
+    assert.equal(candidate(url, earlySender.url), url);
+    assert.equal(candidate(url.replace('software.download.prss.microsoft.com', 'example.com'), earlySender.url), null);
+    assert.equal(candidate(url + '&extra=unknown', earlySender.url), null);
+    assert.equal(candidate(url.replace('P1=1796392514','P1=invalid'), earlySender.url), null);
+    const reply = await app.message({type:'early-download',url}, earlySender);
+    assert.equal(reply.ok,true);
+    assert.deepEqual(requests, [[url,'GET','bytes=0-0']]);
+    assert.equal(app.sent[0].items[0].url,url);
+    assert.equal(app.sent[0].browserProof.length,size);
+    assert.equal(app.sent[1].operation,'accept');
+    assert.deepEqual(app.downloadHistory,[]);
+  } finally { app.stopWorker(); }
+});
 test('a zero-byte attachment needs a matching strong ETag and carries the exact zero length', async () => {
   for (const etag of ['"v1"', 'W/"v1"']) {
     const app = load({'browser-capture':started,'browser-transfer':transfer('active')}, {

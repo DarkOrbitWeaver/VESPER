@@ -130,6 +130,11 @@ internal sealed class FaultServer : IAsyncDisposable
         switch (path)
         {
             case "/file": await Serve(ctx, V1, "\"p1\"", Modified); break;
+            case "/signed.iso":
+                if (ctx.Request.QueryString.Value != "?t=test-ticket&P1=1796392514&P2=602&P3=2&P4=opaque%2f%2b%3d")
+                    res.StatusCode = 403;
+                else await Serve(ctx, V1, "\"p1\"", Modified);
+                break;
             case "/media/video-only.mp4": await Serve(ctx, File.ReadAllBytes(Path.Combine(AppContext.BaseDirectory, "Fixtures", "Media", "video-only.mp4")), "\"video\"", Modified); break;
             case "/v2": await Serve(ctx, V2, "\"p2\"", Modified); break;
             case "/noetag": await Serve(ctx, V1, null, null); break;

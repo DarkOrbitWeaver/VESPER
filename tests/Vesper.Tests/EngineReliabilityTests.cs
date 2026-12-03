@@ -36,6 +36,20 @@ public sealed class EngineReliabilityTests
         Assert.Equal(expected, HttpFacts.LooksLikeHtml(System.Text.Encoding.UTF8.GetBytes(prefix)));
     }
 
+    [Fact]
+    public async Task Signed_iso_query_is_preserved_by_the_desktop_engine()
+    {
+        await using var server = new FaultServer(64 * 1024);
+        await server.StartAsync();
+        using var h = new Harness();
+        string url = server.Url("/signed.iso?t=test-ticket&P1=1796392514&P2=602&P3=2&P4=opaque%2f%2b%3d");
+        Guid id = h.Add(url, "signed.iso");
+        JobSnapshot result = await h.WaitAsync(id, job =>
+            job.State is JobState.Completed or JobState.NeedsAttention or JobState.Failed);
+        Assert.True(result.State == JobState.Completed, result.Message);
+        Assert.Equal(server.V1, await File.ReadAllBytesAsync(result.FinalPath!));
+    }
+
     [Theory]
     [InlineData("/no-validator-truncate-once", JobState.Completed)]
     [InlineData("/no-validator-changed", JobState.NeedsAttention)]
