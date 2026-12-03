@@ -36,6 +36,38 @@ public sealed class TorrentTests
     }
 
     [Fact]
+    public async Task Magnet_lookup_does_not_block_controls_and_shutdown_cancels_it()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "vesper-magnet-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(root);
+        var clientCreated = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var service = new TorrentTransfers(root, true, 0, createClient: () =>
+        {
+            var client = Loopback(Path.Combine(root, "cache"));
+            clientCreated.TrySetResult();
+            return client;
+        });
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        Task<byte[]>? lookup = null;
+        try
+        {
+            lookup = service.ResolveMagnetAsync("magnet:?xt=urn:btih:0123456789012345678901234567890123456789", timeout.Token);
+            await clientCreated.Task.WaitAsync(timeout.Token);
+            await service.RestoreAsync().WaitAsync(TimeSpan.FromSeconds(2));
+            Assert.False(lookup.IsCompleted);
+            await service.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(async () => await lookup);
+        }
+        finally
+        {
+            timeout.Cancel();
+            if (lookup is not null) { try { await lookup; } catch (OperationCanceledException) { } }
+            await service.DisposeAsync();
+            try { Directory.Delete(root, true); } catch (IOException) { }
+        }
+    }
+
+    [Fact]
     public async Task Native_torrents_select_verify_stop_restore_and_resume_files()
     {
         string root = Path.Combine(Path.GetTempPath(), "vesper-torrent-" + Guid.NewGuid().ToString("N"));

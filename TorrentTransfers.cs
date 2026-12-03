@@ -22,6 +22,8 @@ internal sealed class TorrentTransfers : IAsyncDisposable
     private readonly SemaphoreSlim _gate = new(1);
     private readonly Dictionary<Guid, (TorrentRecord Record, TorrentManager Manager)> _entries = [];
     private ClientEngine? _client;
+    private Task<byte[]>? _metadataLookup;
+    private CancellationTokenSource? _metadataCancellation;
     private bool _loaded, _closing;
     private readonly bool _direct;
     private readonly int _downloadLimit, _uploadLimit;
@@ -118,20 +120,41 @@ internal sealed class TorrentTransfers : IAsyncDisposable
     internal async Task<byte[]> ResolveMagnetAsync(string magnet, CancellationToken ct)
     {
         if (!IsMagnet(magnet)) throw new InvalidDataException("Invalid magnet link.");
+        Task<byte[]> lookup;
+        using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(ct);
         await _gate.WaitAsync(ct);
         try
         {
             var client = Client();
             var link = MagnetLink.Parse(magnet);
             if (client.Contains(link.InfoHashes)) throw new InvalidOperationException("This torrent is already in VESPER.");
-            var metadata = await client.DownloadMetadataAsync(link, ct);
-            if (metadata.Length is < 1 or > MaxMetadataBytes) throw new InvalidDataException("Invalid torrent metadata size.");
-            byte[] bytes = metadata.ToArray();
-            var torrent = Torrent.Load(bytes);
-            ValidateMetadata(torrent);
-            return bytes;
+            if (_metadataLookup is not null) throw new InvalidOperationException("Another magnet link is being resolved.");
+            _metadataCancellation = cancellation;
+            _metadataLookup = lookup = ReadMagnetAsync(client, link, cancellation.Token);
         }
         finally { _gate.Release(); }
+
+        // Peer discovery may take minutes. It must not hold the control gate.
+        try { return await lookup.ConfigureAwait(false); }
+        finally
+        {
+            await _gate.WaitAsync().ConfigureAwait(false);
+            try
+            {
+                _metadataLookup = null;
+                _metadataCancellation = null;
+            }
+            finally { _gate.Release(); }
+        }
+    }
+
+    private static async Task<byte[]> ReadMagnetAsync(ClientEngine client, MagnetLink link, CancellationToken ct)
+    {
+        var metadata = await client.DownloadMetadataAsync(link, ct).ConfigureAwait(false);
+        if (metadata.Length is < 1 or > MaxMetadataBytes) throw new InvalidDataException("Invalid torrent metadata size.");
+        byte[] bytes = metadata.ToArray();
+        ValidateMetadata(Torrent.Load(bytes));
+        return bytes;
     }
 
     private static TorrentSettings Settings() => new TorrentSettingsBuilder { CreateContainingDirectory = false }.ToSettings();
@@ -335,6 +358,16 @@ internal sealed class TorrentTransfers : IAsyncDisposable
         try
         {
             _closing = true;
+            if (_metadataLookup is { } lookup)
+            {
+                _metadataCancellation?.Cancel();
+                try { await lookup.ConfigureAwait(false); }
+                catch (OperationCanceledException) { }
+                catch (Exception ex)
+                {
+                    System.Diagnostics.Trace.TraceWarning("Torrent metadata lookup ended: {0}", ex.GetType().Name);
+                }
+            }
             if (_client is not null)
             {
                 try
