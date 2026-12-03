@@ -15,6 +15,32 @@ namespace Vesper.Windows.Tests;
 
 public sealed class BrowserBridgeTests
 {
+    public sealed class NativeQaTheoryAttribute : TheoryAttribute
+    {
+        public NativeQaTheoryAttribute()
+        {
+            if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("VESPER_QA_ISOLATED_HOST"))
+                && string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("VESPER_QA_NATIVE_HOST")))
+                Skip = "Set VESPER_QA_ISOLATED_HOST or VESPER_QA_NATIVE_HOST.";
+        }
+    }
+
+    public sealed class QaFactAttribute : FactAttribute
+    {
+        public QaFactAttribute(params string[] variables)
+        {
+            foreach (string variable in variables)
+            {
+                string? value = Environment.GetEnvironmentVariable(variable);
+                if (string.IsNullOrWhiteSpace(value) || variable == "VESPER_QA_LIVE_MEDIA" && value != "1")
+                {
+                    Skip = $"Set {variable} to run this QA check.";
+                    break;
+                }
+            }
+        }
+    }
+
     private sealed class PickerEngineFixture : IDisposable
     {
         private readonly string _root = Path.Combine(Path.GetTempPath(), "vesper-picker-" + Guid.NewGuid().ToString("N"));
@@ -158,7 +184,7 @@ public sealed class BrowserBridgeTests
         Assert.Equal(@"Local\VESPER.Show-" + identityHash, Program.ShowEventName);
     }
 
-    [Theory]
+    [NativeQaTheory]
     [InlineData(false, 16 * 1024, false)]
     [InlineData(true, 5 * 1024 * 1024, false)]
     [InlineData(true, 200 * 1024 * 1024, false)]
@@ -168,7 +194,7 @@ public sealed class BrowserBridgeTests
         string? isolatedHelper = Environment.GetEnvironmentVariable("VESPER_QA_ISOLATED_HOST");
         bool isolated = !string.IsNullOrWhiteSpace(isolatedHelper);
         string? helper = isolated ? isolatedHelper : Environment.GetEnvironmentVariable("VESPER_QA_NATIVE_HOST");
-        if (string.IsNullOrWhiteSpace(helper)) return;
+        Assert.False(string.IsNullOrWhiteSpace(helper));
         Assert.True(File.Exists(helper));
         if (isolated) Assert.Equal("vesper-qa-host.exe", Path.GetFileName(helper));
         string pipe = isolated ? "vesper-qa-" + Guid.NewGuid().ToString("N") : BridgePipe.NameForCurrentUser();
@@ -284,11 +310,11 @@ public sealed class BrowserBridgeTests
         finally { Directory.Delete(root, recursive: true); }
     }
 
-    [Fact]
+    [QaFact("VESPER_QA_NATIVE_HOST")]
     public async Task NativeHelperMultiplexHandshakeAndInvalidRequestsNeedNoDesktop()
     {
         string? helper = Environment.GetEnvironmentVariable("VESPER_QA_NATIVE_HOST");
-        if (string.IsNullOrWhiteSpace(helper)) return;
+        Assert.False(string.IsNullOrWhiteSpace(helper));
         Assert.True(File.Exists(helper));
         // The helper answers the handshake locally and rejects invalid messages
         // before any pipe lookup. Never send a valid desktop command in this test.
@@ -311,11 +337,11 @@ public sealed class BrowserBridgeTests
         await session.CloseAsync(deadline.Token);
     }
 
-    [Fact]
+    [QaFact("VESPER_QA_ISOLATED_HOST")]
     public async Task IsolatedNativeHelperPipelinesBrowserBodyAndDiscardsDisconnectedCopy()
     {
         string? helper = Environment.GetEnvironmentVariable("VESPER_QA_ISOLATED_HOST");
-        if (string.IsNullOrWhiteSpace(helper)) return;
+        Assert.False(string.IsNullOrWhiteSpace(helper));
         Assert.Equal("vesper-qa-host.exe", Path.GetFileName(helper));
         Assert.True(File.Exists(helper));
         Assert.False(File.Exists(Path.Combine(Path.GetDirectoryName(helper)!, "VESPER.exe")));
@@ -386,11 +412,11 @@ public sealed class BrowserBridgeTests
         finally { Directory.Delete(root, recursive: true); }
     }
 
-    [Fact]
+    [QaFact("VESPER_QA_ISOLATED_HOST", "VESPER_QA_LIVE_MEDIA")]
     public async Task IsolatedNativeHelperSubmitsARealMediaSessionExactlyOnce()
     {
         string? helper = Environment.GetEnvironmentVariable("VESPER_QA_ISOLATED_HOST");
-        if (string.IsNullOrWhiteSpace(helper) || Environment.GetEnvironmentVariable("VESPER_QA_LIVE_MEDIA") != "1") return;
+        Assert.False(string.IsNullOrWhiteSpace(helper));
         Assert.Equal("vesper-qa-host.exe", Path.GetFileName(helper));
         Assert.True(File.Exists(helper));
         Assert.False(File.Exists(Path.Combine(Path.GetDirectoryName(helper)!, "VESPER.exe")));
@@ -478,12 +504,12 @@ public sealed class BrowserBridgeTests
         }
         finally { Directory.Delete(root, recursive: true); }
     }
-    [Fact]
+    [QaFact("VESPER_QA_CHROME_RELAY_SCRIPT", "VESPER_QA_ISOLATED_HOST")]
     public async Task IsolatedChromePickerUsesRealNativeHelperAndEngine()
     {
         string? script = Environment.GetEnvironmentVariable("VESPER_QA_CHROME_RELAY_SCRIPT");
         string? helper = Environment.GetEnvironmentVariable("VESPER_QA_ISOLATED_HOST");
-        if (string.IsNullOrWhiteSpace(script) || string.IsNullOrWhiteSpace(helper)) return;
+        Assert.False(string.IsNullOrWhiteSpace(script) || string.IsNullOrWhiteSpace(helper));
         Assert.Equal("vesper-qa-host.exe", Path.GetFileName(helper));
         Assert.True(File.Exists(helper));
         Assert.False(File.Exists(Path.Combine(Path.GetDirectoryName(helper)!, "VESPER.exe")));

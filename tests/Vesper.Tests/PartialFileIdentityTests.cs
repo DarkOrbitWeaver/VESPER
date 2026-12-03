@@ -5,7 +5,7 @@ namespace Vesper.Tests;
 
 public sealed class PartialFileIdentityTests
 {
-    [Fact]
+    [WindowsFact]
     public async Task Refused_identity_save_removes_the_new_partial_and_allows_a_fresh_retry()
     {
         if (!OperatingSystem.IsWindows()) return;

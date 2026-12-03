@@ -39,7 +39,7 @@ public sealed class JobStoreRecoveryTests
         }
     }
 
-    [Fact]
+    [WindowsFact]
     public void An_exclusively_locked_database_is_never_quarantined()
     {
         // Windows file-sharing denial is an operational failure, not evidence of corrupt data.
@@ -104,7 +104,7 @@ public sealed class JobStoreRecoveryTests
         }
     }
 
-    [Theory]
+    [WindowsTheory]
     [InlineData("-wal")]
     [InlineData("-shm")]
     public void A_locked_sidecar_cannot_leave_the_database_separated_from_its_journal(string lockedSuffix)

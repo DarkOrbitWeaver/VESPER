@@ -7,7 +7,7 @@ namespace Vesper.Tests;
 
 public sealed class CancelDownloadTests
 {
-    [Fact]
+    [WindowsFact]
     public async Task A_hard_link_in_place_of_a_partial_is_refused_before_network_or_disk_writes()
     {
         if (!OperatingSystem.IsWindows()) return;
@@ -30,7 +30,7 @@ public sealed class CancelDownloadTests
         Assert.Equal(bytes, await File.ReadAllBytesAsync(partial));
     }
 
-    [Fact]
+    [WindowsFact]
     public async Task A_hard_link_in_place_of_the_recovery_stage_is_never_truncated()
     {
         if (!OperatingSystem.IsWindows()) return;
@@ -50,7 +50,7 @@ public sealed class CancelDownloadTests
         Assert.False(File.Exists(manifest));
     }
 
-    [Fact]
+    [WindowsFact]
     public void Recovery_manifest_cleanup_refuses_a_hard_link_to_an_unrelated_file()
     {
         if (!OperatingSystem.IsWindows()) return;
@@ -78,7 +78,7 @@ public sealed class CancelDownloadTests
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool CreateHardLinkW(string newPath, string existingPath, IntPtr security);
 
-    [Fact]
+    [WindowsFact]
     public async Task Cancel_refuses_all_deletion_when_a_later_sidecar_is_a_hard_link()
     {
         if (!OperatingSystem.IsWindows()) return;
@@ -135,7 +135,7 @@ public sealed class CancelDownloadTests
         Assert.True(File.Exists(unrelated));
     }
 
-    [Fact]
+    [WindowsFact]
     public async Task CancelRefusesAStaleRecoveryIdentityAndKeepsTheFiles()
     {
         if (!OperatingSystem.IsWindows()) return;
@@ -334,7 +334,7 @@ public sealed class CancelDownloadTests
         Assert.Null(h.Engine.Snapshot(id));
     }
 
-    [Fact]
+    [WindowsFact]
     public async Task Resume_and_cleanup_refuse_a_different_file_even_with_identical_bytes_after_reopen()
     {
         if (!OperatingSystem.IsWindows()) return;

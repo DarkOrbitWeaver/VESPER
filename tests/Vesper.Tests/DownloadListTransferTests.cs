@@ -160,7 +160,7 @@ public sealed class DownloadListTransferTests
         Assert.DoesNotContain("MediaPlan", json, StringComparison.OrdinalIgnoreCase);
     }
 
-    [Fact]
+    [WindowsFact]
     public async Task Initially_paused_import_does_not_start_a_request_until_resumed()
     {
         if (!OperatingSystem.IsWindows()) return;

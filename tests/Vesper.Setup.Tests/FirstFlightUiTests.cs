@@ -8,6 +8,15 @@ namespace Vesper.Setup.Tests;
 
 public sealed class FirstFlightUiTests
 {
+    public sealed class SetupQaTheoryAttribute : TheoryAttribute
+    {
+        public SetupQaTheoryAttribute()
+        {
+            if (Environment.GetEnvironmentVariable("VESPER_SETUP_QA") is not { Length: > 0 })
+                Skip = "Set VESPER_SETUP_QA to capture the visible setup window.";
+        }
+    }
+
     [Fact]
     public void StalledPaintsStillAdvanceThroughEveryIntroScene()
     {
@@ -145,12 +154,12 @@ public sealed class FirstFlightUiTests
         }
     });
 
-    [Theory]
+    [SetupQaTheory]
     [InlineData(false)]
     [InlineData(true)]
     public void VisibleSetupWindowCanBeCapturedDuringAndAfterTheIntro(bool dark)
     {
-        if (Environment.GetEnvironmentVariable("VESPER_SETUP_QA") is not { Length: > 0 } folder) return;
+        string folder = Environment.GetEnvironmentVariable("VESPER_SETUP_QA") ?? throw new InvalidOperationException("Missing QA folder.");
 
         Directory.CreateDirectory(folder);
         string theme = dark ? "dark" : "light";

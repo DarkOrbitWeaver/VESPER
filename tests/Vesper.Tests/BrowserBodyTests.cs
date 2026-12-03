@@ -577,7 +577,7 @@ public sealed class BrowserBodyTests
         Assert.Empty(h.Engine.Snapshots());
     }
 
-    [Theory]
+    [WindowsTheory]
     [InlineData("owned", true)]
     [InlineData("replaced", true)]
     [InlineData("legacy", true)]

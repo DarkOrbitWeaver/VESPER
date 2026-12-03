@@ -405,7 +405,7 @@ public class FileOperationTests
         Assert.Single(h.Engine.Snapshots());
     }
 
-    [Fact]
+    [WindowsFact]
     public async Task A_new_download_at_the_same_path_does_not_revive_or_delete_the_old_file()
     {
         if (!OperatingSystem.IsWindows()) return; // Stable file identities are provided by Windows.
@@ -723,7 +723,7 @@ public class CrashRecoveryTests
         Assert.False(File.Exists(done.PartialPath));
     }
 
-    [Theory]
+    [WindowsTheory]
     [InlineData(false)]
     [InlineData(true)]
     public void A_crash_while_publishing_a_destination_copy_recovers_the_right_file(bool renamed)
@@ -763,7 +763,7 @@ public class CrashRecoveryTests
         Assert.Equal(bytes, File.ReadAllBytes(renamed ? target : partial));
     }
 
-    [Fact]
+    [WindowsFact]
     public async Task Publication_never_moves_a_same_size_replacement_after_recording_its_proof()
     {
         if (!OperatingSystem.IsWindows()) return;

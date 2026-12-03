@@ -110,7 +110,7 @@ public sealed class EngineReliabilityTests
         Assert.Equal(1, server.Hits("/norange"));
     }
 
-    [Fact]
+    [WindowsFact]
     public async Task Cancel_refuses_a_same_content_replacement_of_the_merge_tracks_sidecar()
     {
         if (!OperatingSystem.IsWindows()) return;
@@ -148,7 +148,7 @@ public sealed class EngineReliabilityTests
         Assert.True(parked.IsCleanupPending);
     }
 
-    [Theory]
+    [WindowsTheory]
     [InlineData("swapping", false)]
     [InlineData("muxed", true)]
     public async Task Cancel_deletes_tracks_and_mux_partial_with_saved_cursor_identities(string phase, bool muxIdentityCommitted)
@@ -192,7 +192,7 @@ public sealed class EngineReliabilityTests
         Assert.False(File.Exists(tracks));
     }
 
-    [Fact]
+    [WindowsFact]
     public async Task Cancel_keeps_tracks_when_a_legacy_muxed_cursor_has_no_tracks_identity()
     {
         if (!OperatingSystem.IsWindows()) return;
@@ -229,7 +229,7 @@ public sealed class EngineReliabilityTests
         Assert.True(parked.IsCleanupPending);
     }
 
-    [Fact]
+    [WindowsFact]
     public async Task Cancel_deletes_a_pre_swap_manifest_after_muxed_commit()
     {
         if (!OperatingSystem.IsWindows()) return;
@@ -272,7 +272,7 @@ public sealed class EngineReliabilityTests
         Assert.False(File.Exists(manifest));
     }
 
-    [Fact]
+    [WindowsFact]
     public async Task Cancel_retry_accepts_the_saved_mux_identity_after_tracks_were_removed()
     {
         if (!OperatingSystem.IsWindows()) return;

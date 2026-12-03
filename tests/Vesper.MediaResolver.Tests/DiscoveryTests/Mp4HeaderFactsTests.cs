@@ -12,6 +12,15 @@ namespace Vesper.MediaResolver.Tests.DiscoveryTests;
 
 public sealed class Mp4HeaderFactsTests
 {
+    public sealed class RangeQaFactAttribute : FactAttribute
+    {
+        public RangeQaFactAttribute()
+        {
+            if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("VESPER_QA_ZAI_PROBE")))
+                Skip = "Set VESPER_QA_ZAI_PROBE to run the public range diagnostic.";
+        }
+    }
+
     [Fact]
     public void Payload_fingerprints_use_bounded_real_mdat_prefix_not_header_or_padding()
     {
@@ -271,11 +280,11 @@ public sealed class Mp4HeaderFactsTests
         Assert.Equal(mode == "hlg" ? HdrKind.Hlg : HdrKind.Sdr, rep.Hdr);
     }
 
-    [Fact]
+    [RangeQaFact]
     public async Task OptInPublicBlogRangeDiagnostic()
     {
         string? path = Environment.GetEnvironmentVariable("VESPER_QA_ZAI_PROBE");
-        if (string.IsNullOrWhiteSpace(path)) return;
+        Assert.False(string.IsNullOrWhiteSpace(path));
         foreach (string line in File.ReadLines(path))
         {
             using var json = System.Text.Json.JsonDocument.Parse(line);
