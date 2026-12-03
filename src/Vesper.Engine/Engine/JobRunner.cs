@@ -209,6 +209,7 @@ internal sealed class JobRunner(DownloadEngine engine, JobSession session, HttpT
                     : !string.IsNullOrEmpty(proof.ETag) && string.Equals(etag, proof.ETag, StringComparison.Ordinal);
         if (!sameRepresentation || first.Decoded
             || proof.Length is long length && first.Total != length
+            || first.Total is null && !HttpFacts.HasCompleteBodyFraming(response)
             || proof.UsesMetadata && first.Total is null
             || proof.ContentType is { } mime && !string.Equals(HttpFacts.ContentType(response), mime, StringComparison.OrdinalIgnoreCase)
             || proof.Attachment is bool attachment && HttpFacts.IsAttachment(response) != attachment
@@ -291,30 +292,39 @@ internal sealed class JobRunner(DownloadEngine engine, JobSession session, HttpT
     private async Task<FirstResult> OpenFirstAsync(long start, CancellationToken ct)
     {
         bool fresh = Job.Extents.IsEmpty;
-        if (!fresh && Job.Identity == IdentityLevel.None && !Job.UnverifiedResumeApproved)
+        bool needsProof = !fresh && Job.Identity == IdentityLevel.None && !Job.UnverifiedResumeApproved;
+        bool verifyFullReplay = needsProof && !Job.AcceptsRanges && !Job.NonResumable
+            && Job.TotalBytes is > 0 && _pieces is null && Job.Extents.Ranges is [{ Start: 0 }];
+        if (needsProof && !verifyFullReplay)
             throw Stop(NoValidatorStop());
 
         session.SetPhase(JobState.Resolving);
-        long? rangeStart = Job.NonResumable || _forceLinear ? null : start;
+        long? rangeStart = Job.NonResumable || _forceLinear || verifyFullReplay ? null : start;
         HttpResponseMessage response = await http.SendAsync(_url, BuildSpec(rangeStart, null), ct).ConfigureAwait(false);
-        if (rangeStart is not null && response.StatusCode == System.Net.HttpStatusCode.RequestedRangeNotSatisfiable
-            && (fresh || Job.Identity == IdentityLevel.StrongEtag && _pieces is null
+        bool rejectedRange = response.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable;
+        bool unusableInitialRange = response.StatusCode == HttpStatusCode.BadRequest
+            || response.StatusCode == HttpStatusCode.PartialContent
+                && response.Content.Headers.ContentRange is { Length: null }
+                && HttpFacts.CheckRangeResponse(response, start, null).IsValid;
+        if (rangeStart is not null && (fresh
+            ? rejectedRange || unusableInitialRange
+            : rejectedRange && Job.Identity == IdentityLevel.StrongEtag && _pieces is null
                 && Job.TotalBytes is long known && (response.Content.Headers.ContentRange?.Length ?? known) == known))
         {
-            // A server can stop accepting ranges between runs. The full response
-            // still needs the same identity and all saved intervals must match.
+            // Try a whole GET when the optimistic range fails. Saved intervals still need proof.
             response.Dispose();
             response = await http.SendAsync(_url, BuildSpec(null, null), ct).ConfigureAwait(false);
         }
-        try { return Interpret(response, start, fresh); }
+        try { return Interpret(response, start, fresh, verifyFullReplay); }
         catch { response.Dispose(); throw; }
     }
 
-    private FirstResult Interpret(HttpResponseMessage r, long start, bool fresh)
+    private FirstResult Interpret(HttpResponseMessage r, long start, bool fresh, bool verifyFullReplay)
     {
         int code = (int)r.StatusCode;
         if (code == 206)
         {
+            if (verifyFullReplay) throw Stop(NoValidatorStop());
             RangeCheck check = HttpFacts.CheckRangeResponse(r, start, null);
             if (!check.IsValid) throw Stop(RunOutcome.NeedsAttention("bad-range", check.Message + " Saved data was kept."));
             if (!HttpFacts.IsIdentityEncoded(r)) throw Stop(RunOutcome.NeedsAttention("encoding", "The server transformed the file (Content-Encoding), so partial data cannot be combined safely."));
@@ -335,8 +345,13 @@ internal sealed class JobRunner(DownloadEngine engine, JobSession session, HttpT
             long? length = decoded ? null : r.Content.Headers.ContentLength;
             if (fresh) return new FirstResult(r, 0, Ranged: false, Replay: false, decoded, length);
 
-            // We asked to resume and received the whole body: the server ignores ranges or the file changed.
-            RequireSameRepresentation(r, length, fresh: false);
+            if (verifyFullReplay)
+            {
+                // RunLinearAsync compares every saved byte against this same complete body.
+                if (length != Job.TotalBytes || r.Content.Headers.Contains("Content-Range"))
+                    throw Changed("the server did not return the expected complete file");
+            }
+            else RequireSameRepresentation(r, length, fresh: false);
             if ((Job.Extents.Ranges.Count != 1 || Job.Extents.Ranges[0].Start != 0)
                 && (Job.Identity != IdentityLevel.StrongEtag || decoded || length is null || length != Job.TotalBytes
                     || _pieces is not null))
@@ -984,6 +999,7 @@ internal sealed class JobRunner(DownloadEngine engine, JobSession session, HttpT
         try
         {
             int count = await body.ReadAsync(buffer, stall.Token).ConfigureAwait(false);
+            stall.CancelAfter(Timeout.InfiniteTimeSpan);
             // Optional monotonic benchmark hook. No allocation or timestamp on
             // the ordinary transfer path; this is the first body read, not
             // the first packet on the wire or a durable write.

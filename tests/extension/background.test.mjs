@@ -4389,6 +4389,23 @@ test('Chrome creation during native staging abandons before accepting', async ()
 function earlyHeaders(url=earlyUrl, changes={}) {
   return {status:200,url,headers:new Headers({'Content-Type':'application/octet-stream','Content-Length':'500000','ETag':'"v1"','Content-Disposition':'attachment',...changes})};
 }
+test('a zero-byte attachment needs a matching strong ETag and carries the exact zero length', async () => {
+  for (const etag of ['"v1"', 'W/"v1"']) {
+    const app = load({'browser-capture':started,'browser-transfer':transfer('active')}, {
+      earlyFetch: async () => earlyHeaders(earlyUrl, {'Content-Length':'0', ETag:etag})
+    });
+    try {
+      const reply = await app.message({type:'early-download',url:earlyUrl}, earlySender);
+      if (etag === '"v1"') {
+        assert.equal(reply.ok, true);
+        assert.equal(app.sent[0].browserProof.length, 0);
+      } else {
+        assert.equal(reply.fallback, true);
+        assert.deepEqual(app.sent, []);
+      }
+    } finally { app.stopWorker(); }
+  }
+});
 test('a cross-origin ISO with the EFI disk image MIME type is accepted before Chrome owns it', async()=>{
   const url='https://download.example.net/bazzite-nvidia-open-stable-live-amd64.iso';
   const app=load({'browser-capture':started,'browser-transfer':transfer('active')},{earlyFetch:async(address,opts)=>{
@@ -4438,7 +4455,7 @@ test('GitHub installer release uses bounded anonymous GET even when Chrome sign-
   }
 });
 
-test('anonymous HEAD transport failure permits one bounded GET but explicit access refusals do not',async()=>{
+test('anonymous HEAD transport failure or method refusal permits one bounded GET',async()=>{
   for(const mode of ['transport','403','429']){
     const calls=[];
     const app=load({'browser-capture':started,'browser-transfer':transfer('active')},{
@@ -4453,9 +4470,10 @@ test('anonymous HEAD transport failure permits one bounded GET but explicit acce
       }});
     try{
       const reply=await app.message({type:'early-download',url:earlyUrl},earlySender);
-      assert.equal(reply.ok,mode==='transport');
-      assert.deepEqual(calls.map(x=>x.method),mode==='transport'?['HEAD','GET']:['HEAD']);
-      if(mode==='transport')assert.equal(calls[0].signal,calls[1].signal);
+      const mayGet = mode !== '429';
+      assert.equal(reply.ok, mayGet);
+      assert.deepEqual(calls.map(x=>x.method), mayGet ? ['HEAD','GET'] : ['HEAD']);
+      if(mayGet)assert.equal(calls[0].signal,calls[1].signal);
       else assert.equal(app.sent.length,0);
     }finally{app.stopWorker()}
   }
@@ -4882,7 +4900,7 @@ test('early-download catches target=_blank, noreferrer privacy, and 405 HEAD -> 
   } finally { app.stopWorker(); }
 });
 
-test('an early file HEAD refusal leaves Chrome as owner without a second site request', async () => {
+test('a refused file stays Chrome-owned without a native handoff', async () => {
   for (const status of [401, 403, 404, 429]) {
     const methods = [];
     const app = load({}, { earlyFetch: async (url, options) => {
@@ -4892,7 +4910,7 @@ test('an early file HEAD refusal leaves Chrome as owner without a second site re
     try {
       const reply = await app.message({ type: 'early-download', url: earlyUrl }, earlySender);
       assert.equal(reply.fallback, true);
-      assert.deepEqual(methods, ['HEAD'], `HTTP ${status}`);
+      assert.deepEqual(methods, status === 403 ? ['HEAD', 'GET'] : ['HEAD'], `HTTP ${status}`);
       assert.deepEqual(app.sent, []);
     } finally { app.stopWorker(); }
   }

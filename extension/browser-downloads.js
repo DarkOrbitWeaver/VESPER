@@ -398,7 +398,9 @@ async function earlyDirectDownload(message, sender) {
             facts.headTransportFailed = true;
           }
         }
-        if (!response || [405, 501].includes(response.status)) {
+        const headRefused = facts.method === 'HEAD' && response?.status === 403
+          && credMode === 'omit' && !response.redirected;
+        if (!response || headRefused || [405, 501].includes(response.status)) {
           if (!captureAllowed(generation) || browserOwns()) return fallback();
           facts.method = 'GET';
           await response?.body?.cancel?.().catch(() => {});
@@ -463,7 +465,9 @@ async function earlyDirectDownload(message, sender) {
         && /^application\/(?:vnd\.|x-)[a-z0-9.+-]+$/i.test(mime || '')
         && !/(?:json|xml|html|javascript|ecmascript|php|script|x-www-form-urlencoded)(?:$|[.+-])/i.test(mime);
       if (semanticOnly && !attachment || html && !namedHtml || !attachment && explicitName === null && !binary && !vendorBinary) return fallback('file-intent-unverified');
-      if (!useGitHubArchive && (length === undefined ? !(archiveTarget && strongEtag) : !Number.isSafeInteger(length) || length <= 0))
+      const validLength = Number.isSafeInteger(length) && length > 0;
+      const verifiedStreamOrEmpty = attachment && !!strongEtag && (length === undefined || length === 0);
+      if (!useGitHubArchive && !validLength && !verifiedStreamOrEmpty)
         return fallback('length-unverified');
       if (!useGitHubArchive && !strongEtag && !lastModified && !useAttachmentLength) return fallback('validator-unverified');
       if (encoding && encoding.toLowerCase() !== 'identity') return fallback('encoding-unverified');
@@ -471,7 +475,7 @@ async function earlyDirectDownload(message, sender) {
         return fallback();
       if (browserOwns()) return chromeOwned;
       const proof = {
-        ...(Number.isSafeInteger(length) && length > 0 ? { length } : {}),
+        ...(validLength || length === 0 && !useGitHubArchive ? { length } : {}),
         ...(mime ? { contentType: mime } : {}),
         attachment,
         ...(acceptsRanges ? { acceptsRanges: true } : {}),

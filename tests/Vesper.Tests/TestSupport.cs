@@ -135,6 +135,25 @@ internal sealed class FaultServer : IAsyncDisposable
             case "/noetag": await Serve(ctx, V1, null, null); break;
             case "/lmonly": await Serve(ctx, V1, null, Modified); break;
             case "/norange": await Serve(ctx, V1, "\"p1\"", Modified, ranges: false); break;
+            case "/range-bad-request":
+                if (ctx.Request.Headers.ContainsKey("Range")) res.StatusCode = 400;
+                else await Serve(ctx, V1, "\"p1\"", Modified, ranges: false);
+                break;
+            case "/media/range-bad-request.mp4":
+                if (ctx.Request.Headers.ContainsKey("Range")) res.StatusCode = 400;
+                else await Serve(ctx, File.ReadAllBytes(Path.Combine(AppContext.BaseDirectory, "Fixtures", "Media", "video-only.mp4")),
+                    "\"video\"", Modified, ranges: false, contentType: "video/mp4");
+                break;
+            case "/range-unknown-total":
+                if (ctx.Request.Headers.ContainsKey("Range"))
+                {
+                    res.StatusCode = 206;
+                    res.Headers.ContentRange = "bytes 0-0/*";
+                    res.ContentLength = 1;
+                    await res.Body.WriteAsync(V1.AsMemory(0, 1));
+                }
+                else await Serve(ctx, V1, "\"p1\"", Modified, ranges: false);
+                break;
             case "/norange-same-tag-changed": await Serve(ctx, V2, "\"p1\"", Modified, ranges: false); break;
             case "/reject-ranges":
             case "/reject-ranges-same-tag-changed":
@@ -147,6 +166,11 @@ internal sealed class FaultServer : IAsyncDisposable
                 break;
             case "/truncate-once": await Serve(ctx, V1, "\"p1\"", Modified, truncate: hit == 1 ? 0.6 : null); break;
             case "/norange-truncate-once": await Serve(ctx, V1, "\"p1\"", Modified, ranges: false, truncate: hit == 1 ? 0.6 : null); break;
+            case "/no-validator-truncate-once":
+            case "/no-validator-changed":
+                await Serve(ctx, hit > 1 && path == "/no-validator-changed" ? Payloads.WithChangedTail(V1, V1.Length) : V1,
+                    null, null, ranges: false, truncate: hit == 1 ? 0.6 : null);
+                break;
             case "/expires-after-truncate":
                 if (_reopened.ContainsKey(path) || ctx.Request.Query["token"] == "fresh") await Serve(ctx, V1, "\"p1\"", Modified);
                 else if (hit == 1) await Serve(ctx, V1, "\"p1\"", Modified, truncate: 0.6);
@@ -494,16 +518,16 @@ internal sealed class Harness : IDisposable
 
     public Harness(Action<string>? failpoint = null, Action<EngineOptions>? tweak = null,
         Action<string, string, string, MediaOutput, CancellationToken>? convertMedia = null,
-        long freeSpaceReserve = 64L * 1024 * 1024, string? proxyAddress = null)
+        long freeSpaceReserve = 64L * 1024 * 1024, string? proxyAddress = null, TimeSpan? stallTimeout = null)
     {
         _convertMedia = convertMedia;
         _freeSpaceReserve = freeSpaceReserve;
         _proxyAddress = proxyAddress;
         Directory.CreateDirectory(Downloads);
-        Engine = Start(failpoint, tweak);
+        Engine = Start(failpoint, tweak, stallTimeout);
     }
 
-    private DownloadEngine Start(Action<string>? failpoint, Action<EngineOptions>? tweak)
+    private DownloadEngine Start(Action<string>? failpoint, Action<EngineOptions>? tweak, TimeSpan? stallTimeout = null)
     {
         var options = new EngineOptions
         {
@@ -517,7 +541,7 @@ internal sealed class Harness : IDisposable
             MinSegmentedSize = 256 * 1024,
             MinSplitBytes = 128 * 1024,
             RampInterval = TimeSpan.FromMilliseconds(150),
-            StallTimeout = TimeSpan.FromSeconds(5),
+            StallTimeout = stallTimeout ?? TimeSpan.FromSeconds(5),
             Failpoint = failpoint,
             ConvertMedia = _convertMedia,
             DefaultFolder = Downloads,

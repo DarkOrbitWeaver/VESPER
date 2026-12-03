@@ -11,6 +11,91 @@ namespace Vesper.Tests;
 public sealed class EngineReliabilityTests
 {
     [Fact]
+    public void Binary_response_prefix_does_not_allocate_decoded_text()
+    {
+        byte[] prefix = Payloads.Make(128 * 1024, 29);
+        prefix[0] = (byte)'P';
+        Assert.False(HttpFacts.LooksLikeHtml(prefix));
+        long start = GC.GetAllocatedBytesForCurrentThread();
+        bool looksLikeHtml = false;
+        for (int i = 0; i < 64; i++)
+            looksLikeHtml |= HttpFacts.LooksLikeHtml(prefix);
+        long allocated = GC.GetAllocatedBytesForCurrentThread() - start;
+
+        Assert.False(looksLikeHtml);
+        Assert.True(allocated < 1024, $"Binary prefix checks allocated {allocated:N0} bytes.");
+    }
+
+    [Theory]
+    [InlineData("\uFEFF \uFEFF\r\n<!-- header -->\u2003<!DOCTYPE html>", true)]
+    [InlineData("\t<!-- header --> <html>", true)]
+    [InlineData("  PK", false)]
+    [InlineData("  ", false)]
+    public void Html_sniff_keeps_bom_whitespace_and_comment_handling(string prefix, bool expected)
+    {
+        Assert.Equal(expected, HttpFacts.LooksLikeHtml(System.Text.Encoding.UTF8.GetBytes(prefix)));
+    }
+
+    [Theory]
+    [InlineData("/no-validator-truncate-once", JobState.Completed)]
+    [InlineData("/no-validator-changed", JobState.NeedsAttention)]
+    public async Task Interrupted_linear_download_checks_the_saved_prefix_against_a_complete_response(string path, JobState expected)
+    {
+        await using var server = new FaultServer(256 * 1024);
+        await server.StartAsync();
+        using var h = new Harness();
+        Guid id = h.Add(server.Url(path), "recover.bin");
+
+        var result = await h.WaitAsync(id, job => job.State is JobState.Completed or JobState.NeedsAttention);
+        Assert.Equal(expected, result.State);
+        Assert.Equal(2, server.Hits(path));
+        Assert.Equal(path + " bytes=0-", Assert.Single(server.RangeHeaders));
+        if (expected == JobState.Completed)
+        {
+            Assert.Equal(server.V1, await File.ReadAllBytesAsync(result.FinalPath!));
+            return;
+        }
+
+        Assert.Equal("changed", result.Reason);
+        Assert.False(File.Exists(Path.Combine(h.Downloads, "recover.bin")));
+        byte[] partial = await File.ReadAllBytesAsync(result.PartialPath);
+        Assert.InRange(result.CommittedBytes, 1, server.V1.Length - 1);
+        Assert.Equal(server.V1[..(int)result.CommittedBytes], partial[..(int)result.CommittedBytes]);
+    }
+
+    [Theory]
+    [InlineData("/range-bad-request")]
+    [InlineData("/range-unknown-total")]
+    public async Task Fresh_download_uses_full_get_when_the_initial_range_cannot_be_used(string path)
+    {
+        await using var server = new FaultServer(64 * 1024);
+        await server.StartAsync();
+        using var h = new Harness();
+        Guid id = h.Add(server.Url(path), "file.bin");
+
+        var result = await h.WaitAsync(id, job => job.State is JobState.Completed or JobState.NeedsAttention or JobState.Failed);
+        Assert.True(result.State == JobState.Completed, result.Message);
+        Assert.Equal(server.V1, await File.ReadAllBytesAsync(Path.Combine(h.Downloads, "file.bin")));
+        Assert.Equal(2, server.Hits(path));
+        Assert.Equal(path + " bytes=0-", Assert.Single(server.RangeHeaders));
+    }
+
+    [Fact]
+    public async Task Bandwidth_limit_wait_does_not_count_as_a_network_stall()
+    {
+        await using var server = new FaultServer(128 * 1024);
+        await server.StartAsync();
+        using var h = new Harness(tweak: options => options.GlobalLimitBytesPerSecond = 64 * 1024,
+            stallTimeout: TimeSpan.FromMilliseconds(400));
+        Guid id = h.Add(server.Url("/norange"), "file.bin");
+
+        var result = await h.WaitAsync(id, job => job.State is JobState.Completed or JobState.WaitingForRetry or JobState.NeedsAttention, seconds: 15);
+        Assert.True(result.State == JobState.Completed, result.Message);
+        Assert.Equal(server.V1, await File.ReadAllBytesAsync(Path.Combine(h.Downloads, "file.bin")));
+        Assert.Equal(1, server.Hits("/norange"));
+    }
+
+    [Fact]
     public async Task Cancel_refuses_a_same_content_replacement_of_the_merge_tracks_sidecar()
     {
         if (!OperatingSystem.IsWindows()) return;

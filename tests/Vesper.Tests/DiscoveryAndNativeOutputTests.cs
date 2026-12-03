@@ -12,6 +12,35 @@ namespace Vesper.Tests;
 public sealed class DiscoveryAndNativeOutputTests
 {
     [Fact]
+    public async Task Browser_detected_mp4_can_be_downloaded_when_the_origin_rejects_ranges()
+    {
+        await using var server = new FaultServer(1024);
+        await server.StartAsync();
+        string page = server.Url("/watch");
+        string source = server.Url("/media/range-bad-request.mp4");
+        using var resolver = new DefaultMediaResolver(new ResolverOptions { AllowPrivateNetworks = true });
+        var resolved = await resolver.ResolveAsync(new()
+        {
+            Url = new(page), Browser = new BrowserDiscoveryMessage
+            {
+                Schema = BrowserDiscoveryMessage.CurrentSchema, PageUrl = page,
+                Candidates = [new BrowserMediaCandidate { Url = source, MimeType = "video/mp4" }]
+            }
+        }, CancellationToken.None);
+        Assert.True(resolved.IsSuccess, resolved.Error?.Diagnostic);
+        var representation = Assert.Single(resolved.Item!.Representations);
+        Assert.Equal(StreamProtocol.Http, representation.Protocol);
+        Assert.True(representation.StandaloneVideo);
+        Assert.Equal(source, representation.Url.AbsoluteUri);
+        using var h = new Harness();
+        Guid id = h.Add(representation.Url.AbsoluteUri, "clip.mp4");
+        var result = await h.WaitAsync(id, job => job.State is JobState.Completed or JobState.NeedsAttention or JobState.Failed);
+        Assert.True(result.State == JobState.Completed, result.Message);
+        byte[] expected = await File.ReadAllBytesAsync(Path.Combine(AppContext.BaseDirectory, "Fixtures", "Media", "video-only.mp4"));
+        Assert.Equal(expected, await File.ReadAllBytesAsync(result.FinalPath!));
+    }
+
+    [Fact]
     public void A_standalone_video_has_a_labelled_direct_choice_even_with_unrelated_audio()
     {
         var video = new MediaRepresentation

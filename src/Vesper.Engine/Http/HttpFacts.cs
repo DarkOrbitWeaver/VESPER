@@ -46,8 +46,15 @@ public static class HttpFacts
 
     public static bool LooksLikeHtml(ReadOnlySpan<byte> prefix)
     {
-        if (prefix.Length >= 3 && prefix[0] == 0xEF && prefix[1] == 0xBB && prefix[2] == 0xBF) prefix = prefix[3..];
-        string text = Encoding.UTF8.GetString(prefix).TrimStart('\uFEFF', '\0', ' ', '\t', '\r', '\n');
+        while (!prefix.IsEmpty)
+        {
+            if (prefix[0] is 0 or (byte)' ' or (byte)'\t' or (byte)'\r' or (byte)'\n') prefix = prefix[1..];
+            else if (prefix.StartsWith("\uFEFF"u8)) prefix = prefix[3..];
+            else break;
+        }
+        if (prefix.IsEmpty || prefix[0] != (byte)'<') return false;
+
+        string text = Encoding.UTF8.GetString(prefix);
         for (int i = 0; i < 4 && text.StartsWith("<!--", StringComparison.Ordinal); i++)
         {
             int end = text.IndexOf("-->", StringComparison.Ordinal);

@@ -146,6 +146,16 @@ try {
       if (/^fixture-\d+\.bin$/.test(fileName || '') && ['GET','HEAD'].includes(req.method)) {
         requests.push({name:fileName,method:req.method,range:!!req.headers.range});
         await delay(active?.delayMs || 0);
+        if (active?.scenario === 'head-forbidden' && req.method === 'HEAD') {
+          res.writeHead(403);
+          return res.end();
+        }
+        if (active?.scenario === 'streamed') {
+          res.writeHead(200, {'Content-Type':'application/octet-stream','ETag':'"fixture-v1"',
+            'Content-Disposition':'attachment; filename="'+fileName+'"'});
+          if (req.method === 'GET') res.write(payload.subarray(0, payload.length / 2));
+          return res.end(req.method === 'GET' ? payload.subarray(payload.length / 2) : undefined);
+        }
         const range = /^bytes=(\d+)-(\d*)$/.exec(req.headers.range || '');
         const from = range ? Number(range[1]) : 0;
         const to = range?.[2] ? Math.min(Number(range[2]),payload.length-1) : payload.length-1;
@@ -221,14 +231,20 @@ try {
   const page=(await send('Target.attachToTarget',{targetId:target,flatten:true})).sessionId;
   await send('Page.enable',{},page);
   await send('Runtime.enable',{},page);
+  const latestTiming = () => evaluate(worker, `(async () => {
+    const saved = await chrome.storage.local.get(['vesperStartupTimings', 'vesperFailureLog']);
+    return saved.vesperFailureLog?.findLast(entry => entry.kind === 'startup-timing')
+      || saved.vesperStartupTimings?.at(-1) || null;
+  })()`);
+  const variants = ['direct', 'labelled', 'delayed', 'head-forbidden', 'streamed'];
   for(let trial=0;trial<(publicMedia||retainedMedia||publicArchive?0:12);trial++){
     const mode=trial%2?'warm':'cold', delayMs=trial<6?0:80, name='fixture-'+trial+'.bin';
-    const scenario=downloadVariants?['direct','labelled','delayed'][trial%3]:'direct';
+    const scenario = downloadVariants ? variants[trial % variants.length] : 'direct';
     active={trial,delayMs,scenario};
     await send('Page.navigate',{url:base+'/fixture?name='+name},page);
     await until(()=>evaluate(page,'!!document.querySelector("#download")'));
     await delay(250);
-    const previous=await evaluate(worker,'(async()=>((await chrome.storage.local.get("vesperStartupTimings")).vesperStartupTimings||[]).length)()');
+    const previous = await latestTiming();
     if(mode==='cold'){
       await evaluate(worker,'VesperNativeSession.close()');
       await delay(100);
@@ -240,9 +256,9 @@ try {
     await send('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,...rect},page);
     const clickEpochMs=await evaluate(page,'window.qaClickEpochMs');
     assert(clickEpochMs>0);
-    const timing=await until(async()=>{
-      const log=await evaluate(worker,'(async()=>((await chrome.storage.local.get("vesperStartupTimings")).vesperStartupTimings||[]))()');
-      return log.length>previous?log.at(-1).facts:null;
+    const timing = await until(async () => {
+      const entry = await latestTiming();
+      return entry && (entry.id || entry.utc) !== (previous?.id || previous?.utc) ? entry.facts : null;
     },15000);
     await until(async()=>{try{return (await readFile(join(downloads,name))).equals(payload)}catch{return false}},15000);
     const trialCalls=calls.filter(c=>c.trial===trial);
@@ -253,6 +269,8 @@ try {
     const handshake=trialCalls.find(c=>c.type==='session-open'&&c.key===stage.key);
     assert.equal(!!handshake,mode==='cold','cold/warm classification must be observed, not assumed');
     const http=requests.filter(r=>r.name===name);
+    if (scenario === 'head-forbidden') assert.deepEqual(http.map(request => request.method), ['HEAD', 'GET', 'GET']);
+    if (scenario === 'streamed') assert.deepEqual(http.map(request => request.method), ['HEAD', 'GET']);
     rows.push({trial,mode,delayMs,scenario,jobId:stage.jobId,clickEpochMs,timing,handshakeMs:handshake?.ms??0,requests:http.length});
   }
   if(publicArchive){

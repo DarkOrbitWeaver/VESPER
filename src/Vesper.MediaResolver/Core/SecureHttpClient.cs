@@ -254,8 +254,7 @@ public sealed class SecureHttpClient : IDisposable
         HttpResponseMessage get;
         try
         {
-            get = await SendAsync(HttpMethod.Get, url, ctx, ct,
-                req => req.Headers.Range = new RangeHeaderValue(0, maxBytes - 1)).ConfigureAwait(false);
+            get = await SendProbeGetAsync(url, ctx, maxBytes - 1, ct).ConfigureAwait(false);
         }
         catch (MediaResolverException ex) when (ex.Error.Code == MediaErrorCode.NetworkFailure)
         {
@@ -433,8 +432,7 @@ public sealed class SecureHttpClient : IDisposable
 
     internal async Task<ProbeResult> ProbeGetAsync(Uri url, MediaRequestContext? ctx, CancellationToken ct)
     {
-        using var get = await SendAsync(HttpMethod.Get, url, ctx, ct,
-            req => req.Headers.Range = new RangeHeaderValue(0, 0)).ConfigureAwait(false);
+        using var get = await SendProbeGetAsync(url, ctx, 0, ct).ConfigureAwait(false);
         var headers = get.Content.Headers;
         var probe = ToProbe(get, url);
         if (get.StatusCode == HttpStatusCode.PartialContent &&
@@ -446,6 +444,17 @@ public sealed class SecureHttpClient : IDisposable
         if (get.StatusCode == HttpStatusCode.OK && headers.Contains("Content-Range"))
             return probe with { InvalidExtent = true, ContentLength = null, AcceptsRanges = false };
         return probe;
+    }
+
+    private async Task<HttpResponseMessage> SendProbeGetAsync(Uri url, MediaRequestContext? ctx, long end, CancellationToken ct)
+    {
+        var response = await SendAsync(HttpMethod.Get, url, ctx, ct,
+            req => req.Headers.Range = new RangeHeaderValue(0, end)).ConfigureAwait(false);
+        if (response.StatusCode != HttpStatusCode.BadRequest) return response;
+
+        // Some origins reject Range but serve an ordinary GET. Callers read headers or a bounded prefix.
+        response.Dispose();
+        return await SendAsync(HttpMethod.Get, url, ctx, ct, null).ConfigureAwait(false);
     }
 
     private static ProbeResult ToProbe(HttpResponseMessage resp, Uri fallbackUrl)
