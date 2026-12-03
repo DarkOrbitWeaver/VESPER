@@ -305,7 +305,11 @@ public partial class Form1 : Form
             MediaSourceRescue.ForgetAutomaticAttempt(id);
             EnqueueUpdate(id, null);
         };
-        engine.ActivityChanged += active => PostToUi(() => EngineHost.HoldAwake((active || HasActiveTorrents()) && _prefs.PreventSleep));
+        engine.ActivityChanged += active => PostToUi(() =>
+        {
+            EngineHost.HoldAwake((active || HasActiveTorrents()) && _prefs.PreventSleep);
+            _ = SyncUnifiedBandwidthAndScheduleAsync();
+        });
 
         BuildTray();
         _browserHandler = new BrowserBridgeHandler(this, engine, () => _prefs);
@@ -1963,6 +1967,7 @@ public partial class Form1 : Form
         if (SettingsStore.Save(_prefs) is { } saveError)
             VesperMessageBox.Show(this, "Settings could not be saved and will be lost when VESPER closes:\n" + saveError, "Settings", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         EngineHost.Apply(_engine, _prefs);        // network policy, limits and queue rules update
+        await SyncUnifiedBandwidthAndScheduleAsync();
         ApplyAppearance();
         RefreshList();
         if (restartNeeded)

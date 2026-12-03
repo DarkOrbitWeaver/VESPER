@@ -18,17 +18,39 @@ public partial class Form1
         // No torrent engine or polling is created for an HTTP-only profile.
         _torrents = new TorrentTransfers(EngineHost.DataDirectory,
             string.Equals(_prefs.ProxyMode, "Direct", StringComparison.OrdinalIgnoreCase),
-            (int)Math.Clamp((long)_prefs.GlobalRateLimitKbs * 1024, 0, int.MaxValue));
+            (int)Math.Clamp((long)_prefs.GlobalRateLimitKbs * 1000L, 0, int.MaxValue));
         _torrentTimer = new System.Windows.Forms.Timer { Interval = 1000 };
         _torrentTimer.Tick += async (_, _) =>
         {
             if (_torrentTick || _torrentClosing) return;
             _torrentTick = true;
-            try { await _torrents.StopCompletedAsync(); UpdateTorrentRows(); }
+            try
+            {
+                await _torrents.StopCompletedAsync();
+                await SyncUnifiedBandwidthAndScheduleAsync();
+                UpdateTorrentRows();
+            }
             catch (Exception ex) { System.Diagnostics.Trace.WriteLine(ex.Message, "Torrent update"); }
             finally { _torrentTick = false; }
         };
         return _torrents;
+    }
+
+    private async Task SyncUnifiedBandwidthAndScheduleAsync()
+    {
+        if (_engine is null || _torrentClosing) return;
+        long globalLimit = Math.Max(0, (long)_prefs.GlobalRateLimitKbs * 1000L);
+        if (_torrents is null)
+        {
+            _engine.SetEffectiveGlobalLimit(globalLimit);
+            return;
+        }
+        bool scheduleOpen = _engine.IsScheduleOpenNow() && !_engine.IsMeteredNetworkBlocked()
+            && string.Equals(_prefs.ProxyMode, "Direct", StringComparison.OrdinalIgnoreCase);
+        await _torrents.ApplyScheduleAsync(scheduleOpen);
+        var allocation = BandwidthBudget.Allocate(globalLimit, _engine.ActiveTransferCount, _torrents.ActiveDownloadCount);
+        _engine.SetEffectiveGlobalLimit(allocation.HttpBytesPerSecond);
+        await _torrents.UpdateRateLimitsAsync(allocation.TorrentDownloadBytesPerSecond);
     }
 
     private void InitSavedTorrents()
@@ -40,8 +62,12 @@ public partial class Form1
             {
                 try
                 {
-                    if (_prefs.PauseOnMeteredNetwork) throw new InvalidOperationException("Saved torrents were not started because the metered-network rule is enabled.");
-                    await Torrents().RestoreAsync();
+                    if (!string.Equals(_prefs.ProxyMode, "Direct", StringComparison.OrdinalIgnoreCase))
+                        throw new InvalidOperationException("Saved torrents require Direct network mode.");
+                    var service = Torrents();
+                    await service.ApplyScheduleAsync(_engine.IsScheduleOpenNow() && !_engine.IsMeteredNetworkBlocked());
+                    await service.RestoreAsync();
+                    await SyncUnifiedBandwidthAndScheduleAsync();
                 }
                 catch (Exception ex) { TorrentError(ex); }
                 finally { UpdateTorrentRows(); }
@@ -86,7 +112,7 @@ public partial class Form1
         }
         if (_prefs.PreventSleep)
             EngineHost.HoldAwake((_engine?.Snapshots().Any(s => s.IsActive) == true || HasActiveTorrents()));
-        if (views.Any(v => v.State is not (TorrentState.Stopped or TorrentState.Paused or TorrentState.Error)))
+        if (_torrents.HasScheduleHeld || views.Any(v => v.State is not (TorrentState.Stopped or TorrentState.Paused or TorrentState.Error)))
             _torrentTimer?.Start();
         else _torrentTimer?.Stop();
     }
@@ -184,9 +210,9 @@ public partial class Form1
     private async Task AddTorrentAsync(string source, string folder, bool start, bool fromBrowser = false)
     {
         if (_engine is null || _torrentClosing || _torrentBusy) return;
-        if (_prefs.PauseOnMeteredNetwork)
+        if (_engine.IsMeteredNetworkBlocked())
         {
-            TorrentError(new InvalidOperationException("Torrent transfers do not yet support the metered-network rule. Turn that rule off only if you want to allow peer transfers."));
+            TorrentError(new InvalidOperationException("Torrent transfers are currently paused by the metered-network rule."));
             return;
         }
         if (!string.Equals(_prefs.ProxyMode, "Direct", StringComparison.OrdinalIgnoreCase))
@@ -236,7 +262,9 @@ public partial class Form1
             using var picker = new TorrentFilesForm(metadata.Name, metadata.Files.Select(file =>
                 new TorrentFileView(file.Path, file.Length, Priority.Normal, 0)).ToArray(), folder, _prefs);
             if (picker.ShowDialog(this) != DialogResult.OK) return;
+            await service.ApplyScheduleAsync(_engine.IsScheduleOpenNow() && !_engine.IsMeteredNetworkBlocked());
             await service.AddAsync(bytes, picker.Destination, picker.Selection, start, picker.Seed);
+            await SyncUnifiedBandwidthAndScheduleAsync();
         }
         catch (OperationCanceledException) { }
         catch (Exception ex) when (ex is not OutOfMemoryException) { TorrentError(ex); }
@@ -272,16 +300,17 @@ public partial class Form1
 
     private async Task ControlTorrentAsync(Guid id, bool start)
     {
-        if (_torrents is null || _torrentClosing) return;
+        if (_torrents is null || _engine is null || _torrentClosing) return;
         try
         {
             if (start)
             {
-                if (_prefs.PauseOnMeteredNetwork || !string.Equals(_prefs.ProxyMode, "Direct", StringComparison.OrdinalIgnoreCase))
-                    throw new InvalidOperationException("Torrent peer transfers require Direct mode and the metered-network rule to be off.");
+                if (_engine.IsMeteredNetworkBlocked() || !string.Equals(_prefs.ProxyMode, "Direct", StringComparison.OrdinalIgnoreCase))
+                    throw new InvalidOperationException("Torrent peer transfers require an allowed network and Direct mode.");
                 CancelQueueCompletionPrompt();
             }
             await _torrents.ControlAsync(id, start);
+            await SyncUnifiedBandwidthAndScheduleAsync();
         }
         catch (Exception ex) { TorrentError(ex); }
         finally { UpdateTorrentRows(); }
@@ -292,7 +321,11 @@ public partial class Form1
         if (_torrents is null || _torrentClosing) return;
         if (VesperMessageBox.Show(this, "Remove this torrent from VESPER? Its existing files will be kept.",
             "Remove torrent", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
-        try { await _torrents.RemoveAsync(id); }
+        try
+        {
+            await _torrents.RemoveAsync(id);
+            await SyncUnifiedBandwidthAndScheduleAsync();
+        }
         catch (Exception ex) { TorrentError(ex); }
         finally { UpdateTorrentRows(); }
     }

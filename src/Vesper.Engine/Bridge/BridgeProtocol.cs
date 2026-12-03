@@ -418,7 +418,7 @@ public static class BridgeProtocol
                     || name is not { Length: > 0 and <= 255 } || name.Any(char.IsControl)
                     || name.IndexOfAny(['/', '\\', ':']) >= 0
                     || !TryLength(root, "length", out long? length)
-                    || length is < 1 or > BrowserBodyReceiver.MaxBytes)
+                    || length is < 0 or > BrowserBodyReceiver.MaxBytes)
                     return false;
                 bool verifyMp4 = false, verifyWebm = false;
                 if (root.TryGetProperty("mediaCheck", out JsonElement check))

@@ -13,6 +13,14 @@ const origin = 'https://media.test';
 const blobUrl = 'blob:https://media.test/fixture';
 const source = new Uint8Array(700_000).map((_, i) => (i * 23 + 17) % 251);
 
+test('an explicitly named empty generated file keeps its known zero length', async () => {
+  const generated = body.automaticGeneratedFile({url:blobUrl,fileName:'empty.txt',mime:'text/plain',size:0},origin);
+  assert.equal(generated.expectedLength,0);
+  const response = new Response(new Uint8Array(0),{headers:{'Content-Type':'text/plain','Content-Length':'0'}});
+  assert.equal(body.fileFacts(response,'empty',generated).length,0);
+  assert.throws(()=>body.fileFacts(new Response(new Uint8Array(0),{headers:{'Content-Type':'video/mp4','Content-Length':'0'}}),'empty'));
+});
+
 test('a renewed browser proof must describe the same selected delivery and credentials', () => {
   const proof={url:'https://media.test/video.mp4',etag:'"v1"',length:100000,mime:'video/mp4',credentials:'include',workerFetch:true};
   assert.equal(body.sameMediaProof(proof,{...proof}),true);
@@ -54,7 +62,7 @@ function connection() {
   return [left, right];
 }
 
-function bridge({ deny = false, wrongOffset = false, loseFinish = false, oldHelper = false, oldSnapshotHelper = false, invalidMedia = false, sender = {} } = {}) {
+function bridge({ deny = false, wrongOffset = false, loseFinish = false, oldHelper = false, oldSnapshotHelper = false, invalidMedia = false, sender = {}, chunkBytes } = {}) {
   const [client, worker] = connection();
   const [native, host] = connection();
   worker.sender = { tab: { id: 2 }, frameId: 0, documentId: 'test-document', url: origin + '/watch', ...sender };
@@ -63,7 +71,7 @@ function bridge({ deny = false, wrongOffset = false, loseFinish = false, oldHelp
   host.onMessage.addListener(message => {
     messages.push(message);
     let data;
-    if (message.operation === 'begin') { length = message.length; data = { offset: 0, accepted: false, mediaCheck: oldHelper ? undefined : message.mediaCheck, expectedPlaybackMs: oldHelper || oldSnapshotHelper ? undefined : message.expectedPlaybackMs }; }
+    if (message.operation === 'begin') { length = message.length; data = { offset: 0, accepted: false, mediaCheck: oldHelper ? undefined : message.mediaCheck, expectedPlaybackMs: oldHelper || oldSnapshotHelper ? undefined : message.expectedPlaybackMs, chunkBytes }; }
     if (message.operation === 'append') {
       const bytes = Buffer.from(message.chunk, 'base64');
       assert.equal(message.offset, offset);
@@ -538,4 +546,13 @@ test('range continuation never accepts mismatched identity, gaps, changed totals
     assert.equal(b.messages.some(m => m.operation === 'finish'), false, failure);
     assert.equal(b.messages.at(-1).operation, 'abort', failure);
   }
+});
+
+test('negotiated native chunk size preserves all bytes', async () => {
+  const b = bridge({ chunkBytes: 4096 });
+  const bytes = source.slice(0, 10000);
+  const result = await copy(b, { fetcher: async () => response(bytes) });
+  assert.equal(result.offset, bytes.length);
+  assert.deepEqual(Buffer.concat(b.chunks), Buffer.from(bytes));
+  assert.ok(b.chunks.every(chunk => chunk.length <= 4096));
 });

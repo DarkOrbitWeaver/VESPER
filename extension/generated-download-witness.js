@@ -31,7 +31,7 @@
     const url = apply(create, this, args);
     try {
       const blob = args[0];
-      if (blob instanceof Blob && blob.size > 0 && blob.size <= 16 * 1024 ** 3) {
+      if (blob instanceof Blob && blob.size <= 16 * 1024 ** 3) {
         known.set(url, new WeakRef(blob));
         while (known.size > 192) known.delete(known.keys().next().value);
       }

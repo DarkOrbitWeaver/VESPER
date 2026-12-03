@@ -28,6 +28,44 @@ public sealed class BrowserBodyTests
     }
 
     [Fact]
+    public async Task ExplicitEmptyBrowserFilePublishesAndPersistsItsEmptyHash()
+    {
+        using var h = new Harness();
+        Assert.True((await Send(h, Begin(0, "empty.txt"))).Ok);
+        Guid id = AcceptedId(await Send(h, Finish()));
+        JobSnapshot done = await h.WaitForStateAsync(id, JobState.Completed);
+        Assert.Equal(0, new FileInfo(done.FinalPath!).Length);
+        Assert.Equal(Hash([]), Convert.ToHexString(SHA256.HashData(File.ReadAllBytes(done.FinalPath!))));
+        h.Restart();
+        Assert.Equal(id, AcceptedId(await Send(h, Finish())));
+        Assert.Single(h.Files());
+    }
+
+    [Fact]
+    public async Task EmptyUnknownLengthOrMediaCopyCannotClaimCompletion()
+    {
+        using var h = new Harness();
+        Assert.False((await Send(h, Begin(0) with { VerifyMp4 = true })).Ok);
+        Assert.True((await Send(h, Begin(0, "unknown.bin") with { Length = null })).Ok);
+        Assert.False((await Send(h, Finish())).Ok);
+        Assert.Empty(h.Files());
+    }
+
+    [Fact]
+    public async Task BrowserBodyPublicationReleasesTheLastSchedulerSlot()
+    {
+        using var h = new Harness(tweak: options => options.MaxConcurrentJobs = 1);
+        byte[] bytes = [1, 2, 3, 4, 5];
+        Assert.True((await Send(h, Begin(bytes.Length, "body.bin"))).Ok);
+        Assert.Equal(1, h.Engine.ActiveTransferCount);
+        Assert.True((await Send(h, Append(0, bytes))).Ok);
+        Guid job = AcceptedId(await Send(h, Finish()));
+        JobSnapshot done = await h.WaitForStateAsync(job, JobState.Completed);
+        Assert.Equal(bytes, await File.ReadAllBytesAsync(done.FinalPath!));
+        Assert.Equal(0, h.Engine.ActiveTransferCount);
+    }
+
+    [Fact]
     public async Task BrowserBodyAdmissionLinksCaseBeforeReplyIsRecorded()
     {
         using var h = new Harness();

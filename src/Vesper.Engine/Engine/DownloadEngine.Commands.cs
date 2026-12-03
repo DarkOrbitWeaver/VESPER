@@ -235,9 +235,13 @@ public sealed partial class DownloadEngine
             // An original file is tagged in its own format. A converted file becomes M4A/MP4, which always takes tags.
             bool canCarryTags = request.Output != MediaOutput.Original
                 || MediaMergePlan.SupportsAudioMetadataFile(request.FileName ?? uri.AbsolutePath);
+            bool allowedTimeRangePlan = request.MediaPlanJson is not null
+                && request.Output is (MediaOutput.Wav or MediaOutput.Opus or MediaOutput.M4a)
+                && MediaTimeRange.TryParse(request.MediaPlanJson, out _);
             if (request.Kind != JobKind.Http || request.MediaProvider is not { Length: > 0 and <= 80 }
                 || request.BrowserProof is not null || request.Secrets is { Count: > 0 }
-                || request.ExpectedSha256 is not null || request.PieceMapJson is not null || request.MediaPlanJson is not null && request.Output != MediaOutput.Wav
+                || request.ExpectedSha256 is not null || request.PieceMapJson is not null
+                || request.MediaPlanJson is not null && !allowedTimeRangePlan
                 || !canCarryTags
                 || !MediaMergePlan.TryParseMetadata(request.MediaMetadataJson, out mediaMetadata)
                 || (mediaMetadata is not null && !MediaMergePlan.HasAudioTagValues(mediaMetadata)

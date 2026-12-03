@@ -18,8 +18,11 @@ internal sealed class HlsTransfer(DownloadEngine engine, JobSession session, Htt
 {
     private const long MaxPlaylistBytes = 4 * 1024 * 1024;
     private const int MaxInitializationBytes = 8 * 1024 * 1024;
-    private const long MaxSegmentBytes = 64L * 1024 * 1024; // Bound buffering until streaming decryption is available.
+    internal const long MaxSegmentBytes = 64L * 1024 * 1024;
+    internal const long MaxStreamedSegmentBytes = 1024L * 1024 * 1024;
+    private const int StreamingChunkBytes = 64 * 1024;
     private const string LiveMode = "live-hls";
+    private sealed class OversizedSegmentException : Exception;
     private sealed record Cursor(string Playlist, int Next, string? PlanHash = null, long Offset = 0,
         string? PrefixHash = null, int InitLength = 0, Mp4Progress? Progress = null,
         string? Mode = null, long? NextSequence = null, long? LastDiscontinuitySequence = null,
@@ -188,13 +191,17 @@ internal sealed class HlsTransfer(DownloadEngine engine, JobSession session, Htt
             var prefetched = new Queue<(int Index, Task<(ReadOnlyMemory<byte> Data, SegmentBufferLease Lease)> Data)>();
             var window = new SegmentLookahead(engine.Options, session.Limiter, engine.GlobalLimiter);
             int fetchNext = next;
+            bool canStreamOversized = !fragmented && !hasSelectedDiscontinuity;
             void Prefetch()
             {
                 while (fetchNext < segments.Count && prefetched.Count < window.Limit(segments[fetchNext].Uri))
                 {
                     HlsSegment ahead = segments[fetchNext];
+                    if (canStreamOversized && ahead.RangeLength > MaxSegmentBytes)
+                        break;
                     prefetched.Enqueue((fetchNext, FetchBufferedSegmentAsync(ahead.Uri, ahead.RangeOffset, ahead.RangeLength,
-                        ahead.Key is not null, prefetchLifetime.Token, rewrite: hasSelectedDiscontinuity && !fragmented)));
+                        ahead.Key is not null, prefetchLifetime.Token, rewrite: hasSelectedDiscontinuity && !fragmented,
+                        allowStreamingFallback: canStreamOversized)));
                     fetchNext++;
                 }
             }
@@ -212,39 +219,68 @@ internal sealed class HlsTransfer(DownloadEngine engine, JobSession session, Htt
                     plan.VerifyInitialization(mp4);
                     mediaOffset += initLength;
                 }
-                Prefetch();
-                (int fetchedIndex, Task<(ReadOnlyMemory<byte> Data, SegmentBufferLease Lease)> Data) queued = prefetched.Dequeue();
-                int fetchedIndex = queued.fetchedIndex;
-                Task<(ReadOnlyMemory<byte> Data, SegmentBufferLease Lease)> fetched = queued.Data;
-                if (fetchedIndex != i) throw new InvalidOperationException("HLS prefetch order was lost.");
-                long waitStart = Stopwatch.GetTimestamp();
-                var fetchedData = await fetched.ConfigureAwait(false);
-                window.ObserveWait(Stopwatch.GetElapsedTime(waitStart));
-                fetched = null!;
-                ReadOnlyMemory<byte> data = fetchedData.Data;
-                SegmentBufferLease lease = fetchedData.Lease;
-                fetchedData = default;
-                using IDisposable segmentBuffer = lease;
-                Prefetch();
-                if (segment.Key is { } key)
+                long writtenLength;
+                if (canStreamOversized && segment.RangeLength > MaxSegmentBytes)
                 {
-                    data = await DecryptAsync(data, key, segment.Sequence, keys, ct).ConfigureAwait(false);
+                    if (fetchNext == i) fetchNext++;
+                    writtenLength = await StreamTransportSegmentToDiskAsync(segment, mediaOffset, transport!, hash, keys,
+                        liveKeyFingerprints: null, ct).ConfigureAwait(false);
                 }
-                if (engine.Options.EnableDevelopmentTrace)
-                    engine.RecordDevelopmentStep("hls-segment", "segment-fetched", "observation",
-                        new { index = i, sequence = segment.Sequence, bytes = data.Length, offset = mediaOffset,
-                            fragmented, encrypted = segment.Key is not null }, jobId: Job.Id);
-                if (fragmented) mp4!.ValidateFragment(data.Span);
                 else
                 {
-                    var validator = transport!;
-                    data = ProcessVodTransportSegment(data, segments, i, hasSelectedDiscontinuity,
-                        lastDiscontinuitySequence, timeline, ref validator, ref epochOffset,
-                        ref timelineOriginPts, ref codecProfile, ct);
-                    transport = validator;
+                    Prefetch();
+                    (int fetchedIndex, Task<(ReadOnlyMemory<byte> Data, SegmentBufferLease Lease)> Data) queued = prefetched.Dequeue();
+                    int fetchedIndex = queued.fetchedIndex;
+                    Task<(ReadOnlyMemory<byte> Data, SegmentBufferLease Lease)> fetched = queued.Data;
+                    if (fetchedIndex != i) throw new InvalidOperationException("HLS prefetch order was lost.");
+                    long waitStart = Stopwatch.GetTimestamp();
+                    (ReadOnlyMemory<byte> Data, SegmentBufferLease Lease) fetchedData;
+                    bool streamed = false;
+                    try
+                    {
+                        fetchedData = await fetched.ConfigureAwait(false);
+                    }
+                    catch (OversizedSegmentException) when (canStreamOversized)
+                    {
+                        streamed = true;
+                        fetchedData = (default, null!);
+                    }
+                    window.ObserveWait(Stopwatch.GetElapsedTime(waitStart));
+                    fetched = null!;
+                    if (streamed)
+                    {
+                        writtenLength = await StreamTransportSegmentToDiskAsync(segment, mediaOffset, transport!, hash, keys,
+                            liveKeyFingerprints: null, ct).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        ReadOnlyMemory<byte> data = fetchedData.Data;
+                        SegmentBufferLease lease = fetchedData.Lease;
+                        fetchedData = default;
+                        using IDisposable segmentBuffer = lease;
+                        Prefetch();
+                        if (segment.Key is { } key)
+                        {
+                            data = await DecryptAsync(data, key, segment.Sequence, keys, ct).ConfigureAwait(false);
+                        }
+                        if (engine.Options.EnableDevelopmentTrace)
+                            engine.RecordDevelopmentStep("hls-segment", "segment-fetched", "observation",
+                                new { index = i, sequence = segment.Sequence, bytes = data.Length, offset = mediaOffset,
+                                    fragmented, encrypted = segment.Key is not null }, jobId: Job.Id);
+                        if (fragmented) mp4!.ValidateFragment(data.Span);
+                        else
+                        {
+                            var validator = transport!;
+                            data = ProcessVodTransportSegment(data, segments, i, hasSelectedDiscontinuity,
+                                lastDiscontinuitySequence, timeline, ref validator, ref epochOffset,
+                                ref timelineOriginPts, ref codecProfile, ct);
+                            transport = validator;
+                        }
+                        await WritePartAsync(data, mediaOffset, hash, ct).ConfigureAwait(false);
+                        writtenLength = data.Length;
+                    }
                 }
-                await WritePartAsync(data, mediaOffset, hash, ct).ConfigureAwait(false);
-                long end = checked(mediaOffset + data.Length);
+                long end = checked(mediaOffset + writtenLength);
                 session.Report(new ByteRange(offset, end), JsonSerializer.Serialize(new Cursor(playlistUrl, i + 1,
                     planHash, end, Convert.ToHexString(hash.GetCurrentHash()), initLength, mp4?.Snapshot(),
                     LastDiscontinuitySequence: segment.DiscontinuitySequence,
@@ -439,19 +475,48 @@ internal sealed class HlsTransfer(DownloadEngine engine, JobSession session, Htt
                         mediaOffset += initLength;
                     }
 
-                    (ReadOnlyMemory<byte> data, SegmentBufferLease mediaLease) = await FetchBufferedSegmentAsync(
-                        segment.Uri, segment.RangeOffset, segment.RangeLength, segment.Key is not null, ct).ConfigureAwait(false);
-                    using SegmentBufferLease segmentLease = mediaLease;
-                    if (segment.Key is { } key)
-                    {
-                        data = await DecryptLiveAsync(data, key, segment.Sequence, keys, keyFingerprints, ct).ConfigureAwait(false);
-                    }
-                    if (cursor.Container == "ts") transport!.Validate(data.Span);
-                    else mp4!.ValidateFragment(data.Span);
-
                     long start = offset;
-                    await WritePartAsync(data, mediaOffset, hash, ct).ConfigureAwait(false);
-                    offset = checked(mediaOffset + data.Length);
+                    long liveWritten;
+                    if (cursor.Container == "ts" && segment.RangeLength > MaxSegmentBytes)
+                    {
+                        liveWritten = await StreamTransportSegmentToDiskAsync(segment, mediaOffset, transport!, hash, keys,
+                            keyFingerprints, ct).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        (ReadOnlyMemory<byte> data, SegmentBufferLease mediaLease) fetchedLive = (default, null!);
+                        bool streamedLive = false;
+                        try
+                        {
+                            fetchedLive = await FetchBufferedSegmentAsync(
+                                segment.Uri, segment.RangeOffset, segment.RangeLength, segment.Key is not null, ct,
+                                allowStreamingFallback: cursor.Container == "ts").ConfigureAwait(false);
+                        }
+                        catch (OversizedSegmentException) when (cursor.Container == "ts")
+                        {
+                            streamedLive = true;
+                        }
+                        if (streamedLive)
+                        {
+                            liveWritten = await StreamTransportSegmentToDiskAsync(segment, mediaOffset, transport!, hash, keys,
+                                keyFingerprints, ct).ConfigureAwait(false);
+                        }
+                        else
+                        {
+                            using SegmentBufferLease segmentLease = fetchedLive.mediaLease;
+                            ReadOnlyMemory<byte> data = fetchedLive.data;
+                            if (segment.Key is { } key)
+                            {
+                                data = await DecryptLiveAsync(data, key, segment.Sequence, keys, keyFingerprints, ct).ConfigureAwait(false);
+                            }
+                            if (cursor.Container == "ts") transport!.Validate(data.Span);
+                            else mp4!.ValidateFragment(data.Span);
+
+                            await WritePartAsync(data, mediaOffset, hash, ct).ConfigureAwait(false);
+                            liveWritten = data.Length;
+                        }
+                    }
+                    offset = checked(mediaOffset + liveWritten);
                     nextSequence = segment.Sequence + 1;
                     lastDiscontinuity = segment.DiscontinuitySequence;
                     capturedSeconds += segment.Duration;
@@ -863,36 +928,7 @@ internal sealed class HlsTransfer(DownloadEngine engine, JobSession session, Htt
     private async Task<ReadOnlyMemory<byte>> DecryptLiveAsync(ReadOnlyMemory<byte> data, HlsKey key, long sequence,
         Dictionary<string, byte[]> keys, Dictionary<string, string> fingerprints, CancellationToken ct)
     {
-        if (key.Uri is null || !UrlPolicy.TryParse(key.Uri, out Uri keyUri, out _))
-            throw new RunnerStop(RunOutcome.NeedsAttention("key", "The live AES-128 key address is invalid."));
-        if (!keys.TryGetValue(key.Uri, out byte[]? material))
-        {
-            using HttpResponseMessage response = await http.SendAsync(keyUri, Spec(null, null), ct).ConfigureAwait(false);
-            if (!response.IsSuccessStatusCode) throw StatusStop(response);
-            material = (await ReadBoundedAsync(response, 64, ct).ConfigureAwait(false)).ToArray();
-            if (material.Length != 16)
-            {
-                CryptographicOperations.ZeroMemory(material);
-                throw new MediaContainerException("The live stream key is not a valid AES-128 key.");
-            }
-            string uriHash = HashText(key.Uri), keyHash = Convert.ToHexString(SHA256.HashData(material));
-            if (fingerprints.TryGetValue(uriHash, out string? expected) && expected != keyHash)
-            {
-                CryptographicOperations.ZeroMemory(material);
-                throw new RunnerStop(RunOutcome.NeedsAttention("key-changed", "A live HLS key changed since the last durable segment."));
-            }
-            if (keys.Count >= 32)
-            {
-                string oldUri = keys.Keys.First();
-                CryptographicOperations.ZeroMemory(keys[oldUri]);
-                keys.Remove(oldUri);
-            }
-            fingerprints.Remove(uriHash);
-            if (fingerprints.Count >= 32) fingerprints.Remove(fingerprints.Keys.First());
-            fingerprints[uriHash] = keyHash;
-            keys.Add(key.Uri, material);
-        }
-
+        byte[] material = await ResolveLiveKeyMaterialAsync(key, keys, fingerprints, ct).ConfigureAwait(false);
         byte[] iv = key.Iv ?? HlsKey.SequenceIv(sequence);
         using Aes aes = Aes.Create();
         aes.Key = material;
@@ -1025,7 +1061,7 @@ internal sealed class HlsTransfer(DownloadEngine engine, JobSession session, Htt
     }
 
     private async Task<ReadOnlyMemory<byte>> FetchSegmentAsync(string url, long? offset, long? length, long limit,
-        SegmentBufferLease lease, int copies, CancellationToken ct)
+        SegmentBufferLease lease, int copies, CancellationToken ct, bool allowStreamingFallback = false)
     {
         if (!UrlPolicy.TryParse(url, out Uri uri, out string error))
             throw new RunnerStop(RunOutcome.NeedsAttention("bad-url", error));
@@ -1050,7 +1086,7 @@ internal sealed class HlsTransfer(DownloadEngine engine, JobSession session, Htt
                 throw new RunnerStop(RunOutcome.NeedsAttention("unexpected-range", "The server unexpectedly returned only part of a full segment."));
             if (HttpFacts.IsHtml(response)) throw new RunnerStop(RunOutcome.NeedsAttention("html", "The server sent a web page instead of video data."));
             ReadOnlyMemory<byte> bytes = await ReadBoundedAsync(response, length ?? limit, ct, lease, copies,
-                expectedLength: length).ConfigureAwait(false);
+                expectedLength: length, allowStreamingFallback: allowStreamingFallback).ConfigureAwait(false);
             if (length is long expected && bytes.Length != expected)
                 throw new TransientNetworkException("The HLS byte-range response was incomplete.");
             return bytes;
@@ -1059,14 +1095,16 @@ internal sealed class HlsTransfer(DownloadEngine engine, JobSession session, Htt
     }
 
     private async Task<(ReadOnlyMemory<byte> Data, SegmentBufferLease Lease)> FetchBufferedSegmentAsync(
-        string url, long? offset, long? length, bool encrypted, CancellationToken ct, bool rewrite = false)
+        string url, long? offset, long? length, bool encrypted, CancellationToken ct, bool rewrite = false,
+        bool allowStreamingFallback = false)
     {
         int copies = (encrypted ? 2 : 1) + (rewrite ? 1 : 0);
         SegmentBufferLease lease = await engine.AcquireSegmentBufferAsync(
             SegmentBufferLimiter.Reservation(MaxSegmentBytes, length, copies), ct).ConfigureAwait(false);
         try
         {
-            ReadOnlyMemory<byte> data = await FetchSegmentAsync(url, offset, length, MaxSegmentBytes, lease, copies, ct).ConfigureAwait(false);
+            ReadOnlyMemory<byte> data = await FetchSegmentAsync(url, offset, length, MaxSegmentBytes, lease, copies, ct,
+                allowStreamingFallback).ConfigureAwait(false);
             return (data, lease);
         }
         catch
@@ -1076,10 +1114,286 @@ internal sealed class HlsTransfer(DownloadEngine engine, JobSession session, Htt
         }
     }
 
-    private async Task<ReadOnlyMemory<byte>> ReadBoundedAsync(HttpResponseMessage response, long limit, CancellationToken ct,
-        SegmentBufferLease? lease = null, int copies = 1, long? expectedLength = null)
+    private async Task<long> StreamTransportSegmentToDiskAsync(HlsSegment segment, long mediaOffset,
+        TransportStreamValidator validator, IncrementalHash hash, Dictionary<string, byte[]> keys,
+        Dictionary<string, string>? liveKeyFingerprints, CancellationToken ct)
     {
-        if (response.Content.Headers.ContentLength > limit) throw new RunnerStop(RunOutcome.NeedsAttention("too-large", "A playlist or segment is unreasonably large."));
+        if (!UrlPolicy.TryParse(segment.Uri, out Uri uri, out string error))
+            throw new RunnerStop(RunOutcome.NeedsAttention("bad-url", error));
+        if (segment.RangeOffset is not null && (segment.RangeLength is not long count || count <= 0
+            || segment.RangeOffset.Value < 0 || count > MaxStreamedSegmentBytes || segment.RangeOffset.Value > long.MaxValue - count))
+            throw new RunnerStop(RunOutcome.NeedsAttention("invalid-range", "The playlist contains an invalid or oversized byte range."));
+
+        byte[]? keyMaterial = null;
+        byte[]? iv = null;
+        if (segment.Key is { } key)
+        {
+            keyMaterial = liveKeyFingerprints is not null
+                ? await ResolveLiveKeyMaterialAsync(key, keys, liveKeyFingerprints, ct).ConfigureAwait(false)
+                : await ResolveVodKeyMaterialAsync(key, keys, ct).ConfigureAwait(false);
+            iv = key.Iv ?? HlsKey.SequenceIv(segment.Sequence);
+        }
+
+        long? end = segment.RangeOffset is long start && segment.RangeLength is long size ? start + size - 1 : null;
+        session.AddConnection();
+        try
+        {
+            using HttpResponseMessage response = await http.SendAsync(uri, Spec(segment.RangeOffset, end), ct).ConfigureAwait(false);
+            int code = (int)response.StatusCode;
+            if (code is not (200 or 206)) throw StatusStop(response);
+            if (segment.RangeOffset is long requestedStart)
+            {
+                RangeCheck check = HttpFacts.CheckRangeResponse(response, requestedStart, end);
+                if (!check.IsValid || check.EndInclusive != end)
+                    throw new RunnerStop(RunOutcome.NeedsAttention("invalid-range", "The server returned a different byte range than the playlist requested. Saved data was kept."));
+                if (!HttpFacts.IsIdentityEncoded(response))
+                    throw new RunnerStop(RunOutcome.NeedsAttention("encoded-range", "The server compressed a byte-range response; it cannot be assembled safely."));
+            }
+            else if (code == 206)
+                throw new RunnerStop(RunOutcome.NeedsAttention("unexpected-range", "The server unexpectedly returned only part of a full segment."));
+            if (HttpFacts.IsHtml(response)) throw new RunnerStop(RunOutcome.NeedsAttention("html", "The server sent a web page instead of video data."));
+            long? declared = response.Content.Headers.ContentLength;
+            long maxWireBytes = segment.RangeLength ?? MaxStreamedSegmentBytes;
+            if (declared > maxWireBytes)
+                throw new RunnerStop(RunOutcome.NeedsAttention("too-large", "A segment exceeds the maximum streaming size limit."));
+            if (!HttpFacts.HasTrustworthyBodyBoundary(response, segment.RangeLength))
+                throw new RunnerStop(RunOutcome.NeedsAttention("unframed-response", "The server did not provide complete response framing or a trusted size. Saved data was kept."));
+
+            using var stall = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            stall.CancelAfter(engine.Options.StallTimeout);
+            try
+            {
+                await using Stream body = await response.Content.ReadAsStreamAsync(stall.Token).ConfigureAwait(false);
+                return await StreamTransportStreamAsync(
+                    body,
+                    validator,
+                    hash,
+                    async (chunk, offset, token) => await WritePartAsync(chunk, mediaOffset + offset, hash, token).ConfigureAwait(false),
+                    expectedWireLength: segment.RangeLength ?? declared,
+                    maxWireBytes: maxWireBytes,
+                    keyMaterial: keyMaterial,
+                    iv: iv,
+                    stall: stall,
+                    stallTimeout: engine.Options.StallTimeout,
+                    localLimiter: session.Limiter,
+                    globalLimiter: engine.GlobalLimiter,
+                    ct: ct).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested)
+            { throw new TransientNetworkException("The HLS response stalled."); }
+        }
+        finally { session.RemoveConnection(); }
+    }
+
+    /// <summary>
+    /// Streams clear or AES-128-CBC MPEG-TS segments in bounded 64 KiB chunks directly to disk while validating
+    /// every 188-byte packet incrementally. Peak memory stays ~192 KiB regardless of segment size (F15).
+    /// </summary>
+    internal static async Task<long> StreamTransportStreamAsync(
+        Stream source,
+        TransportStreamValidator validator,
+        IncrementalHash hash,
+        Func<ReadOnlyMemory<byte>, long, CancellationToken, ValueTask> writeChunk,
+        long? expectedWireLength,
+        long maxWireBytes,
+        byte[]? keyMaterial,
+        byte[]? iv,
+        CancellationTokenSource? stall,
+        TimeSpan stallTimeout,
+        RateLimiter? localLimiter,
+        RateLimiter? globalLimiter,
+        CancellationToken ct)
+    {
+        const int packetSize = 188;
+        byte[] readBuffer = ArrayPool<byte>.Shared.Rent(StreamingChunkBytes);
+        byte[] decryptBuffer = keyMaterial is not null ? ArrayPool<byte>.Shared.Rent(StreamingChunkBytes + 32) : [];
+        byte[] packetBuffer = ArrayPool<byte>.Shared.Rent(StreamingChunkBytes + packetSize + 32);
+        int carry = 0;
+        long totalWire = 0;
+        long totalPlaintext = 0;
+
+        Aes? aes = null;
+        ICryptoTransform? decryptor = null;
+        try
+        {
+            if (keyMaterial is not null && iv is not null)
+            {
+                aes = Aes.Create();
+                aes.Mode = CipherMode.CBC;
+                aes.Padding = PaddingMode.PKCS7;
+                decryptor = aes.CreateDecryptor(keyMaterial, iv);
+            }
+
+            async ValueTask EmitPlaintextAsync(ReadOnlyMemory<byte> plain, CancellationToken token)
+            {
+                if (plain.IsEmpty) return;
+                plain.Span.CopyTo(packetBuffer.AsSpan(carry));
+                int available = carry + plain.Length;
+                int complete = available - (available % packetSize);
+                if (complete > 0)
+                {
+                    validator.Validate(packetBuffer.AsSpan(0, complete));
+                    await writeChunk(packetBuffer.AsMemory(0, complete), totalPlaintext, token).ConfigureAwait(false);
+                    totalPlaintext = checked(totalPlaintext + complete);
+                }
+                int remainder = available - complete;
+                if (remainder > 0 && complete > 0)
+                    Buffer.BlockCopy(packetBuffer, complete, packetBuffer, 0, remainder);
+                carry = remainder;
+            }
+
+            byte[] cipherCarry = new byte[16];
+            int cipherCarryCount = 0;
+            CancellationToken readToken = stall?.Token ?? ct;
+
+            while (true)
+            {
+                int read = await source.ReadAsync(readBuffer.AsMemory(0, StreamingChunkBytes), readToken).ConfigureAwait(false);
+                if (read == 0) break;
+                stall?.CancelAfter(Timeout.InfiniteTimeSpan);
+                if (localLimiter is not null) await localLimiter.AcquireAsync(read, ct).ConfigureAwait(false);
+                if (globalLimiter is not null) await globalLimiter.AcquireAsync(read, ct).ConfigureAwait(false);
+                totalWire = checked(totalWire + read);
+                if (totalWire > maxWireBytes)
+                    throw new RunnerStop(RunOutcome.NeedsAttention("too-large", "A segment exceeds the maximum streaming size limit."));
+
+                if (decryptor is null)
+                {
+                    await EmitPlaintextAsync(readBuffer.AsMemory(0, read), ct).ConfigureAwait(false);
+                }
+                else
+                {
+                    // Keep the final 16-byte block buffered until EOF so PKCS#7 padding is unpadded cleanly.
+                    int combined = cipherCarryCount + read;
+                    if (combined > 16)
+                    {
+                        int blocksToProcess = ((combined - 1) / 16) * 16;
+                        int outLen = 0;
+                        if (cipherCarryCount > 0)
+                        {
+                            int takeFromRead = Math.Min(16 - cipherCarryCount, read);
+                            Buffer.BlockCopy(readBuffer, 0, cipherCarry, cipherCarryCount, takeFromRead);
+                            cipherCarryCount += takeFromRead;
+                            if (cipherCarryCount == 16)
+                            {
+                                outLen += decryptor.TransformBlock(cipherCarry, 0, 16, decryptBuffer, outLen);
+                                cipherCarryCount = 0;
+                                int remainingInRead = read - takeFromRead;
+                                int fullBlocks = ((remainingInRead - 1) / 16) * 16;
+                                if (fullBlocks > 0)
+                                {
+                                    outLen += decryptor.TransformBlock(readBuffer, takeFromRead, fullBlocks, decryptBuffer, outLen);
+                                }
+                                int tailOffset = takeFromRead + fullBlocks;
+                                cipherCarryCount = read - tailOffset;
+                                Buffer.BlockCopy(readBuffer, tailOffset, cipherCarry, 0, cipherCarryCount);
+                            }
+                        }
+                        else
+                        {
+                            outLen = decryptor.TransformBlock(readBuffer, 0, blocksToProcess, decryptBuffer, 0);
+                            cipherCarryCount = read - blocksToProcess;
+                            Buffer.BlockCopy(readBuffer, blocksToProcess, cipherCarry, 0, cipherCarryCount);
+                        }
+                        if (outLen > 0)
+                            await EmitPlaintextAsync(decryptBuffer.AsMemory(0, outLen), ct).ConfigureAwait(false);
+                    }
+                    else
+                    {
+                        Buffer.BlockCopy(readBuffer, 0, cipherCarry, cipherCarryCount, read);
+                        cipherCarryCount += read;
+                    }
+                }
+                stall?.CancelAfter(stallTimeout);
+            }
+
+            if (expectedWireLength is long expected && totalWire != expected)
+                throw new TransientNetworkException("A streamed HLS segment ended early.");
+            if (decryptor is not null)
+            {
+                if (cipherCarryCount == 0 || cipherCarryCount % 16 != 0)
+                    throw new RunnerStop(RunOutcome.NeedsAttention("decrypt", "A streamed segment has invalid AES-128 block alignment."));
+                byte[] finalBlock;
+                try { finalBlock = decryptor.TransformFinalBlock(cipherCarry, 0, cipherCarryCount); }
+                catch (CryptographicException)
+                { throw new RunnerStop(RunOutcome.NeedsAttention("decrypt", "A streamed segment could not be decrypted with its supplied key.")); }
+                await EmitPlaintextAsync(finalBlock, ct).ConfigureAwait(false);
+            }
+
+            if (carry != 0 || totalPlaintext == 0)
+                throw new MediaContainerException("Expected complete 188-byte MPEG transport packets.");
+            return totalPlaintext;
+        }
+        finally
+        {
+            decryptor?.Dispose();
+            aes?.Dispose();
+            ArrayPool<byte>.Shared.Return(readBuffer);
+            if (decryptBuffer.Length > 0) ArrayPool<byte>.Shared.Return(decryptBuffer);
+            ArrayPool<byte>.Shared.Return(packetBuffer);
+        }
+    }
+
+    private async Task<byte[]> ResolveVodKeyMaterialAsync(HlsKey key, Dictionary<string, byte[]> cache, CancellationToken ct)
+    {
+        if (key.Uri is null) throw new RunnerStop(RunOutcome.NeedsAttention("key", "An encrypted stream has no key address."));
+        if (cache.TryGetValue(key.Uri, out byte[]? material)) return material;
+        if (!UrlPolicy.TryParse(key.Uri, out Uri keyUri, out _))
+            throw new RunnerStop(RunOutcome.NeedsAttention("key", "The HLS key address is invalid or not permitted."));
+        using HttpResponseMessage response = await http.SendAsync(keyUri, Spec(null, null), ct).ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode) throw StatusStop(response);
+        material = (await ReadBoundedAsync(response, 64, ct).ConfigureAwait(false)).ToArray();
+        if (material.Length != 16) throw new RunnerStop(RunOutcome.NeedsAttention("key", "The stream's key is not a valid AES-128 key."));
+        if (cache.Count >= 32)
+        {
+            string old = cache.Keys.First(); CryptographicOperations.ZeroMemory(cache[old]); cache.Remove(old);
+        }
+        cache[key.Uri] = material;
+        return material;
+    }
+
+    private async Task<byte[]> ResolveLiveKeyMaterialAsync(HlsKey key, Dictionary<string, byte[]> keys,
+        Dictionary<string, string> fingerprints, CancellationToken ct)
+    {
+        if (key.Uri is null || !UrlPolicy.TryParse(key.Uri, out Uri keyUri, out _))
+            throw new RunnerStop(RunOutcome.NeedsAttention("key", "The live AES-128 key address is invalid."));
+        if (keys.TryGetValue(key.Uri, out byte[]? material)) return material;
+        using HttpResponseMessage response = await http.SendAsync(keyUri, Spec(null, null), ct).ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode) throw StatusStop(response);
+        material = (await ReadBoundedAsync(response, 64, ct).ConfigureAwait(false)).ToArray();
+        if (material.Length != 16)
+        {
+            CryptographicOperations.ZeroMemory(material);
+            throw new MediaContainerException("The live stream key is not a valid AES-128 key.");
+        }
+        string uriHash = HashText(key.Uri), keyHash = Convert.ToHexString(SHA256.HashData(material));
+        if (fingerprints.TryGetValue(uriHash, out string? expected) && expected != keyHash)
+        {
+            CryptographicOperations.ZeroMemory(material);
+            throw new RunnerStop(RunOutcome.NeedsAttention("key-changed", "A live HLS key changed since the last durable segment."));
+        }
+        if (keys.Count >= 32)
+        {
+            string oldUri = keys.Keys.First();
+            CryptographicOperations.ZeroMemory(keys[oldUri]);
+            keys.Remove(oldUri);
+        }
+        fingerprints.Remove(uriHash);
+        if (fingerprints.Count >= 32) fingerprints.Remove(fingerprints.Keys.First());
+        fingerprints[uriHash] = keyHash;
+        keys.Add(key.Uri, material);
+        return material;
+    }
+
+    private async Task<ReadOnlyMemory<byte>> ReadBoundedAsync(HttpResponseMessage response, long limit, CancellationToken ct,
+        SegmentBufferLease? lease = null, int copies = 1, long? expectedLength = null, bool allowStreamingFallback = false)
+    {
+        if (response.Content.Headers.ContentLength > limit)
+        {
+            if (allowStreamingFallback && response.Content.Headers.ContentLength <= MaxStreamedSegmentBytes)
+                throw new OversizedSegmentException();
+            throw new RunnerStop(RunOutcome.NeedsAttention("too-large", "A playlist or segment is unreasonably large."));
+        }
         if (!HttpFacts.HasTrustworthyBodyBoundary(response, expectedLength))
             throw new RunnerStop(RunOutcome.NeedsAttention("unframed-response", "The server did not provide complete response framing or a trusted size. Saved data was kept."));
         using var stall = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -1105,7 +1419,11 @@ internal sealed class HlsTransfer(DownloadEngine engine, JobSession session, Htt
                     await session.Limiter.AcquireAsync(read, ct).ConfigureAwait(false);
                     await engine.GlobalLimiter.AcquireAsync(read, ct).ConfigureAwait(false);
                     stall.CancelAfter(engine.Options.StallTimeout);
-                    if (buffer.Length + read > limit) throw new RunnerStop(RunOutcome.NeedsAttention("too-large", "A playlist or segment is unreasonably large."));
+                    if (buffer.Length + read > limit)
+                    {
+                        if (allowStreamingFallback) throw new OversizedSegmentException();
+                        throw new RunnerStop(RunOutcome.NeedsAttention("too-large", "A playlist or segment is unreasonably large."));
+                    }
                     buffer.Write(chunk, 0, read);
                 }
             }
@@ -1122,22 +1440,7 @@ internal sealed class HlsTransfer(DownloadEngine engine, JobSession session, Htt
     private async Task<ReadOnlyMemory<byte>> DecryptAsync(ReadOnlyMemory<byte> data, HlsKey key, long sequence,
         Dictionary<string, byte[]> cache, CancellationToken ct)
     {
-        if (key.Uri is null) throw new RunnerStop(RunOutcome.NeedsAttention("key", "An encrypted stream has no key address."));
-        if (!cache.TryGetValue(key.Uri, out byte[]? material))
-        {
-            if (!UrlPolicy.TryParse(key.Uri, out Uri keyUri, out _))
-                throw new RunnerStop(RunOutcome.NeedsAttention("key", "The HLS key address is invalid or not permitted."));
-            using HttpResponseMessage response = await http.SendAsync(keyUri, Spec(null, null), ct).ConfigureAwait(false);
-            if (!response.IsSuccessStatusCode) throw StatusStop(response);
-            material = (await ReadBoundedAsync(response, 64, ct).ConfigureAwait(false)).ToArray();
-            if (material.Length != 16) throw new RunnerStop(RunOutcome.NeedsAttention("key", "The stream's key is not a valid AES-128 key."));
-            if (cache.Count >= 32)
-            {
-                string old = cache.Keys.First(); CryptographicOperations.ZeroMemory(cache[old]); cache.Remove(old);
-            }
-            cache[key.Uri] = material;
-        }
-
+        byte[] material = await ResolveVodKeyMaterialAsync(key, cache, ct).ConfigureAwait(false);
         byte[] iv = key.Iv ?? HlsKey.SequenceIv(sequence);
         using Aes aes = Aes.Create();
         aes.Key = material;

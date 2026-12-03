@@ -63,6 +63,7 @@ internal static class MediaTransferBridge
         .Replace(" (merged by VESPER)", "", StringComparison.OrdinalIgnoreCase);
 
     private static bool IsDirect(MediaRepresentation r) => !r.IsLive
+        && !(r.Protocol != StreamProtocol.Hls && (r.Requirements & ProcessingRequirement.DecryptAes128) != 0)
         && (r.Content is StreamContent.VideoAndAudio or StreamContent.AudioOnly
             || r.StandaloneVideo && r.Protocol is StreamProtocol.Http or StreamProtocol.Hls)
         && (r.Protocol == StreamProtocol.Http || r.Protocol == StreamProtocol.Hls && r.Segments?.HasDiscontinuities != true
@@ -142,6 +143,7 @@ internal static class MediaTransferBridge
             && !prefs.EmbedSubtitles
             && source is { HasAudio: true, Video: { VideoCodec: not null, Hdr: HdrKind.Sdr, Height: null or <= 2304, Width: null or <= 4096 } video }
             && (source.Audio ?? video).AudioCodec is not null
+            && (!CodecCapabilities.Current.Known || CodecCapabilities.Current.AacEncoder)
             && CodecCapabilities.Current.CanDecode(video.VideoCodec) && CodecCapabilities.Current.CanDecode((source.Audio ?? video).AudioCodec))
         {
             string? videoQuality = video.Height is int height
@@ -199,6 +201,7 @@ internal static class MediaTransferBridge
         string? codec = audio.AudioCodec;
         // Only offer a conversion this PC can actually perform (VES-033); otherwise fall back to a native copy.
         bool canEncode = codec is not null && CanConvert(choice) && CodecCapabilities.Current.CanDecode(codec)
+            && (!CodecCapabilities.Current.Known || CodecCapabilities.Current.AacEncoder)
             && audio.AudioChannels is null or 1 or 2 && audio.AudioSampleRate is null or 44100 or 48000;
 
         // A native AAC stream is copied, never re-encoded: no generation loss, no converter, no wait.

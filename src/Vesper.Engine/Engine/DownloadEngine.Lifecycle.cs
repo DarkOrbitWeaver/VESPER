@@ -247,10 +247,15 @@ public sealed partial class DownloadEngine
                 }
             }
             if (verifyAtPublication) SetPhase(job, JobState.Verifying);
-            string digest;
+            string? expectedDigest = prepared?.Digest ?? (job.Sha256Verified ? job.ExpectedSha256 : null);
+            bool crossVolume = OperatingSystem.IsWindows() && !PathSafety.IsOnSameVolume(file.SafeFileHandle, job.DestinationFolder);
+            bool hashDuringCopy = crossVolume && verifiedMerge is null && !(preparedProof is not null && !verifyAtPublication)
+                && !verifyAtPublication && expectedDigest is null;
+
+            string? digest = null;
             if (verifiedMerge is not null) digest = verifiedMerge.Digest;
             else if (preparedProof is not null && !verifyAtPublication) digest = prepared!.Digest;
-            else
+            else if (!hashDuringCopy)
             {
                 using (ProcessingTiming.Measure(job.Id, ProcessingPhase.Hash, file.Length))
                     digest = Convert.ToHexString(await SHA256.HashDataAsync(file, ct).ConfigureAwait(false));
@@ -259,7 +264,7 @@ public sealed partial class DownloadEngine
                 "The publication handle must retain the validated file length.");
             if (verifyAtPublication)
             {
-                if (prepared is not null || !digest.Equals(job.ExpectedSha256, StringComparison.OrdinalIgnoreCase))
+                if (prepared is not null || !digest!.Equals(job.ExpectedSha256, StringComparison.OrdinalIgnoreCase))
                 {
                     string how = job.RescueCandidate ? " The replacement link may serve different content." : "";
                     return new RunOutcome(JobState.Suspect, "hash-mismatch",
@@ -267,8 +272,7 @@ public sealed partial class DownloadEngine
                 }
                 UpdateJob(job, j => { j.Sha256Verified = true; j.State = JobState.Finalizing; });
             }
-            string? expectedDigest = prepared?.Digest ?? (job.Sha256Verified ? job.ExpectedSha256 : null);
-            if (expectedDigest is not null && !digest.Equals(expectedDigest, StringComparison.OrdinalIgnoreCase))
+            if (expectedDigest is not null && !digest!.Equals(expectedDigest, StringComparison.OrdinalIgnoreCase))
                 return RunOutcome.NeedsAttention("publication-file", "The file waiting to be published failed its saved validation.");
 
             string? sourceIdentity = TryGetPublishedFileIdentity(file.SafeFileHandle);
@@ -279,7 +283,7 @@ public sealed partial class DownloadEngine
                 return RunOutcome.NeedsAttention("publication-file", "The file waiting to be published no longer has its saved identity.");
 
             string fileName = job.Output == MediaOutput.Original ? job.FileName : prepared?.FileName ?? job.FileName;
-            if (!PathSafety.PathStillNamesFile(source, file, digest))
+            if (!PathSafety.PathStillNamesFile(source, file, digest ?? ""))
                 return RunOutcome.NeedsAttention("publication-pending", "The path to the file waiting to be published changed.");
 
             if (job.PublicationCopyIdentity is { } oldCopy)
@@ -290,15 +294,16 @@ public sealed partial class DownloadEngine
             }
             try
             {
-                if (OperatingSystem.IsWindows() && !PathSafety.IsOnSameVolume(file.SafeFileHandle, job.DestinationFolder))
+                if (crossVolume)
                 {
                     source = PublicationCopyPath(job);
-                    copy = await CopyForPublicationAsync(job, source, file, digest, ct).ConfigureAwait(false);
+                    (copy, digest) = await CopyForPublicationAsync(job, source, file, digest, ct).ConfigureAwait(false);
                     sourceIdentity = expectedSourceIdentity = job.PublicationCopyIdentity;
                 }
             }
             catch (Exception ex) when (ex is (IOException or UnauthorizedAccessException) and not LocalStorageException)
             { throw new LocalStorageException("Could not prepare the saved file for its destination. " + ex.Message, ex); }
+            digest ??= "";
             FileStream delivery = copy ?? file;
 
             // Hold the verified stream without write sharing through publication.
@@ -407,8 +412,9 @@ public sealed partial class DownloadEngine
     private static string PublicationCopyPath(DownloadJob job) =>
         Path.Combine(job.DestinationFolder, $".vesper-{job.Id:N}.tmp");
 
-    private async Task<FileStream> CopyForPublicationAsync(DownloadJob job, string path, FileStream source, string digest, CancellationToken ct)
+    private async Task<(FileStream Verified, string Digest)> CopyForPublicationAsync(DownloadJob job, string path, FileStream source, string? knownDigest, CancellationToken ct)
     {
+        string expectedDigest;
         using SafeFileHandle directory = PathSafety.OpenTemporaryDirectoryHandle(job.DestinationFolder);
         using (SafeFileHandle handle = PathSafety.OpenTemporaryHandle(path, FileMode.CreateNew, FileAccess.ReadWrite,
             FileShare.Read, FileOptions.Asynchronous | FileOptions.SequentialScan, allowDelete: true))
@@ -419,7 +425,15 @@ public sealed partial class DownloadEngine
                 string identity = PathSafety.TemporaryFileIdentity(handle) ?? throw new IOException("The publication copy has no file identity.");
                 UpdateJob(job, j => { j.State = JobState.Finalizing; j.PublicationCopyIdentity = identity; });
                 source.Position = 0;
-                await source.CopyToAsync(output, ct).ConfigureAwait(false);
+                if (knownDigest is not null)
+                {
+                    await source.CopyToAsync(output, 256 * 1024, ct).ConfigureAwait(false);
+                    expectedDigest = knownDigest;
+                }
+                else
+                {
+                    expectedDigest = await CopyAndHashAsync(source, output, ct).ConfigureAwait(false);
+                }
                 output.Flush(flushToDisk: true);
                 if (output.Length != source.Length) throw new IOException("The publication copy is incomplete.");
             }
@@ -438,15 +452,32 @@ public sealed partial class DownloadEngine
         {
             PathSafety.RequireTemporaryIdentity(verified.SafeFileHandle, job.PublicationCopyIdentity);
             if (verified.Length != source.Length
-                || !Convert.ToHexString(await SHA256.HashDataAsync(verified, ct).ConfigureAwait(false)).Equals(digest, StringComparison.OrdinalIgnoreCase))
+                || !Convert.ToHexString(await SHA256.HashDataAsync(verified, ct).ConfigureAwait(false)).Equals(expectedDigest, StringComparison.OrdinalIgnoreCase))
                 throw new IOException("The publication copy could not be verified.");
-            return verified;
+            return (verified, expectedDigest);
         }
         catch
         {
             verified.Dispose();
             throw;
         }
+    }
+
+    internal static async Task<string> CopyAndHashAsync(Stream source, Stream destination, CancellationToken ct)
+    {
+        using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        byte[] buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(256 * 1024);
+        try
+        {
+            int read;
+            while ((read = await source.ReadAsync(buffer.AsMemory(0, 256 * 1024), ct).ConfigureAwait(false)) > 0)
+            {
+                hash.AppendData(buffer, 0, read);
+                await destination.WriteAsync(buffer.AsMemory(0, read), ct).ConfigureAwait(false);
+            }
+            return Convert.ToHexString(hash.GetHashAndReset());
+        }
+        finally { System.Buffers.ArrayPool<byte>.Shared.Return(buffer); }
     }
 
     /// <summary>Marks the file as downloaded from the internet so Windows applies SmartScreen/Office protections.</summary>

@@ -63,11 +63,11 @@ globalThis.VesperBrowserBody = (() => {
   function automaticGeneratedFile(proposal, origin) {
     const { url, fileName, size, mime } = proposal || {};
     const validUrl = localBlob(url, origin) || dataUrl(url);
-    if (!validUrl || (size !== undefined && (!Number.isSafeInteger(size) || size <= 0 || size > MAX_BYTES))
+    if (!validUrl || (size !== undefined && (!Number.isSafeInteger(size) || size < 0 || size > MAX_BYTES))
         || typeof fileName !== 'string' || !fileName || safeName(fileName) !== fileName || fileName.length > 180
         || typeof mime !== 'string' || /(?:javascript|executable|x-msdownload|x-msi|x-sh|x-bat)/i.test(mime))
       return null;
-    return { url, fileName, expectedLength: Number.isSafeInteger(size) && size > 0 ? size : null, automatic: true };
+    return { url, fileName, expectedLength: Number.isSafeInteger(size) && size >= 0 ? size : null, automatic: true };
   }
 
   function eligibleHttpMedia(url) {
@@ -116,7 +116,7 @@ globalThis.VesperBrowserBody = (() => {
     if ((!verifiedPart && response.status !== 200 || verifiedPart && response.status !== 206) || !response.body || response.type === 'opaque'
         || response.redirected || encoding && encoding.toLowerCase() !== 'identity'
         || (!verifiedPart && response.headers.has('content-range')) || (!generated && !Object.hasOwn(EXTENSIONS, mime))
-        || length !== null && (!Number.isSafeInteger(length) || length <= 0 || length > MAX_BYTES))
+        || length !== null && (!Number.isSafeInteger(length) || length < 0 || length === 0 && !generated || length > MAX_BYTES))
       throw new Error('This browser object is not a complete, finite file.');
     if (generated) {
       const name = safeName(generated.fileName);
@@ -388,7 +388,7 @@ globalThis.VesperBrowserBody = (() => {
       onProgress(0, facts.length);
       // Aggregate small stream reads into one fixed buffer. SubtleCrypto copies its input
       // when digest() is called and Base64 encoding copies it too, so the buffer is reused at once.
-      const buffer = new Uint8Array(CHUNK);
+      const buffer = new Uint8Array(Number.isSafeInteger(begin.chunkBytes) && begin.chunkBytes >= 256 && begin.chunkBytes <= CHUNK ? begin.chunkBytes : CHUNK);
       let used = 0;
       async function flush() {
         if (!used) return;
@@ -428,14 +428,14 @@ globalThis.VesperBrowserBody = (() => {
         if (!(value instanceof Uint8Array) || value.length > limit - sent - used)
           throw new Error('The browser returned more bytes than allowed.');
         for (let start = 0; start < value.length;) {
-          const count = Math.min(CHUNK - used, value.length - start);
+          const count = Math.min(buffer.length - used, value.length - start);
           buffer.set(value.subarray(start, start + count), used);
           used += count;
           start += count;
-          if (used === CHUNK) await flush();
+          if (used === buffer.length) await flush();
         }
       }
-      if (sent + used === 0 || facts.length !== null && sent + used !== facts.length)
+      if (sent + used === 0 && !(generated && facts.length === 0) || facts.length !== null && sent + used !== facts.length)
         throw new Error('The browser file ended before its declared length.');
       await flush();
       while (unanswered.length) await unanswered.shift();
@@ -549,7 +549,7 @@ globalThis.VesperBrowserBody = (() => {
       requireNativeBegin(begin, mediaCheck);
       if (durationMs !== undefined && begin.expectedPlaybackMs !== durationMs)
         throw new Error('Update the native VESPER helper to verify finite playback snapshots.');
-      const buffer = new Uint8Array(CHUNK);
+      const buffer = new Uint8Array(Number.isSafeInteger(begin.chunkBytes) && begin.chunkBytes >= 256 && begin.chunkBytes <= CHUNK ? begin.chunkBytes : CHUNK);
       let used = 0, activeTrackIdx = 0;
 
       async function flush(trackIdx) {
@@ -583,11 +583,11 @@ globalThis.VesperBrowserBody = (() => {
           if (bytes.length < 1 || sent + used + bytes.length - trackStart > snapshot[ti].length)
             throw new Error('The MSE buffer changed during the copy.');
           for (let start = 0; start < bytes.length;) {
-            const count = Math.min(CHUNK - used, bytes.length - start);
+            const count = Math.min(buffer.length - used, bytes.length - start);
             buffer.set(bytes.subarray(start, start + count), used);
             used += count;
             start += count;
-            if (used === CHUNK) await flush(activeTrackIdx);
+            if (used === buffer.length) await flush(activeTrackIdx);
           }
           partIndex = parsed.nextPartIndex;
           subOffset = parsed.nextSubOffset;
@@ -710,7 +710,7 @@ globalThis.VesperBrowserBody = (() => {
       });
       requireNativeBegin(begin, mediaCheck);
       reader = response.body.getReader();
-      const buffer = new Uint8Array(CHUNK);
+      const buffer = new Uint8Array(Number.isSafeInteger(begin.chunkBytes) && begin.chunkBytes >= 256 && begin.chunkBytes <= CHUNK ? begin.chunkBytes : CHUNK);
       let used = 0;
       // The native body session processes frames in order. Use the same bounded
       // window as the page relay; distinguish queued bytes from acknowledged bytes.
@@ -755,11 +755,11 @@ globalThis.VesperBrowserBody = (() => {
         }
         if (sent + used + value.length > (part?.end ?? expected ?? MAX_BYTES)) throw new Error('Browser file length changed.');
         for (let start = 0; start < value.length;) {
-          const count = Math.min(CHUNK - used, value.length - start);
+          const count = Math.min(buffer.length - used, value.length - start);
           buffer.set(value.subarray(start, start + count), used);
           used += count;
           start += count;
-          if (used === CHUNK) await flush();
+          if (used === buffer.length) await flush();
         }
       }
       if (signal.aborted) throw new Error('Browser copy cancelled.');
@@ -901,7 +901,7 @@ globalThis.VesperBrowserBody = (() => {
             || message.expectedPlaybackMs <= 0 || message.expectedPlaybackMs > 604800000 || !Array.isArray(message.tracks)
             || !hasLen || message.automatic === true)) return refuse('Invalid finite playback metadata.');
         if (message.mediaCheck !== undefined && !['mp4', 'webm'].includes(message.mediaCheck)
-            || (hasLen && (!Number.isSafeInteger(message.length) || message.length < 1 || message.length > MAX_BYTES))
+            || (hasLen && (!Number.isSafeInteger(message.length) || message.length < 0 || message.length === 0 && (message.mediaCheck || message.tracks) || message.length > MAX_BYTES))
             || typeof message.fileName !== 'string' || !message.fileName || message.fileName.length > 255
             || /[\\/:\u0000-\u001f]/.test(message.fileName))
           return refuse('Invalid browser file metadata.');
@@ -943,7 +943,7 @@ globalThis.VesperBrowserBody = (() => {
         forwarded += size;
         const trackIndex = Number.isInteger(message.trackIndex) && message.trackIndex >= 0 && message.trackIndex <= 1 ? message.trackIndex : 0;
         forward({ id: makeId(), sequence, operation, next: forwarded }, { offset, chunk: message.chunk, digest: message.digest, trackIndex });
-      } else if (operation === 'finish' && phase === 'receiving' && forwarded > 0 && (expectedLength === null || forwarded === expectedLength) && calls.length === 0) {
+      } else if (operation === 'finish' && phase === 'receiving' && (forwarded > 0 || expectedLength === 0) && (expectedLength === null || forwarded === expectedLength) && calls.length === 0) {
         phase = 'finishing';
         forward({ id: makeId(), sequence, operation }, {});
       } else if (operation === 'abort' && phase === 'receiving') {

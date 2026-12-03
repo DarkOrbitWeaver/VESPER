@@ -20,7 +20,58 @@
   let totalSpillBytes = 0;
   let spillSerial = 0;
   let scratchDirectory;
-  const scratchName = () => 'vesper-playback-' + crypto.randomUUID();
+  // A directory's age does not prove its owner is dead. Only the new namespace
+  // uses a lifetime Web Lock, which is released automatically on document death.
+  const QUOTA_USAGE_FRACTION = 0.8;
+  const scratchLocks = globalThis.navigator?.locks;
+  const lockAvailable = typeof scratchLocks?.request === 'function';
+  let spillQuotaBlocked = false;
+  let nextQuotaCheck = 0;
+  let ownScratchName, releaseScratch;
+  const scratchName = () => ownScratchName ??=
+    (lockAvailable ? 'vesper-playback-v2-' : 'vesper-playback-') + crypto.randomUUID();
+
+  async function refreshSpillQuota() {
+    if (Date.now() < nextQuotaCheck) return;
+    nextQuotaCheck = Date.now() + 10000;
+    try {
+      const estimate = await globalThis.navigator.storage.estimate?.();
+      if (estimate && estimate.quota > 0)
+        spillQuotaBlocked = estimate.usage / estimate.quota > QUOTA_USAGE_FRACTION;
+    } catch {}
+  }
+
+  async function pruneOrphanScratch(root) {
+    if (!lockAvailable) return;
+    try {
+      for await (const [name, handle] of root.entries()) {
+        if (handle.kind !== 'directory' || name === ownScratchName
+            || !/^vesper-playback-v2-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(name)) continue;
+        // Never delete a directory owned by another live tab or frame.
+        await scratchLocks.request(name, {ifAvailable:true}, async lock => {
+          if (lock) await root.removeEntry(name, {recursive:true});
+        }).catch(() => {});
+      }
+    } catch {}
+  }
+
+  async function openScratch(root) {
+    const name = scratchName();
+    await refreshSpillQuota();
+    if (spillQuotaBlocked) throw new Error('Playback storage quota is low.');
+    if (!lockAvailable) return {root, dir:await root.getDirectoryHandle(name,{create:true})};
+    return new Promise((resolve,reject) => {
+      const lifetime = new Promise(done => { releaseScratch = done; });
+      void scratchLocks.request(name, async () => {
+        try {
+          const dir = await root.getDirectoryHandle(name,{create:true});
+          resolve({root,dir});
+          void pruneOrphanScratch(root);
+          await lifetime;
+        } catch (error) { reject(error); }
+      }).catch(reject);
+    });
+  }
   const TTL = 120_000;
   const apply = Reflect.apply;
   const now = Date.now.bind(Date);
@@ -782,7 +833,8 @@
   function queueSpill(track, bytes) {
     const spill = track.spill;
     const length = bytes.byteLength;
-    if (!spill || spill.dead || spill.pendingWrites >= 1024 || totalSpillBytes + length > MAX_SPILL_BYTES) {
+    if (!spill || spill.dead || spill.pendingWrites >= 1024 || spillQuotaBlocked
+        || totalSpillBytes + length > MAX_SPILL_BYTES) {
       discardTrack(track);
       return false;
     }
@@ -794,8 +846,7 @@
       try {
         if (spill.dead) return;
         if (!spill.directory) {
-          scratchDirectory ||= navigator.storage.getDirectory().then(root =>
-            root.getDirectoryHandle(scratchName(), {create:true}).then(dir => ({root,dir})));
+          scratchDirectory ||= navigator.storage.getDirectory().then(openScratch);
           spill.directory = (await scratchDirectory).dir;
           if (spill.dead) return;
           spill.handle = await spill.directory.getFileHandle(spill.name, {create:true});
@@ -807,6 +858,7 @@
         spill.file = null;
         await spill.writer.write(bytes);
         spill.written += length;
+        void refreshSpillQuota();
       } catch {
         if (track.spill === spill) discardTrack(track);
       } finally {
@@ -820,7 +872,7 @@
   }
 
   function beginSpill(track) {
-    if (!spillAvailable || track.spill || track.evicted) return;
+    if (!spillAvailable || track.spill || track.evicted || spillQuotaBlocked) return;
     track.spill = {name:'track-' + (++spillSerial), queue:Promise.resolve(), length:0, written:0, pending:0, pendingWrites:0, dead:false};
     const chunks = track.chunks;
     track.chunks = [];
@@ -857,7 +909,7 @@
       if (!scratchDirectory) return;
       const {root,dir} = await scratchDirectory;
       await root.removeEntry(dir.name, {recursive:true});
-    }).catch(() => {});
+    }).catch(() => {}).finally(() => releaseScratch?.());
   });
 
   // Small streaming appends share a fixed-size page. The byte cap also

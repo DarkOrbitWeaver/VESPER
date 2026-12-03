@@ -59,7 +59,10 @@ public sealed partial class DownloadEngine
             }
             if (request.Operation == "status")
                 return BridgeResponse.Fail(requestId, "missing", "No durable browser receipt was found.");
-            receiver = _browserBodies ??= new BrowserBodyReceiver(Options.DataDirectory, BrowserBodyDestination);
+            receiver = _browserBodies ??= new BrowserBodyReceiver(
+                Options.DataDirectory,
+                BrowserBodyDestination,
+                HasBrowserBodyFreeSpace, BrowserBodySlotReleased);
         }
 
         BrowserBodyReceiver.Reply reply;
@@ -68,15 +71,25 @@ public sealed partial class DownloadEngine
             case "begin" when request.Origin is not null && request.FileName is not null:
                 if (request.ExpectedPlaybackMs is not null && request.Automatic)
                     return BridgeResponse.Fail(requestId, "invalid", "Finite playback snapshots require explicit selection.");
+                if (request.Automatic && IsMeteredNetworkBlocked())
+                    return BridgeResponse.Fail(requestId, "metered-network", "Automatic browser transfers are paused on a metered network.");
+                if (request.Automatic && !Options.Schedule.IsOpen(DateTime.Now))
+                    return BridgeResponse.Fail(requestId, "schedule", "Automatic browser transfers are paused outside the scheduled download window.");
                 reply = await receiver.BeginAsync(
                     request.TransferId, request.Origin, request.FileName, request.Length, ct,
                     request.Session, request.VerifyMp4, request.Tracks, request.PageUrl, request.OutputContainer, request.VerifyWebm, request.ExpectedPlaybackMs)
                     .ConfigureAwait(false);
+                if (reply.Ok) FlushOutbox();
                 if (reply.Code == "storage")
                     return BridgeResponse.Fail(requestId, "storage", "Not enough free space for the browser file, or its folder is unavailable.");
+                if (reply.Code == "busy")
+                    return BridgeResponse.Fail(requestId, "busy", "VESPER is at its concurrent download limit. Wait for an active transfer to finish.");
                 break;
             case "append" when request.Offset is long offset && request.Bytes is not null && request.Digest is not null:
+                await GlobalLimiter.AcquireAsync(request.Bytes.Length, ct).ConfigureAwait(false);
                 reply = await receiver.AppendAsync(request.TransferId, offset, request.Bytes, request.Digest, ct, request.TrackIndex).ConfigureAwait(false);
+                if (reply.Code == "storage")
+                    return BridgeResponse.Fail(requestId, "storage", "Not enough free space to continue receiving the browser stream.");
                 break;
             case "finish":
                 reply = await receiver.FinishAsync(request.TransferId,
@@ -94,7 +107,22 @@ public sealed partial class DownloadEngine
             return BridgeResponse.Fail(requestId, reply.Code, "The browser stream could not be accepted. No completed file was claimed.");
         return BridgeResponse.Success(requestId, data: new { offset = reply.Offset, accepted = reply.JobId is not null, jobId = reply.JobId,
             mediaCheck = request.Operation == "begin" ? request.VerifyMp4 ? "mp4" : request.VerifyWebm ? "webm" : null : null,
-            expectedPlaybackMs = request.Operation == "begin" ? request.ExpectedPlaybackMs : null });
+            expectedPlaybackMs = request.Operation == "begin" ? request.ExpectedPlaybackMs : null, chunkBytes = request.Operation == "begin" ? (int?)(GlobalLimiter.BytesPerSecond > 0 ? Math.Clamp(GlobalLimiter.BytesPerSecond, 256L, BrowserBodyReceiver.ChunkBytes) : BrowserBodyReceiver.ChunkBytes) : null });
+    }
+
+    private void BrowserBodySlotReleased()
+    {
+        try { ScheduleNext(); }
+        catch (LocalStorageException ex)
+        {
+            lock (_lock)
+            {
+                if (_disposed || _crashed) return;
+                Log(null, "browser-body-schedule", ex.Message);
+                RetrySchedulingSoonLocked();
+            }
+            FlushOutbox();
+        }
     }
 
     private string? BrowserBodyDestination(string name, long length)
@@ -105,14 +133,20 @@ public sealed partial class DownloadEngine
             || !PathSafety.TryCheckUnlinkedDirectory(folder, out _))
             return null;
         folder = Path.TrimEndingDirectorySeparator(folder);
+        return HasBrowserBodyFreeSpace(folder, length) ? folder : null;
+    }
+
+    private bool HasBrowserBodyFreeSpace(string folder, long requiredBytes)
+    {
         try
         {
+            long reserve = Math.Max(0, Options.FreeSpaceReserve);
             var staging = new DriveInfo(Path.GetPathRoot(PartialsFolder)!);
-            if (!staging.IsReady || staging.AvailableFreeSpace - Math.Max(0, Options.FreeSpaceReserve) < length) return null;
+            if (!staging.IsReady || staging.AvailableFreeSpace - reserve < requiredBytes) return false;
             var drive = new DriveInfo(Path.GetPathRoot(folder)!);
-            return drive.IsReady && drive.AvailableFreeSpace - Math.Max(0, Options.FreeSpaceReserve) >= length ? folder : null;
+            return drive.IsReady && drive.AvailableFreeSpace - reserve >= requiredBytes;
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException) { return null; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException) { return false; }
     }
 
     private AddResult AcceptBrowserBody(string transferId, BrowserBodyReceiver.Transfer body, string digest, Guid? caseId, Guid? attemptId)

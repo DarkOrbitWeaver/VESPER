@@ -126,6 +126,19 @@ public sealed partial class DownloadEngine : IDisposable
 
     internal (int Slots, long Bytes) MediaBufferUsage => _segmentBuffers.Usage;
 
+    public int ActiveTransferCount
+    {
+        get { lock (_lock) return _sessions.Count + (_browserBodies?.ActiveCount ?? 0); }
+    }
+
+    public void SetEffectiveGlobalLimit(long bytesPerSecond) =>
+        GlobalLimiter.SetRate(Math.Max(0, bytesPerSecond));
+
+    public bool IsScheduleOpenNow() => Options.Schedule.IsOpen(DateTime.Now);
+
+    public bool IsMeteredNetworkBlocked() =>
+        Options.PauseOnMeteredNetwork && ReadNetworkCostStatus() != NetworkCostStatus.Unmetered;
+
     // snapshots
 
     public IReadOnlyList<JobSnapshot> Snapshots()
@@ -271,7 +284,7 @@ public sealed partial class DownloadEngine : IDisposable
         {
             while (_outbox.TryDequeue(out JobSnapshot? snapshot)) JobChanged?.Invoke(snapshot);
             bool active;
-            lock (_lock) active = _sessions.Count > 0;
+            lock (_lock) active = _sessions.Count > 0 || (_browserBodies?.ActiveCount ?? 0) > 0;
             if (active != _wasActive) { _wasActive = active; ActivityChanged?.Invoke(active); }
         }
     }
@@ -501,7 +514,8 @@ public sealed partial class DownloadEngine : IDisposable
 
             if (!networkCostBlocked && Options.Schedule.IsOpen(DateTime.Now))
             {
-                while (_sessions.Count(s => !_forced.Contains(s.Key)) < Options.MaxConcurrentJobs && PickNext() is { } next)
+                while (_sessions.Count(s => !_forced.Contains(s.Key)) + (_browserBodies?.ActiveCount ?? 0) < Options.MaxConcurrentJobs
+                    && PickNext() is { } next)
                     StartSession(next);
             }
             else

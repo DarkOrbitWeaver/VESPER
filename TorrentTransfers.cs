@@ -24,17 +24,84 @@ internal sealed class TorrentTransfers : IAsyncDisposable
     private ClientEngine? _client;
     private Task<byte[]>? _metadataLookup;
     private CancellationTokenSource? _metadataCancellation;
-    private bool _loaded, _closing;
+    private bool _loaded, _closing, _schedulePaused;
+    private readonly HashSet<Guid> _scheduleHeld = [];
     private readonly bool _direct;
-    private readonly int _downloadLimit, _uploadLimit;
+    private int _downloadLimit, _uploadLimit;
     private readonly Func<ClientEngine>? _createClient;
     internal TorrentTransfers(string dataDirectory, bool direct, int downloadLimit, int uploadLimit = 0, Func<ClientEngine>? createClient = null)
     {
         _root = Path.Combine(dataDirectory, "torrents");
         _direct = direct;
-        _downloadLimit = downloadLimit;
-        _uploadLimit = uploadLimit;
+        _downloadLimit = Math.Max(0, downloadLimit);
+        _uploadLimit = Math.Max(0, uploadLimit);
         _createClient = createClient;
+    }
+
+    internal int ActiveDownloadCount => _entries.Values.Count(entry =>
+        entry.Manager.State is not (TorrentState.Stopped or TorrentState.Paused or TorrentState.Error or TorrentState.Seeding));
+
+    internal bool HasScheduleHeld => _scheduleHeld.Count > 0;
+
+    internal int CurrentDownloadLimit => Volatile.Read(ref _downloadLimit);
+    internal int CurrentUploadLimit => Volatile.Read(ref _uploadLimit);
+
+    internal async Task UpdateRateLimitsAsync(int downloadLimit, int uploadLimit = -1)
+    {
+        int nextDown = Math.Max(0, downloadLimit);
+        int nextUp = uploadLimit < 0 ? Volatile.Read(ref _uploadLimit) : Math.Max(0, uploadLimit);
+        await _gate.WaitAsync();
+        try
+        {
+            if (_closing) return;
+            if (_downloadLimit == nextDown && _uploadLimit == nextUp) return;
+            _downloadLimit = nextDown;
+            _uploadLimit = nextUp;
+            if (_client is not null)
+            {
+                var updated = new EngineSettingsBuilder(_client.Settings)
+                {
+                    MaximumDownloadRate = _downloadLimit,
+                    MaximumUploadRate = _uploadLimit
+                }.ToSettings();
+                await _client.UpdateSettingsAsync(updated);
+            }
+        }
+        finally { _gate.Release(); }
+    }
+
+    internal async Task ApplyScheduleAsync(bool allowed)
+    {
+        await _gate.WaitAsync();
+        try
+        {
+            if (_closing) return;
+            _schedulePaused = !allowed;
+            if (!allowed)
+            {
+                foreach (var (record, manager) in _entries.Values.ToArray())
+                {
+                    if (record.Wanted && manager.State is not (TorrentState.Stopped or TorrentState.Paused or TorrentState.Error))
+                    {
+                        _scheduleHeld.Add(record.Id);
+                        await manager.StopAsync();
+                    }
+                }
+                return;
+            }
+            if (_scheduleHeld.Count == 0) return;
+            foreach (Guid id in _scheduleHeld.ToArray())
+            {
+                _scheduleHeld.Remove(id);
+                if (_entries.TryGetValue(id, out var entry) && entry.Record.Wanted
+                    && entry.Manager.State is TorrentState.Stopped or TorrentState.Paused)
+                {
+                    CheckPaths(entry.Manager.Torrent!, entry.Record.Destination);
+                    await entry.Manager.StartAsync();
+                }
+            }
+        }
+        finally { _gate.Release(); }
     }
     internal static bool HasSaved(string dataDirectory) => Directory.Exists(Path.Combine(dataDirectory, "torrents"))
         && Directory.EnumerateFiles(Path.Combine(dataDirectory, "torrents"), "*.json").Any();
@@ -229,7 +296,11 @@ internal sealed class TorrentTransfers : IAsyncDisposable
                     var torrent = Torrent.Load(await ReadMetadataAsync(stream, CancellationToken.None));
                     var manager = await RegisterAsync(record, torrent);
                     _entries.Add(record.Id, (record, manager));
-                    if (record.Wanted) await manager.StartAsync();
+                    if (record.Wanted)
+                    {
+                        if (_schedulePaused) _scheduleHeld.Add(record.Id);
+                        else await manager.StartAsync();
+                    }
                 }
                 catch (Exception ex) when (ex is not OutOfMemoryException) { errors.Add(Path.GetFileName(path) + ": " + ex.Message); }
             }
@@ -265,7 +336,11 @@ internal sealed class TorrentTransfers : IAsyncDisposable
                 _entries.Add(id, (record, manager));
             }
             catch { await client.RemoveAsync(manager); throw; }
-            if (start) await manager.StartAsync();
+            if (start)
+            {
+                if (_schedulePaused) _scheduleHeld.Add(id);
+                else await manager.StartAsync();
+            }
             return id;
         }
         finally { _gate.Release(); }
@@ -314,8 +389,20 @@ internal sealed class TorrentTransfers : IAsyncDisposable
             var next = record with { Wanted = start };
             Save(next);
             _entries[id] = (next, manager);
-            if (start) await manager.StartAsync();
-            else if (manager.State != TorrentState.Stopped) await manager.StopAsync();
+            if (start)
+            {
+                if (_schedulePaused) _scheduleHeld.Add(id);
+                else
+                {
+                    _scheduleHeld.Remove(id);
+                    await manager.StartAsync();
+                }
+            }
+            else
+            {
+                _scheduleHeld.Remove(id);
+                if (manager.State != TorrentState.Stopped) await manager.StopAsync();
+            }
         }
         finally { _gate.Release(); }
     }
@@ -347,6 +434,7 @@ internal sealed class TorrentTransfers : IAsyncDisposable
             await Client().RemoveAsync(entry.Manager);
             // Removing a row never deletes payload files. The user can delete them in Explorer.
             File.Delete(Manifest(id));
+            _scheduleHeld.Remove(id);
             _entries.Remove(id);
             File.Delete(Metadata(id));
         }

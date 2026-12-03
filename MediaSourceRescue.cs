@@ -30,11 +30,14 @@ internal static class MediaSourceRescue
     public static bool ShouldTryAutomatically(JobSnapshot job)
     {
         if (!CanRefresh(job)) return false;
+        bool hasReliableIdentity = job.Identity >= IdentityLevel.LastModified || job.HasExpectedHash || job.HasPieceMap;
+        bool genericProvider = job.MediaProvider is "generic" or "declarative-pack";
         if (!(job.State == JobState.NeedsLink && job.Reason is ("expired" or "forbidden")
             || job.Kind != JobKind.Merge && !job.IsLiveRecording && job.Output == MediaOutput.Original
                 && DownloadEngine.IsRecoverableDeliveryFailure(job.State, job.Reason))
             || job.IsUnacceptedBrowserCapture || string.IsNullOrWhiteSpace(job.MediaProvider)
-            || job.MediaProvider is "generic" or "declarative-pack" || string.IsNullOrWhiteSpace(job.MediaId)
+            || (genericProvider && !hasReliableIdentity)
+            || string.IsNullOrWhiteSpace(job.MediaId)
             || string.IsNullOrWhiteSpace(job.MediaFormatId)) return false;
         lock (AutomaticAttempts)
         {

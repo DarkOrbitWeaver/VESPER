@@ -117,7 +117,7 @@ internal sealed class JobRunner(DownloadEngine engine, JobSession session, HttpT
     {
         // This is a finite browser-supplied body, not a downloadable HTTP URL.
         // Neither restart nor a missing partial may turn it into a network replay.
-        if (Job.TotalBytes is not long total || total <= 0 || !Job.Extents.Covers(0, total)
+        if (Job.TotalBytes is not long total || total < 0 || !Job.Extents.Covers(0, total)
             || Job.ExpectedSha256 is not { Length: 64 })
             return RunOutcome.NeedsAttention("browser-copy-incomplete", "The browser copy is incomplete. Select the file again in your browser.");
         PartialFile file = session.OpenFile(create: false);

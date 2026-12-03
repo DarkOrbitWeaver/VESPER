@@ -16,21 +16,32 @@ internal sealed class BrowserBodyReceiver : IDisposable
     internal const long MaxBytes = 16L * 1024 * 1024 * 1024;
     internal const int MaxConcurrentTransfers = 4;
     internal const long StreamingMinReserve = 64L * 1024 * 1024;
+    private const long StreamingSpaceCheckInterval = 4L * 1024 * 1024;
     internal const string JournalFileName = "browser-inbox.json";
     private static readonly TimeSpan Idle = TimeSpan.FromMinutes(3);
     private readonly string _journal;
     private readonly string _partialsFolder;
     private readonly Func<string, long, string?> _destination;
+    private readonly Func<string, long, bool>? _hasFreeSpace;
+    private readonly Action? _slotReleased;
     private readonly SemaphoreSlim _gate = new(1, 1);
     private readonly Dictionary<string, Transfer> _active = new(StringComparer.Ordinal);
+    private int _activeCount;
     private bool _disposed;
     private Timer? _expiry;
 
-    internal BrowserBodyReceiver(string dataDirectory, Func<string, long, string?> destination)
+    internal int ActiveCount => Volatile.Read(ref _activeCount);
+
+    internal BrowserBodyReceiver(
+        string dataDirectory,
+        Func<string, long, string?> destination,
+        Func<string, long, bool>? hasFreeSpace = null, Action? slotReleased = null)
     {
         _journal = Path.Combine(Path.GetFullPath(dataDirectory), JournalFileName);
         _partialsFolder = PartialFile.PrivateFolder(dataDirectory);
         _destination = destination;
+        _hasFreeSpace = hasFreeSpace;
+        _slotReleased = slotReleased;
     }
 
     internal sealed record Reply(bool Ok, string Code, long Offset = 0, Guid? JobId = null);
@@ -69,6 +80,7 @@ internal sealed class BrowserBodyReceiver : IDisposable
         internal int CurrentTrackIndex { get; set; }
         internal IncrementalHash Hash { get; } = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
         internal long Offset { get; set; }
+        internal long NextSpaceCheckOffset { get; set; } = StreamingSpaceCheckInterval;
         internal int LastLength { get; set; }
         internal string? LastHash { get; set; }
         internal DateTimeOffset LastActivity { get; set; } = DateTimeOffset.UtcNow;
@@ -81,6 +93,7 @@ internal sealed class BrowserBodyReceiver : IDisposable
     {
         if (_active.Remove(id, out Transfer? transfer))
         {
+            Volatile.Write(ref _activeCount, _active.Count);
             try
             {
                 if (!transfer.Claimed) transfer.File.DeleteUnclaimedNewFile();
@@ -92,6 +105,9 @@ internal sealed class BrowserBodyReceiver : IDisposable
                 catch (IOException) { }
             }
             if (transfer.Claimed || !System.IO.File.Exists(transfer.File.Path)) ForgetJournal(id);
+            // Removal occurs under the receiver gate; notify outside it to avoid lock inversion.
+            if (!_disposed && _slotReleased is { } notify)
+                ThreadPool.QueueUserWorkItem(static callback => callback(), notify, preferLocal: false);
         }
         if (_active.Count == 0) _expiry?.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
     }
@@ -143,7 +159,8 @@ internal sealed class BrowserBodyReceiver : IDisposable
         if (!BridgeProtocol.IsRequestId(id) || origin.Length > 512 || !Uri.TryCreate(origin, UriKind.Absolute, out Uri? uri)
             || uri.Scheme is not ("http" or "https") || uri.UserInfo.Length != 0
             || uri.AbsoluteUri != uri.GetLeftPart(UriPartial.Authority) + "/"
-            || expectedLength is < 1 or > MaxBytes || name.Length is < 1 or > 255
+            || expectedLength is < 0 or > MaxBytes || name.Length is < 1 or > 255
+            || expectedLength == 0 && (verifyMp4 || verifyWebm || tracks is not null || expectedPlaybackMs is not null)
             || verifyMp4 && verifyWebm || verifyWebm && tracks is { Count: > 1 }
             || expectedPlaybackMs is not null && (expectedPlaybackMs is < 1 or > 604800000
                 || expectedLength is null || tracks is not { Count: >= 1 and <= 2 }
@@ -166,6 +183,8 @@ internal sealed class BrowserBodyReceiver : IDisposable
                 Renew(existing);
                 return new(true, "ok", existing.Offset);
             }
+            // Browser copies keep their own bounded lane; aggregate bandwidth, schedule,
+            // metered-network and disk guards are applied by the engine around this receiver.
             if (_active.Count >= MaxConcurrentTransfers) return new(false, "busy");
             long spaceNeeded = expectedLength ?? StreamingMinReserve;
             if (tracks is { Count: > 0 }) spaceNeeded = spaceNeeded * 2; // reserve staging + remux headroom
@@ -194,6 +213,7 @@ internal sealed class BrowserBodyReceiver : IDisposable
             }
             var transfer = new Transfer(jobId, origin, name, expectedLength, folder, file, identity, verifyMp4, tracks, pageUrl, outputContainer, verifyWebm, expectedPlaybackMs);
             _active.Add(id, transfer);
+            Volatile.Write(ref _activeCount, _active.Count);
             Renew(transfer);
             return new(true, "ok");
         }
@@ -275,6 +295,17 @@ internal sealed class BrowserBodyReceiver : IDisposable
             long limit = transfer.ExpectedLength ?? MaxBytes;
             if (offset != transfer.Offset || bytes.Length > limit - transfer.Offset)
                 return new(false, "offset", transfer.Offset);
+            if (transfer.ExpectedLength is null && _hasFreeSpace is not null
+                && transfer.Offset + bytes.Length >= transfer.NextSpaceCheckOffset)
+            {
+                long requiredHeadroom = Math.Max(bytes.Length, StreamingSpaceCheckInterval);
+                if (!_hasFreeSpace(transfer.Folder, requiredHeadroom))
+                {
+                    remove = true;
+                    return new(false, "storage", transfer.Offset);
+                }
+                transfer.NextSpaceCheckOffset = transfer.Offset + bytes.Length + StreamingSpaceCheckInterval;
+            }
             try
             {
                 await transfer.File.WriteAsync(bytes, offset, ct).ConfigureAwait(false);
@@ -305,7 +336,7 @@ internal sealed class BrowserBodyReceiver : IDisposable
         bool remove = false;
         try
         {
-            if (transfer.Offset <= 0 || transfer.ExpectedLength is long expected && transfer.Offset != expected)
+            if (transfer.Offset == 0 && transfer.ExpectedLength != 0 || transfer.ExpectedLength is long expected && transfer.Offset != expected)
                 return new(false, "incomplete", transfer.Offset);
             if (transfer.Tracks is { } tracks)
                 for (int index = 0; index < tracks.Count; index++)
