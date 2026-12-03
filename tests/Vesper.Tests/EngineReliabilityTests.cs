@@ -79,6 +79,7 @@ public sealed class EngineReliabilityTests
 
     [Theory]
     [InlineData("/range-bad-request")]
+    [InlineData("/range-forbidden")]
     [InlineData("/range-unknown-total")]
     public async Task Fresh_download_uses_full_get_when_the_initial_range_cannot_be_used(string path)
     {

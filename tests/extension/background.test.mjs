@@ -2922,6 +2922,57 @@ test('a managed watch leaves Chrome-owned download destinations unchanged', asyn
   assert.equal(app.filename({ ...download, incognito: true }), undefined);
 });
 
+test('managed Chrome controls require a current safe enrolled item and an explicit desktop command', async () => {
+  const download = {...activeDownload(), danger:'safe', canResume:true};
+  const app=load({}, {download,activity:true});
+  try {
+    await app.onCreated(download);
+    await app.recover();
+    const port=app.ports[0];
+    const id=port.posted[0].files[0].id;
+    assert.deepEqual(app.actions,[]);
+    port.reply({ok:true,data:{commands:[{id:'unknown',action:'cancel'},{id,action:'pause'}]}});
+    await waitFor(()=>download.paused===true && port.posted.length>=2,'pause command and refreshed watch');
+    assert.deepEqual(app.actions,['pause']);
+    port.reply({ok:true,data:{commands:[{id,action:'resume'}]}});
+    await waitFor(()=>download.paused===false && port.posted.length>=3,'resume command and refreshed watch');
+    assert.deepEqual(app.actions,['pause','resume']);
+    download.danger='content';
+    port.reply({ok:true,data:{commands:[{id,action:'cancel'}]}});
+    await waitFor(()=>port.posted.length>=4,'updated watch after unsafe item');
+    assert.deepEqual(app.actions,['pause','resume']);
+  } finally { app.stopWorker(); }
+});
+
+test('a late Chrome response is enrolled without attempting a second download', async () => {
+  const download={...activeDownload(),url:'',finalUrl:'',referrer:''};
+  const app=load({}, {download,activity:true});
+  try {
+    await app.onCreated(download);
+    assert.equal(app.ports.length,0);
+    download.url='https://example.com/opaque/file';
+    download.finalUrl=download.url;
+    await app.onChanged({id:download.id,finalUrl:{current:download.url}});
+    await app.recover();
+    assert.equal(app.ports[0].posted[0].files.length,1);
+    assert.deepEqual(app.actions,[]);
+  } finally {app.stopWorker();}
+});
+
+test('explicit managed cancellation does not erase or restart a Chrome file', async () => {
+  const download={...activeDownload(),danger:'safe'};
+  const app=load({}, {download,activity:true});
+  try {
+    await app.onCreated(download);
+    await app.recover();
+    const port=app.ports[0];
+    const id=port.posted[0].files[0].id;
+    port.reply({ok:true,data:{commands:[{id,action:'cancel'}]}});
+    await waitFor(()=>download.state==='interrupted','cancel command');
+    assert.deepEqual(app.actions,['cancel']);
+  } finally {app.stopWorker();}
+});
+
 test('Chrome fallback while paused keeps its destination after a managed watch', async () => {
   const download = { ...activeDownload(), url: 'blob:https://example.com/report', filename: 'C:\\Downloads\\report.xlsx' };
   const app = load({}, { download, activity: true, localData: {
@@ -4663,8 +4714,8 @@ test('trusted direct intent accepts a seasoned Last-Modified only without an ETa
     } finally { app.stopWorker(); }
   }
 });
-test('explicit download labels admit only bounded attachment endpoints',async()=>{
-  const url='https://example.com/download?id=45';
+test('explicit download labels admit arbitrary routes with verified attachment responses',async()=>{
+  const url='https://example.com/d/opaque-route?id=45';
   for(const [attachment,expected] of [['attachment; filename="report.pdf"',true],['inline',false]]){
     const app=load({'browser-capture':started,'browser-transfer':transfer('active')},
       {earlyFetch:async()=>earlyHeaders(url,{'Content-Type':'application/pdf','Content-Disposition':attachment})});
@@ -4680,6 +4731,7 @@ test('explicit download labels admit only bounded attachment endpoints',async()=
       assert.equal(click({...event,composedPath:()=>[{...anchor,textContent:'Learn more'}]},earlySender.url),null);
       const reply=await app.message({type:'early-download',url,explicitIntent:true},earlySender);
       assert.equal(reply.ok,expected);
+      if(expected) assert.equal(app.sent[0].browserProof.acceptsRanges,false);
       assert.equal(app.sent.filter(x=>x.type==='browser-capture').length,expected?1:0);
     }finally{app.stopWorker();}
   }

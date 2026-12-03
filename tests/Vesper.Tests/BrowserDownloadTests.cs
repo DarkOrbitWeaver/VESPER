@@ -266,6 +266,25 @@ public sealed class BrowserDownloadTests
         new(length, null, "application/octet-stream", LastModified: modified, Basis: "last-modified");
 
     [Fact]
+    public async Task A_browser_proof_without_range_support_uses_one_ordinary_get()
+    {
+        await using var server = new FaultServer(64 * 1024);
+        await server.StartAsync();
+        using var harness = new Harness();
+        var proof = new BrowserTransferProof(server.V1.Length, "\"p1\"", "application/octet-stream",
+            Attachment: false, Basis: "etag", AcceptsRanges: false);
+        AddResult added = harness.Engine.Add(new AddRequest(server.Url("/range-forbidden"),
+            RequestId: TransferId + ":0", BrowserProof: proof));
+        Assert.True(added.Ok, added.Message);
+        await harness.WaitAsync(added.JobId, job => job.Reason == "browser-ready");
+        Assert.True(await harness.Engine.AcceptBrowserTransferAsync(TransferId));
+        JobSnapshot done = await harness.WaitForStateAsync(added.JobId, JobState.Completed);
+        Assert.Equal(server.V1, await File.ReadAllBytesAsync(done.FinalPath!));
+        Assert.Empty(server.RangeHeaders);
+        Assert.Equal(1, server.Hits("/range-forbidden"));
+    }
+
+    [Fact]
     public async Task A_last_modified_proof_takes_over_a_file_from_a_server_without_etags()
     {
         await using var server = new FaultServer(64 * 1024);

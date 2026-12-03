@@ -140,6 +140,10 @@ internal sealed class FaultServer : IAsyncDisposable
             case "/noetag": await Serve(ctx, V1, null, null); break;
             case "/lmonly": await Serve(ctx, V1, null, Modified); break;
             case "/norange": await Serve(ctx, V1, "\"p1\"", Modified, ranges: false); break;
+            case "/range-forbidden":
+                if (ctx.Request.Headers.ContainsKey("Range")) res.StatusCode = 403;
+                else await Serve(ctx, V1, "\"p1\"", Modified, ranges: false);
+                break;
             case "/range-bad-request":
                 if (ctx.Request.Headers.ContainsKey("Range")) res.StatusCode = 400;
                 else await Serve(ctx, V1, "\"p1\"", Modified, ranges: false);

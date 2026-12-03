@@ -299,10 +299,13 @@ internal sealed class JobRunner(DownloadEngine engine, JobSession session, HttpT
             throw Stop(NoValidatorStop());
 
         session.SetPhase(JobState.Resolving);
-        long? rangeStart = Job.NonResumable || _forceLinear || verifyFullReplay ? null : start;
+        // Prefer the already verified ordinary GET contract for fresh browser
+        // acquisitions when the probe did not advertise range support.
+        long? rangeStart = Job.NonResumable || _forceLinear || verifyFullReplay
+            || fresh && Job.BrowserProof is { Adopted: false, AcceptsRanges: false } ? null : start;
         HttpResponseMessage response = await http.SendAsync(_url, BuildSpec(rangeStart, null), ct).ConfigureAwait(false);
         bool rejectedRange = response.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable;
-        bool unusableInitialRange = response.StatusCode == HttpStatusCode.BadRequest
+        bool unusableInitialRange = response.StatusCode is HttpStatusCode.BadRequest or HttpStatusCode.Forbidden
             || response.StatusCode == HttpStatusCode.PartialContent
                 && response.Content.Headers.ContentRange is { Length: null }
                 && HttpFacts.CheckRangeResponse(response, start, null).IsValid;

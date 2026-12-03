@@ -3,7 +3,6 @@
   'use strict';
   const file = /\.(?:zip|7z|rar|tar|gz|xz|bz2|zst|tgz|msi|exe|msix|msixbundle|appx|apk|appimage|pkg|iso|dmg|deb|rpm|bin|whl|patch|diff)$/i;
   const archivePath = /(?:^|\/)(?:zip|tar\.gz|tarball|archive)(?:\/|$)/i;
-  const downloadPath = /(?:^|\/)(?:download|downloads|attachment|attachments|export)(?:\/|$)/i;
   const downloadLabel = /^(?:download(?:\s+(?:file|archive|attachment|document|report|video|audio|pdf|zip))?|télécharger(?:\s+le\s+fichier)?|descargar(?:\s+archivo)?|تنزيل(?:\s+الملف)?|تحميل(?:\s+الملف)?)$/iu;
   const queryKeys = new Set(['id','file','filename','name','format','download','version','arch','platform','lang',
     'ref','tag','branch','commit','sha','rev','release','path']);
@@ -37,9 +36,9 @@
       const explicit = explicitName(url, origin, downloadName);
       if (url.search && [...url.searchParams.keys()].some(key => !queryKeys.has(key.toLowerCase())) && !signedDownload(url)) return null;
       if (explicit !== null) return url.href;
-      // Only an unambiguous labelled link may admit an extensionless download
-      // endpoint; the worker still requires an attachment response.
-      if (explicitIntent === true && (downloadPath.test(url.pathname) || url.searchParams.get('download') === '1')) return url.href;
+      // An explicit download label is independent of the server's route naming.
+      // The worker still requires a verified attachment before taking ownership.
+      if (explicitIntent === true) return url.href;
       return (file.test(name) || archivePath.test(url.pathname)) && !/[\\/\x00-\x1f\x7f]/.test(name) ? url.href : null;
     } catch { return null; }
   }

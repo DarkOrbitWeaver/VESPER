@@ -228,9 +228,9 @@ chrome.downloads.onCreated.addListener(async item => {
   }
   try {
     if (!await captureCanBegin(generation)) return;
-    const decision = await logChromeMiss(item, generation);
     if (item?.state === 'in_progress' && !item.byExtensionId && !item.incognito)
       rememberDownloadFact(observedDownloads, item.id, { startTime: item.startTime });
+    const decision = await logChromeMiss(item, generation).catch(() => null);
     await enrollAutomaticChromeDownload(item, generation, decision);
     void refreshManagedDownloads();
   } catch {}
@@ -245,7 +245,7 @@ chrome.downloads.onChanged.addListener(async change => {
         const item = await getChromeDownload(change.id);
         // The decision survives service-worker suspension; use the exact Chrome
         // item ID and start time rather than guessing from a reused resource URL.
-        const decision = item ? await logChromeMiss(item, generation, false) : null;
+        const decision = item ? await logChromeMiss(item, generation, false).catch(() => null) : null;
         if (item && !item.incognito && (!item.byExtensionId || startedByVesper(item))
             && (['complete', 'interrupted'].includes(change.state?.current) || change.error?.current)
             && await captureCanBegin(generation)) {
@@ -258,7 +258,9 @@ chrome.downloads.onChanged.addListener(async change => {
               chromeError: item.error || change.error?.current, finalRoute: item.finalUrl, state: item.state
             });
         }
-        if (item?.state === 'complete') await enrollAutomaticChromeDownload(item, generation);
+        // Chrome may populate the final URL and other metadata after onCreated.
+        if (item?.state === 'in_progress' && seen?.startTime === item.startTime)
+          await enrollAutomaticChromeDownload(item, generation, decision);
         if (change.state?.current === 'complete' || change.state?.current === 'interrupted')
           observedDownloads.delete(change.id);
       }
@@ -478,7 +480,7 @@ async function earlyDirectDownload(message, sender) {
         ...(validLength || length === 0 && !useGitHubArchive ? { length } : {}),
         ...(mime ? { contentType: mime } : {}),
         attachment,
-        ...(acceptsRanges ? { acceptsRanges: true } : {}),
+        acceptsRanges,
         ...(useGitHubArchive ? { basis: 'github-archive' } : strongEtag ? { etag: strongEtag, basis: 'etag' }
           : lastModified ? { lastModified, basis: 'last-modified' }
           : { basis: 'attachment-length' })

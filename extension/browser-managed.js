@@ -10,6 +10,7 @@ let managedPort;
 let managedWatchPending = false;
 let managedWatchHasFiles = false;
 let managedProfile;
+let managedWatchEntries = new Map();
 
 function managedHosts(item) {
   const hosts = new Set();
@@ -48,7 +49,8 @@ async function managedItems() {
 function updateManagedItems(update) {
   const job = managedWrites.then(async () => {
     const { [MANAGED_DOWNLOADS_KEY]: items = [] } = await chrome.storage.local.get(MANAGED_DOWNLOADS_KEY);
-    await chrome.storage.local.set({ [MANAGED_DOWNLOADS_KEY]: update(items) });
+    const next = update(items);
+    if (next !== items) await chrome.storage.local.set({ [MANAGED_DOWNLOADS_KEY]: next });
   });
   managedWrites = job.catch(() => {});
   return job;
@@ -72,19 +74,22 @@ function managedProgress(item, profile) {
     id: managedId(item, profile), name: (chromeFileName(item) || 'Chrome download').slice(0, 255),
     start: Date.parse(item.startTime), received: byteCount(item.bytesReceived) ?? 0,
     length: [item.fileSize, item.totalBytes].find(value => Number.isSafeInteger(value) && value > 0),
-    paused: item.paused === true, canResume: item.canResume === true,
+    paused: item.paused === true || item.state === 'interrupted', canResume: item.canResume === true,
     hosts: managedHosts(item)
   };
 }
 
 async function rememberManaged(item, generation, correlation) {
+  let added = false;
   await updateManagedItems(items => {
     if (generation !== undefined && !captureAllowed(generation)) return items;
     const prior = items.find(row => row.id === item.id && sameDownload(row, item));
-    const identity = acquisitionCorrelation(prior);
+    if (prior) return items;
+    added = true;
     return [...items.filter(row => row.id !== item.id), { id: item.id, startTime: item.startTime,
-      ...(identity.caseId ? identity : acquisitionCorrelation(correlation)) }].slice(-MAX_MANAGED_DOWNLOADS);
+      ...acquisitionCorrelation(correlation) }].slice(-MAX_MANAGED_DOWNLOADS);
   });
+  return added;
 }
 
 async function forgetManaged(entries) {
@@ -153,6 +158,33 @@ function refreshManagedDownloads() {
   return managedRefresh;
 }
 
+// Only explicit desktop controls may act on Chrome-owned downloads. Match the
+// watched item and its start time again so an old command cannot affect a new file.
+async function applyManagedCommands(commands, watched, profile) {
+  if (!Array.isArray(commands) || !commands.length) return;
+  const [enrolled, records] = await Promise.all([managedItems(), readBrowserRecords(), siteRulesLoaded]);
+  for (const command of commands.slice(0, 32)) {
+    const entry = watched.get(command?.id);
+    if (!entry || !['pause', 'resume', 'cancel'].includes(command.action)
+        || !enrolled.some(row => row.id === entry.id && sameDownload(row, entry))) continue;
+    try {
+      const item = await getChromeDownload(entry.id);
+      if (!sameDownload(item, entry) || managedId(item, profile) !== command.id || !isSafe(item)
+          || !managedCandidate(item) || nativeOwnsManagedItem(item, records) || matchesNeverCaptureHost(item)) continue;
+      if (command.action === 'pause' && item.state === 'in_progress' && !item.paused)
+        await chrome.downloads.pause(item.id);
+      else if (command.action === 'resume' && (item.paused || item.state === 'interrupted') && item.canResume)
+        await chrome.downloads.resume(item.id);
+      else if (command.action === 'cancel' && (item.state === 'in_progress' || item.state === 'interrupted' && item.canResume))
+        await chrome.downloads.cancel(item.id);
+      else continue;
+      void recordAcquisitionEvent('managed-chrome-command', item.referrer, item.url, {
+        caseId: entry.caseId, attempt: entry.attemptId, stage:'chrome-managed', browserId:item.id, reason:command.action
+      }).catch(() => {});
+    } catch { /* Chrome may have completed or changed the item before the command. */ }
+  }
+}
+
 async function refreshManaged() {
   const [entries, records] = await Promise.all([managedItems(), readBrowserRecords()]);
   if (!entries.length) {
@@ -175,7 +207,7 @@ async function refreshManaged() {
     const record = records[item.id];
     if (record?.stage === 'done' && sameDownload(item, record)) { forget.push(entry); continue; }
     if (nativeOwnsManagedItem(item, records) || !managedCandidate(item)) continue;
-    if (item.state === 'in_progress') {
+    if (item.state === 'in_progress' || item.state === 'interrupted' && item.canResume === true) {
       if (files.length < 32) files.push(managedProgress(item, profile));
     } else if (item.state === 'complete') {
       const correlation = acquisitionCorrelation(entry);
@@ -192,21 +224,32 @@ async function refreshManaged() {
     managedPort = port;
     port.onMessage.addListener(reply => {
       if (managedPort !== port) return;
-      managedWatchPending = false;
+      const watched = managedWatchEntries;
       if (!reply?.ok) {
+        managedWatchPending = false;
         managedPort = null;
         port.disconnect();
         if (reply?.code === 'app-unavailable') void armBrowserRecovery().catch(() => {});
         return;
       }
       if (!managedWatchHasFiles) {
+        managedWatchPending = false;
         managedPort = null;
         port.disconnect();
         return;
       }
       const blocked = reply.data?.blocked || [];
-      void forgetManaged(entries.filter(entry => blocked.includes(managedId(entry, profile))))
-        .then(() => refreshManagedDownloads()).catch(() => {});
+      void (async () => {
+        try {
+          await forgetManaged([...watched.entries()].filter(([id]) => blocked.includes(id)).map(([, entry]) => entry));
+          await applyManagedCommands(reply.data?.commands, watched, profile);
+        } finally {
+          if (managedPort === port) {
+            managedWatchPending = false;
+            void refreshManagedDownloads();
+          }
+        }
+      })().catch(() => {});
     });
     port.onDisconnect.addListener(() => {
       const error = chrome.runtime.lastError;
@@ -220,6 +263,8 @@ async function refreshManaged() {
   if (managedWatchPending) return;
   managedWatchPending = true;
   managedWatchHasFiles = files.length > 0;
+  const ids = new Set(files.map(file => file.id));
+  managedWatchEntries = new Map(entries.map(entry => [managedId(entry, profile), entry]).filter(([id]) => ids.has(id)));
   managedPort.postMessage(envelope('browser-managed', { operation: 'watch', profile, files }));
 }
 
@@ -227,8 +272,16 @@ async function enrollAutomaticChromeDownload(item, generation, decision) {
   if (!managesChromeDownloads() || item?.state !== 'in_progress' || !managedCandidate(item)
       || !await captureCanBegin(generation)) return;
   await siteRulesLoaded;
-  if (!matchesNeverCaptureHost(item)) await rememberManaged(item, generation, {
+  if (matchesNeverCaptureHost(item)) return;
+  const correlation = {
     caseId: diagnosticCaseId(decision?.caseId) || crypto.randomUUID(),
     attemptId: diagnosticCaseId(decision?.attempt) || crypto.randomUUID()
-  });
+  };
+  if (await rememberManaged(item, generation, correlation)) {
+    void recordAcquisitionEvent('managed-chrome-enrolled', item.referrer, item.url, {
+      caseId: correlation.caseId, attempt: correlation.attemptId, stage:'chrome-managed',
+      browserId:item.id, bytes:byteCount(item.bytesReceived), total:byteCount(item.totalBytes),
+      reason: decision?.reason || 'chrome-created'
+    }).catch(() => {});
+  }
 }

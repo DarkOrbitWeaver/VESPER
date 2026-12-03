@@ -404,8 +404,12 @@ public partial class Form1 : Form
 
     private void ControlBrowserDownload(DownloadItem row, string action)
     {
-        if (row.BrowserFile is { } file && row.BrowserProfile is { } profile)
-            _browserHandler?.SendBrowserCommand(profile, file.Id, action);
+        if (row.BrowserFile is not { } file || row.BrowserProfile is not { } profile) return;
+        if (action == "cancel" && file.Received > 0 &&
+            VesperMessageBox.Show(this, "Cancel this Chrome download? Its downloaded data may be lost.",
+                "Cancel download", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+            return;
+        _browserHandler?.SendBrowserCommand(profile, file.Id, action);
     }
 
     private void Enqueue(JobSnapshot snapshot) => EnqueueUpdate(snapshot.Id, snapshot);
@@ -1145,15 +1149,13 @@ public partial class Form1 : Form
         _pause.Click += (_, _) =>
         {
             foreach (var row in _grid.CheckedItems)
-                if (row.BrowserFile is { Managed: true }) continue;
-                else if (row.BrowserFile is { Paused: false }) ControlBrowserDownload(row, "pause");
+                if (row.BrowserFile is { Paused: false }) ControlBrowserDownload(row, "pause");
                 else if (row.Snapshot is { } s) _engine?.Pause(s.Id);
         };
         _resume.Click += (_, _) =>
         {
             foreach (var row in _grid.CheckedItems)
-                if (row.BrowserFile is { Managed: true }) continue;
-                else if (row.BrowserFile is { Paused: true, CanResume: true }) ControlBrowserDownload(row, "resume");
+                if (row.BrowserFile is { Paused: true, CanResume: true }) ControlBrowserDownload(row, "resume");
                 else if (row.Snapshot is { } s) _engine?.Resume(s.Id);
         };
         _remove.Click += async (_, _) => await RemoveOrCancelSelectedAsync();
@@ -1198,6 +1200,12 @@ public partial class Form1 : Form
 
     private async Task RemoveOrCancelSelectedAsync()
     {
+        var browserRows = _grid.CheckedItems.Where(row => row.BrowserFile is not null).ToArray();
+        if (browserRows.Length > 0 && browserRows.Length == _grid.CheckedCount)
+        {
+            foreach (var row in browserRows) ControlBrowserDownload(row, "cancel");
+            return;
+        }
         if (_actions is null) return;
         List<JobSnapshot> selected = CheckedSnapshots();
         if (selected.Count == 0) return;
@@ -1540,13 +1548,14 @@ public partial class Form1 : Form
 
         _selectedLabel.Text = $"{count} selected";
         var selected = _grid.CheckedItems;
-        _pause.Enabled = selected.Any(r => r.BrowserFile is not { Managed: true }
-            && (r.Status is JobStatus.Downloading or JobStatus.Queued or JobStatus.Resolving or JobStatus.WaitingRetry or JobStatus.Waiting));
+        _pause.Enabled = selected.Any(r => r.BrowserFile is { Paused: false }
+            || r.BrowserFile is null && (r.Status is JobStatus.Downloading or JobStatus.Queued or JobStatus.Resolving or JobStatus.WaitingRetry or JobStatus.Waiting));
         _resume.Enabled = selected.Any(r => r.BrowserFile is { Paused: true, CanResume: true }
             || r.Snapshot is { IsCleanupPending: false, State: JobState.Paused or JobState.Failed or JobState.NeedsAttention });
         JobSnapshot[] native = [.. selected.Where(r => r.Snapshot is not null).Select(r => r.Snapshot!)];
         bool allNative = native.Length == count && count > 0;
-        bool onlyUnfinished = allNative && native.All(CanCancel);
+        bool allBrowser = count > 0 && selected.All(r => r.BrowserFile is not null);
+        bool onlyUnfinished = allBrowser || allNative && native.All(CanCancel);
         _remove.Text = onlyUnfinished ? "Cancel" : "Remove";
         _remove.Symbol = onlyUnfinished ? VesperIcon.Close : VesperIcon.RemoveList;
         _remove.Enabled = onlyUnfinished || native.Any(s => s.State == JobState.Completed);
@@ -2015,12 +2024,6 @@ public partial class Form1 : Form
     {
         if (_menuTarget?.BrowserFile is { } browser)
         {
-            if (browser.Managed)
-            {
-                foreach (var (_, command) in _menuCommands) command.Available = false;
-                _bandwidthMenu.Available = _priorityMenu.Available = false;
-                return;
-            }
             foreach (var (name, command) in _menuCommands)
                 command.Available = name == "Cancel download" || name == "Pause" && !browser.Paused
                     || name == "Resume" && browser.Paused && browser.CanResume;
