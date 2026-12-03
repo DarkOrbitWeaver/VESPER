@@ -69,7 +69,9 @@ internal sealed class TikTokAdapter : AdapterBase
             if (found.Status is 10216 or 10222 or 10223)
                 return Fail(MediaErrors.LoginRequired("TikTok: private post or account"));
             if (found.Status == 10204)
-                return Fail(MediaErrors.Region($"TikTok statusCode 10204: {found.Message} (not available from this network or region)"));
+                return Fail(ExplicitRegionRefusal(found.Message)
+                    ? MediaErrors.Region("TikTok explicitly reported a regional restriction (10204).")
+                    : MediaErrors.BrowserContext("TikTok page lookup returned 10204 without a confirmed regional restriction."));
             if (found.Status != 0)
                 return Fail(MediaErrors.Unavailable($"TikTok statusCode {found.Status}: {found.Message}"));
             if (item is null)
@@ -300,6 +302,11 @@ internal sealed class TikTokAdapter : AdapterBase
 
     private static Uri? Address(JsonElement? address) => Addresses(address).FirstOrDefault();
 
+    private static bool ExplicitRegionRefusal(string? message) =>
+        message is not null && (message.Contains("region", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("country", StringComparison.OrdinalIgnoreCase)
+            || message.Contains("territory", StringComparison.OrdinalIgnoreCase));
+
     private static (JsonDocument? Document, JsonElement? Item, int Status, string? Message, string? Layout)
         FindPlayerState(string html, string? videoId)
     {
@@ -314,6 +321,7 @@ internal sealed class TikTokAdapter : AdapterBase
 
         JsonElement? mismatched = null;
         string? mismatchedLayout = null;
+        string? ambiguousLayout = null, ambiguousMessage = null;
         foreach (var (layout, id) in new[]
         {
             ("universal", "__UNIVERSAL_DATA_FOR_REHYDRATION__"),
@@ -324,6 +332,13 @@ internal sealed class TikTokAdapter : AdapterBase
         {
             if (!scripts.TryGetValue(id, out string? json) || JsonExt.TryParse(json) is not { } document) continue;
             var found = FindItem(document.RootElement, layout, videoId);
+            if (found.Status == 10204 && !ExplicitRegionRefusal(found.Message))
+            {
+                ambiguousLayout ??= layout;
+                ambiguousMessage ??= found.Message;
+                document.Dispose();
+                continue;
+            }
             if (found.Status != 0)
                 return (document, found.Item, found.Status, found.Message, layout);
             if (found.Item is { } known && (videoId is null || known.P("id").Str() == videoId))
@@ -342,6 +357,7 @@ internal sealed class TikTokAdapter : AdapterBase
             }
             document.Dispose();
         }
+        if (ambiguousLayout is not null) return (null, null, 10204, ambiguousMessage, ambiguousLayout);
         return (null, mismatched, 0, null, mismatchedLayout);
     }
 

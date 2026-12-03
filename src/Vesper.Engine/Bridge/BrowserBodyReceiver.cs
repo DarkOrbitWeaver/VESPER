@@ -73,6 +73,7 @@ internal sealed class BrowserBodyReceiver : IDisposable
         internal string? LastHash { get; set; }
         internal DateTimeOffset LastActivity { get; set; } = DateTimeOffset.UtcNow;
         internal bool Claimed { get; set; }
+        internal TaskCompletionSource? Operation { get; set; }
         public void Dispose() { try { File.Dispose(); } finally { Hash.Dispose(); } }
     }
 
@@ -98,7 +99,7 @@ internal sealed class BrowserBodyReceiver : IDisposable
     private void Prune()
     {
         DateTimeOffset cutoff = DateTimeOffset.UtcNow - Idle;
-        foreach (string id in _active.Where(pair => pair.Value.LastActivity < cutoff).Select(pair => pair.Key).ToArray())
+        foreach (string id in _active.Where(pair => pair.Value.Operation is null && pair.Value.LastActivity < cutoff).Select(pair => pair.Key).ToArray())
             Remove(id);
     }
 
@@ -112,9 +113,11 @@ internal sealed class BrowserBodyReceiver : IDisposable
             {
                 if (_disposed) return;
                 Prune();
-                if (_active.Count != 0)
+                DateTimeOffset? oldest = _active.Values.Where(entry => entry.Operation is null)
+                    .Select(entry => (DateTimeOffset?)entry.LastActivity).Min();
+                if (oldest is { } time)
                 {
-                    TimeSpan remaining = _active.Values.Min(entry => entry.LastActivity) + Idle - DateTimeOffset.UtcNow;
+                    TimeSpan remaining = time + Idle - DateTimeOffset.UtcNow;
                     _expiry!.Change(remaining > TimeSpan.Zero ? remaining : TimeSpan.FromMilliseconds(1), Timeout.InfiniteTimeSpan);
                 }
             }
@@ -154,7 +157,7 @@ internal sealed class BrowserBodyReceiver : IDisposable
             Prune();
             if (_active.TryGetValue(id, out Transfer? existing))
             {
-                if (exclusiveSession) return new(false, "busy");
+                if (exclusiveSession || existing.Operation is not null) return new(false, "busy");
                 if (existing.Origin != origin || existing.Name != name || existing.ExpectedLength != expectedLength || existing.VerifyMp4 != verifyMp4
                     || existing.VerifyWebm != verifyWebm || existing.PageUrl != pageUrl || existing.OutputContainer != outputContainer
                     || existing.ExpectedPlaybackMs != expectedPlaybackMs
@@ -199,21 +202,63 @@ internal sealed class BrowserBodyReceiver : IDisposable
         finally { _gate.Release(); }
     }
 
+    // The global gate protects membership and journal updates, not file IO.
+    private async Task<(Transfer? Transfer, string Code)> AcquireAsync(string id, CancellationToken ct)
+    {
+        while (true)
+        {
+            Task pending;
+            await _gate.WaitAsync(ct).ConfigureAwait(false);
+            try
+            {
+                if (_disposed) return (null, "closed");
+                Prune();
+                if (!_active.TryGetValue(id, out Transfer? transfer)) return (null, "expired");
+                if (transfer.Operation is null)
+                {
+                    transfer.Operation = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                    return (transfer, "ok");
+                }
+                pending = transfer.Operation.Task;
+            }
+            finally { _gate.Release(); }
+            await pending.WaitAsync(ct).ConfigureAwait(false);
+        }
+    }
+
+    private async Task ReleaseAsync(string id, Transfer transfer, bool remove)
+    {
+        await _gate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            var operation = transfer.Operation!;
+            try
+            {
+                if (remove || _disposed) Remove(id);
+                else Renew(transfer);
+            }
+            finally
+            {
+                transfer.Operation = null;
+                operation.TrySetResult();
+            }
+        }
+        finally { _gate.Release(); }
+    }
+
     internal async Task<Reply> AppendAsync(string id, long offset, byte[] bytes, string digest, CancellationToken ct, int trackIndex = 0)
     {
         if (offset < 0 || bytes.Length is < 1 or > ChunkBytes || digest.Length != 64
             || !digest.Equals(Convert.ToHexString(SHA256.HashData(bytes)), StringComparison.OrdinalIgnoreCase))
             return new(false, "chunk-integrity");
-        await _gate.WaitAsync(ct).ConfigureAwait(false);
+        var (transfer, code) = await AcquireAsync(id, ct).ConfigureAwait(false);
+        if (transfer is null) return new(false, code);
+        bool remove = false;
         try
         {
-            if (_disposed) return new(false, "closed");
-            Prune();
-            if (!_active.TryGetValue(id, out Transfer? transfer)) return new(false, "expired");
             if (trackIndex == transfer.CurrentTrackIndex && offset == transfer.Offset - transfer.LastLength && bytes.Length == transfer.LastLength
                 && digest.Equals(transfer.LastHash, StringComparison.OrdinalIgnoreCase))
             {
-                Renew(transfer);
                 return new(true, "ok", transfer.Offset);
             }
             int maxTrack = (transfer.Tracks?.Count ?? 1) - 1;
@@ -239,29 +284,27 @@ internal sealed class BrowserBodyReceiver : IDisposable
                 transfer.TrackLengths[trackIndex] += bytes.Length;
                 transfer.LastLength = bytes.Length;
                 transfer.LastHash = digest;
-                Renew(transfer);
                 return new(true, "ok", transfer.Offset);
             }
             catch
             {
-                Remove(id);
+                remove = true;
                 throw;
             }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         { return new(false, "storage"); }
-        finally { _gate.Release(); }
+        finally { await ReleaseAsync(id, transfer, remove).ConfigureAwait(false); }
     }
 
     internal async Task<Reply> FinishAsync(string id, Func<Transfer, string, CancellationToken, Task<AddResult>> accept,
         CancellationToken ct)
     {
-        await _gate.WaitAsync(ct).ConfigureAwait(false);
+        var (transfer, code) = await AcquireAsync(id, ct).ConfigureAwait(false);
+        if (transfer is null) return new(false, code);
+        bool remove = false;
         try
         {
-            if (_disposed) return new(false, "closed");
-            Prune();
-            if (!_active.TryGetValue(id, out Transfer? transfer)) return new(false, "expired");
             if (transfer.Offset <= 0 || transfer.ExpectedLength is long expected && transfer.Offset != expected)
                 return new(false, "incomplete", transfer.Offset);
             if (transfer.Tracks is { } tracks)
@@ -269,7 +312,7 @@ internal sealed class BrowserBodyReceiver : IDisposable
                     if (transfer.TrackLengths[index] <= 0
                         || tracks[index].Length is long length && length != transfer.TrackLengths[index])
                         return new(false, "incomplete", transfer.Offset);
-            try
+            remove = true;
             {
                 if (transfer.File.Length != transfer.Offset) transfer.File.Truncate(transfer.Offset);
                 transfer.File.Flush();
@@ -284,22 +327,22 @@ internal sealed class BrowserBodyReceiver : IDisposable
                     catch (MediaContainerException) { return new(false, "invalid-media"); }
                 }
                 string digest = Convert.ToHexString(transfer.Hash.GetHashAndReset());
-                RememberJournal(new JournalEntry(id, transfer.File.Path, "committing", transfer.Identity));
+                await _gate.WaitAsync(ct).ConfigureAwait(false);
+                try { RememberJournal(new JournalEntry(id, transfer.File.Path, "committing", transfer.Identity)); }
+                finally { _gate.Release(); }
                 AddResult result = await accept(transfer, digest, ct).ConfigureAwait(false);
                 return result.Ok ? new(true, "accepted", transfer.Offset, result.JobId) : new(false, "rejected");
             }
-            finally { Remove(id); }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
         { return new(false, "storage"); }
-        finally { _gate.Release(); }
+        finally { await ReleaseAsync(id, transfer, remove).ConfigureAwait(false); }
     }
 
     internal async Task AbortAsync(string id, CancellationToken ct)
     {
-        await _gate.WaitAsync(ct).ConfigureAwait(false);
-        try { Remove(id); }
-        finally { _gate.Release(); }
+        var (transfer, _) = await AcquireAsync(id, ct).ConfigureAwait(false);
+        if (transfer is not null) await ReleaseAsync(id, transfer, true).ConfigureAwait(false);
     }
 
     private List<JournalEntry> ReadJournal() => ReadJournal(_journal);
@@ -374,14 +417,17 @@ internal sealed class BrowserBodyReceiver : IDisposable
 
     public void Dispose()
     {
+        Task[] pending;
         _gate.Wait();
         try
         {
             _disposed = true;
-            foreach (string id in _active.Keys.ToArray()) Remove(id);
+            pending = _active.Values.Where(t => t.Operation is not null).Select(t => t.Operation!.Task).ToArray();
+            foreach (string id in _active.Where(pair => pair.Value.Operation is null).Select(pair => pair.Key).ToArray()) Remove(id);
             _expiry?.Dispose();
             _expiry = null;
         }
         finally { _gate.Release(); }
+        Task.WhenAll(pending).GetAwaiter().GetResult();
     }
 }

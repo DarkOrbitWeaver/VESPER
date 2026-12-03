@@ -410,6 +410,35 @@ public sealed class BrowserBodyTests
     }
 
     [Fact]
+    public async Task SlowFinishDoesNotBlockAnIndependentBrowserCopy()
+    {
+        using var h = new Harness();
+        using var receiver = new BrowserBodyReceiver(h.Data, (_, _) => h.Data);
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        byte[] bytes = [1, 2, 3];
+        const string first = "slow-copy-001", second = "fast-copy-002";
+        Assert.True((await receiver.BeginAsync(first, Origin, "a.bin", bytes.Length, timeout.Token)).Ok);
+        Assert.True((await receiver.BeginAsync(second, Origin, "b.bin", bytes.Length, timeout.Token)).Ok);
+        Assert.True((await receiver.AppendAsync(first, 0, bytes, Hash(bytes), timeout.Token)).Ok);
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task<BrowserBodyReceiver.Reply> finishing = receiver.FinishAsync(first, async (_, _, ct) =>
+        {
+            entered.TrySetResult();
+            await release.Task.WaitAsync(ct);
+            return new AddResult(AddStatus.Invalid, Guid.Empty, "test");
+        }, timeout.Token);
+        try
+        {
+            await entered.Task.WaitAsync(timeout.Token);
+            Assert.True((await receiver.AppendAsync(second, 0, bytes, Hash(bytes), timeout.Token)).Ok);
+            Assert.False(finishing.IsCompleted);
+        }
+        finally { release.TrySetResult(); await finishing; }
+        await receiver.AbortAsync(second, timeout.Token);
+    }
+
+    [Fact]
     public async Task ReceiverDisposalDropsIncompletePrivateStagingAndNeverReplays()
     {
         using var h = new Harness();

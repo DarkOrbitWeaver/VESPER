@@ -68,7 +68,7 @@ public static class MediaErrors
         "This media requires you to be signed in or to have access permission.", diagnostic, false, true, false);
 
     public static MediaError Region(string diagnostic) => new(MediaErrorCode.RegionRestricted,
-        "This media is not available in your region.", diagnostic, false, false, true);
+        "The site reported a regional restriction for this request.", diagnostic, false, false, true);
 
     public static MediaError Expired(string diagnostic) => new(MediaErrorCode.SourceExpired,
         "The media link has expired. Resolve the page again to get a fresh link.", diagnostic, true, true, false);

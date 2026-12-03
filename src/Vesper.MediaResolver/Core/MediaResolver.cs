@@ -295,7 +295,7 @@ public sealed class DefaultMediaResolver : IMediaResolver, IDisposable
             // A parsed post with changed fields (or only expired renditions) is
             // still the right search space. Page-wide tags and a previously failed
             // browser result are not substitutes for a record naming this post.
-            string? exact = (result?.Error?.Code is MediaErrorCode.SourceChanged or MediaErrorCode.SourceExpired
+            string? exact = (result?.Error?.Code is MediaErrorCode.SourceChanged or MediaErrorCode.SourceExpired or MediaErrorCode.BrowserContextRequired
                 || result?.Error is { Code: MediaErrorCode.NoDownloadableMedia, BrowserMayHelp: true })
                 && request.PageResponse is { IsText: true }
                 ? PlayerConfigDiscovery.ExactProgramId(request.Url) : null;

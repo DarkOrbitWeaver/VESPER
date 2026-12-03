@@ -885,7 +885,7 @@ const pickerText = node => [node?.textContent,...(node?.children||[]).map(picker
 
 test('a region-restricted lookup does not hide a complete retained clear playback', async () => {
   for (const mode of ['region', 'security', 'protected', 'incomplete']) {
-    const {h,v,requests}=await recoveryFixture(() => ({ok:false, code:mode==='protected'?'protected':'blocked',
+    const {h,v,requests}=await recoveryFixture(() => ({ok:false, code:mode==='protected'?'protected':mode==='region'?'region-restricted':'blocked',
       data:{resolver:mode==='security'?'BlockedBySecurityPolicy':mode==='protected'?'DrmProtected':'RegionRestricted'}}));
     const video={id:'video',revision:1,role:'video',mimeType:'video/mp4',bufferedComplete:mode!=='incomplete',
       ended:true,timelineAdjusted:false,hasInit:true,initLength:100,retainedBytes:1200,totalAppendedBytes:1200};

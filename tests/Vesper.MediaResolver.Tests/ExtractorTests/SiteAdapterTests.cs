@@ -1512,9 +1512,9 @@ public class SiteAdapterTests
         Assert.Equal(1920, format.Height);
         Assert.Equal(4096, format.FileSize);
         Assert.Equal(playable, format.Url.AbsoluteUri);
-        // Page, the refused mirror and the verified mirror. The site API address is not requested
-        // once a verified representation exists.
-        Assert.Equal(3, handler.Requests.Count);
+        // Page, ranged and ordinary GET of the refused mirror, then the verified mirror.
+        // The site API address is not requested once a verified representation exists.
+        Assert.Equal(4, handler.Requests.Count);
         Assert.Equal(0, handler.Count("/aweme/v1/play/"));
     }
 
@@ -1725,8 +1725,32 @@ public class SiteAdapterTests
         Assert.Equal("https://v16.tiktokcdn.com/video.mp4?signature=abc", Assert.Single(result.Item.Representations).Url.AbsoluteUri);
     }
 
+    [Fact]
+    public async Task TikTok_AmbiguousFirstLayoutDoesNotHideExactSecondLayout()
+    {
+        const string body = """
+        <script id="__UNIVERSAL_DATA_FOR_REHYDRATION__">{"__DEFAULT_SCOPE__":{"webapp.video-detail":{"statusCode":10204,"statusMsg":"unavailable"}}}</script>
+        <script id="__NEXT_DATA__">{"props":{"pageProps":{"statusCode":0,"itemInfo":{"itemStruct":{"id":"7234567890123456789","desc":"Exact video","video":{"duration":9,"playAddr":"https://v16.tiktokcdn.com/video.mp4?signature=abc"}}}}}}</script>
+        """;
+        var result = await Resolve(new FakeHttpHandler().Add(TikTokUrl, body)
+            .AddMedia("https://v16.tiktokcdn.com/video.mp4?signature=abc"), TikTokUrl);
+        Assert.True(result.IsSuccess, result.Error?.Diagnostic);
+        Assert.Equal("Exact video", result.Item!.Title);
+    }
+
+    [Fact]
+    public async Task TikTok_ExplicitRegionRefusalRemainsTerminal()
+    {
+        const string body = """
+        <script id="__UNIVERSAL_DATA_FOR_REHYDRATION__">{"__DEFAULT_SCOPE__":{"webapp.video-detail":{"statusCode":10204,"statusMsg":"Not available in your region"}}}</script>
+        """;
+        var result = await Resolve(new FakeHttpHandler().Add(TikTokUrl, body), TikTokUrl);
+        Assert.Equal(MediaErrorCode.RegionRestricted, result.Error!.Code);
+        Assert.False(result.Error.BrowserMayHelp);
+    }
+
     [Theory]
-    [InlineData(10204, MediaErrorCode.RegionRestricted)]
+    [InlineData(10204, MediaErrorCode.BrowserContextRequired)]
     [InlineData(10222, MediaErrorCode.LoginRequired)]
     [InlineData(10223, MediaErrorCode.LoginRequired)]
     public async Task TikTok_StatusCodesAreTyped(int status, MediaErrorCode expected)

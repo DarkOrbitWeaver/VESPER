@@ -249,12 +249,12 @@ public sealed class SecureHttpClient : IDisposable
     /// Reads at most <paramref name="maxBytes"/> from the start of a file with one ranged GET.
     /// A finite identity response that ignores Range gets the same bounded prefix read.
     /// </summary>
-    internal async Task<(ProbeResult Probe, byte[]? Start)> ProbeWithStartAsync(Uri url, MediaRequestContext? ctx, int maxBytes, CancellationToken ct)
+    internal async Task<(ProbeResult Probe, byte[]? Start)> ProbeWithStartAsync(Uri url, MediaRequestContext? ctx, int maxBytes, CancellationToken ct, bool retryForbidden = true)
     {
         HttpResponseMessage get;
         try
         {
-            get = await SendProbeGetAsync(url, ctx, maxBytes - 1, ct).ConfigureAwait(false);
+            get = await SendProbeGetAsync(url, ctx, maxBytes - 1, ct, retryForbidden).ConfigureAwait(false);
         }
         catch (MediaResolverException ex) when (ex.Error.Code == MediaErrorCode.NetworkFailure)
         {
@@ -446,11 +446,12 @@ public sealed class SecureHttpClient : IDisposable
         return probe;
     }
 
-    private async Task<HttpResponseMessage> SendProbeGetAsync(Uri url, MediaRequestContext? ctx, long end, CancellationToken ct)
+    private async Task<HttpResponseMessage> SendProbeGetAsync(Uri url, MediaRequestContext? ctx, long end, CancellationToken ct, bool retryForbidden = true)
     {
         var response = await SendAsync(HttpMethod.Get, url, ctx, ct,
             req => req.Headers.Range = new RangeHeaderValue(0, end)).ConfigureAwait(false);
-        if (response.StatusCode != HttpStatusCode.BadRequest) return response;
+        if (response.StatusCode != HttpStatusCode.BadRequest &&
+            !(retryForbidden && response.StatusCode == HttpStatusCode.Forbidden)) return response;
 
         // Some origins reject Range but serve an ordinary GET. Callers read headers or a bounded prefix.
         response.Dispose();

@@ -1060,6 +1060,8 @@ public sealed class BrowserBridgeTests
     [InlineData(MediaErrorCode.LoginRequired, "sign-in")]
     [InlineData(MediaErrorCode.AuthorizationRequired, "site-refused")]
     [InlineData(MediaErrorCode.DrmProtected, "protected")]
+    [InlineData(MediaErrorCode.RegionRestricted, "region-restricted")]
+    [InlineData(MediaErrorCode.BlockedBySecurityPolicy, "blocked")]
     [InlineData(MediaErrorCode.UnsupportedManifest, "unsupported")]
     [InlineData(MediaErrorCode.LiveStreamNotSupported, "unsupported")]
     [InlineData(MediaErrorCode.BrowserContextRequired, "browser-context")]

@@ -28,7 +28,8 @@ internal sealed partial class BrowserBridgeHandler
         MediaErrorCode.AuthorizationRequired => "site-refused",
         MediaErrorCode.SourceExpired => "source-expired",
         MediaErrorCode.SourceChanged => "source-changed",
-        MediaErrorCode.BlockedBySecurityPolicy or MediaErrorCode.RegionRestricted => "blocked",
+        MediaErrorCode.BlockedBySecurityPolicy => "blocked",
+        MediaErrorCode.RegionRestricted => "region-restricted",
         MediaErrorCode.NetworkFailure => "network",
         MediaErrorCode.BrowserContextRequired => "browser-context",
         MediaErrorCode.UnsupportedSite or MediaErrorCode.UnsupportedManifest or MediaErrorCode.LiveStreamNotSupported

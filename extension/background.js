@@ -18,10 +18,10 @@ const VERIFY_LIMIT = 5;
 const VERIFY_DEADLINE_MS = 20_000;
 const LOOKUP_HEDGE_MS = 450;
 const LOOKUP_REFUSALS = ['browser-context', 'sign-in', 'site-refused', 'source-changed', 'no-media', 'unavailable', 'source-expired', 'blocked', 'rate-limited', 'network'];
-const SOCIAL_LOOKUP_STOPS = new Set(['site-refused', 'sign-in', 'browser-context', 'blocked', 'protected', 'rate-limited', 'desktop-version-mismatch']);
+const SOCIAL_LOOKUP_STOPS = new Set(['site-refused', 'sign-in', 'browser-context', 'blocked', 'region-restricted', 'protected', 'rate-limited', 'desktop-version-mismatch']);
 const MEDIA_BODY_REFUSALS = ['no-media', 'no-reusable-source', 'source-unavailable', 'browser-context', 'unavailable',
   'site-refused', 'source-changed', 'source-expired', 'sign-in', 'unsupported', 'network', 'timeout'];
-const mediaLookupOutcome = reply => reply?.ok ? 'ok' : [...MEDIA_BODY_REFUSALS, 'protected', 'blocked', 'rate-limited',
+const mediaLookupOutcome = reply => reply?.ok ? 'ok' : [...MEDIA_BODY_REFUSALS, 'protected', 'blocked', 'region-restricted', 'rate-limited',
   'desktop-version-mismatch', 'host-missing', 'app-unavailable', 'host-error'].includes(reply?.code) ? reply.code : 'other';
 const mediaLookupTrace = reply => Number.isInteger(reply?.data?.status)
   ? mediaLookupOutcome(reply) + ':' + reply.data.status : mediaLookupOutcome(reply);
@@ -3018,12 +3018,12 @@ async function playerOptions(message, sender) {
         // adapter. Do not retry policy/protection or uncertain identity failures.
         const exact = wholeRepresentation ? matching : matchedManifest;
         if (!prefetch && exact && Number.isInteger(message.generation) && message.generation > 0
-            && !(serialLookups && SOCIAL_LOOKUP_STOPS.has(reply.code))
+            && !(serialLookups && SOCIAL_LOOKUP_STOPS.has(reply.code) && reply.code !== 'browser-context')
             && ['browser-context', 'sign-in', 'site-refused', 'source-changed', 'no-media', 'unavailable', 'source-unavailable', 'source-expired'].includes(reply.code)) {
           const checked = forCurrentPlayer(await nativeRequest(exactSourceRequest(exact, auth, page.href, title, playbackFingerprints), 20000), exact.url);
           observedOutcomes = [mediaLookupTrace(checked)];
           if (checked.ok && checked.data?.choices?.length) return checkedSourceReply(checked, exact, auth);
-          if (['protected','blocked','rate-limited','desktop-version-mismatch'].includes(checked.code)) return checked;
+          if (['protected','blocked','region-restricted','rate-limited','desktop-version-mismatch'].includes(checked.code)) return checked;
         }
         if (['no-media', 'no-reusable-source', 'unsupported'].includes(reply.code) && !observedOutcomes.length) {
           const declared = workerChoice();
@@ -3127,7 +3127,7 @@ async function playerOptions(message, sender) {
           && !checked.some(result => ['protected', 'blocked', 'rate-limited', 'desktop-version-mismatch'].includes(result.reply?.code))) {
         const reply = await pageLookup();
         await learnLookup(reply);
-        if (!refusal || reply.ok || ['protected', 'blocked', 'rate-limited', 'desktop-version-mismatch'].includes(reply.code)) return reply;
+        if (!refusal || reply.ok || ['protected', 'blocked', 'region-restricted', 'rate-limited', 'desktop-version-mismatch'].includes(reply.code)) return reply;
       }
       if (refusal) return browserFallback(refusal);
     }

@@ -36,7 +36,7 @@ globalThis.VesperPlanner = (() => {
     if (reply?.ok) return hasDiscoveryResult(reply)
       ? { outcome: 'succeeded', stop: false, health: reply.data?.choices?.length ? 'usable' : null }
       : { outcome: 'failed', stop: false, health: null };
-    if (['protected', 'blocked', 'rate-limited', 'desktop-version-mismatch'].includes(code))
+    if (['protected', 'blocked', 'region-restricted', 'rate-limited', 'desktop-version-mismatch'].includes(code))
       return { outcome: 'blocked', stop: true, health: null };
     if (['no-media', 'no-reusable-source', 'source-changed', 'unsupported', 'no-choices'].includes(code))
       return { outcome: 'failed', stop: false, health: 'structural-miss' };

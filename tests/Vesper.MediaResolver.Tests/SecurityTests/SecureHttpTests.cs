@@ -18,6 +18,33 @@ public class SecureHttpTests
         return ex.Error;
     }
 
+    private sealed class RangeRefusingHandler : HttpMessageHandler
+    {
+        public List<string?> Ranges { get; } = [];
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
+        {
+            Ranges.Add(request.Headers.Range?.ToString());
+            var response = new HttpResponseMessage(request.Headers.Range is null ? HttpStatusCode.OK : HttpStatusCode.Forbidden)
+            {
+                RequestMessage = request,
+                Content = new ByteArrayContent(new byte[1024])
+            };
+            response.Content.Headers.ContentType = new MediaTypeHeaderValue("video/mp4");
+            return Task.FromResult(response);
+        }
+    }
+
+    [Fact]
+    public async Task DirectProbeRetriesOrdinaryGetWhenOnlyRangeIsRefused()
+    {
+        var handler = new RangeRefusingHandler();
+        var (probe, prefix) = await Client(handler).ProbeWithStartAsync(new Uri("https://example.test/media.mp4"), null, 64, default);
+        Assert.True(probe.IsSuccess);
+        Assert.Equal(64, prefix!.Length);
+        Assert.Equal(new string?[] { "bytes=0-63", null }, handler.Ranges);
+        Assert.False(probe.AcceptsRanges);
+    }
+
     [Fact]
     public async Task RedirectToPrivateAddress_IsBlockedBeforeAnyRequestIsMade()
     {

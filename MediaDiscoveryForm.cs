@@ -664,6 +664,8 @@ internal sealed class MediaDiscoveryForm : VesperPopupForm
         _attempt = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
         CancellationToken attempt = _attempt.Token;
         SetBusy(true, "Checking available media…");
+        _viewPage.Text = "View original";
+        _viewPage.AccessibleName = "View original page";
         _hasMetadata = false;
         _item = null;
         _collection = null;
@@ -698,6 +700,11 @@ internal sealed class MediaDiscoveryForm : VesperPopupForm
                     ? "Open the page in your browser and check the VESPER picker while the media is playing."
                     : "This page may not expose a downloadable or supported stream.";
                 ShowUnavailable(message, hint);
+                if (result.Error?.BrowserMayHelp == true)
+                {
+                    _viewPage.Text = "Open in browser";
+                    _viewPage.AccessibleName = "Open the original page for browser-assisted media discovery";
+                }
 
             }
         }

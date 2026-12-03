@@ -120,7 +120,7 @@ public sealed class ManifestResolver
             return null;
         try
         {
-            var (probe, bytes) = await _http.ProbeWithStartAsync(map.Url, ctx, 128 * 1024, ct).ConfigureAwait(false);
+            var (probe, bytes) = await _http.ProbeWithStartAsync(map.Url, ctx, 128 * 1024, ct, retryForbidden: false).ConfigureAwait(false);
             if (probe.StatusCode is 401 or 403 or 429 or 451)
                 throw new MediaResolverException(MediaErrors.FromHttpStatus(probe.StatusCode, map.Url));
             byte[]? initialization = InitializationWindow(bytes, map.Range);

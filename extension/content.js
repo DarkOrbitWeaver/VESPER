@@ -2474,7 +2474,8 @@
     const missingFormats = !result?.ok || (!formats?.choices?.length && !formats?.sourceChoices?.length);
     // A desktop page lookup can be region restricted while Chrome already
     // holds the complete clear playback. This does not authorize a new HTTP request.
-    const localOnlyRefusal = result?.code === 'blocked' && result?.data?.resolver === 'RegionRestricted'
+    const localOnlyRefusal = (result?.code === 'region-restricted'
+        || result?.code === 'blocked' && result?.data?.resolver === 'RegionRestricted')
         && current && player.readyState >= 2;
     const weakSources = result?.ok === true && formats?.weakSourceChoices === true
       && formats.sourceChoices?.length > 0 && formats.sourceChoices.every(source=>source.requiresConfirmation === true);
@@ -2535,7 +2536,7 @@
       if (!isCurrentRequest(request)) return;
       lookup.phase = 'choices';
       const message = errorMessage(result, current && player.readyState >= 1);
-      if (!['protected', 'blocked'].includes(result?.code))
+      if (!['protected', 'blocked', 'region-restricted'].includes(result?.code))
         appendRetry(message, () => loadFormats(true), result?.data?.retryAt);
       appendMediaFailureDetails(message, reportMediaFailure('formats', result?.ok ? 'no-choices' : result?.code,
         lookup, { ...result?.data?.mediaFailure, refresh, quick, attemptedBody,
@@ -3494,6 +3495,7 @@
       'browser-context': playbackReady ? 'VESPER couldn’t verify a downloadable stream from this playback.'
         : 'Start playback in Chrome, then try again.',
       blocked: reply?.message || 'VESPER couldn’t access this source.',
+      'region-restricted': 'The site reported a regional restriction for this request.',
       network: 'VESPER couldn’t reach the media source.',
       'resolver-error': 'VESPER couldn’t load the video choices. Try again in a moment.',
       invalid: reply?.message || 'The current media selection is invalid.',
@@ -3620,7 +3622,7 @@
       showContextNotice({ message: 'Browser file accepted by VESPER.' });
     }).catch(error => {
       noteBrowserCopy(copy.caseId, copy.attempt, 'generated-copy', null, error);
-      if (!signal.aborted) showContextNotice({ message: error?.code === 'uncertain-finish'
+      if (!controller.signal.aborted) showContextNotice({ message: error?.code === 'uncertain-finish'
         ? 'Browser copy could not be confirmed. Check VESPER before retrying.'
         : error?.message || 'VESPER couldn’t accept this browser file. Try the original download link.' });
     }).finally(() => { if (generatedCopy === copy) generatedCopy = null; });
