@@ -6,6 +6,11 @@ using System.Text;
 
 namespace Vesper.Engine;
 
+internal sealed class ProtectedSource(string stored) : Lazy<string>(() => ProtectedMediaState.Unprotect(stored) ?? "")
+{
+    internal string Stored { get; } = stored;
+}
+
 /// <summary>
 /// Current-user Windows DPAPI at rest. No new packages, keys, service, prompts or cookie persistence.
 /// Legacy plaintext remains readable. Protected data from another Windows account fails explicitly, never
@@ -17,6 +22,8 @@ internal static class ProtectedMediaState
     private const int MaximumBytes = 48 * 1024 * 1024;
     private sealed record CipherText(string Value);
     private static readonly ConditionalWeakTable<string, CipherText> Cache = new();
+
+    internal static bool IsProtected(string value) => value.StartsWith(Prefix, StringComparison.Ordinal);
 
     internal static string? Protect(string? value)
     {

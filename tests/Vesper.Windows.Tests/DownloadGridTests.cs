@@ -7,6 +7,26 @@ namespace Vesper.Windows.Tests;
 public sealed class DownloadGridTests
 {
     [Fact]
+    public void DormantRowLoadsTheProtectedAddressOnlyForAnAddressSearch()
+    {
+        const string address = "https://downloads.example.test/files/installer.exe?token=private-value";
+        var snapshot = new Vesper.Engine.JobSnapshot
+        {
+            FileName = "installer.exe",
+            State = Vesper.Engine.JobState.Completed,
+            DeferredSource = new(Vesper.Engine.ProtectedMediaState.Protect(address)!)
+        };
+
+        DownloadItem item = DownloadItem.From(snapshot);
+        Assert.True(item.MatchesSearch("installer"));
+        Assert.True(snapshot.SourceNeedsLoading);
+        Assert.True(item.MatchesSearch("downloads.example.test/files"));
+        Assert.False(snapshot.SourceNeedsLoading);
+        Assert.False(item.MatchesSearch("private-value"));
+        Assert.Equal(address, item.SourceUrl);
+    }
+
+    [Fact]
     public void SearchFindsMediaDetailsAndPublicSourceAddressWithoutIndexingQueryTokens()
     {
         DownloadItem item = DownloadItem.From(new Vesper.Engine.JobSnapshot

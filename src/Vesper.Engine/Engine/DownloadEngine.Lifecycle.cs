@@ -497,6 +497,9 @@ public sealed partial class DownloadEngine
 
             foreach (DownloadJob job in _jobs.Values.ToList())
             {
+                // Only validated dormant rows can defer their URL. Their owned paths
+                // were still included in the browser and manifest reconciliation above.
+                if (job.DeferredSource is not null) continue;
                 if (IsCleanupPending(job)) continue;
                 if (job.PendingFinalPath is not null || job.State == JobState.Finalizing
                     || job.PublicationCopyIdentity is not null && job.State != JobState.Completed)

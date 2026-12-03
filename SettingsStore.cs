@@ -9,8 +9,6 @@ namespace VESPER;
 /// </summary>
 internal static class SettingsStore
 {
-    private static readonly JsonSerializerOptions Options = new() { WriteIndented = true, Converters = { new JsonStringEnumConverter() } };
-
     private static string Directory_ => EngineHost.DataDirectory;
 
     /// <summary>Set when the previous settings file could not be read; shown to the user once at startup.</summary>
@@ -29,7 +27,7 @@ internal static class SettingsStore
         if (!File.Exists(path)) return new VesperPreferences();
         try
         {
-            VesperPreferences preferences = JsonSerializer.Deserialize<VesperPreferences>(File.ReadAllText(path), Options)
+            VesperPreferences preferences = JsonSerializer.Deserialize(File.ReadAllText(path), SettingsJson.Default.VesperPreferences)
                 ?? new VesperPreferences();
             if (PathSafety.TryGetFullPath(preferences.DefaultFolder, out string folder, out _))
                 preferences.DefaultFolder = folder;
@@ -64,7 +62,7 @@ internal static class SettingsStore
             preferences.SiteRules = SiteRule.Normalize(preferences.SiteRules);
             using (var stream = new FileStream(temp, FileMode.Create, FileAccess.Write, FileShare.None))
             {
-                JsonSerializer.Serialize(stream, preferences, Options);
+                JsonSerializer.Serialize(stream, preferences, SettingsJson.Default.VesperPreferences);
                 stream.Flush(flushToDisk: true);
             }
             File.Move(temp, path, overwrite: true);
@@ -84,3 +82,7 @@ internal static class SettingsStore
         return backup;
     }
 }
+
+[JsonSourceGenerationOptions(WriteIndented = true, UseStringEnumConverter = true)]
+[JsonSerializable(typeof(VesperPreferences))]
+internal sealed partial class SettingsJson : JsonSerializerContext;

@@ -212,6 +212,7 @@ public partial class Form1 : Form
     private QueueCompletionPrompt? _completionPrompt;
     private bool _unfinishedWorkArrived;
     private string? _lastClipboard;
+    private CancellationTokenSource? _historySearch;
     private DateTime _lastAvailabilityCheck = DateTime.MinValue;
 
     /// <summary>Visual Studio designer entry point. Never starts an engine.</summary>
@@ -228,6 +229,7 @@ public partial class Form1 : Form
         _confirmExitWithDownloads = confirmExitWithDownloads ?? ConfirmExitWithDownloads;
         Disposed += (_, _) =>
         {
+            _historySearch?.Cancel();
             CancelQueueCompletionPrompt();
             _browserHandler?.CloseBrowserActivity();
             SystemEvents.UserPreferenceChanged -= OnUserPreferenceChanged;
@@ -1347,12 +1349,71 @@ public partial class Form1 : Form
 
     private void RefreshList()
     {
+        _historySearch?.Cancel();
+        _historySearch = null;
         string term = _search.Text.Trim();
         IReadOnlyList<DownloadItem> records = GetSortedFilterItems();
         bool emptyInbox = records.Count == 0 && term.Length == 0 && _filter.SelectedText == "Everything";
         _grid.EmptyTitle = emptyInbox ? "No downloads yet" : "No matching downloads";
         _grid.EmptyHint = emptyInbox ? "Add a link or send one from your browser." : "";
-        _grid.SetItems(term.Length == 0 ? records : records.Where(r => r.MatchesSearch(term)).ToList());
+        if (term.Length == 0)
+        {
+            ShowRows(records);
+            return;
+        }
+
+        var matches = new bool[records.Count];
+        var sources = new List<(int Index, JobSnapshot Snapshot)>();
+        for (int i = 0; i < records.Count; i++)
+        {
+            DownloadItem row = records[i];
+            if (row.MatchesSearchFields(term)) matches[i] = true;
+            else if (row.Snapshot is { SourceNeedsLoading: true } deferred) sources.Add((i, deferred));
+            else if (row.Snapshot is { } snapshot) matches[i] = DownloadItem.MatchesSearchAddress(snapshot, term);
+        }
+        if (sources.Count == 0)
+        {
+            ShowRows(records.Where((_, i) => matches[i]).ToList());
+        }
+        else
+        {
+            var search = _historySearch = new CancellationTokenSource();
+            _ = FindHistorySourcesAsync(term, records, matches, sources, search);
+        }
+    }
+
+    private async Task FindHistorySourcesAsync(string term, IReadOnlyList<DownloadItem> records, bool[] matches,
+        List<(int Index, JobSnapshot Snapshot)> sources, CancellationTokenSource search)
+    {
+        try
+        {
+            await Task.Run(() =>
+            {
+                foreach (var (index, snapshot) in sources)
+                {
+                    search.Token.ThrowIfCancellationRequested();
+                    matches[index] = DownloadItem.MatchesSearchAddress(snapshot, term);
+                }
+            }, search.Token);
+            if (!IsDisposed && ReferenceEquals(_historySearch, search) && _search.Text.Trim() == term)
+                ShowRows(records.Where((_, i) => matches[i]).ToList());
+        }
+        catch (OperationCanceledException) when (search.IsCancellationRequested) { }
+        catch (System.Security.Cryptography.CryptographicException ex)
+        {
+            if (!IsDisposed && ReferenceEquals(_historySearch, search))
+                VesperMessageBox.Show(this, ex.Message, "Search downloads", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+        finally
+        {
+            if (ReferenceEquals(_historySearch, search)) _historySearch = null;
+            search.Dispose();
+        }
+    }
+
+    private void ShowRows(IReadOnlyList<DownloadItem> rows)
+    {
+        _grid.SetItems(rows);
         UpdateFooter();
         UpdateSelectedTools();
     }

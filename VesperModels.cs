@@ -30,7 +30,8 @@ internal sealed class DownloadItem
     public string FileType { get; set; } = "File";
     public string Extension { get; set; } = "";
     public string Size { get; set; } = "—";
-    public string SourceUrl { get; set; } = "";
+    private string _sourceUrl = "";
+    public string SourceUrl { get => Snapshot?.SourceUrl ?? _sourceUrl; set => _sourceUrl = value; }
     public string Destination { get; set; } = "";
     public JobStatus Status { get; set; }
     public int? Percent { get; set; }
@@ -40,82 +41,53 @@ internal sealed class DownloadItem
     public string RateCap { get; set; } = "Unlimited";
     public DateTime CreatedUtc { get; private set; } = DateTime.UtcNow;
     public long SizeBytes { get; private set; }
-    private string _searchAddress = "";
-    private SearchFields _indexedSearchFields;
-    private string[] _searchTerms = [];
-    private bool _searchIndexReady;
-
-    private readonly record struct SearchFields(string Name, string Extension, string FileType, JobStatus Status,
-        string? Category, string? Provider, string? MediaId, string? Quality, string? FormatId,
-        string? ContentType, string? Reason, string SearchAddress);
-
-    public static DownloadItem From(JobSnapshot s) => From(s, PublicSearchAddress(s));
-
-    private static DownloadItem From(JobSnapshot s, string searchAddress, bool buildSearchIndex = true)
+    public static DownloadItem From(JobSnapshot s)
     {
         string extension = Path.GetExtension(s.FileName).TrimStart('.').ToUpperInvariant();
-        var item = new DownloadItem
+        return new DownloadItem
         {
             Id = s.Id, Snapshot = s, Name = s.FileName, Extension = extension, FileType = TypeOf(extension, s.MediaQuality, s.ContentType),
             Size = s.TotalBytes is long total ? Formatting.Bytes(total)
                 : s.State == JobState.Completed ? Formatting.Bytes(s.CommittedBytes) : "Unknown",
             SizeBytes = s.TotalBytes ?? s.CommittedBytes,
-            SourceUrl = s.SourceUrl, Destination = s.Destination, Status = Map(s), CreatedUtc = s.CreatedUtc,
+            Destination = s.Destination, Status = Map(s), CreatedUtc = s.CreatedUtc,
             Percent = !s.ShowTransferProgress || s.ProgressBytes == 0 ? null : s.Fraction is double f ? (int)Math.Floor(f * 100) : null,
             Transfer = TransferText(s), Eta = s.FinishingTransfer ? "" : s.Eta is { } eta ? Formatting.Eta(eta)
                 : s.EstimatingEta && !s.WaitingForData ? "Estimating…" : "",
-            Detail = s.Message, RateCap = Formatting.RateLimit(s.SpeedLimitBytes), _searchAddress = searchAddress
+            Detail = s.Message, RateCap = Formatting.RateLimit(s.SpeedLimitBytes)
         };
-        if (buildSearchIndex) item.RefreshSearchIndex();
-        return item;
     }
 
     /// <summary>Refreshes this row in place so the grid keeps its references and only repaints.</summary>
     public void UpdateFrom(JobSnapshot s)
     {
-        string searchAddress = Snapshot is not null && Snapshot.SourceUrl == s.SourceUrl
-            && Snapshot.OriginalPageUrl == s.OriginalPageUrl ? _searchAddress : PublicSearchAddress(s);
-        DownloadItem n = From(s, searchAddress, buildSearchIndex: false);
-        (Snapshot, Name, Extension, FileType, Size, SizeBytes, SourceUrl, Destination, Status, Percent, Transfer, Eta, Detail, RateCap)
-            = (n.Snapshot, n.Name, n.Extension, n.FileType, n.Size, n.SizeBytes, n.SourceUrl, n.Destination, n.Status, n.Percent, n.Transfer, n.Eta, n.Detail, n.RateCap);
-        _searchAddress = n._searchAddress;
-        RefreshSearchIndex();
+        DownloadItem n = From(s);
+        (Snapshot, Name, Extension, FileType, Size, SizeBytes, Destination, Status, Percent, Transfer, Eta, Detail, RateCap)
+            = (n.Snapshot, n.Name, n.Extension, n.FileType, n.Size, n.SizeBytes, n.Destination, n.Status, n.Percent, n.Transfer, n.Eta, n.Detail, n.RateCap);
     }
 
     public bool MatchesSearch(string term)
     {
-        if (string.IsNullOrWhiteSpace(term)) return true;
-        RefreshSearchIndex();
-        foreach (string value in _searchTerms)
-            if (value.Contains(term, StringComparison.OrdinalIgnoreCase)) return true;
-        return false;
+        return MatchesSearchFields(term) || Snapshot is { } snapshot && MatchesSearchAddress(snapshot, term);
     }
 
-    private void RefreshSearchIndex()
+    internal bool MatchesSearchFields(string term)
     {
         JobSnapshot? snapshot = Snapshot;
-        var fields = new SearchFields(Name, Extension, FileType, Status, snapshot?.Category, snapshot?.MediaProvider,
-            snapshot?.MediaId, snapshot?.MediaQuality, snapshot?.MediaFormatId, snapshot?.ContentType,
-            snapshot?.Reason, _searchAddress);
-        if (_searchIndexReady && fields == _indexedSearchFields) return;
-
-        _indexedSearchFields = fields;
-        _searchTerms =
-        [
-            fields.Name, fields.Extension, fields.FileType, fields.Status.ToString(),
-            fields.Category ?? "", fields.Provider ?? "", fields.MediaId ?? "", fields.Quality ?? "",
-            fields.FormatId ?? "", fields.ContentType ?? "", fields.Reason ?? "", fields.SearchAddress
-        ];
-        _searchIndexReady = true;
+        bool Contains(string? value) => value?.Contains(term, StringComparison.OrdinalIgnoreCase) == true;
+        return string.IsNullOrWhiteSpace(term) || Contains(Name) || Contains(Extension) || Contains(FileType)
+            || Contains(Status.ToString()) || Contains(snapshot?.Category) || Contains(snapshot?.MediaProvider)
+            || Contains(snapshot?.MediaId) || Contains(snapshot?.MediaQuality) || Contains(snapshot?.MediaFormatId)
+            || Contains(snapshot?.ContentType) || Contains(snapshot?.Reason);
     }
 
-    private static string PublicSearchAddress(JobSnapshot snapshot)
+    internal static bool MatchesSearchAddress(JobSnapshot snapshot, string term)
     {
         string page = snapshot.OriginalPageUrl ?? snapshot.SourceUrl;
-        if (!Uri.TryCreate(page, UriKind.Absolute, out Uri? uri)) return "";
+        if (!Uri.TryCreate(page, UriKind.Absolute, out Uri? uri)) return false;
 
         // Signed query strings can contain credentials. Search only the public host and path.
-        return uri.Host + uri.AbsolutePath;
+        return (uri.Host + uri.AbsolutePath).Contains(term, StringComparison.OrdinalIgnoreCase);
     }
 
     public void UpdateFromBrowser(string profile, BrowserActiveFile file)
@@ -133,7 +105,6 @@ internal sealed class DownloadItem
         Transfer = file.Managed
             ? file.Length is long expectedLength ? Formatting.Bytes(Math.Min(file.Received, expectedLength)) + " of " + Formatting.Bytes(expectedLength) : Formatting.Bytes(file.Received) + " received"
             : file.Received > 0 ? Formatting.Bytes(file.Received) + " received" : "Waiting for data…";
-        RefreshSearchIndex();
     }
 
     private static JobStatus Map(JobSnapshot s) => s.State switch

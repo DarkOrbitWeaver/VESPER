@@ -101,7 +101,20 @@ public sealed class DownloadJob
     public Guid Id { get; init; } = Guid.NewGuid();
     public JobKind Kind { get; set; }
 
-    public string SourceUrl { get; set; } = "";
+    private string _sourceUrl = "";
+    public string SourceUrl
+    {
+        get => DeferredSource?.Value ?? _sourceUrl;
+        set
+        {
+            _sourceUrl = value;
+            DeferredSource = null;
+            SourceLookup = null;
+        }
+    }
+    internal ProtectedSource? DeferredSource { get; private set; }
+    internal byte[]? SourceLookup { get; set; }
+    internal void DeferSource(string protectedUrl) => DeferredSource = new(protectedUrl);
     /// <summary>Hash of the final HTTP origin and path that supplied the saved bytes.</summary>
     public string? FinalResourceIdentity { get; set; }
     /// <summary>Links this job used before a Replace Link. Newline separated, newest last.</summary>
@@ -212,7 +225,9 @@ public sealed class DownloadJob
     {
         if (saved.Id != Id) throw new InvalidOperationException("Cannot copy a different download's state.");
         Kind = saved.Kind;
-        SourceUrl = saved.SourceUrl;
+        _sourceUrl = saved._sourceUrl;
+        DeferredSource = saved.DeferredSource;
+        SourceLookup = saved.SourceLookup;
         FinalResourceIdentity = saved.FinalResourceIdentity;
         PreviousUrls = saved.PreviousUrls;
         FileName = saved.FileName;

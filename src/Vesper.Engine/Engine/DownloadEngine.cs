@@ -44,7 +44,7 @@ public sealed partial class DownloadEngine : IDisposable
     private bool _wasActive;
     private readonly Dictionary<DuplicateKey, List<DownloadJob>> _duplicateCandidates = [];
 
-    private readonly record struct DuplicateKey(string Url, MediaOutput Output);
+    private readonly record struct DuplicateKey(Guid Source, MediaOutput Output);
     private sealed record PendingRunOutcome(DownloadJob Job, DownloadJob Expected, RunOutcome Outcome, bool Progressed,
         DateTime RetryAt, int Failures);
 
@@ -72,7 +72,7 @@ public sealed partial class DownloadEngine : IDisposable
             _http = http;
             _retry = new RetryPolicy(options.Retry);
             GlobalLimiter.SetRate(options.GlobalLimitBytesPerSecond);
-            foreach (DownloadJob job in store.LoadAll())
+            foreach (DownloadJob job in store.LoadAll(deferHistory: true))
             {
                 if (job.Kind == JobKind.BrowserFile)
                 {
@@ -162,7 +162,8 @@ public sealed partial class DownloadEngine : IDisposable
 
         return new JobSnapshot
         {
-            Id = job.Id, Kind = job.Kind, Output = job.Output, FileName = job.FileName, SourceUrl = job.SourceUrl, Destination = job.DestinationFolder,
+            Id = job.Id, Kind = job.Kind, Output = job.Output, FileName = job.FileName, Destination = job.DestinationFolder,
+            SourceUrl = job.DeferredSource is null ? job.SourceUrl : "", DeferredSource = job.DeferredSource,
             OriginalPageUrl = job.OriginalPageUrl, MediaProvider = job.MediaProvider, MediaId = job.MediaId,
             MediaQuality = job.MediaQuality, MediaFormatId = job.MediaFormatId, MediaThumbnailUrl = job.MediaThumbnailUrl, MediaExpiresAt = job.MediaExpiresAt,
             PartialPath = job.PartialPath, FinalPath = job.FinalPath,
@@ -200,11 +201,16 @@ public sealed partial class DownloadEngine : IDisposable
     private static bool IsDuplicateCandidate(DownloadJob job) =>
         job.Kind is not (JobKind.BrowserFile or JobKind.BrowserStream) && job.State is not (JobState.Completed or JobState.Cancelled);
 
-    private static bool TryGetDuplicateKey(DownloadJob job, out DuplicateKey key)
+    private bool TryGetDuplicateKey(DownloadJob job, out DuplicateKey key)
     {
+        if (job.SourceLookup is { Length: 32 } lookup)
+        {
+            key = new DuplicateKey(new Guid(lookup.AsSpan(0, 16)), job.Output);
+            return true;
+        }
         if (Uri.TryCreate(job.SourceUrl, UriKind.Absolute, out Uri? uri))
         {
-            key = new DuplicateKey(UrlPolicy.Normalize(uri), job.Output);
+            key = new DuplicateKey(_store.SourceKey(UrlPolicy.Normalize(uri)), job.Output);
             return true;
         }
 
@@ -215,11 +221,13 @@ public sealed partial class DownloadEngine : IDisposable
     private bool HasConflictingDownloadLocked(DownloadJob job)
     {
         if (!TryGetDuplicateKey(job, out DuplicateKey key)
-            || !_duplicateCandidates.TryGetValue(key, out List<DownloadJob>? candidates))
+            || !_duplicateCandidates.TryGetValue(key, out List<DownloadJob>? candidates)
+            || !Uri.TryCreate(job.SourceUrl, UriKind.Absolute, out var source))
             return false;
         var request = new AddRequest(job.SourceUrl, Kind: job.Kind, MediaPlanJson: job.MediaPlanJson, Output: job.Output);
+        string normalized = UrlPolicy.Normalize(source);
         return candidates.Any(candidate => candidate.Id != job.Id && IsDuplicateCandidate(candidate)
-            && SameRequestPlan(candidate, request));
+            && MatchesSource(candidate, normalized) && SameRequestPlan(candidate, request));
     }
 
     private void AddDuplicateCandidateLocked(DownloadJob job)
@@ -233,11 +241,18 @@ public sealed partial class DownloadEngine : IDisposable
     private void RemoveDuplicateCandidateLocked(DownloadJob job, string sourceUrl)
     {
         if (!Uri.TryCreate(sourceUrl, UriKind.Absolute, out Uri? uri)) return;
-        var key = new DuplicateKey(UrlPolicy.Normalize(uri), job.Output);
+        RemoveDuplicateCandidateLocked(job, new DuplicateKey(_store.SourceKey(UrlPolicy.Normalize(uri)), job.Output));
+    }
+
+    private void RemoveDuplicateCandidateLocked(DownloadJob job, DuplicateKey key)
+    {
         if (!_duplicateCandidates.TryGetValue(key, out List<DownloadJob>? candidates)) return;
         candidates.Remove(job);
         if (candidates.Count == 0) _duplicateCandidates.Remove(key);
     }
+
+    private static bool MatchesSource(DownloadJob job, string normalized) =>
+        Uri.TryCreate(job.SourceUrl, UriKind.Absolute, out var source) && UrlPolicy.Normalize(source) == normalized;
 
     private void ReconcileDuplicateCandidateLocked(DownloadJob job, bool wasCandidate, string previousSourceUrl)
     {

@@ -7,7 +7,11 @@ public sealed class JobSnapshot
     public JobKind Kind { get; init; }
     public MediaOutput Output { get; init; }
     public string FileName { get; init; } = "";
-    public string SourceUrl { get; init; } = "";
+    private readonly string _sourceUrl = "";
+    public string SourceUrl { get => DeferredSource?.Value ?? _sourceUrl; init => _sourceUrl = value; }
+    internal ProtectedSource? DeferredSource { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    public bool SourceNeedsLoading => DeferredSource is { IsValueCreated: false };
     public string? OriginalPageUrl { get; init; }
     public string? MediaProvider { get; init; }
     public string? MediaId { get; init; }

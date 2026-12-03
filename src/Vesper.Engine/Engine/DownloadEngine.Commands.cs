@@ -254,7 +254,7 @@ public sealed partial class DownloadEngine
                 return new AddResult(AddStatus.AlreadySubmitted, accepted, "This request was already accepted.");
 
             string normalized = UrlPolicy.Normalize(uri);
-            var duplicateKey = new DuplicateKey(normalized, request.Output);
+            var duplicateKey = new DuplicateKey(_store.SourceKey(normalized), request.Output);
             DownloadJob? existing = null;
             if (_duplicateCandidates.TryGetValue(duplicateKey, out List<DownloadJob>? candidates))
             {
@@ -267,7 +267,7 @@ public sealed partial class DownloadEngine
                         continue;
                     }
 
-                    if (existing is null && SameRequestPlan(candidate, request))
+                    if (existing is null && MatchesSource(candidate, normalized) && SameRequestPlan(candidate, request))
                         existing = candidate;
                     i++;
                 }
@@ -680,7 +680,7 @@ public sealed partial class DownloadEngine
     private void RemoveRecordLocked(DownloadJob job)
     {
         _store.Delete(job.Id);
-        RemoveDuplicateCandidateLocked(job, job.SourceUrl);
+        if (IsDuplicateCandidate(job)) RemoveDuplicateCandidateLocked(job, job.SourceUrl);
         _jobs.Remove(job.Id);
         _mediaDeliveryHistory.Forget(job.Id);
         _credentials.Remove(job.Id);
@@ -1039,10 +1039,15 @@ public sealed partial class DownloadEngine
         {
             if (!_jobs.TryGetValue(id, out DownloadJob? job)
                 || idleOnly && (_sessions.ContainsKey(id) || _cancelling.Contains(id) || IsCleanupPending(job) || job.PendingFinalPath is not null)) return;
-            bool wasCandidate = IsDuplicateCandidate(job);
-            string previousSourceUrl = job.SourceUrl;
+            DuplicateKey previousKey = default;
+            bool wasIndexed = IsDuplicateCandidate(job) && TryGetDuplicateKey(job, out previousKey);
             PersistUiMutationLocked(job, mutate);
-            ReconcileDuplicateCandidateLocked(job, wasCandidate, previousSourceUrl);
+            DuplicateKey currentKey = default;
+            bool isIndexed = IsDuplicateCandidate(job) && TryGetDuplicateKey(job, out currentKey);
+            if (wasIndexed && (!isIndexed || currentKey != previousKey))
+                RemoveDuplicateCandidateLocked(job, previousKey);
+            if (isIndexed && (!wasIndexed || currentKey != previousKey))
+                AddDuplicateCandidateLocked(job);
             Changed(job);
         }
         FlushOutbox();

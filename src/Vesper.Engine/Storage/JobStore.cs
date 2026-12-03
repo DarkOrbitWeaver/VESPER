@@ -1,4 +1,5 @@
 using System.Globalization;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 using Microsoft.Data.Sqlite;
@@ -151,6 +152,7 @@ public sealed class JobStore : IDisposable
     private readonly SqliteConnection _db;
     private readonly string _path;
     private readonly object _gate = new();
+    private byte[]? _sourceKey;
     private int _eventsSinceTrim;
     private DevelopmentTraceWriter? _developmentTrace;
     private string? _developmentTracePath => _developmentTrace?.Path;
@@ -402,11 +404,19 @@ public sealed class JobStore : IDisposable
         $"INSERT INTO jobs ({string.Join(',', Columns)}) VALUES ({string.Join(',', Columns.Select(c => "$" + c))}) " +
         $"ON CONFLICT(id) DO UPDATE SET {string.Join(',', Columns.Skip(1).Select(c => $"{c}=excluded.{c}"))};";
 
+    private const string UpsertSourceLookup = """
+        INSERT INTO job_source_lookup(job_id,stamp) VALUES($id,$lookup)
+        ON CONFLICT(job_id) DO UPDATE SET stamp=excluded.stamp WHERE stamp IS NOT excluded.stamp;
+        """;
+
     /// <summary>Durably writes the job and optional browser submission ID together.</summary>
     public void Save(DownloadJob job, string? submissionId = null, Guid? caseId = null, Guid? attemptId = null)
     {
         lock (_gate)
         {
+            string storedSource = job.DeferredSource?.Stored ?? ProtectedMediaState.Protect(job.SourceUrl) ?? "";
+            if (job.DeferredSource is null && MayDeferSource(job) && Uri.TryCreate(job.SourceUrl, UriKind.Absolute, out var source))
+                job.SourceLookup = SourceLookup(job.Id, SourceKey(UrlPolicy.Normalize(source)), storedSource);
             using SqliteTransaction tx = _db.BeginTransaction();
             bool traceTransition = false;
             if (_developmentTracePath is not null)
@@ -423,9 +433,18 @@ public sealed class JobStore : IDisposable
             using SqliteCommand command = _db.CreateCommand();
             command.Transaction = tx;
             command.CommandText = UpsertSql;
-            foreach ((string name, object? value) in Values(job))
+            foreach ((string name, object? value) in Values(job, storedSource))
                 command.Parameters.AddWithValue("$" + name, value ?? DBNull.Value);
             command.ExecuteNonQuery();
+            if (MayDeferSource(job) && job.SourceLookup is { } lookup)
+            {
+                using var cache = _db.CreateCommand();
+                cache.Transaction = tx;
+                cache.CommandText = UpsertSourceLookup;
+                cache.Parameters.AddWithValue("$id", job.Id.ToString("D"));
+                cache.Parameters.AddWithValue("$lookup", lookup);
+                cache.ExecuteNonQuery();
+            }
             if (!string.IsNullOrEmpty(submissionId))
             {
                 using SqliteCommand submitted = _db.CreateCommand();
@@ -503,17 +522,147 @@ public sealed class JobStore : IDisposable
         }
     }
 
-    public IReadOnlyList<DownloadJob> LoadAll()
+    public IReadOnlyList<DownloadJob> LoadAll() => LoadAll(deferHistory: false);
+
+    internal IReadOnlyList<DownloadJob> LoadAll(bool deferHistory)
     {
         lock (_gate)
         {
             using SqliteCommand command = _db.CreateCommand();
-            command.CommandText = $"SELECT {string.Join(',', Columns)} FROM jobs ORDER BY queue_order";
-            using SqliteDataReader reader = command.ExecuteReader();
+            bool hasLookups = deferHistory && SourceLookupExists();
+            command.CommandText = hasLookups
+                ? $"SELECT j.{string.Join(",j.", Columns)},c.stamp FROM jobs j LEFT JOIN job_source_lookup c ON c.job_id=j.id ORDER BY j.queue_order"
+                : $"SELECT {string.Join(',', Columns)} FROM jobs ORDER BY queue_order";
             var jobs = new List<DownloadJob>();
-            while (reader.Read()) jobs.Add(Read(reader));
+            var backfill = new List<(DownloadJob Job, string Stored)>();
+            if (hasLookups) EnsureSourceKey();
+            using (SqliteDataReader reader = command.ExecuteReader())
+            {
+                while (reader.Read())
+                {
+                    DownloadJob job = Read(reader);
+                    string storedSource = reader.GetString(2);
+                    var lookup = hasLookups ? reader.GetValue(Columns.Length) as byte[] : null;
+                    if (lookup is { Length: 32 } && storedSource.Length <= 32_768
+                        && MayDeferSource(job) && ProtectedMediaState.IsProtected(storedSource)
+                        && CryptographicOperations.FixedTimeEquals(lookup, SourceLookup(job.Id, new Guid(lookup.AsSpan(0, 16)), storedSource)))
+                    {
+                        job.DeferSource(storedSource);
+                        job.SourceLookup = lookup;
+                    }
+                    else
+                    {
+                        job.SourceUrl = ProtectedMediaState.Unprotect(storedSource) ?? "";
+                        if (deferHistory && MayDeferSource(job) && ProtectedMediaState.IsProtected(storedSource))
+                            backfill.Add((job, storedSource));
+                    }
+                    jobs.Add(job);
+                }
+            }
+            if (backfill.Count > 0)
+            {
+                EnsureSourceKey();
+                using var tx = _db.BeginTransaction();
+                using var update = _db.CreateCommand();
+                update.Transaction = tx;
+                update.CommandText = UpsertSourceLookup;
+                var id = update.Parameters.Add("$id", SqliteType.Text);
+                var value = update.Parameters.Add("$lookup", SqliteType.Blob);
+                foreach (var (job, stored) in backfill)
+                {
+                    if (!Uri.TryCreate(job.SourceUrl, UriKind.Absolute, out var source)) continue;
+                    job.SourceLookup = SourceLookup(job.Id, SourceKey(UrlPolicy.Normalize(source)), stored);
+                    id.Value = job.Id.ToString("D");
+                    value.Value = job.SourceLookup!;
+                    update.ExecuteNonQuery();
+                }
+                tx.Commit();
+            }
             return jobs;
         }
+    }
+
+    // These rows own no pending publication or browser transfer. A paused transfer with
+    // committed bytes, a recovered partial or media state still goes through eager load.
+    private static bool MayDeferSource(DownloadJob job) =>
+        job.Kind == JobKind.Http && job.BrowserProof is null
+        && job.PendingFinalPath is null && job.PendingConversionBytes is null && job.PublicationCopyIdentity is null
+        && job.OriginalPageUrl is null && job.MediaProvider is null && job.MediaState is null && job.MediaPlanJson is null
+        && !DownloadEngine.IsCleanupPending(job.State, job.Reason)
+        && (job.State is JobState.Completed or JobState.Cancelled
+            || job.State == JobState.Paused && job.Generation == 0 && job.Extents.IsEmpty
+                && job.PartialIdentity is null && job.FinalResourceIdentity is null && job.FinalPath is null
+                && job.NextRetryUtc is null && job.RetryCount == 0);
+
+    internal Guid SourceKey(string normalizedUrl)
+    {
+        EnsureSourceKey();
+        Span<byte> hash = stackalloc byte[32];
+        HMACSHA256.HashData(_sourceKey!, Encoding.UTF8.GetBytes("url\0" + normalizedUrl), hash);
+        return new Guid(hash[..16]);
+    }
+
+    // Authenticate the stored URL and lookup together. An edited row is read by the
+    // existing DPAPI path instead of silently trusting a stale duplicate key.
+    private byte[] SourceLookup(Guid id, Guid fingerprint, string storedSource)
+    {
+        byte[] input = new byte[33 + Encoding.UTF8.GetByteCount(storedSource)];
+        input[0] = 1;
+        id.TryWriteBytes(input.AsSpan(1, 16));
+        fingerprint.TryWriteBytes(input.AsSpan(17, 16));
+        Encoding.UTF8.GetBytes(storedSource, input.AsSpan(33));
+        Span<byte> hash = stackalloc byte[32];
+        HMACSHA256.HashData(_sourceKey!, input, hash);
+        byte[] lookup = new byte[32];
+        fingerprint.TryWriteBytes(lookup.AsSpan(0, 16));
+        hash[..16].CopyTo(lookup.AsSpan(16));
+        return lookup;
+    }
+
+    private void EnsureSourceKey()
+    {
+        if (_sourceKey is not null) return;
+        lock (_gate)
+        {
+            if (_sourceKey is not null) return;
+            using var command = _db.CreateCommand();
+            using var transaction = _db.BeginTransaction();
+            command.Transaction = transaction;
+            // Derived data. Keep the job schema version unchanged so an older preview can reopen it.
+            command.CommandText = """
+                CREATE TABLE IF NOT EXISTS source_lookup_key (id INTEGER PRIMARY KEY CHECK (id = 1), protected_key TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS job_source_lookup (job_id TEXT PRIMARY KEY, stamp BLOB NOT NULL);
+                """;
+            command.ExecuteNonQuery();
+            command.CommandText = "SELECT protected_key FROM source_lookup_key WHERE id=1;";
+            var stored = command.ExecuteScalar() as string;
+            byte[]? key = null;
+            if (stored is not null && (!OperatingSystem.IsWindows() || ProtectedMediaState.IsProtected(stored)))
+            {
+                try { key = Convert.FromBase64String(ProtectedMediaState.Unprotect(stored)!); }
+                catch (FormatException) { }
+                catch (CryptographicException) { }
+            }
+            if (key is not { Length: 32 })
+            {
+                key = RandomNumberGenerator.GetBytes(32);
+                command.CommandText = """
+                    INSERT INTO source_lookup_key VALUES(1,$key)
+                    ON CONFLICT(id) DO UPDATE SET protected_key=excluded.protected_key;
+                    """;
+                command.Parameters.AddWithValue("$key", ProtectedMediaState.Protect(Convert.ToBase64String(key))!);
+                command.ExecuteNonQuery();
+            }
+            transaction.Commit();
+            _sourceKey = key;
+        }
+    }
+
+    private bool SourceLookupExists()
+    {
+        using var command = _db.CreateCommand();
+        command.CommandText = "SELECT 1 FROM sqlite_master WHERE type='table' AND name='job_source_lookup';";
+        return command.ExecuteScalar() is not null;
     }
 
     /// <summary>Removing a job and its browser request claim is one SQLite transaction.</summary>
@@ -521,23 +670,26 @@ public sealed class JobStore : IDisposable
     {
         lock (_gate)
         {
+            bool hasLookups = _sourceKey is not null || SourceLookupExists();
             using SqliteTransaction tx = _db.BeginTransaction();
             using SqliteCommand command = _db.CreateCommand();
             command.Transaction = tx;
             command.Parameters.AddWithValue("$id", id.ToString("D"));
             command.CommandText = "DELETE FROM submissions WHERE job_id=$id;";
             command.ExecuteNonQuery();
-            command.CommandText = "DELETE FROM jobs WHERE id=$id;";
+            command.CommandText = hasLookups
+                ? "DELETE FROM job_source_lookup WHERE job_id=$id; DELETE FROM jobs WHERE id=$id;"
+                : "DELETE FROM jobs WHERE id=$id;";
             command.ExecuteNonQuery();
             tx.Commit();
         }
     }
 
-    private static IEnumerable<(string, object?)> Values(DownloadJob j)
+    private static IEnumerable<(string, object?)> Values(DownloadJob j, string storedSource)
     {
         yield return ("id", j.Id.ToString("D"));
         yield return ("kind", (int)j.Kind);
-        yield return ("source_url", ProtectedMediaState.Protect(j.SourceUrl));
+        yield return ("source_url", storedSource);
         yield return ("previous_urls", ProtectedMediaState.Protect(j.PreviousUrls));
         yield return ("file_name", j.FileName);
         yield return ("name_locked", j.NameLocked ? 1 : 0);
@@ -600,10 +752,10 @@ public sealed class JobStore : IDisposable
 
     private static DownloadJob Read(SqliteDataReader r)
     {
-        string Str(string c) => r.IsDBNull(r.GetOrdinal(c)) ? "" : r.GetString(r.GetOrdinal(c));
-        string? NStr(string c) => r.IsDBNull(r.GetOrdinal(c)) ? null : r.GetString(r.GetOrdinal(c));
-        long Int(string c) => r.IsDBNull(r.GetOrdinal(c)) ? 0 : r.GetInt64(r.GetOrdinal(c));
-        long? NInt(string c) => r.IsDBNull(r.GetOrdinal(c)) ? null : r.GetInt64(r.GetOrdinal(c));
+        string Str(string c) => NStr(c) ?? "";
+        string? NStr(string c) { int i = r.GetOrdinal(c); return r.IsDBNull(i) ? null : r.GetString(i); }
+        long Int(string c) => NInt(c) ?? 0;
+        long? NInt(string c) { int i = r.GetOrdinal(c); return r.IsDBNull(i) ? null : r.GetInt64(i); }
         DateTime? Date(string c) => NStr(c) is { } s ? DateTime.Parse(s, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind).ToUniversalTime() : null;
 
         ExtentSet.TryParse(Str("extents"), out ExtentSet extents);   // an unparsable value yields an empty set: nothing is trusted
@@ -611,7 +763,6 @@ public sealed class JobStore : IDisposable
         {
             Id = Guid.Parse(Str("id")),
             Kind = (JobKind)Int("kind"),
-            SourceUrl = ProtectedMediaState.Unprotect(Str("source_url")) ?? "",
             PreviousUrls = ProtectedMediaState.Unprotect(Str("previous_urls")) ?? "",
             FileName = Str("file_name"),
             NameLocked = Int("name_locked") != 0,
