@@ -276,6 +276,7 @@ function stripSecrets(item) {
 }
 
 async function retryPending(id) {
+  if (typeof id === 'string' && id.startsWith('early-')) return earlyReceiptStatus(id);
   const pending = await readPending();
   const entry = pending[id];
   if (!entry) return { ok: false, code: 'gone', message: 'That request is no longer pending.' };
@@ -3511,11 +3512,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       case 'tab-state': {
         const state = await tabState(message.tabId ?? sender.tab?.id);
         const pending = await changePending();
-        return { ok: true, state, pending: Object.entries(pending).map(([id, p]) => {
+        const receipts = earlyReceipts(await readBrowserRecords()).map(([id, record]) =>
+          ({ id, at: record.at, count: 1, label: 'Unconfirmed file handoff', receipt: true }));
+        return { ok: true, state, pending: [...Object.entries(pending).map(([id, p]) => {
           const first = p.request.items[0];
           const host = VesperPlayerSource.http(first?.url)?.hostname;
           return { id, at: p.at, count: p.request.items.length, label: first?.reviewLabel || host || 'Download request' };
-        }) };
+        }), ...receipts] };
       }
       case 'hello': {
         const reply = await nativeRequest(envelope('hello'), 20000);

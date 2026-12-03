@@ -443,9 +443,11 @@ internal sealed partial class BrowserBridgeHandler(Form1 owner, DownloadEngine e
             return BridgeResponse.Fail(request.Id, "unavailable", "VESPER could not take over this download.");
         if (request.Operation == "abandon") engine.AbandonBrowserTransfer(id);
 
+        bool accepted = false;
         string State()
         {
             JobSnapshot? snapshot = engine.BrowserTransferSnapshot(id);
+            accepted = snapshot is { IsUnacceptedBrowserCapture: false };
             if (snapshot?.State == JobState.Cancelled && engine.BrowserTransferIsRunning(id)) return "stopping";
             string current = BrowserTransferState(snapshot);
             if (request.Operation == "status" && current == "active" && snapshot is { IsUnacceptedBrowserCapture: true })
@@ -476,7 +478,7 @@ internal sealed partial class BrowserBridgeHandler(Form1 owner, DownloadEngine e
             finally { engine.JobChanged -= Changed; engine.JobRemoved -= Removed; }
             state = State();
         }
-        return BridgeResponse.Success(request.Id, data: new { state });
+        return BridgeResponse.Success(request.Id, data: new { state, accepted });
     }
 
     private static string BrowserTransferState(JobSnapshot? snapshot) => snapshot switch

@@ -64,14 +64,14 @@ function recentDownloadFact(map, key) {
 }
 
 const DOWNLOAD_TYPES = ['main_frame', 'sub_frame', 'other'];
+const downloadableMime = type => /^(?:binary\/octet-stream|application\/(?:octet-stream|zip|x-zip-compressed|gzip|x-gzip|x-7z-compressed|x-rar-compressed|vnd\.rar|pdf|force-download|download|x-download|x-msdownload|x-msi|x-msdos-program|vnd\.android\.package-archive|x-iso9660-image|x-apple-diskimage|vnd\.debian\.binary-package|x-rpm|x-tar|x-xz|x-bzip2|zstd))$/.test(type || '');
 chrome.webRequest.onHeadersReceived.addListener(async details => {
   const generation = captureGeneration;
   if (details.incognito || capturePaused === true || typeof details.url !== 'string' || details.url.length > 8192) return;
   const header = name => details.responseHeaders?.find(h => h.name.toLowerCase() === name)?.value;
   const attachment = /^attachment\b/i.test(header('content-disposition') || '');
   const type = mimeType(header('content-type'));
-  if (!attachment && !['application/octet-stream', 'application/zip', 'application/x-zip-compressed',
-    'application/gzip', 'application/x-7z-compressed', 'application/pdf'].includes(type)) return;
+  if (!attachment && !downloadableMime(type)) return;
   if (!await captureCanBegin(generation)) return;
   const earlier = recentDownloadFact(responseFacts, details.url);
   const ambiguous = earlier?.ambiguous || earlier?.documentId && details.documentId
@@ -89,6 +89,13 @@ chrome.webRequest.onHeadersReceived.addListener(async details => {
     identityEncoding: !encoding || encoding.toLowerCase() === 'identity',
     ranges: /\bbytes\b/i.test(header('accept-ranges') || '')
   });
+  // Chrome's download event can precede this callback, and a fast transfer
+  // need not emit a progress delta before completion. Recheck when proof arrives.
+  const browser = recentDownloadFact(chromeStarts, details.url);
+  if (browser && recentDownloadFact(observedDownloads, browser.id)) {
+    const item = await getChromeDownload(browser.id).catch(() => null);
+    if (item) await tryLateCapture(item, generation).catch(() => {});
+  }
 }, { urls: ['http://*/*', 'https://*/*'], types: DOWNLOAD_TYPES }, ['responseHeaders']);
 
 async function logChromeMiss(item, generation, useEarlyFailure = true) {
@@ -106,7 +113,7 @@ async function logChromeMiss(item, generation, useEarlyFailure = true) {
   const received = byteCount(item.bytesReceived);
   const entry = {
     id: item.id, startTime: item.startTime, at: Date.now(), outcome: 'failed',
-    caseId: failure?.caseId || native?.caseId || crypto.randomUUID(),
+    caseId: failure?.caseId || native?.caseId || recentDownloadFact(observedDownloads, item.id)?.caseId || crypto.randomUUID(),
     attempt: failure?.attempt || native?.attempt, job: native?.job,
     reason: failure?.reason || (/^(blob:|data:)/i.test(original) ? 'browser-generated'
       : observed?.method === 'POST' ? 'post' : 'chrome-created'),
@@ -182,13 +189,33 @@ async function armBrowserRecovery() {
     await chrome.alarms.create(RECOVERY_ALARM, { delayInMinutes: 1 });
 }
 
+const earlyReceiptOperations = new Set();
+const earlyReceipts = records => Object.entries(records).filter(([key, record]) =>
+  key === 'early-' + record?.transferId && ['early-accepting', 'early-failed'].includes(record.stage));
+async function unresolvedEarlySource(records, url) {
+  const pending = earlyReceipts(records).filter(([, record]) => record.stage === 'early-accepting');
+  if (!pending.length) return false;
+  const hash = await sourceIdentity(url);
+  return pending.some(([, record]) => hash && hash === record.sourceHash);
+}
 let browserRecordWrites = Promise.resolve();
 function writeBrowserRecord(id, record) {
   const write = browserRecordWrites.then(async () => {
     const records = await readBrowserRecords();
+    if (record?.stage === 'early-accepting' && !records[id]) {
+      const early = earlyReceipts(records);
+      if (early.some(([, entry]) => entry.stage === 'early-accepting' && entry.sourceHash === record.sourceHash)) return false;
+      // Never evict an unresolved acceptance. Only terminal notices can make room.
+      if (early.length >= 32) {
+        const oldest = early.filter(([, entry]) => entry.stage === 'early-failed').sort((a,b) => a[1].at - b[1].at)[0];
+        if (!oldest) return false;
+        delete records[oldest[0]];
+      }
+    }
     if (record) records[id] = record;
     else delete records[id];
     await chrome.storage.local.set({ browserDownloads: records });
+    return true;
   });
   browserRecordWrites = write.catch(() => {});
   return write;
@@ -215,12 +242,48 @@ async function recoverLateCapture(id, record) {
   return true;
 }
 
+async function reconcileEarlyReceipt(key, record) {
+  if (record.stage === 'early-failed') return 'failed';
+  if (earlyReceiptOperations.has(key)) return 'pending';
+  earlyReceiptOperations.add(key);
+  try {
+    const status = await transferCommand(record.transferId, 'status', 5000, record);
+    if (!status?.ok) return 'pending';
+    if (status.data?.accepted === true || ['active', 'complete'].includes(status.data?.state)) {
+      await writeBrowserRecord(key, null);
+      return 'accepted';
+    }
+    // A staged request may still be accepting on the desktop. Its native
+    // approval timeout will settle it. Recovery must not cancel an accepted
+    // job that later failed or needs a new link.
+    if (status.data?.state !== 'failed') return 'pending';
+    await writeBrowserRecord(key, { ...record, stage: 'early-failed' });
+    return 'failed';
+  } catch { return 'pending'; }
+  finally { earlyReceiptOperations.delete(key); }
+}
+
+async function earlyReceiptStatus(key) {
+  const record = (await readBrowserRecords())[key];
+  if (!record || !earlyReceipts({ [key]: record }).length)
+    return { ok: true, message: 'No unresolved request remains. Check VESPER.' };
+  const state = await reconcileEarlyReceipt(key, record);
+  if (state === 'pending') return { ok: false, message: 'Ownership is still unconfirmed. Do not start a second copy.' };
+  if (state === 'failed') await writeBrowserRecord(key, null);
+  return { ok: true, message: state === 'accepted' ? 'VESPER accepted this transfer. Check its current state in VESPER.'
+    : 'The native transfer stopped. Check existing files before retrying from the original page.' };
+}
+
 let recoveringChrome;
 function recoverChromeDownloads() {
   recoveringChrome ??= (async () => {
     const records = await readBrowserRecords();
     let pending = false;
     for (const [key, record] of Object.entries(records)) {
+      if (key === 'early-' + record?.transferId && ['early-accepting', 'early-failed'].includes(record.stage)) {
+        if (await reconcileEarlyReceipt(key, record) === 'pending') pending = true;
+        continue;
+      }
       const id = Number(key);
       if (!Number.isSafeInteger(id) || !record?.transferId) continue;
       if (browserOperations.has(id)) { pending = true; continue; }
@@ -262,7 +325,7 @@ chrome.alarms.onAlarm.addListener(alarm => {
 // Use the actual browser response, not another HEAD/GET probe. A new large
 // attachment may be parked only after native staging reproduces its identity.
 const LATE_CAPTURE_AGE = 15_000;
-const LATE_CAPTURE_BYTES = 1024 * 1024;
+const LATE_CAPTURE_BYTES = 8 * 1024 * 1024;
 function lateCaptureProof(item, parked = false) {
   if (!isSafe(item) || item.byExtensionId || item.state !== 'in_progress'
       || !!item.paused !== parked || parked && item.canResume !== true
@@ -282,14 +345,15 @@ function lateCaptureProof(item, parked = false) {
   // A declined replay leaves the original connection untouched.
   if (recentDownloadFact(chromeStarts, url.href)?.id !== item.id) return null;
   const facts = recentDownloadFact(responseFacts, url.href);
+  const length = byteCount(item.totalBytes) || byteCount(item.fileSize);
   if (!facts || facts.ambiguous || Math.abs(facts.seen - started) > LATE_CAPTURE_AGE
-      || facts.method !== 'GET' || facts.status !== 200 || !facts.attachment || !facts.etag
-      || !facts.identityEncoding || !facts.type || /^(?:text\/html|application\/xhtml\+xml)$/.test(facts.type)
-      || !(facts.length > 0)
-      || item.bytesReceived > Math.min(LATE_CAPTURE_BYTES, Math.floor(facts.length / 16))
-      || facts.length !== (byteCount(item.totalBytes) || byteCount(item.fileSize))) return null;
-  return { url: url.href, original: original.href, proof: { basis: 'etag', etag: facts.etag, length: facts.length,
-    contentType: facts.type, attachment: true, acceptsRanges: facts.ranges } };
+      || facts.method !== 'GET' || facts.status !== 200 || !facts.etag
+      || !facts.identityEncoding || !(facts.attachment || downloadableMime(facts.type))
+      || /^(?:text\/html|application\/xhtml\+xml)$/.test(facts.type || '')
+      || !(length > 0) || facts.length !== undefined && facts.length !== length
+      || item.bytesReceived > Math.min(LATE_CAPTURE_BYTES, Math.floor(length / 8))) return null;
+  return { url: url.href, original: original.href, proof: { basis: 'etag', etag: facts.etag, length,
+    ...(facts.type ? { contentType: facts.type } : {}), attachment: facts.attachment, acceptsRanges: facts.ranges } };
 }
 
 async function tryLateCapture(item, generation, decision) {
@@ -307,13 +371,15 @@ async function tryLateCapture(item, generation, decision) {
     await siteRulesLoaded;
     if (!captureAllowed(generation) || matchesNeverCaptureHost(item)
         || await VesperBrowserPreferences.readDownloadAction() !== 'download') return;
+    const records = await readBrowserRecords();
+    if (await unresolvedEarlySource(records, candidate.original) || await unresolvedEarlySource(records, candidate.url)) return;
     const current = await getChromeDownload(item.id);
     const currentProof = lateCaptureProof(current);
     if (!sameDownload(current, item) || currentProof?.url !== candidate.url
         || currentProof.proof.etag !== candidate.proof.etag
         || currentProof.proof.length !== candidate.proof.length
         || (await readBrowserRecords())[item.id]) return;
-    const correlation = { caseId: diagnosticCaseId(decision?.caseId) || crypto.randomUUID(), attemptId: crypto.randomUUID() };
+    const correlation = { caseId: diagnosticCaseId(decision?.caseId) || seen.caseId || crypto.randomUUID(), attemptId: crypto.randomUUID() };
     const referer = VesperEarlyDownload.referrer(item.referrer, candidate.url);
     const request = envelope('browser-capture', { mode: 'download', browserProof: candidate.proof,
       items: [{ url: candidate.url, originalUrl: candidate.original, ...(referer ? { referer } : {}), userAgent: navigator.userAgent }],
@@ -324,7 +390,14 @@ async function tryLateCapture(item, generation, decision) {
     let finished = false;
     try {
       const staged = await nativeRequest(request, 10000);
-      if (!staged?.ok || staged.results?.[0]?.transferReady !== true) return;
+      if (!staged?.ok || staged.results?.[0]?.transferReady !== true) {
+        void recordAcquisitionEvent('late-stage-refused', item.referrer, candidate.url, {
+          ...correlation, attempt: correlation.attemptId, stage: 'late-handoff', browserId: item.id,
+          reason: staged?.results?.[0]?.transferReason || staged?.code || 'unavailable',
+          elapsedMs: Date.now() - seen.seen
+        }).catch(() => {});
+        return;
+      }
       const stillCurrent = async (parked = false) => {
         const live = await getChromeDownload(item.id);
         const proof = lateCaptureProof(live, parked);
@@ -332,7 +405,13 @@ async function tryLateCapture(item, generation, decision) {
           && proof?.url === candidate.url && proof.proof.etag === candidate.proof.etag
           && proof.proof.length === candidate.proof.length;
       };
-      if (!await stillCurrent()) return;
+      if (!await stillCurrent()) {
+        void recordAcquisitionEvent('late-chrome-progressed', item.referrer, candidate.url, {
+          ...correlation, attempt: correlation.attemptId, stage: 'late-handoff', browserId: item.id,
+          elapsedMs: Date.now() - seen.seen
+        }).catch(() => {});
+        return;
+      }
       record.stage = 'late-parking';
       record.resumeChrome = true;
       await writeBrowserRecord(item.id, record);
@@ -394,9 +473,12 @@ chrome.downloads.onCreated.addListener(async item => {
     if (!await captureCanBegin(generation)) return;
     if (item?.state === 'in_progress' && !item.byExtensionId && !item.incognito)
       rememberDownloadFact(observedDownloads, item.id, { startTime: item.startTime,
+        caseId: recentDownloadFact(earlyFailures, item.url?.split('#', 1)[0])?.caseId
+          || recentDownloadFact(nativeAttempts, item.url?.split('#', 1)[0])?.caseId || crypto.randomUUID(),
         skipLate: !!recentDownloadFact(earlyFailures, item.url?.split('#', 1)[0]) });
-    const decision = await logChromeMiss(item, generation).catch(() => null);
-    await tryLateCapture(item, generation, decision).catch(() => {});
+    // Diagnostics must not consume the brief handoff window.
+    await Promise.all([logChromeMiss(item, generation).catch(() => null),
+      tryLateCapture(item, generation).catch(() => {})]);
     void refreshManagedDownloads();
   } catch {}
 });
@@ -509,8 +591,9 @@ async function earlyDirectDownload(message, sender) {
   if (earlyDirectInFlight.has(key) || earlyDirectInFlight.size >= 8) return fallback('early-busy');
   earlyDirectInFlight.set(key, url);
   const generation = captureGeneration;
-  let transferId, accepting = false;
+  let transferId, receiptKey, accepting = false, receiptSettled = false;
   const accepted = state => {
+    receiptSettled = true;
     rememberDownloadFact(nativeAttempts, url, { caseId, attempt, job: facts.job, state: 'accepted' });
     const chrome = recentDownloadFact(chromeStarts, url);
     if (chrome?.seen >= started && captureAllowed(generation))
@@ -533,6 +616,7 @@ async function earlyDirectDownload(message, sender) {
     try {
       await siteRulesLoaded;
       if (!await captureCanBegin(generation) || matchesNeverCaptureHost({ url, referrer: page.href })) return fallback();
+      if (await unresolvedEarlySource(await readBrowserRecords(), url)) return uncertain;
       // With permission, check the same signed-in representation the click would see.
       // A guest file can look valid while containing different data.
       const archiveTarget = githubArchiveTarget(url);
@@ -686,13 +770,36 @@ async function earlyDirectDownload(message, sender) {
         await transferCommand(transferId, 'abandon', 3000, facts).catch(() => {});
         return fallback(staged.code === 'site-capture-disabled' ? undefined : 'native-declined');
       }
+      // The click has been suppressed. Persist a nonsecret receipt before the
+      // only operation that can grant native ownership.
+      const journalKey = 'early-' + transferId;
+      const sourceHash = await sourceIdentity(url);
+      earlyReceiptOperations.add(journalKey);
+      receiptKey = journalKey;
+      try {
+        await armBrowserRecovery();
+        if (!sourceHash || !await writeBrowserRecord(journalKey, {
+          stage: 'early-accepting', transferId, sourceHash, at: Date.now(),
+          tabId: sender.tab.id, frameId: sender.frameId ?? 0,
+          ...acquisitionCorrelation(facts)
+        })) throw new Error('Receipt unavailable');
+      } catch {
+        await transferCommand(transferId, 'abandon', 3000, facts).catch(() => {});
+        receiptSettled = true;
+        return uncertain;
+      }
+      if (!captureAllowed(generation) || browserOwns()) {
+        await transferCommand(transferId, 'abandon', 3000, facts).catch(() => {});
+        receiptSettled = true;
+        return fallback();
+      }
       accepting = true;
       facts.stage = 'native-accept';
       const acceptStarted = Date.now();
       const result = await transferCommand(transferId, 'accept', 5000, facts);
       facts.acceptMs = Math.max(0, Date.now() - acceptStarted);
       trace?.('native-accept-returned', { native:result.code, state:result.data?.state });
-      if (result.ok && ['active', 'complete'].includes(result.data?.state))
+      if (result.ok && (result.data?.accepted === true || ['active', 'complete'].includes(result.data?.state)))
         return accepted(result.data.state);
     } catch { /* ambiguous acceptance must be reconciled below */ }
     if (!transferId) return fallback('probe-failed');
@@ -704,12 +811,21 @@ async function earlyDirectDownload(message, sender) {
     try {
       const status = await transferCommand(transferId, 'status', 5000, facts);
       trace?.('ownership-reconciled', { native:status.code, state:status.data?.state });
-      if (status.ok && ['active', 'complete'].includes(status.data?.state)) return accepted(status.data.state);
+      if (status.ok && (status.data?.accepted === true || ['active', 'complete'].includes(status.data?.state))) return accepted(status.data.state);
       const stopped = await transferCommand(transferId, 'abandon', 5000, facts);
       if (stopped.ok && stopped.data?.state === 'complete') return accepted('complete');
-      if (stopped.ok && stopped.data?.state === 'failed') return fallback('native-accept-failed');
+      if (stopped.ok && stopped.data?.state === 'failed') {
+        receiptSettled = true;
+        return fallback('native-accept-failed');
+      }
     } catch {}
     void recordFailure('download-failed', 'ownership-uncertain', page.href, url, { ...facts, elapsedMs: Date.now() - started });
     return uncertain;
-  } finally { earlyDirectInFlight.delete(key); }
+  } finally {
+    if (receiptKey) {
+      if (receiptSettled) await writeBrowserRecord(receiptKey, null).catch(() => {});
+      earlyReceiptOperations.delete(receiptKey);
+    }
+    earlyDirectInFlight.delete(key);
+  }
 }

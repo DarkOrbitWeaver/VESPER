@@ -362,6 +362,39 @@ test('a fresh opaque-path GET attachment is staged without a HEAD probe and tran
   } finally { app.stopWorker(); }
 });
 
+test('observed attachments need no MIME header and actual binary downloads need no disposition', async () => {
+  for (const variant of [{contentType: null, attachment: true}, {contentType: 'application/octet-stream', attachment: false},
+    {contentType: 'application/x-rar-compressed', attachment: false}]) {
+    const file = { ...newLargeAttachment(), bytesReceived: 2 * 1024 * 1024 };
+    const app = load({ 'browser-capture': started,
+      'browser-transfer': message => transfer(message.operation === 'accept' ? 'active' : 'failed') },
+      { download: file });
+    try {
+      await app.evaluate('capturePreferencesReady');
+      await observe(app, file, variant);
+      await app.onCreated(file);
+      const proof = app.sent.find(isBrowserSubmission).browserProof;
+      assert.equal(proof.contentType, variant.contentType || undefined);
+      assert.equal(proof.attachment, variant.attachment);
+      assert.deepEqual(app.actions, ['native', 'pause', 'native', 'cancel']);
+    } finally { app.stopWorker(); }
+  }
+});
+
+test('response proof arriving after download creation triggers capture without a progress event', async () => {
+  const file = newLargeAttachment();
+  const app = load({ 'browser-capture': started,
+    'browser-transfer': message => transfer(message.operation === 'accept' ? 'active' : 'failed') },
+    { download: file });
+  try {
+    await app.evaluate('capturePreferencesReady');
+    await app.onCreated(file);
+    assert.deepEqual(app.actions, []);
+    await observe(app, file);
+    assert.deepEqual(app.actions, ['native', 'pause', 'native', 'cancel']);
+  } finally { app.stopWorker(); }
+});
+
 test('late capture refusal and cancellation errors retain the original Chrome transfer', async () => {
   for (const scenario of ['stage-refused', 'accept-refused', 'cancel-refused']) {
     const file = newLargeAttachment();
@@ -390,7 +423,7 @@ test('late capture does not act on old, POST, private, paused or already progres
     if (scenario === 'old') file.startTime = '2026-11-12T01:00:00.000Z';
     if (scenario === 'private') file.incognito = true;
     if (scenario === 'paused') file.paused = true;
-    if (scenario === 'progress') file.bytesReceived = 2 * 1024 * 1024;
+    if (scenario === 'progress') file.bytesReceived = 9 * 1024 * 1024;
     if (scenario === 'downgrade') file.finalUrl = 'http://cdn.example.com/archive.zip';
     if (scenario === 'dangerous') file.danger = 'uncommon';
     const app = load({ 'browser-capture': started, 'browser-transfer': transfer('active') },
@@ -4564,6 +4597,51 @@ test('torrent bridge preserves encoded magnet and remote torrent URLs', async ()
     assert.equal(sent.length,2);
     assert.equal(sent[0].url,magnet);
   } finally { app.stopWorker(); }
+});
+
+test('an uncertain early acceptance retains only a receipt and reconciles after worker restart', async () => {
+  const app = load({ 'browser-capture': started, 'browser-transfer': {ok:false, code:'timeout'} },
+    { earlyFetch: async () => earlyHeaders() });
+  let localData, receiptKey;
+  try {
+    const reply = await app.message({type:'early-download',url:earlyUrl}, earlySender);
+    assert.equal(reply.fallback, false);
+    const [entry] = Object.entries(app.localData.browserDownloads);
+    receiptKey = entry[0];
+    assert.equal(entry[1].stage, 'early-accepting');
+    assert.equal(entry[1].transferId, app.sent.find(isBrowserSubmission).id);
+    assert.equal(entry[1].sourceHash.length, 64);
+    assert.ok(!JSON.stringify(entry).includes(earlyUrl));
+    localData = structuredClone(app.localData);
+  } finally { app.stopWorker(); }
+
+  const restarted = load({'browser-transfer': transfer('active')}, {localData,
+    earlyFetch: async () => { throw new Error('Unexpected replay'); }});
+  try {
+    const repeated = await restarted.message({type:'early-download',url:earlyUrl}, earlySender);
+    assert.equal(repeated.fallback, false);
+    assert.equal(restarted.sent.filter(isBrowserSubmission).length, 0);
+    await restarted.recover();
+    assert.equal(restarted.localData.browserDownloads[receiptKey], undefined);
+    assert.deepEqual(restarted.sent.filter(m=>m.type==='browser-transfer').map(m=>m.operation), ['status']);
+    assert.ok(!restarted.actions.includes('cancel'));
+  } finally { restarted.stopWorker(); }
+});
+
+test('receipt recovery never abandons an accepted job needing attention or a still-staged request', async () => {
+  for (const [state, accepted, retained] of [['failed', true, false], ['staged', false, true], ['failed', false, true]]) {
+    const id = 'receipt-test-123', key = 'early-' + id;
+    const app = load({'browser-transfer': {ok:true, data:{state, accepted}}}, {localData: {
+      browserDownloads: {[key]: {stage:'early-accepting', transferId:id, at:Date.now(), sourceHash:'a'.repeat(64)}}
+    }});
+    try {
+      await app.recover();
+      assert.deepEqual(app.sent.filter(m=>m.type==='browser-transfer').map(m=>m.operation), ['status']);
+      assert.equal(!!app.localData.browserDownloads[key], retained);
+      if (retained) assert.equal(app.localData.browserDownloads[key].stage, state === 'staged' ? 'early-accepting' : 'early-failed');
+      assert.ok(!app.actions.includes('cancel'));
+    } finally { app.stopWorker(); }
+  }
 });
 
 test('two early requests for the same click never send the second download to Chrome', async () => {
