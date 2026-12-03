@@ -52,6 +52,9 @@ public sealed class BrowserDownloadTests
         Assert.True(BridgeProtocol.TryParse(sample, out BridgeRequest request, out string error), error);
         BrowserActiveFile file = Assert.Single(request.Activity!.Files);
         Assert.True(file.Managed);
+        Assert.False(request.Activity!.Explicit);
+        Assert.True(BridgeProtocol.TryParse(sample.Replace("\"profile\":", "\"explicit\":true,\"profile\":"), out var followed, out _));
+        Assert.True(followed.Activity!.Explicit);
         Assert.False(file.CanResume);
         Assert.Equal(new[] { "www.example.com" }, file.Hosts);
         Assert.False(BridgeProtocol.TryParse(sample.Replace("\"hosts\":[\"WWW.EXAMPLE.COM\",\"www.example.com\"]", "\"hosts\":[]"),

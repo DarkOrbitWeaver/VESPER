@@ -577,7 +577,8 @@ public static class BridgeProtocol
             files.Add(new(id, name, received.Value, length, DateTimeOffset.FromUnixTimeMilliseconds(start.Value).UtcDateTime,
                 managed ? false : paused, managed ? false : canResume, hosts, managed));
         }
-        activity = new(profile!, files);
+        bool explicitlyFollowed = root.TryGetProperty("explicit", out var follow) && follow.ValueKind == JsonValueKind.True;
+        activity = new(profile!, files, explicitlyFollowed);
         return true;
     }
 

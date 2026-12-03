@@ -158,6 +158,10 @@ internal sealed partial class BrowserBridgeHandler(Form1 owner, DownloadEngine e
             return BridgeResponse.Fail(request.Id, "chrome-owned", "Chrome-owned downloads stay in Chrome history.");
 
         BrowserActivity activity = request.Activity!;
+        // Older extensions enrolled missed downloads automatically. Never show
+        // those rows; following a Chrome transfer is an explicit user action.
+        if (!activity.Explicit)
+            return BridgeResponse.Fail(request.Id, "chrome-owned", "Chrome downloads stay in Chrome.");
         BrowserActivity allowed = FilterManagedActivity(activity, preferences().SiteRules, out string[] blocked);
         if (request.Operation == "connect")
         {
@@ -184,7 +188,7 @@ internal sealed partial class BrowserBridgeHandler(Form1 owner, DownloadEngine e
             else allowedFiles.Add(file);
         }
         blocked = [.. blockedFiles];
-        return new BrowserActivity(activity.Profile, allowedFiles);
+        return new BrowserActivity(activity.Profile, allowedFiles, activity.Explicit);
     }
 
     private static string? BlockedHost(IReadOnlyList<string> hosts, IEnumerable<SiteRule>? rules)

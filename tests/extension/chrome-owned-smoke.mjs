@@ -509,7 +509,7 @@ async function main() {
       response.end(playerClip);
       return;
     }
-    const raceBodyDelay = { '/race-fast': 0, '/race-during-check': 200, '/race-policy-window': 800, '/race-delayed': 1600 }[request.url];
+    const raceBodyDelay = { '/race-fast': 0, '/race-during-check': 200, '/race-policy-window': 800, '/race-delayed': 3500 }[request.url];
     if (captureRaceTest && Number.isInteger(raceBodyDelay)) {
       const headers = {
         'Content-Type': 'application/octet-stream',
@@ -537,7 +537,10 @@ async function main() {
       response.writeHead(200, {...headers, 'Content-Length': bytes.length});
       response.flushHeaders();
       if (raceBodyDelay === 0) response.end(bytes);
-      else setTimeout(() => response.end(bytes), raceBodyDelay);
+      else if (request.url === '/race-delayed' && browserRequest) {
+        response.write(bytes.subarray(0, 1024));
+        setTimeout(() => { if (!response.destroyed) response.end(bytes.subarray(1024)); }, raceBodyDelay);
+      } else setTimeout(() => { if (!response.destroyed) response.end(bytes); }, raceBodyDelay);
       return;
     }
     if (nativeHostTest && request.url === '/native-redirect') {
@@ -904,34 +907,38 @@ async function main() {
         await browser.send('Page.navigate', { url: 'http://127.0.0.1:' + port + '/race-' + fixture }, tab);
         const file = await waitFor(async () => {
           const matches = await evaluate('Read fixture download', 'chrome.downloads.search({})');
-          return matches.find(candidate => candidate.filename?.endsWith(name) && candidate.state === 'complete');
-        }, 15000, 'Chrome did not save the ' + fixture + ' race fixture.');
+          return matches.find(candidate => candidate.filename?.endsWith(name)
+            && (candidate.state === 'complete' || candidate.error === 'USER_CANCELED'));
+        }, 15000, 'The ' + fixture + ' race fixture did not settle.');
         assert.ok(file.filename.startsWith(downloadFolder), 'The race fixture escaped the isolated test folder.');
-        assert.equal((await readFile(file.filename)).compare(bytes), 0);
+        const taken = file.error === 'USER_CANCELED';
+        if (!taken) assert.equal((await readFile(file.filename)).compare(bytes), 0);
         const readCalls = () => evaluate('Read race calls', `__ownershipSmoke.raceCalls.slice(${before})`);
         const calls = await waitFor(async () => {
           const calls = await readCalls();
           const pending = calls.some(call => call.type === 'browser-capture');
-          return !pending || calls.some(call => call.operation === 'abandon') ? calls : null;
-        }, 5000, 'The extension did not release the simulated transfer for the ' + fixture + ' fixture.');
+          return !pending || calls.some(call => call.operation === (taken ? 'accept' : 'abandon')) ? calls : null;
+        }, 5000, 'The simulated transfer did not settle for ' + fixture);
         const attempted = calls.some(call => call.type === 'browser-capture');
         const reachedAccept = calls.some(call => call.operation === 'accept');
-        captureRace.push({ fixture, attempted, reachedAccept, bytes: file.fileSize });
+        captureRace.push({ fixture, attempted, reachedAccept, taken, bytes: file.fileSize });
         assert.equal(calls.some(call => call.type === 'hello'), false, 'Unsigned capture sent a separate policy request.');
-        assert.equal(attempted || reachedAccept, false, 'VESPER tried to take a Chrome-owned file.');
+        assert.equal(reachedAccept, taken, 'Chrome cancellation must follow native acceptance.');
+        if (fixture === 'delayed') assert.equal(taken, true, 'A new, resumable attachment must be captured.');
         await waitFor(async () => {
           const logs = await evaluate('Read capture decisions', "chrome.storage.session.get('vesperCaptureDecisions')");
           return logs.vesperCaptureDecisions?.some(entry => entry.id === file.id && entry.outcome === 'failed');
         }, 5000, 'The extension did not record the Chrome miss.');
       }
       const createdBefore = await evaluate('Count Chrome download entries', '__ownershipSmoke.created.length');
+      const earlyBefore = await evaluate('Count previous native calls', '__ownershipSmoke.raceCalls.length');
       await clickDownloadLink('/race-delayed', 'vesper-race-delayed.bin');
       const notices = () => browser.send('Runtime.evaluate', { expression:
         "Array.from(document.querySelectorAll('[role=status]')).map(x=>x.textContent)", returnByValue:true }, tab)
         .then(reply=>reply.result.value || []);
       assert.ok((await notices()).includes('Checking download…'), 'The trusted click must show pending feedback before native acceptance.');
       await waitFor(() => evaluate('Find native acceptance',
-        "__ownershipSmoke.raceCalls.some(call => call.operation === 'accept')"), 8000,
+        `__ownershipSmoke.raceCalls.slice(${earlyBefore}).some(call => call.operation === 'accept')`), 8000,
         'The trusted download click was not accepted by the simulated helper.');
       await waitFor(async () => (await notices()).includes('Sent to VESPER'), 5000,
         'Native acceptance must immediately show accepted feedback, without a completion event.');

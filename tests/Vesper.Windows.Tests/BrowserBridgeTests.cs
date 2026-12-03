@@ -859,7 +859,14 @@ public sealed class BrowserBridgeTests
         var file = new BrowserActiveFile("c-demo-profile-7-abc", "leaf.zip", 0, 256,
             DateTimeOffset.FromUnixTimeMilliseconds(1760000000000).UtcDateTime, false, false, ["blocked.example"], true);
         var request = new BridgeRequest("managed-blocked-1", "browser-managed", "ask", null, [],
-            Operation: "connect", Activity: new BrowserActivity("demo-profile", [file]));
+            Operation: "connect", Activity: new BrowserActivity("demo-profile", [file], Explicit: true));
+
+        BridgeResponse legacy = await bridge.HandleAsync(request with
+        {
+            Activity = request.Activity! with { Explicit = false }
+        }, CancellationToken.None);
+        Assert.False(legacy.Ok);
+        Assert.Equal("chrome-owned", legacy.Code);
 
         BridgeResponse reply = await bridge.HandleAsync(request, CancellationToken.None);
 

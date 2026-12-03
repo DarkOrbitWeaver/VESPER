@@ -1,6 +1,7 @@
 'use strict';
 
-const MANAGED_DOWNLOADS_KEY = 'vesperManagedDownloads';
+// Only transfers explicitly added by the user are watched. Old automatic entries are not reused.
+const MANAGED_DOWNLOADS_KEY = 'vesperExplicitManagedDownloads';
 const MAX_MANAGED_DOWNLOADS = 128;
 const manualManagedDownloads = new Set();
 let managedWrites = Promise.resolve();
@@ -79,10 +80,9 @@ function managedProgress(item, profile) {
   };
 }
 
-async function rememberManaged(item, generation, correlation) {
+async function rememberManaged(item, correlation) {
   let added = false;
   await updateManagedItems(items => {
-    if (generation !== undefined && !captureAllowed(generation)) return items;
     const prior = items.find(row => row.id === item.id && sameDownload(row, item));
     if (prior) return items;
     added = true;
@@ -112,7 +112,7 @@ async function listManagedCandidates() {
 function nativeOwnsManagedItem(item, records) {
   const record = records[item.id];
   return browserOperations.has(item.id) || sameDownload(item, record || {})
-    && ['attempted', 'parking', 'parked', 'done'].includes(record.stage);
+    && ['attempted', 'parking', 'parked', 'releasing', 'done', 'late-staging', 'late-parking', 'late-accepting', 'late-cancelling'].includes(record.stage);
 }
 
 async function continueManagedDownload(id, startTime) {
@@ -128,12 +128,12 @@ async function continueManagedDownload(id, startTime) {
     const prior = await logChromeMiss(item, captureGeneration, false).catch(() => null);
     const correlation = { caseId: diagnosticCaseId(prior?.caseId) || crypto.randomUUID(), attemptId: crypto.randomUUID() };
     const reply = await nativeRequest(envelope('browser-managed', {
-      operation: 'connect', profile, files: [managedProgress(item, profile)], ...acquisitionCorrelation(correlation)
+      operation: 'connect', explicit: true, profile, files: [managedProgress(item, profile)], ...acquisitionCorrelation(correlation)
     }), 15000);
     if (!reply?.ok) return reply;
     if (reply.data?.blocked?.includes(managedId(item, profile)))
       return { ok: false, message: 'This site is set to keep downloads in Chrome.' };
-    await rememberManaged(item, undefined, correlation);
+    await rememberManaged(item, correlation);
     void refreshManagedDownloads();
     return { ok: true, message: 'Chrome is still downloading this file. You can follow it in VESPER.' };
   } finally {
@@ -265,23 +265,5 @@ async function refreshManaged() {
   managedWatchHasFiles = files.length > 0;
   const ids = new Set(files.map(file => file.id));
   managedWatchEntries = new Map(entries.map(entry => [managedId(entry, profile), entry]).filter(([id]) => ids.has(id)));
-  managedPort.postMessage(envelope('browser-managed', { operation: 'watch', profile, files }));
-}
-
-async function enrollAutomaticChromeDownload(item, generation, decision) {
-  if (!managesChromeDownloads() || item?.state !== 'in_progress' || !managedCandidate(item)
-      || !await captureCanBegin(generation)) return;
-  await siteRulesLoaded;
-  if (matchesNeverCaptureHost(item)) return;
-  const correlation = {
-    caseId: diagnosticCaseId(decision?.caseId) || crypto.randomUUID(),
-    attemptId: diagnosticCaseId(decision?.attempt) || crypto.randomUUID()
-  };
-  if (await rememberManaged(item, generation, correlation)) {
-    void recordAcquisitionEvent('managed-chrome-enrolled', item.referrer, item.url, {
-      caseId: correlation.caseId, attempt: correlation.attemptId, stage:'chrome-managed',
-      browserId:item.id, bytes:byteCount(item.bytesReceived), total:byteCount(item.totalBytes),
-      reason: decision?.reason || 'chrome-created'
-    }).catch(() => {});
-  }
+  managedPort.postMessage(envelope('browser-managed', { operation: 'watch', explicit: true, profile, files }));
 }

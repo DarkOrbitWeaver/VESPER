@@ -84,4 +84,4 @@ public sealed record BrowserCompletedFile(string Profile, string DownloadId, str
 public sealed record BrowserActiveFile(string Id, string Name, long Received, long? Length, DateTime StartedUtc,
     bool Paused, bool CanResume, IReadOnlyList<string>? Hosts = null, bool Managed = false);
 
-public sealed record BrowserActivity(string Profile, IReadOnlyList<BrowserActiveFile> Files);
+public sealed record BrowserActivity(string Profile, IReadOnlyList<BrowserActiveFile> Files, bool Explicit = false);

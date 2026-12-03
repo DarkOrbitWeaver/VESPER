@@ -155,7 +155,7 @@ function load(nativeReplies = {}, { download, downloadHistory = [], signInPermis
         downloadHistory.push({ id, url, startTime: new Date().toISOString(), state: 'in_progress', byExtensionId: chrome.runtime.id });
         return id;
       },
-      pause: async () => { actions.push('pause'); download.paused = true; },
+      pause: async () => { actions.push('pause'); download.paused = true; download.canResume = true; },
       resume: async () => {
         actions.push('resume');
         if (typeof failDownloadResume === 'function' ? failDownloadResume() : failDownloadResume)
@@ -337,6 +337,136 @@ async function waitFor(condition, message) {
   }
   assert.ok(condition(), message);
 }
+
+const newLargeAttachment = () => ({ ...activeDownload(), startTime: new Date().toISOString(),
+  fileSize: 32 * 1024 * 1024, totalBytes: 32 * 1024 * 1024 });
+
+test('a fresh opaque-path GET attachment is staged without a HEAD probe and transferred to native ownership', async () => {
+  const file = { ...newLargeAttachment(), url: 'https://example.com/opaque/48216' };
+  const app = load({ 'browser-capture': started,
+    'browser-transfer': message => transfer(message.operation === 'accept' ? 'active' : 'failed') },
+    { download: file, activity: true, earlyFetch: async () => { throw new Error('Unexpected probe'); } });
+  try {
+    await app.evaluate('capturePreferencesReady');
+    await observe(app, file, { acceptsRanges: false });
+    await app.onCreated(file);
+    const capture = app.sent.find(isBrowserSubmission);
+    assert.equal(capture.items[0].url, file.url);
+    assert.equal(capture.browserProof.etag, '"version-1"');
+    assert.equal(capture.browserProof.acceptsRanges, false);
+    assert.equal(capture.browserProof.length, file.fileSize);
+    assert.deepEqual(app.actions, ['native', 'pause', 'native', 'cancel']);
+    assert.equal(file.error, 'USER_CANCELED');
+    assert.equal(Object.keys(app.localData.browserDownloads || {}).length, 0);
+    assert.equal(app.ports.length, 0);
+  } finally { app.stopWorker(); }
+});
+
+test('late capture refusal and cancellation errors retain the original Chrome transfer', async () => {
+  for (const scenario of ['stage-refused', 'accept-refused', 'cancel-refused']) {
+    const file = newLargeAttachment();
+    const app = load({
+      'browser-capture': scenario === 'stage-refused' ? { ok: false, code: 'site-refused' } : started,
+      'browser-transfer': message => transfer(message.operation === 'accept' && scenario === 'cancel-refused' ? 'active' : 'failed')
+    }, { download: file, activity: true, failDownloadCancel: scenario === 'cancel-refused' });
+    try {
+      await app.evaluate('capturePreferencesReady');
+      await observe(app, file);
+      await app.onCreated(file);
+      assert.equal(file.state, 'in_progress', scenario);
+      assert.equal(file.paused, false, scenario);
+      assert.equal(app.sent.at(-1).operation, 'abandon', scenario);
+      assert.equal(app.actions.includes('pause'), scenario !== 'stage-refused', scenario);
+      assert.equal(app.actions.includes('resume'), scenario !== 'stage-refused', scenario);
+      assert.equal(Object.keys(app.localData.browserDownloads || {}).length, 0, scenario);
+      assert.equal(app.ports.length, 0, scenario);
+    } finally { app.stopWorker(); }
+  }
+});
+
+test('late capture does not act on old, POST, private, paused or already progressing files', async () => {
+  for (const scenario of ['old', 'post', 'private', 'paused', 'progress', 'downgrade', 'dangerous', 'ambiguous']) {
+    const file = newLargeAttachment();
+    if (scenario === 'old') file.startTime = '2026-11-12T01:00:00.000Z';
+    if (scenario === 'private') file.incognito = true;
+    if (scenario === 'paused') file.paused = true;
+    if (scenario === 'progress') file.bytesReceived = 2 * 1024 * 1024;
+    if (scenario === 'downgrade') file.finalUrl = 'http://cdn.example.com/archive.zip';
+    if (scenario === 'dangerous') file.danger = 'uncommon';
+    const app = load({ 'browser-capture': started, 'browser-transfer': transfer('active') },
+      { download: file, activity: true });
+    try {
+      await app.evaluate('capturePreferencesReady');
+      await observe(app, file, { method: scenario === 'post' ? 'POST' : 'GET' });
+      if (scenario === 'ambiguous') await observe(app, file, { requestId: 'other-request' });
+      await app.onCreated(file);
+      assert.equal(app.sent.filter(isBrowserSubmission).length, 0, scenario);
+      assert.deepEqual(app.actions, [], scenario);
+      assert.equal(app.ports.length, 0, scenario);
+    } finally { app.stopWorker(); }
+  }
+});
+
+test('a verified redirected GET keeps its exact query and leaves a refused replay in Chrome', async () => {
+  for (const scenario of ['accept', 'refuse']) {
+    const file = { ...newLargeAttachment(), url: 'https://example.com/get?id=42',
+      finalUrl: 'https://cdn.example.com/asset?opaque=one-use-or-reusable' };
+    const app = load({ 'browser-capture': scenario === 'accept' ? started : { ok: false, code: 'site-refused' },
+      'browser-transfer': message => transfer(message.operation === 'accept' ? 'active' : 'failed') },
+      { download: file, activity: true });
+    try {
+      await app.evaluate('capturePreferencesReady');
+      await observe(app, file, { acceptsRanges: false });
+      await app.onCreated(file);
+      const capture = app.sent.find(isBrowserSubmission);
+      assert.equal(capture.items[0].url, file.finalUrl);
+      assert.equal(capture.items[0].originalUrl, file.url);
+      assert.equal(app.actions.includes('cancel'), scenario === 'accept');
+      assert.equal(app.actions.includes('pause'), scenario === 'accept');
+      assert.equal(file.state, scenario === 'accept' ? 'interrupted' : 'in_progress');
+    } finally { app.stopWorker(); }
+  }
+});
+
+test('small slow attachments are eligible without requiring a filename extension', async () => {
+  const file = { ...newLargeAttachment(), url: 'https://example.com/export',
+    totalBytes: 65536, fileSize: 65536 };
+  const app = load({ 'browser-capture': started,
+    'browser-transfer': message => transfer(message.operation === 'accept' ? 'active' : 'failed') },
+    { download: file });
+  try {
+    await app.evaluate('capturePreferencesReady');
+    await observe(app, file, { contentType: 'text/csv' });
+    await app.onCreated(file);
+    assert.equal(app.sent.find(isBrowserSubmission).browserProof.length, 65536);
+    assert.deepEqual(app.actions, ['native', 'pause', 'native', 'cancel']);
+  } finally { app.stopWorker(); }
+});
+
+test('late capture recovery abandons a parked native copy before resuming Chrome', async () => {
+  const file = { ...newLargeAttachment(), paused: true, canResume: true };
+  const app = load({ 'browser-transfer': transfer('failed') }, { download: file,
+    localData: { browserDownloads: { [file.id]: { startTime: file.startTime,
+      transferId: 'late-handoff-123', stage: 'late-accepting', resumeChrome: true } } } });
+  try {
+    await app.recover();
+    assert.deepEqual(app.actions, ['native', 'resume']);
+    assert.equal(file.paused, false);
+    assert.equal(Object.keys(app.localData.browserDownloads || {}).length, 0);
+  } finally { app.stopWorker(); }
+});
+
+test('old automatic Chrome monitoring entries are not restored', async () => {
+  const file = newLargeAttachment();
+  const app = load({}, { download: file, activity: true, localData: {
+    vesperManagedDownloads: [{ id: file.id, startTime: file.startTime }]
+  } });
+  try {
+    await app.recover();
+    assert.equal(app.ports.length, 0);
+    assert.deepEqual(app.actions, []);
+  } finally { app.stopWorker(); }
+});
 
 test('a Chrome download is a miss at zero bytes and stays Chrome-owned as bytes arrive', async () => {
   const file = { ...activeDownload(), url: 'https://example.com/exports/private-name?token=secret',
@@ -2903,7 +3033,7 @@ test('a managed watch leaves Chrome-owned download destinations unchanged', asyn
     filename: 'C:\\Downloads\\archive.zip', state: 'in_progress',
     danger: 'safe', startTime: '2026-10-10T08:00:00.000Z', totalBytes: 500,
     bytesReceived: 20, canResume: true };
-  const app = load({}, { download, activity: true });
+  const app = load({}, { download, activity: true, localData: { vesperExplicitManagedDownloads: [{id: download.id, startTime: download.startTime}] } });
   await app.onCreated(download);
   await app.recover();
   const port = app.ports[0];
@@ -2924,7 +3054,7 @@ test('a managed watch leaves Chrome-owned download destinations unchanged', asyn
 
 test('managed Chrome controls require a current safe enrolled item and an explicit desktop command', async () => {
   const download = {...activeDownload(), danger:'safe', canResume:true};
-  const app=load({}, {download,activity:true});
+  const app=load({}, {download,activity:true,localData:{vesperExplicitManagedDownloads:[{id:download.id,startTime:download.startTime}]}});
   try {
     await app.onCreated(download);
     await app.recover();
@@ -2944,7 +3074,7 @@ test('managed Chrome controls require a current safe enrolled item and an explic
   } finally { app.stopWorker(); }
 });
 
-test('a late Chrome response is enrolled without attempting a second download', async () => {
+test('a late Chrome response stays outside VESPER without attempting a second download', async () => {
   const download={...activeDownload(),url:'',finalUrl:'',referrer:''};
   const app=load({}, {download,activity:true});
   try {
@@ -2954,14 +3084,14 @@ test('a late Chrome response is enrolled without attempting a second download', 
     download.finalUrl=download.url;
     await app.onChanged({id:download.id,finalUrl:{current:download.url}});
     await app.recover();
-    assert.equal(app.ports[0].posted[0].files.length,1);
+    assert.equal(app.ports.length,0);
     assert.deepEqual(app.actions,[]);
   } finally {app.stopWorker();}
 });
 
 test('explicit managed cancellation does not erase or restart a Chrome file', async () => {
   const download={...activeDownload(),danger:'safe'};
-  const app=load({}, {download,activity:true});
+  const app=load({}, {download,activity:true,localData:{vesperExplicitManagedDownloads:[{id:download.id,startTime:download.startTime}]}});
   try {
     await app.onCreated(download);
     await app.recover();
@@ -2976,7 +3106,7 @@ test('explicit managed cancellation does not erase or restart a Chrome file', as
 test('Chrome fallback while paused keeps its destination after a managed watch', async () => {
   const download = { ...activeDownload(), url: 'blob:https://example.com/report', filename: 'C:\\Downloads\\report.xlsx' };
   const app = load({}, { download, activity: true, localData: {
-    vesperPaused: true, vesperManagedDownloads: [{ id: download.id, startTime: download.startTime }]
+    vesperPaused: true, vesperExplicitManagedDownloads: [{ id: download.id, startTime: download.startTime }]
   } });
   await app.recover();
   const port = app.ports[0];
@@ -3010,7 +3140,7 @@ test('Continue in VESPER follows a non-resumable transfer without acting on the 
 test('an enrolled Chrome file can finish while the extension worker is asleep', async () => {
   const download = { id: 12, url: 'blob:https://example.com/export', filename: 'D:\\Chosen\\export.zip',
     state: 'in_progress', danger: 'safe', startTime: '2026-10-10T08:00:00.000Z', bytesReceived: 25 };
-  const first = load({}, { download, activity: true });
+  const first = load({}, { download, activity: true, localData: { vesperExplicitManagedDownloads: [{id: download.id, startTime: download.startTime}] } });
   await first.onCreated(download);
   await first.recover();
   first.stopWorker();
