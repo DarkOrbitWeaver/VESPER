@@ -216,7 +216,7 @@ internal sealed class JobRunner(DownloadEngine engine, JobSession session, HttpT
             || proof.FileName is { } name && !SameServedName(HttpFacts.SuggestedFileName(response), name)
             || proof.LastModifiedValue is { } modified && HttpFacts.LastModified(response) != modified
             || response.RequestMessage?.RequestUri is { } final && UrlPolicy.Normalize(final) != UrlPolicy.Normalize(_url))
-            throw Stop(proof.AwaitingConfirmation ? DownloadEngine.BrowserFallbackOutcome
+            throw Stop(proof.AwaitingConfirmation || !proof.IsValid ? DownloadEngine.BrowserFallbackOutcome
                 : RunOutcome.NeedsLink("source-changed", "The accepted download no longer matches its verified response. Supply a fresh link."));
     }
 
