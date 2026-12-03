@@ -218,6 +218,7 @@ public sealed partial class DownloadEngine
 
     public bool AcceptBrowserTransfer(string transferId)
     {
+        bool queued;
         lock (_lock)
         {
             if (BrowserTransferLocked(transferId) is not { BrowserProof: { } proof } job) return false;
@@ -226,16 +227,21 @@ public sealed partial class DownloadEngine
             if (job.State is not (JobState.Queued or JobState.Resolving or JobState.Downloading or JobState.WaitingForRetry
                 or JobState.WaitingForNetwork or JobState.Paused or JobState.Finalizing or JobState.Completed)) return false;
             if (!proof.AwaitingConfirmation) return true;
-            if (job.State != JobState.Downloading || job.Reason != "browser-ready") return false;
+            queued = job.State == JobState.Queued && job.Reason == "browser-queued"
+                && proof.AllowDeferredQueue && job.NextRetryUtc > DateTime.UtcNow;
+            if (!queued && (job.State != JobState.Downloading || job.Reason != "browser-ready")) return false;
             DownloadJob accepted = job.CopyForUpdate();
             accepted.BrowserProof = proof with { AwaitingConfirmation = false };
-            if (accepted.Reason == "browser-ready") { accepted.Reason = ""; accepted.Message = ""; }
+            accepted.Reason = "";
+            accepted.Message = "";
+            accepted.NextRetryUtc = null;
             SaveLocked(accepted);
             job.ApplyPersistedState(accepted);
             Changed(job);
             _sessions.GetValueOrDefault(job.Id)?.BrowserApproval?.TrySetResult();
         }
-        FlushOutbox();
+        if (queued) ScheduleNext();
+        else FlushOutbox();
         return true;
     }
 

@@ -136,6 +136,88 @@ public sealed class BrowserDownloadTests
         }
     }
 
+    [Theory]
+    [InlineData("busy")]
+    [InlineData("schedule")]
+    [InlineData("metered")]
+    [InlineData("queue")]
+    public async Task Verified_early_queue_receipt_survives_restart_and_still_checks_the_download(string scenario)
+    {
+        await using var server = new FaultServer(64 * 1024);
+        await server.StartAsync();
+        TimeOnly now = TimeOnly.FromDateTime(DateTime.Now);
+        using var harness = new Harness(tweak: options =>
+        {
+            if (scenario == "busy") options.MaxConcurrentJobs = 0;
+            if (scenario == "schedule") options.Schedule = new SchedulePolicy(true, now.AddHours(1), now.AddHours(2));
+            if (scenario == "metered")
+            {
+                options.PauseOnMeteredNetwork = true;
+                options.NetworkCostProvider = () => NetworkCostStatus.Metered;
+            }
+        });
+        var proof = new BrowserTransferProof(server.V1.Length, "\"p1\"", "application/octet-stream",
+            Basis: "etag", AllowDeferredQueue: true);
+        AddResult added = harness.Engine.Add(new AddRequest(server.Url("/file"), StartNow: scenario != "queue",
+            RequestId: TransferId + ":0", BrowserProof: proof));
+        Assert.True(added.Ok, added.Message);
+        Assert.True(added.StartDeferred);
+        var staged = harness.Engine.BrowserTransferSnapshot(TransferId)!;
+        Assert.Equal("browser-queued", staged.Reason);
+        Assert.True(staged.IsUnacceptedBrowserCapture);
+        Assert.Equal(0, server.Hits("/file"));
+        // An unaccepted invisible reservation is not affected by Pause all.
+        harness.Engine.PauseAll();
+        Assert.Equal("browser-queued", harness.Engine.BrowserTransferSnapshot(TransferId)!.Reason);
+        Assert.True(await harness.Engine.AcceptBrowserTransferAsync(TransferId));
+        Assert.False(harness.Engine.BrowserTransferSnapshot(TransferId)!.IsUnacceptedBrowserCapture);
+
+        harness.Restart(tweak: options =>
+        {
+            options.MaxConcurrentJobs = 1;
+            options.Schedule = SchedulePolicy.Always;
+            options.PauseOnMeteredNetwork = false;
+        });
+        JobSnapshot done = await harness.WaitForStateAsync(added.JobId, JobState.Completed);
+        Assert.Equal(server.V1, File.ReadAllBytes(done.FinalPath!));
+        Assert.Single(harness.Files());
+    }
+
+    [Fact]
+    public async Task Changed_deferred_response_keeps_the_accepted_job_visible_for_link_recovery()
+    {
+        await using var server = new FaultServer(64 * 1024);
+        await server.StartAsync();
+        using var harness = new Harness(tweak: options => options.MaxConcurrentJobs = 0);
+        var proof = new BrowserTransferProof(server.V1.Length, "\"older\"", "application/octet-stream",
+            Basis: "etag", AllowDeferredQueue: true);
+        AddResult added = harness.Engine.Add(new AddRequest(server.Url("/file"), RequestId: TransferId + ":0", BrowserProof: proof));
+        Assert.True(added.Ok, added.Message);
+        Assert.True(harness.Engine.AcceptBrowserTransfer(TransferId));
+        harness.Engine.Options.MaxConcurrentJobs = 1;
+        harness.Engine.SettingsChanged();
+        JobSnapshot failed = await harness.WaitForStateAsync(added.JobId, JobState.NeedsLink);
+        Assert.Equal("source-changed", failed.Reason);
+        Assert.False(failed.IsUnacceptedBrowserCapture);
+        Assert.Equal(0, failed.CommittedBytes);
+        Assert.Empty(harness.Files());
+    }
+
+    [Fact]
+    public void Deferred_receipts_never_admit_query_tokens_or_credentialed_requests()
+    {
+        using var harness = new Harness(tweak: options => options.MaxConcurrentJobs = 0);
+        var proof = new BrowserTransferProof(100, "\"v1\"", "application/octet-stream", Basis: "etag", AllowDeferredQueue: true);
+        var request = new AddRequest("https://example.com/file.bin", RequestId: TransferId + ":0", BrowserProof: proof);
+        Assert.Equal(AddStatus.Invalid, harness.Engine.Add(request with { Url = request.Url + "?ticket=one-use" }).Status);
+        Assert.Equal(AddStatus.Invalid, harness.Engine.Add(request with { Secrets = new Dictionary<string, string> { ["Cookie"] = "x" } }).Status);
+        var accepted = harness.Engine.Add(request);
+        Assert.True(accepted.Ok);
+        harness.Restart(tweak: options => options.MaxConcurrentJobs = 0);
+        Assert.False(harness.Engine.AcceptBrowserTransfer(TransferId));
+        Assert.Equal(JobState.Cancelled, harness.Engine.BrowserTransferSnapshot(TransferId)!.State);
+    }
+
     [Fact]
     public async Task Matching_response_waits_for_Chrome_before_writing_and_publishes_the_file_once()
     {

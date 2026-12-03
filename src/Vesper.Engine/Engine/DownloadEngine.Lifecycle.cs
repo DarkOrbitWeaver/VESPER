@@ -523,6 +523,7 @@ public sealed partial class DownloadEngine
                     job.State = JobState.Cancelled;
                     job.Reason = BrowserFallbackOutcome.Reason;
                     job.Message = BrowserFallbackOutcome.Message;
+                    job.NextRetryUtc = null;
                     ReconcileDuplicateCandidateLocked(job, wasCandidate, previousSourceUrl);
                     SaveLocked(job);
                     continue;

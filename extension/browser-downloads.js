@@ -79,12 +79,13 @@ chrome.webRequest.onHeadersReceived.addListener(async details => {
     || earlier?.requestId && details.requestId && earlier.requestId !== details.requestId;
   const rawEtag = header('etag')?.trim();
   const etag = /^"[^"\x00-\x20\x7f]{0,254}"$/.test(rawEtag || '') ? rawEtag : undefined;
+  const lastModified = !rawEtag ? strongLastModified(header('last-modified'), header('date')) : undefined;
   const lengthText = header('content-length') || '';
   const encoding = header('content-encoding');
   rememberDownloadFact(responseFacts, details.url, {
     requestId: details.requestId, documentId: details.documentId, ambiguous,
     method: ['GET', 'POST', 'HEAD'].includes(details.method) ? details.method : 'other',
-    status: details.statusCode, type, attachment, etag, strongEtag: !!etag,
+    status: details.statusCode, type, attachment, etag, lastModified, strongEtag: !!etag,
     length: /^\d+$/.test(lengthText) ? byteCount(Number(lengthText)) : undefined,
     identityEncoding: !encoding || encoding.toLowerCase() === 'identity',
     ranges: /\bbytes\b/i.test(header('accept-ranges') || '')
@@ -150,7 +151,7 @@ async function logChromeMiss(item, generation, useEarlyFailure = true) {
       browserId: item.id, chromeStarted: true, state: item.state,
       finalRoute: final, redirected: entry.redirected, query: entry.hasQuery, bytes: received, total: entry.size,
       method: observed?.method, status: observed?.status, mime: observed?.type,
-      attachment: observed?.attachment, ranges: observed?.ranges, proof: observed?.strongEtag ? 'etag' : undefined
+      attachment: observed?.attachment, ranges: observed?.ranges, proof: observed?.strongEtag ? 'etag' : observed?.lastModified ? 'last-modified' : undefined
     });
   }
   return savedEntry;
@@ -347,13 +348,24 @@ function lateCaptureProof(item, parked = false) {
   const facts = recentDownloadFact(responseFacts, url.href);
   const length = byteCount(item.totalBytes) || byteCount(item.fileSize);
   if (!facts || facts.ambiguous || Math.abs(facts.seen - started) > LATE_CAPTURE_AGE
-      || facts.method !== 'GET' || facts.status !== 200 || !facts.etag
+      || facts.method !== 'GET' || facts.status !== 200 || !(facts.etag || facts.lastModified)
       || !facts.identityEncoding || !(facts.attachment || downloadableMime(facts.type))
       || /^(?:text\/html|application\/xhtml\+xml)$/.test(facts.type || '')
       || !(length > 0) || facts.length !== undefined && facts.length !== length
       || item.bytesReceived > Math.min(LATE_CAPTURE_BYTES, Math.floor(length / 8))) return null;
-  return { url: url.href, original: original.href, proof: { basis: 'etag', etag: facts.etag, length,
-    ...(facts.type ? { contentType: facts.type } : {}), attachment: facts.attachment, acceptsRanges: facts.ranges } };
+  return { url: url.href, original: original.href, proof: {
+    ...(facts.etag ? {basis:'etag', etag:facts.etag} : {basis:'last-modified', lastModified:facts.lastModified}),
+    length, ...(facts.type ? { contentType: facts.type } : {}), attachment: facts.attachment, acceptsRanges: facts.ranges } };
+}
+
+function sameLateProof(actual, expected) {
+  return actual?.url === expected.url && actual.original === expected.original
+    && JSON.stringify(actual.proof) === JSON.stringify(expected.proof);
+}
+
+function blocksLateCapture(address) {
+  const failure = recentDownloadFact(earlyFailures, address);
+  return !!failure && !failure.retryAfterResponse;
 }
 
 async function tryLateCapture(item, generation, decision) {
@@ -362,9 +374,9 @@ async function tryLateCapture(item, generation, decision) {
       || browserOperations.has(item.id) || browserOperations.size >= 2) return;
   const candidate = lateCaptureProof(item);
   if (!candidate || [candidate.url, candidate.original].some(address =>
-      recentDownloadFact(nativeAttempts, address) || recentDownloadFact(earlyFailures, address)
+      recentDownloadFact(nativeAttempts, address) || blocksLateCapture(address)
         || [...earlyDirectInFlight.values()].includes(address))) return;
-  if (decision?.reason && decision.reason !== 'chrome-created') { seen.skipLate = true; return; }
+  if (decision?.reason && decision.reason !== 'chrome-created' && !seen.retryAfterResponse) { seen.skipLate = true; return; }
   seen.lateAttempted = true;
 
   const operation = (async () => {
@@ -375,9 +387,7 @@ async function tryLateCapture(item, generation, decision) {
     if (await unresolvedEarlySource(records, candidate.original) || await unresolvedEarlySource(records, candidate.url)) return;
     const current = await getChromeDownload(item.id);
     const currentProof = lateCaptureProof(current);
-    if (!sameDownload(current, item) || currentProof?.url !== candidate.url
-        || currentProof.proof.etag !== candidate.proof.etag
-        || currentProof.proof.length !== candidate.proof.length
+    if (!sameDownload(current, item) || !sameLateProof(currentProof, candidate)
         || (await readBrowserRecords())[item.id]) return;
     const correlation = { caseId: diagnosticCaseId(decision?.caseId) || seen.caseId || crypto.randomUUID(), attemptId: crypto.randomUUID() };
     const referer = VesperEarlyDownload.referrer(item.referrer, candidate.url);
@@ -402,8 +412,7 @@ async function tryLateCapture(item, generation, decision) {
         const live = await getChromeDownload(item.id);
         const proof = lateCaptureProof(live, parked);
         return captureAllowed(generation) && sameDownload(live, item) && !matchesNeverCaptureHost(live)
-          && proof?.url === candidate.url && proof.proof.etag === candidate.proof.etag
-          && proof.proof.length === candidate.proof.length;
+          && sameLateProof(proof, candidate);
       };
       if (!await stillCurrent()) {
         void recordAcquisitionEvent('late-chrome-progressed', item.referrer, candidate.url, {
@@ -475,7 +484,8 @@ chrome.downloads.onCreated.addListener(async item => {
       rememberDownloadFact(observedDownloads, item.id, { startTime: item.startTime,
         caseId: recentDownloadFact(earlyFailures, item.url?.split('#', 1)[0])?.caseId
           || recentDownloadFact(nativeAttempts, item.url?.split('#', 1)[0])?.caseId || crypto.randomUUID(),
-        skipLate: !!recentDownloadFact(earlyFailures, item.url?.split('#', 1)[0]) });
+        retryAfterResponse: !!recentDownloadFact(earlyFailures, item.url?.split('#', 1)[0])?.retryAfterResponse,
+        skipLate: blocksLateCapture(item.url?.split('#', 1)[0]) });
     // Diagnostics must not consume the brief handoff window.
     await Promise.all([logChromeMiss(item, generation).catch(() => null),
       tryLateCapture(item, generation).catch(() => {})]);
@@ -557,7 +567,8 @@ async function earlyDirectDownload(message, sender) {
   const page = VesperPlayerSource.http(sender.url);
   const url = page && VesperEarlyDownload.candidate(message.url, page.href, message.downloadName, message.explicitIntent === true);
   const semanticOnly = !!url && !VesperEarlyDownload.candidate(message.url, page.href, message.downloadName);
-  if (!url || !sender.tab || sender.tab.incognito || !Number.isSafeInteger(sender.tab.id)) return chromeFallback;
+  if (!url || !VesperEarlyDownload.probeEligible(url) || !sender.tab || sender.tab.incognito
+      || !Number.isSafeInteger(sender.tab.id)) return chromeFallback;
   const attempt = crypto.randomUUID(), caseId = crypto.randomUUID();
   const started = Date.now();
   const facts = { caseId, attempt, stage: 'click', named: typeof message.downloadName === 'string', query: url.includes('?') };
@@ -577,7 +588,10 @@ async function earlyDirectDownload(message, sender) {
     if (browserOwns()) { trace?.('chrome-already-owns'); return chromeOwned; }
     trace?.('interception-fallback', { reason:reason || 'policy-or-generation' });
     if (reason && captureAllowed()) {
-      rememberDownloadFact(earlyFailures, url, { reason, attempt, caseId });
+      // A failed HEAD says nothing about a subsequent successful real GET.
+      // Do not retry a failed native stage or a GET that may consume a ticket.
+      const retryAfterResponse = facts.method === 'HEAD' && reason === 'probe-status' && !transferId;
+      rememberDownloadFact(earlyFailures, url, { reason, attempt, caseId, retryAfterResponse });
       if (nativeAttempts.get(url)?.attempt === attempt) nativeAttempts.delete(url);
       void recordFailure('download-failed', reason, page.href, url, { ...facts, elapsedMs: Date.now() - started });
     }
@@ -733,6 +747,9 @@ async function earlyDirectDownload(message, sender) {
         ...(mime ? { contentType: mime } : {}),
         attachment,
         acceptsRanges,
+        ...(facts.method === 'HEAD' && !signedItems && credMode === 'omit' && !address.search
+            && !response.redirected && final.href === url && strongEtag && validLength
+            ? { allowDeferredQueue: true } : {}),
         ...(useGitHubArchive ? { basis: 'github-archive' } : strongEtag ? { etag: strongEtag, basis: 'etag' }
           : lastModified ? { lastModified, basis: 'last-modified' }
           : { basis: 'attachment-length' })

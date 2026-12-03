@@ -320,8 +320,11 @@ const activeDownload = () => ({
 const started = { ok: true, results: [{ status: 'started', transferReady: true }] };
 const transfer = state => ({ ok: true, data: { state } });
 
-function observe(app, file, { method = 'GET', type = 'main_frame', contentType = 'application/zip', attachment = true, acceptsRanges = true, requestId = 'download-request' } = {}) {
-  const headers = { 'Content-Length': String(file.fileSize), ETag: '"version-1"' };
+function observe(app, file, { method = 'GET', type = 'main_frame', contentType = 'application/zip', attachment = true, acceptsRanges = true, requestId = 'download-request', etag = '"version-1"', lastModified, date } = {}) {
+  const headers = { 'Content-Length': String(file.fileSize) };
+  if (etag) headers.ETag = etag;
+  if (lastModified) headers['Last-Modified'] = lastModified;
+  if (date) headers.Date = date;
   if (acceptsRanges) headers['Accept-Ranges'] = 'bytes';
   if (contentType) headers['Content-Type'] = contentType;
   if (attachment) headers['Content-Disposition'] = 'attachment; filename="archive.zip"';
@@ -393,6 +396,37 @@ test('response proof arriving after download creation triggers capture without a
     await observe(app, file);
     assert.deepEqual(app.actions, ['native', 'pause', 'native', 'cancel']);
   } finally { app.stopWorker(); }
+});
+
+test('actual GET proof can recover a refused HEAD without probing again', async () => {
+  const file = {...newLargeAttachment(), url:earlyUrl};
+  let probes=0;
+  const app = load({'browser-capture':started,'browser-transfer':m=>transfer(m.operation==='accept'?'active':'failed')},
+    {download:file,earlyFetch:async address=>{probes++;return {...earlyHeaders(address),status:404};}});
+  try {
+    const reply=await app.message({type:'early-download',url:file.url},earlySender);
+    assert.equal(reply.fallback,true);
+    await observe(app,file);
+    await app.onCreated(file);
+    assert.equal(probes,1);
+    assert.deepEqual(app.actions,['native','pause','native','cancel']);
+  } finally { app.stopWorker(); }
+});
+
+test('observed GET with a strong Last-Modified and exact size needs no ETag',async()=>{
+  const modified='Tue, 03 Nov 2026 10:00:00 GMT';
+  for(const [etag,date,allowed] of [[null,'Tue, 03 Nov 2026 10:02:00 GMT',true],
+    [null,'Tue, 03 Nov 2026 10:00:30 GMT',false],['W/"v1"','Tue, 03 Nov 2026 10:02:00 GMT',false]]){
+    const file=newLargeAttachment();
+    const app=load({'browser-capture':started,'browser-transfer':m=>transfer(m.operation==='accept'?'active':'failed')},{download:file});
+    try{
+      await app.evaluate('capturePreferencesReady');
+      await observe(app,file,{etag,lastModified:modified,date});
+      await app.onCreated(file);
+      assert.equal(app.actions.includes('cancel'),allowed);
+      if(allowed){const proof=app.sent.find(isBrowserSubmission).browserProof;assert.equal(proof.basis,'last-modified');assert.equal(proof.lastModified,modified);}
+    }finally{app.stopWorker();}
+  }
 });
 
 test('late capture refusal and cancellation errors retain the original Chrome transfer', async () => {
@@ -4713,9 +4747,10 @@ test('Microsoft signed ISO tickets retain their query and use the GET contract',
   try {
     const candidate = app.evaluate('VesperEarlyDownload.candidate');
     assert.equal(candidate(url, earlySender.url), url);
-    assert.equal(candidate(url.replace('software.download.prss.microsoft.com', 'example.com'), earlySender.url), null);
-    assert.equal(candidate(url + '&extra=unknown', earlySender.url), null);
-    assert.equal(candidate(url.replace('P1=1796392514','P1=invalid'), earlySender.url), null);
+    assert.equal(app.evaluate('VesperEarlyDownload.probeEligible')(url.replace('software.download.prss.microsoft.com', 'example.com')), false);
+    assert.equal(candidate(url + '&extra=unknown', earlySender.url), url + '&extra=unknown');
+    assert.equal(app.evaluate('VesperEarlyDownload.probeEligible')(url + '&extra=unknown'), false);
+    assert.equal(app.evaluate('VesperEarlyDownload.probeEligible')(url.replace('P1=1796392514','P1=invalid')), false);
     const reply = await app.message({type:'early-download',url}, earlySender);
     assert.equal(reply.ok,true);
     assert.deepEqual(requests, [[url,'GET','bytes=0-0']]);
@@ -4982,7 +5017,8 @@ test('explicit download labels admit arbitrary routes with verified attachment r
       const cand=app.evaluate('VesperEarlyDownload.candidate');
       assert.equal(cand(url,earlySender.url),null);
       assert.equal(cand(url,earlySender.url,null,true),url);
-      assert.equal(cand(url+'&token=opaque',earlySender.url,null,true),null);
+      assert.equal(cand(url+'&token=opaque',earlySender.url,null,true),url+'&token=opaque');
+      assert.equal(app.evaluate('VesperEarlyDownload.probeEligible')(url+'&token=opaque'),false);
       const click=app.evaluate('VesperEarlyDownload.clickCandidate');
       const anchor={tagName:'A',href:url,textContent:'Download file',hasAttribute:()=>false,getAttribute:()=>null};
       const event={isTrusted:true,defaultPrevented:false,cancelable:true,button:0,composedPath:()=>[anchor]};

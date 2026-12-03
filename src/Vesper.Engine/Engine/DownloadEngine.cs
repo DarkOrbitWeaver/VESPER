@@ -475,6 +475,21 @@ public sealed partial class DownloadEngine : IDisposable
         {
             if (_disposed || _crashed) return;
 
+            foreach (DownloadJob job in _jobs.Values.Where(j => j.Reason == "browser-queued"
+                && j.BrowserProof is { AwaitingConfirmation: true } && j.NextRetryUtc <= DateTime.UtcNow).ToArray())
+            {
+                bool wasCandidate = IsDuplicateCandidate(job);
+                string previousSource = job.SourceUrl;
+                PersistUiMutationLocked(job, pending =>
+                {
+                    pending.State = JobState.Cancelled;
+                    pending.Reason = BrowserFallbackOutcome.Reason;
+                    pending.Message = BrowserFallbackOutcome.Message;
+                    pending.NextRetryUtc = null;
+                });
+                ReconcileDuplicateCandidateLocked(job, wasCandidate, previousSource);
+                Changed(job);
+            }
             bool networkCostBlocked = UpdateMeteredNetworkWaitsLocked();
 
             foreach (Guid id in _forced.ToArray())
@@ -508,7 +523,7 @@ public sealed partial class DownloadEngine : IDisposable
     {
         var activePerHost = _sessions.Values.GroupBy(s => s.Host).ToDictionary(g => g.Key, g => g.Count());
         return _jobs.Values
-            .Where(j => j.State == JobState.Queued && !_sessions.ContainsKey(j.Id) && !_cancelling.Contains(j.Id))
+            .Where(j => j.State == JobState.Queued && j.Reason != "browser-queued" && !_sessions.ContainsKey(j.Id) && !_cancelling.Contains(j.Id))
             .Where(j => activePerHost.GetValueOrDefault(HostOf(j)) < Options.MaxJobsPerHost)
             // Highest priority first; then the host with the fewest running jobs (fairness); then queue order.
             .OrderByDescending(j => j.Priority)
@@ -682,7 +697,8 @@ public sealed partial class DownloadEngine : IDisposable
     private void ArmWakeTimer()
     {
         if (_disposed) return;
-        DateTime? next = _jobs.Values.Where(j => j.State is JobState.WaitingForRetry or JobState.WaitingForNetwork && j.NextRetryUtc is not null)
+        DateTime? next = _jobs.Values.Where(j => (j.State is JobState.WaitingForRetry or JobState.WaitingForNetwork
+            || j.State == JobState.Queued && j.Reason == "browser-queued") && j.NextRetryUtc is not null)
             .Select(j => j.NextRetryUtc!.Value).DefaultIfEmpty(DateTime.MaxValue).Min();
         if (next == DateTime.MaxValue) next = null;
         DateTime? pendingRunOutcome = _pendingRunOutcomes.Values.Select(pending => pending.RetryAt)

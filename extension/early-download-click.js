@@ -48,7 +48,7 @@
     }
     if (!canReplayHttp() || document.querySelector('base[target]')) return;
     const chosen = VesperEarlyDownload.clickCandidate(event, location.href);
-    if (!chosen) return;
+    if (!chosen || !VesperEarlyDownload.probeEligible(chosen.url)) return;
     const {anchor, url, explicitIntent} = chosen;
     if (pendingUrl) {
       if (pendingUrl === url) event.preventDefault();
@@ -72,7 +72,7 @@
     try { proposal = JSON.parse(event.detail); } catch { return; }
     if (!proposal || typeof proposal.downloadName !== 'string' || !proposal.downloadName) return;
     const url = VesperEarlyDownload.candidate(proposal.url, location.href, proposal.downloadName);
-    if (!url) return;
+    if (!url || !VesperEarlyDownload.probeEligible(url)) return;
     if (pendingUrl) {
       if (pendingUrl === url) {
         event.preventDefault();

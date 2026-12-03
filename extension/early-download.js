@@ -34,13 +34,21 @@
       let name = '';
       try { name = decodeURIComponent(url.pathname.split('/').at(-1)); } catch { return null; }
       const explicit = explicitName(url, origin, downloadName);
-      if (url.search && [...url.searchParams.keys()].some(key => !queryKeys.has(key.toLowerCase())) && !signedDownload(url)) return null;
+
       if (explicit !== null) return url.href;
       // An explicit download label is independent of the server's route naming.
       // The worker still requires a verified attachment before taking ownership.
       if (explicitIntent === true) return url.href;
       return (file.test(name) || archivePath.test(url.pathname)) && !/[\\/\x00-\x1f\x7f]/.test(name) ? url.href : null;
     } catch { return null; }
+  }
+  // Intent is independent of replay safety. Unknown query tickets keep
+  // the original browser request instead of receiving a speculative probe.
+  function probeEligible(address) {
+    try {
+      const url = new URL(address);
+      return !url.search || [...url.searchParams.keys()].every(key => queryKeys.has(key.toLowerCase())) || signedDownload(url);
+    } catch { return false; }
   }
   function concreteFile(url) {
     try {
@@ -72,5 +80,5 @@
     const url = candidate(anchor.href, page, anchor.getAttribute('download'), explicitIntent);
     return url && { anchor, url, explicitIntent };
   }
-  globalThis.VesperEarlyDownload = Object.freeze({candidate, clickCandidate, explicitName, signedDownload, concreteFile, referrer});
+  globalThis.VesperEarlyDownload = Object.freeze({candidate, clickCandidate, explicitName, signedDownload, concreteFile, referrer, probeEligible});
 })();

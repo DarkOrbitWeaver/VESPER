@@ -165,6 +165,8 @@ public sealed partial class DownloadEngine
             return new AddResult(AddStatus.Invalid, Guid.Empty, "Unsupported job kind.");
         if (request.BrowserProof is { } proof && (request.Kind != JobKind.Http || !proof.IsValid
             || !proof.AwaitingConfirmation || request.Output != MediaOutput.Original || request.RequestId is null
+            || proof.AllowDeferredQueue && (uri.Query.Length != 0 || request.InitiallyPaused
+                || request.Secrets is { Count: > 0 } || request.HostCookies is { Count: > 0 } || request.OriginHeader is not null)
             || proof.UsesGitHubArchive && (request.Secrets is { Count: > 0 } || request.HostCookies is { Count: > 0 }
                 || request.OriginHeader is not null || !proof.MatchesGitHubArchive(uri))))
             return new AddResult(AddStatus.Invalid, Guid.Empty, "Invalid browser handoff.");
@@ -334,6 +336,19 @@ public sealed partial class DownloadEngine
                     ? request.MediaPlanJson : null,
                 TotalBytes = request.PieceMapJson is not null && PieceMap.TryParse(request.PieceMapJson, out PieceMap map, out _) ? map.TotalLength : null
             };
+            // Only an early, unsigned HEAD-verified source may defer the GET.
+            // A live Chrome download must still reproduce its actual response.
+            bool deferred = request.BrowserProof is { AllowDeferredQueue: true }
+                && (!request.StartNow || _sessions.Count(s => !_forced.Contains(s.Key)) >= Options.MaxConcurrentJobs
+                    || _sessions.Values.Count(s => s.Host == HostOf(job)) >= Options.MaxJobsPerHost
+                    || !Options.Schedule.IsOpen(DateTime.Now)
+                    || Options.PauseOnMeteredNetwork && ReadNetworkCostStatus() != NetworkCostStatus.Unmetered);
+            if (deferred)
+            {
+                job.Reason = "browser-queued";
+                job.NextRetryUtc = DateTime.UtcNow.AddSeconds(20);
+                job.TotalBytes = request.BrowserProof!.Length;
+            }
             SaveLocked(job, request.RequestId, request.CaseId, request.AttemptId); // Durably commit before exposing the job in memory.
             _jobs[id] = job;
             AddDuplicateCandidateLocked(job);
@@ -354,7 +369,7 @@ public sealed partial class DownloadEngine
             // Only the explicit "Start now" command may exceed the concurrency limit.
             Changed(job);
             Log(id, "added", UrlPolicy.Redact(job.SourceUrl));
-            return new AddResult(AddStatus.Added, id, "");
+            return new AddResult(AddStatus.Added, id, "", StartDeferred: deferred);
         }
     }
 
@@ -402,7 +417,8 @@ public sealed partial class DownloadEngine
     {
         lock (_lock)
         {
-            if (!_jobs.TryGetValue(id, out DownloadJob? job) || _cancelling.Contains(id) || IsCleanupPending(job)) return;
+            if (!_jobs.TryGetValue(id, out DownloadJob? job) || _cancelling.Contains(id) || IsCleanupPending(job)
+                || job.Reason == "browser-queued" && job.BrowserProof is { AwaitingConfirmation: true }) return;
             if (_sessions.TryGetValue(id, out JobSession? session))
             {
                 if (session.Intent is StopIntent.Cancel or StopIntent.LiveStop or StopIntent.BrowserFallback or StopIntent.Shutdown) return;

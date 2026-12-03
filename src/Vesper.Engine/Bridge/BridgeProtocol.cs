@@ -331,7 +331,9 @@ public static class BridgeProtocol
                         && rangesProp.ValueKind is JsonValueKind.True or JsonValueKind.False ? rangesProp.GetBoolean() : null;
                     browserProof = new BrowserTransferProof(length, Str(proof, "etag"), Str(proof, "contentType"),
                         LastModified: Str(proof, "lastModified"), FileName: Str(proof, "fileName"),
-                        Attachment: attachment, Basis: Str(proof, "basis"), AcceptsRanges: acceptsRanges);
+                        Attachment: attachment, Basis: Str(proof, "basis"), AcceptsRanges: acceptsRanges,
+                        AllowDeferredQueue: type == "browser-capture" && proof.TryGetProperty("allowDeferredQueue", out var defer)
+                            && defer.ValueKind == JsonValueKind.True);
                     if (!browserProof.IsValid)
                     { error = "Invalid browser download proof."; return false; }
                 }

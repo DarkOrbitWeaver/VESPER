@@ -13,7 +13,7 @@ namespace Vesper.Engine;
 /// </summary>
 public sealed record BrowserTransferProof(long? Length, string? ETag, string? ContentType, bool AwaitingConfirmation = true,
     string? LastModified = null, string? FileName = null, bool? Attachment = null, string? Basis = null, bool Adopted = false,
-    string? AdoptionTransferId = null, bool AdoptionReleased = false, bool? AcceptsRanges = null)
+    string? AdoptionTransferId = null, bool AdoptionReleased = false, bool? AcceptsRanges = null, bool AllowDeferredQueue = false)
 {
     internal const long MinimumMetadataLength = 256 * 1024;
 
@@ -56,6 +56,7 @@ public sealed record BrowserTransferProof(long? Length, string? ETag, string? Co
             bool strong = ETag is { Length: > 0 and <= 256 } etag && EntityTagHeaderValue.TryParse(etag, out var tag)
                 && !tag.IsWeak && tag.Tag != "*" && tag.ToString() == etag;
             if (ETag is not null && Basis is null or "etag" && !strong) return false;
+            if (AllowDeferredQueue && (Basis != "etag" || !strong || Length is not > 0)) return false;
             if (ContentType is not null && !(ContentType.Length <= 100 && MediaTypeHeaderValue.TryParse(ContentType, out var type)
                 && type.Parameters.Count == 0 && type.MediaType == ContentType)) return false;
             if (LastModified is not null && LastModifiedValue is null) return false;

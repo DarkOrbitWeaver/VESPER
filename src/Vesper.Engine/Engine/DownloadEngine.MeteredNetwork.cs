@@ -95,7 +95,7 @@ public sealed partial class DownloadEngine
         string reason = status == NetworkCostStatus.Metered ? "metered-network" : "network-cost-unknown";
         string message = MeteredNetworkMessage(status);
         foreach (DownloadJob job in _jobs.Values.Where(job => !_sessions.ContainsKey(job.Id)
-            && !_forced.Contains(job.Id) && !_cancelling.Contains(job.Id)
+            && !_forced.Contains(job.Id) && !_cancelling.Contains(job.Id) && job.Reason != "browser-queued"
             && (job.State == JobState.Queued || job.State == JobState.WaitingForNetwork
                 && (job.Reason is "metered-network" or "network-cost-unknown"))))
         {

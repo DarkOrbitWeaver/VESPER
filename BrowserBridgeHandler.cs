@@ -393,6 +393,7 @@ internal sealed partial class BrowserBridgeHandler(Form1 owner, DownloadEngine e
             if (snapshot.Id != id) return;
             bool transferReady = staged
                 ? snapshot.State == JobState.Downloading && snapshot.Reason == "browser-ready"
+                    || snapshot.State == JobState.Queued && snapshot.Reason == "browser-queued"
                 : snapshot.State == JobState.Completed && !snapshot.FileMissing
                     || snapshot.ProgressBytes > 0 && snapshot.State is (JobState.Downloading or JobState.Verifying or JobState.Finalizing or JobState.Converting);
             if (transferReady) ready.TrySetResult(true);
