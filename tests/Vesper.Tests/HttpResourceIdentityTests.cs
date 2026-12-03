@@ -158,7 +158,7 @@ public sealed class HttpResourceIdentityTests
         byte[] original = Payloads.Make(9 * 1024 * 1024, 41);
         byte[] changed = Payloads.Make(original.Length, 77);
         await using var source = new HttpIdentityFixtureServer();
-        await using var firstCdn = new HttpIdentityFixtureServer(original, slow: true, holdFirstResponse: true);
+        await using var firstCdn = new HttpIdentityFixtureServer(original, holdFirstResponse: true);
         await using var changedCdn = new HttpIdentityFixtureServer(changed);
         await source.StartAsync();
         await firstCdn.StartAsync();
@@ -170,9 +170,11 @@ public sealed class HttpResourceIdentityTests
         await firstCdn.FirstFileResponseStarted.WaitAsync(TimeSpan.FromSeconds(10));
         await harness.WaitAsync(id, job => job.State == JobState.Downloading);
         source.RedirectTarget = changedCdn.Url("/file?signature=changed-secret");
-        firstCdn.ReleaseFirstFileResponse();
-
-        JobSnapshot refused = await harness.WaitForStateAsync(id, JobState.NeedsAttention, 20);
+        // Hold verified progress until a second range exercises the redirect
+        // guard. A timed 9 MiB response can finish before parallelism is useful.
+        JobSnapshot refused;
+        try { refused = await harness.WaitForStateAsync(id, JobState.NeedsAttention, 20); }
+        finally { firstCdn.ReleaseFirstFileResponse(); }
 
         Assert.Equal("redirect", refused.Reason);
         (string? Range, string? IfRange) changedRequest = Assert.Single(changedCdn.RangeRequests);
@@ -572,7 +574,7 @@ public sealed class HttpResourceIdentityTests
             if (_holdFirstResponse && firstResponse)
             {
                 await response.StartAsync(context.RequestAborted);
-                int firstChunk = (int)Math.Min(16 * 1024, length);
+                int firstChunk = (int)Math.Min(128 * 1024, length);
                 await response.Body.WriteAsync(Data.AsMemory((int)start, firstChunk), context.RequestAborted);
                 await response.Body.FlushAsync(context.RequestAborted);
                 sent = firstChunk;

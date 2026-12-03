@@ -70,7 +70,7 @@ test('newer request supersedes older chain without late completion reviving it',
 
 function body() {
   return vm.runInNewContext(src('browser-body.js')+'\nVesperBrowserBody', {
-    crypto:webcrypto, URL, TextEncoder, TextDecoder, btoa, atob, Uint8Array, setTimeout, clearTimeout
+    crypto:webcrypto, URL, TextEncoder, TextDecoder, btoa, atob, Uint8Array, setTimeout, clearTimeout, AbortController
   });
 }
 const bytes = Buffer.alloc(5*1024*1024+127);
@@ -124,9 +124,18 @@ test('worker copy preserves byte identity across exact 206 range boundaries', as
   const run=transfer({ranged:true}); await run.promise; const s=run.stats();
   assert.equal(hash(s.received),hash(bytes));assert(s.requests>1);assert.equal(s.finished,1);
 });
-for(const [name,opts] of [['bad offset',{badAck:true}],['native disconnect',{disconnect:true}],['cancellation',{cancel:true}],['bad range',{ranged:true,brokenRange:true}],['misleading MIME',{badMime:true}],['short body',{shortBody:true}]]){
+for (const [name, opts, expected] of [
+  ['bad offset', {badAck:true}, /Native copy offset mismatch/],
+  ['native disconnect', {disconnect:true}, {code:'host-error'}],
+  ['cancellation', {cancel:true}, {code:'cancelled'}],
+  ['bad range', {ranged:true,brokenRange:true}, /inconsistent media range/],
+  ['misleading MIME', {badMime:true}, {code:'browser-response'}],
+  ['short body', {shortBody:true}, /before the selected media was complete/],
+]) {
   test('worker copy does not publish: '+name, async()=>{
-    const run=transfer(opts); await assert.rejects(run.promise);assert.equal(run.stats().finished,0);
+    const run=transfer(opts);
+    await assert.rejects(run.promise, expected);
+    assert.equal(run.stats().finished,0);
   });
 }
 test('lost finish reply stays uncertain, not a fabricated failure or duplicate submission',async()=>{

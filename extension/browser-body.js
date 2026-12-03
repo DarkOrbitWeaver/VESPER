@@ -654,16 +654,26 @@ globalThis.VesperBrowserBody = (() => {
       throw error;
     }
 
-    let native, reader, sent = 0, finishing = false;
+    let native, reader, sent = 0, finishing = false, closed = false;
     const pending = new Map(), unanswered = [];
+    const rangeAbort = new AbortController();
+    const connectionError = () => Object.assign(new Error(signal.aborted
+      ? 'Browser copy cancelled.' : 'The native VESPER connection closed.'),
+      { code: signal.aborted ? 'cancelled' : 'host-error' });
     const close = () => {
-      for (const call of pending.values()) call.reject(Object.assign(new Error('The native VESPER connection closed.'),
-        {code:signal.aborted?'cancelled':'host-error'}));
+      if (closed) return;
+      closed = true;
+      // No native request need be pending while read() or the next range's
+      // headers stall. Stop both, rather than waiting for the page timeout.
+      rangeAbort.abort();
+      if (reader) void reader.cancel().catch(() => {});
+      else void response.body?.cancel().catch(() => {});
+      for (const call of pending.values()) call.reject(connectionError());
       pending.clear();
       try { native?.disconnect(); } catch {}
     };
     const sendNative = (operation, payload = {}) => new Promise((resolve, reject) => {
-      if (signal.aborted) return reject(new Error('Browser copy cancelled.'));
+      if (signal.aborted || closed) return reject(connectionError());
       const id = makeId();
       pending.set(id, { resolve, reject });
       try { native.postMessage({ v: PROTOCOL, id, type: 'browser-body', transferId, operation, session: true, ...(operation === 'append' ? {} : correlationFields(correlation)), ...payload }); }
@@ -728,6 +738,7 @@ globalThis.VesperBrowserBody = (() => {
       let parts = 1;
       while (!signal.aborted) {
         const { done, value } = await reader.read();
+        if (closed) throw connectionError();
         if (done) {
           if (!part) break;
           if (sent + used !== part.end) throw new Error('The browser range ended before its declared length.');
@@ -736,7 +747,8 @@ globalThis.VesperBrowserBody = (() => {
           const offset = part.end;
           reader.releaseLock();
           reader = null;
-          response = await fetcher(url, { ...fetchOptions, headers: { ...headers, Range: `bytes=${offset}-` } });
+          response = await fetcher(url, { ...fetchOptions, signal: rangeAbort.signal,
+            headers: { ...headers, Range: `bytes=${offset}-` } });
           part = verifiedHttpPart(response, proof, offset);
           reader = response.body.getReader();
           continue;
@@ -763,6 +775,7 @@ globalThis.VesperBrowserBody = (() => {
       return done;
     } catch (error) {
       if (finishing && error.code !== 'invalid-media') throw uncertainFinish();
+      if (closed) throw connectionError();
       throw error;
     } finally {
       for (const call of unanswered) call.catch(() => {});
