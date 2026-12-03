@@ -39,6 +39,9 @@
   const bufferRing = [];
   const retainedMseOrder = [];
   let totalRetainedBytes = 0;
+  // The isolated extension supplies this policy. Until it has loaded, keep
+  // only cheap attribution, never copied playback bytes.
+  let retentionEnabled = false;
   let pendingDigests = 0;
   const postRecords = new Map();
   const postSource = globalThis.VesperPlayerSource;
@@ -742,6 +745,16 @@
     track.awaitingEmpty = false;
   }
 
+  document.addEventListener('vesper-retention-policy', event => {
+    if (typeof event.detail !== 'boolean' || retentionEnabled === event.detail) return;
+    retentionEnabled = event.detail;
+    if (!retentionEnabled) {
+      for (const track of retainedMseOrder) if (!track.evicted) discardTrack(track);
+      retainedMseOrder.length = 0;
+    }
+  });
+  if (typeof Event === 'function') document.dispatchEvent?.(new Event('vesper-retention-policy-request'));
+
   function retainTrack(track) {
     const previous = retainedMseOrder.indexOf(track);
     if (previous >= 0) retainedMseOrder.splice(previous, 1);
@@ -1096,6 +1109,10 @@
       const res = apply(original, this, [data, ...rest]);
       try {
         if (!track) return res;
+        if (!retentionEnabled) {
+          if (!track.evicted) discardTrack(track);
+          return res;
+        }
         // Even an equal-length replacement invalidates an open export snapshot.
         track.revision++;
         const rawBytes = ArrayBuffer.isView(data)
@@ -1361,6 +1378,7 @@
 
   // Export buffered MSE track chunks on demand (chunked by index so DOM attribute stays < 768 KiB)
   document.addEventListener('vesper-mse-export-request', event => {
+    if (!retentionEnabled) return;
     const player = event.composedPath?.()[0] || event.target;
     if (!(player instanceof HTMLMediaElement) || player.mediaKeys) return;
     try {

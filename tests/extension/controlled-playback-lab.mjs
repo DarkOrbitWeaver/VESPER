@@ -49,8 +49,9 @@ const temp=await mkdtemp(join(tmpdir(),'vesper-controlled-'));let child,ws,brows
 try{
   const ext=join(temp,'extension');await mkdir(ext);
   await copyFile(join(root,'extension','media-watch.js'),join(ext,'media-watch.js'));
-  await writeFile(join(ext,'manifest.json'),JSON.stringify({manifest_version:3,name:'VESPER controlled lab',version:'1.0',host_permissions:['http://127.0.0.1/*'],background:{service_worker:'worker.js'},content_scripts:[{matches:['http://127.0.0.1/*'],js:['media-watch.js'],run_at:'document_start',all_frames:true}]}));
-  await writeFile(join(ext,'worker.js'),"chrome.runtime.onMessage.addListener((m,s)=>{if(m.type==='media-element'&&m.watching)fetch("+JSON.stringify(address+'/signal')+").catch(()=>{});});");
+  await copyFile(join(root,'extension','browser-preferences.js'),join(ext,'browser-preferences.js'));
+  await writeFile(join(ext,'manifest.json'),JSON.stringify({manifest_version:3,name:'VESPER controlled lab',version:'1.0',permissions:['storage'],host_permissions:['http://127.0.0.1/*'],background:{service_worker:'worker.js'},content_scripts:[{matches:['http://127.0.0.1/*'],js:['browser-preferences.js','media-watch.js'],run_at:'document_start',all_frames:true}]}));
+  await writeFile(join(ext,'worker.js'),"chrome.storage.local.set({vesperPauseMigrated:true,vesperPaused:false});chrome.runtime.onMessage.addListener((m,s)=>{if(m.type==='media-element'&&m.watching)fetch("+JSON.stringify(address+'/signal')+").catch(()=>{});});");
   const chrome=process.env.CHROME_BIN || (process.platform==='win32'? 'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe':'chromium');
   child=spawn(chrome,['--headless=new','--remote-debugging-port=0','--user-data-dir='+join(temp,'profile'),'--enable-unsafe-extension-debugging','--no-first-run','--no-default-browser-check','--autoplay-policy=no-user-gesture-required',...(process.env.CHROME_NO_SANDBOX==='1'?['--no-sandbox']:[]),'about:blank'],{stdio:'ignore',windowsHide:true});
   let launchError;child.on('error',e=>launchError=e);

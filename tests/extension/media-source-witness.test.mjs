@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 const script = name => readFileSync(new URL('../../extension/'+name+'.js', import.meta.url), 'utf8');
 
-function setup(site='https://site.test', storage = undefined) {
+function setup(site='https://site.test', storage = undefined, enabled = true) {
   let time = 100_000, serial = 0;
   const listeners = new Map();
   class WitnessURL extends URL {
@@ -65,9 +65,11 @@ function setup(site='https://site.test', storage = undefined) {
     HTMLMediaElement: Player, Response: FetchResponse, XMLHttpRequest: Xhr, WeakRef, ArrayBuffer, Blob, location:new URL(site),
     crypto:webcrypto, navigator:{storage},
     Date: class extends Date { static now() { return time; } },
-    document: { addEventListener: (type, fn) => listeners.set(type, fn) } });
+    Event, document: { addEventListener: (type, fn) => listeners.set(type, fn) } });
   vm.runInContext(script('player-source'), context);
   vm.runInContext(script('media-source-witness'), context);
+  const setRetention = enabled => listeners.get('vesper-retention-policy')({detail:enabled});
+  setRetention(enabled);
   const player = () => {
     const source = new Source();
     const el = new Player(WitnessURL.createObjectURL(source));
@@ -95,7 +97,7 @@ function setup(site='https://site.test', storage = undefined) {
     return JSON.parse(el.getAttribute('data-vesper-post-declaration') || '[]');
   };
   return {player, declaration, postDeclaration, request: el => provenance(el).paths, provenance, exportChunk, FetchResponse, Xhr, WitnessURL, MediaSource: Source, Player, context,
-    advance: ms => time += ms};
+    setRetention, advance: ms => time += ms};
 }
 
 test('live consumed JSON and text declare only the requested Instagram post, without another fetch',async()=>{
@@ -175,6 +177,34 @@ test('MSE keeps an identical init and refuses incomplete, inactive or edited tra
   assert.equal(fixture.provenance(el).tracks[0].bufferedComplete, false);
   source.activeSourceBuffers.length = 0;
   assert.equal(fixture.provenance(el).tracks.length, 0);
+});
+
+test('passive retention is off before preferences load and pause discards retained bytes', () => {
+  const fixture = setup('https://site.test', undefined, false);
+  const box = type => Uint8Array.of(0,0,0,8,...[...type].map(char=>char.charCodeAt(0)));
+  const append = ({el,buffer}) => {
+    el.duration=10;
+    el.buffered=buffer.buffered;
+    buffer.appendBuffer(Uint8Array.of(...box('ftyp'),...box('moov')));
+    buffer.appendBuffer(box('mdat'));
+  };
+  const before = fixture.player();
+  append(before);
+  assert.equal(fixture.provenance(before.el).tracks[0].retainedBytes, 0);
+  assert.equal(fixture.provenance(before.el).tracks[0].bufferedComplete, false);
+  fixture.setRetention(true);
+  const active = fixture.player();
+  append(active);
+  assert.equal(fixture.provenance(active.el).tracks[0].bufferedComplete, true);
+  fixture.setRetention(false);
+  assert.equal(fixture.provenance(active.el).tracks[0].retainedBytes, 0);
+  assert.equal(fixture.provenance(active.el).tracks[0].bufferedComplete, false);
+  active.buffer.appendBuffer(box('mdat'));
+  assert.equal(fixture.provenance(active.el).tracks[0].retainedBytes, 0);
+  fixture.setRetention(true);
+  const fresh = fixture.player();
+  append(fresh);
+  assert.equal(fixture.provenance(fresh.el).tracks[0].bufferedComplete, true);
 });
 
 test('large complete MSE spills to storage and exports byte-exact slices, then removes scratch on invalidation', async () => {
@@ -688,6 +718,7 @@ test('streaming ReadableStream reader chunks associate with the SourceBuffer tha
     document: { addEventListener: (t, fn) => listeners.set(t, fn) }
   });
   vm.runInContext(script('media-source-witness'), ctx);
+  listeners.get('vesper-retention-policy')({detail:true});
   const ms = new StreamMS();
   const el = new StreamPlayer(StreamURL.createObjectURL(ms));
   const buf = ms.addSourceBuffer('video/mp4');

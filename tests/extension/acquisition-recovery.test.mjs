@@ -133,12 +133,19 @@ test('lost finish reply stays uncertain, not a fabricated failure or duplicate s
   const run=transfer({loseFinish:true});await assert.rejects(run.promise,{code:'uncertain-finish'});assert.equal(run.stats().finished,1);
 });
 test('early watch ignores synthetic events and incognito, throttles trusted media hints',async()=>{
-  let listener,clock=0;const sent=[];class Media{}
-  const context={HTMLMediaElement:Media,performance:{now:()=>clock},document:{addEventListener:(name,fn,capture)=>{assert.equal(name,'loadstart');assert.equal(capture,true);listener=fn;}},chrome:{extension:{inIncognitoContext:false},runtime:{sendMessage:async m=>sent.push(m)}}};
+  let listener,policy,clock=0;const sent=[],retention=[];class Media{}
+  const context={HTMLMediaElement:Media,performance:{now:()=>clock},
+    CustomEvent:class {constructor(type,options){this.type=type;this.detail=options.detail;}},
+    VesperBrowserPreferences:{watchPause(fn){policy=fn;}},
+    document:{dispatchEvent:event=>retention.push(event.detail),addEventListener:(name,fn,capture)=>{if(name==='loadstart'){assert.equal(capture,true);listener=fn;}}},
+    chrome:{extension:{inIncognitoContext:false},runtime:{sendMessage:async m=>sent.push(m)}}};
   vm.runInNewContext(src('media-watch.js'),context);
+  listener({isTrusted:true,target:new Media()});assert.equal(sent.length,0);
+  policy({ready:true,paused:false});assert.deepEqual(retention,[true]);
   listener({isTrusted:false,target:new Media()});listener({isTrusted:true,target:{}});assert.equal(sent.length,0);
   listener({isTrusted:true,target:new Media()});listener({isTrusted:true,target:new Media()});assert.equal(sent.length,1);
   clock=60000;listener({isTrusted:true,target:new Media()});assert.equal(sent.length,2);assert.equal(sent[0].type,'media-element');
+  policy({ready:true,paused:true});clock=120000;listener({isTrusted:true,target:new Media()});assert.equal(sent.length,2);assert.equal(retention.at(-1),false);
   listener=null;context.chrome.extension.inIncognitoContext=true;vm.runInNewContext(src('media-watch.js'),context);assert.equal(listener,null);
 });
 if(process.env.VESPER_ACQUISITION_BENCH==='1')test('mocked ACK latency sample (5 runs)',async t=>{

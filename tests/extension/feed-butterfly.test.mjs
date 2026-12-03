@@ -583,6 +583,7 @@ test('MSE: a full-buffer quality switch rebuilds the track; a partial remove sti
     document: { addEventListener: (t, f) => listeners.set(t, f) }
   });
   vm.runInContext(src('media-source-witness'), ctx);
+  listeners.get('vesper-retention-policy')({detail:true});
   const ms = new Source();
   const el = new Player(WitnessURL.createObjectURL(ms));
   const audio = ms.addSourceBuffer('audio/mp4; codecs="mp4a.40.2"');

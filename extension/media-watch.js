@@ -3,9 +3,16 @@
 (() => {
   'use strict';
   if (chrome.extension?.inIncognitoContext) return;
+  let retentionEnabled = false;
+  const sendRetentionPolicy = () => document.dispatchEvent(new CustomEvent('vesper-retention-policy', {detail:retentionEnabled}));
+  document.addEventListener('vesper-retention-policy-request', sendRetentionPolicy);
+  VesperBrowserPreferences.watchPause(({paused, ready}) => {
+    retentionEnabled = ready && !paused;
+    sendRetentionPolicy();
+  });
   let nextHintAt = 0;
   document.addEventListener('loadstart', event => {
-    if (!event.isTrusted || !(event.target instanceof HTMLMediaElement)) return;
+    if (!retentionEnabled || !event.isTrusted || !(event.target instanceof HTMLMediaElement)) return;
     const now = performance.now();
     if (now < nextHintAt) return;
     nextHintAt = now + 60000;
