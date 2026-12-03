@@ -6,9 +6,10 @@ using System.Text;
 
 namespace Vesper.Engine;
 
-internal sealed class ProtectedSource(string stored) : Lazy<string>(() => ProtectedMediaState.Unprotect(stored) ?? "")
+internal sealed class ProtectedSource(byte[] ciphertext) : Lazy<string>(() => ProtectedMediaState.UnprotectCiphertext((byte[])ciphertext.Clone()))
 {
-    internal string Stored { get; } = stored;
+    private string? _stored;
+    internal string Stored => _stored ??= ProtectedMediaState.FormatCiphertext(ciphertext);
 }
 
 /// <summary>
@@ -29,17 +30,36 @@ internal static class ProtectedMediaState
     {
         if (string.IsNullOrEmpty(value) || !OperatingSystem.IsWindows()) return value;
         // Plans are immutable and reused by checkpoint clones. Do not re-encrypt a large plan on every commit.
-        return Cache.GetValue(value, key => new CipherText(Prefix + Convert.ToBase64String(Transform(Encoding.UTF8.GetBytes(key), protect: true)))).Value;
+        return Cache.GetValue(value, key => new CipherText(FormatCiphertext(Transform(Encoding.UTF8.GetBytes(key), protect: true)))).Value;
     }
 
     internal static string? Unprotect(string? value)
     {
-        if (value is null || !value.StartsWith(Prefix, StringComparison.Ordinal)) return value;
+        return value is not null && IsProtected(value) ? UnprotectCiphertext(ParseCiphertext(value)) : value;
+    }
+
+    internal static string FormatCiphertext(byte[] bytes) => Prefix + Convert.ToBase64String(bytes);
+
+    internal static byte[] ParseCiphertext(string value)
+    {
         if (!OperatingSystem.IsWindows())
             throw new CryptographicException("This media state is protected by Windows DPAPI. Open it using the original Windows account; the database was left untouched.");
-        byte[] bytes;
-        try { bytes = Convert.FromBase64String(value[Prefix.Length..]); }
+
+        ReadOnlySpan<char> encoded = value.AsSpan(Prefix.Length);
+        if (encoded.Length >= 4 && encoded.Length % 4 == 0)
+        {
+            int padding = encoded[^1] == '=' ? encoded[^2] == '=' ? 2 : 1 : 0;
+            byte[] decoded = new byte[encoded.Length / 4 * 3 - padding];
+            if (Convert.TryFromBase64Chars(encoded, decoded, out int written) && written == decoded.Length)
+                return decoded;
+        }
+
+        try { return Convert.FromBase64String(encoded.ToString()); }
         catch (FormatException ex) { throw new CryptographicException("The protected media state is malformed; the database was left untouched.", ex); }
+    }
+
+    internal static string UnprotectCiphertext(byte[] bytes)
+    {
         byte[] plaintext = Transform(bytes, protect: false);
         try { return Encoding.UTF8.GetString(plaintext); }
         finally { CryptographicOperations.ZeroMemory(plaintext); }

@@ -114,7 +114,7 @@ public sealed class DownloadJob
     }
     internal ProtectedSource? DeferredSource { get; private set; }
     internal byte[]? SourceLookup { get; set; }
-    internal void DeferSource(string protectedUrl) => DeferredSource = new(protectedUrl);
+    internal void DeferSource(byte[] ciphertext) => DeferredSource = new(ciphertext);
     /// <summary>Hash of the final HTTP origin and path that supplied the saved bytes.</summary>
     public string? FinalResourceIdentity { get; set; }
     /// <summary>Links this job used before a Replace Link. Newline separated, newest last.</summary>

@@ -415,8 +415,14 @@ public sealed class JobStore : IDisposable
         lock (_gate)
         {
             string storedSource = job.DeferredSource?.Stored ?? ProtectedMediaState.Protect(job.SourceUrl) ?? "";
-            if (job.DeferredSource is null && MayDeferSource(job) && Uri.TryCreate(job.SourceUrl, UriKind.Absolute, out var source))
-                job.SourceLookup = SourceLookup(job.Id, SourceKey(UrlPolicy.Normalize(source)), storedSource);
+            bool cacheSource = MayDeferSource(job) && ProtectedMediaState.IsProtected(storedSource);
+            if (cacheSource)
+            {
+                if (job.SourceLookup is { Length: 32 } previous)
+                    job.SourceLookup = SourceLookup(job.Id, new Guid(previous.AsSpan(0, 16)), storedSource);
+                else if (Uri.TryCreate(job.SourceUrl, UriKind.Absolute, out var source))
+                    job.SourceLookup = SourceLookup(job.Id, SourceKey(UrlPolicy.Normalize(source)), storedSource);
+            }
             using SqliteTransaction tx = _db.BeginTransaction();
             bool traceTransition = false;
             if (_developmentTracePath is not null)
@@ -436,7 +442,7 @@ public sealed class JobStore : IDisposable
             foreach ((string name, object? value) in Values(job, storedSource))
                 command.Parameters.AddWithValue("$" + name, value ?? DBNull.Value);
             command.ExecuteNonQuery();
-            if (MayDeferSource(job) && job.SourceLookup is { } lookup)
+            if (cacheSource && job.SourceLookup is { } lookup)
             {
                 using var cache = _db.CreateCommand();
                 cache.Transaction = tx;
@@ -535,19 +541,24 @@ public sealed class JobStore : IDisposable
                 : $"SELECT {string.Join(',', Columns)} FROM jobs ORDER BY queue_order";
             var jobs = new List<DownloadJob>();
             var backfill = new List<(DownloadJob Job, string Stored)>();
+            var destinations = new HashSet<string>(StringComparer.Ordinal);
             if (hasLookups) EnsureSourceKey();
             using (SqliteDataReader reader = command.ExecuteReader())
             {
                 while (reader.Read())
                 {
                     DownloadJob job = Read(reader);
+                    if (destinations.TryGetValue(job.DestinationFolder, out string? destination))
+                        job.DestinationFolder = destination;
+                    else
+                        destinations.Add(job.DestinationFolder);
                     string storedSource = reader.GetString(2);
                     var lookup = hasLookups ? reader.GetValue(Columns.Length) as byte[] : null;
                     if (lookup is { Length: 32 } && storedSource.Length <= 32_768
                         && MayDeferSource(job) && ProtectedMediaState.IsProtected(storedSource)
-                        && CryptographicOperations.FixedTimeEquals(lookup, SourceLookup(job.Id, new Guid(lookup.AsSpan(0, 16)), storedSource)))
+                        && ValidSourceLookup(job.Id, lookup, storedSource))
                     {
-                        job.DeferSource(storedSource);
+                        job.DeferSource(ProtectedMediaState.ParseCiphertext(storedSource));
                         job.SourceLookup = lookup;
                     }
                     else
@@ -606,17 +617,30 @@ public sealed class JobStore : IDisposable
     // existing DPAPI path instead of silently trusting a stale duplicate key.
     private byte[] SourceLookup(Guid id, Guid fingerprint, string storedSource)
     {
-        byte[] input = new byte[33 + Encoding.UTF8.GetByteCount(storedSource)];
-        input[0] = 1;
-        id.TryWriteBytes(input.AsSpan(1, 16));
-        fingerprint.TryWriteBytes(input.AsSpan(17, 16));
-        Encoding.UTF8.GetBytes(storedSource, input.AsSpan(33));
-        Span<byte> hash = stackalloc byte[32];
-        HMACSHA256.HashData(_sourceKey!, input, hash);
         byte[] lookup = new byte[32];
         fingerprint.TryWriteBytes(lookup.AsSpan(0, 16));
-        hash[..16].CopyTo(lookup.AsSpan(16));
+        SignSourceLookup(id, lookup.AsSpan(0, 16), storedSource, lookup.AsSpan(16));
         return lookup;
+    }
+
+    private bool ValidSourceLookup(Guid id, byte[] lookup, string storedSource)
+    {
+        Span<byte> expected = stackalloc byte[16];
+        SignSourceLookup(id, lookup.AsSpan(0, 16), storedSource, expected);
+        return CryptographicOperations.FixedTimeEquals(lookup.AsSpan(16), expected);
+    }
+
+    private void SignSourceLookup(Guid id, ReadOnlySpan<byte> fingerprint, string storedSource, Span<byte> destination)
+    {
+        int length = 33 + Encoding.UTF8.GetByteCount(storedSource);
+        Span<byte> input = length <= 512 ? stackalloc byte[length] : new byte[length];
+        input[0] = 1;
+        id.TryWriteBytes(input[1..17]);
+        fingerprint.CopyTo(input[17..33]);
+        Encoding.UTF8.GetBytes(storedSource, input[33..]);
+        Span<byte> hash = stackalloc byte[32];
+        HMACSHA256.HashData(_sourceKey!, input, hash);
+        hash[..16].CopyTo(destination);
     }
 
     private void EnsureSourceKey()

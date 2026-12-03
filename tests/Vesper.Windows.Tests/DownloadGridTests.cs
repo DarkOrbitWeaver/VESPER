@@ -14,7 +14,7 @@ public sealed class DownloadGridTests
         {
             FileName = "installer.exe",
             State = Vesper.Engine.JobState.Completed,
-            DeferredSource = new(Vesper.Engine.ProtectedMediaState.Protect(address)!)
+            DeferredSource = new(Vesper.Engine.ProtectedMediaState.ParseCiphertext(Vesper.Engine.ProtectedMediaState.Protect(address)!))
         };
 
         DownloadItem item = DownloadItem.From(snapshot);

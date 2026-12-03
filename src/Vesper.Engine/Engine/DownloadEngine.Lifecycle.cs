@@ -854,8 +854,8 @@ public sealed partial class DownloadEngine
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             { Log(null, "manifest-replacement", "Recovery folders could not be fully scanned: " + ex.Message); }
         }
-        foreach (DownloadJob job in _jobs.Values)
-            if (PathSafety.TryGetFullPath(job.DestinationFolder, out string destination, out _)) folders.Add(destination);
+        foreach (string path in _jobs.Values.Select(job => job.DestinationFolder).Distinct(StringComparer.Ordinal))
+            if (PathSafety.TryGetFullPath(path, out string destination, out _)) folders.Add(destination);
 
         return folders.SelectMany(folder => new[] { folder, PartialFile.StagingFolder(folder) }).Append(PartialsFolder)
             .Where(folder => Directory.Exists(folder) && PathSafety.TryCheckUnlinkedDirectory(folder, out _))
