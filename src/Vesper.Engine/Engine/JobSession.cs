@@ -24,10 +24,7 @@ internal sealed class JobSession : IDisposable
     private long _runBytes;
     private int _connections;
 
-    // speed meter (touched only by the progress pump)
-    private long _sampleBytes;
-    private long _sampleTicks = Stopwatch.GetTimestamp();
-    private double _speed;
+    // Throughput and ETA are sampled together by the progress pump.
     internal TransferEstimate Estimate { get; } = new();
 
     public DownloadJob Job { get; }
@@ -46,7 +43,6 @@ internal sealed class JobSession : IDisposable
         _engine = engine;
         Job = job;
         CommittedAtStart = job.Extents.TotalBytes;
-        _sampleBytes = CommittedAtStart;
         if (job.BrowserProof is { AwaitingConfirmation: true })
             BrowserApproval = new(TaskCreationOptions.RunContinuationsAsynchronously);
         Host = Uri.TryCreate(job.SourceUrl, UriKind.Absolute, out Uri? uri) ? uri.Host.ToLowerInvariant() : "";
@@ -57,7 +53,7 @@ internal sealed class JobSession : IDisposable
     public void AddConnection() => Interlocked.Increment(ref _connections);
     public void RemoveConnection() => Interlocked.Decrement(ref _connections);
     public long RunBytes => Interlocked.Read(ref _runBytes);
-    public double SpeedBytesPerSecond => _speed;
+    public double SpeedBytesPerSecond => Estimate.Rate;
 
     public long PendingBytes { get { lock (Gate) return _pending.TotalBytes; } }
 
@@ -237,21 +233,12 @@ internal sealed class JobSession : IDisposable
         }
     }
 
-    /// <summary>Called by the progress pump only. Exponentially smoothed so the display does not jump.</summary>
     public void Sample()
     {
-        long now = Stopwatch.GetTimestamp();
-        double seconds = (double)(now - _sampleTicks) / Stopwatch.Frequency;
-        if (seconds < 0.2) return;
+        if (Job.State != JobState.Downloading) { Estimate.Reset(); return; }
         long progress;
         lock (Gate) progress = Job.Extents.TotalBytes + _pending.TotalBytes;
-        double instant = Math.Max(0, progress - _sampleBytes) / seconds;
-        _speed = _speed == 0 ? instant : _speed * 0.7 + instant * 0.3;
-        _sampleBytes = progress;
-        _sampleTicks = now;
-
-        if (Job.State == JobState.Downloading) Estimate.Sample(now, progress, Job.TotalBytes);
-        else Estimate.Reset();
+        Estimate.Sample(Stopwatch.GetTimestamp(), progress, Job.TotalBytes);
     }
 
     public void Dispose()

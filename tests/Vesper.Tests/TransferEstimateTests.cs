@@ -62,6 +62,61 @@ public sealed class TransferEstimateTests
         Assert.Null(estimate.Remaining);
     }
 
+    [Fact]
+    public void Bursty_reads_share_a_stable_rate_and_eta()
+    {
+        var estimate = new TransferEstimate();
+        Sample(estimate, 0, 0);
+        for (int i = 1; i <= 30; i++)
+        {
+            // One 2 MB burst every second, delivered in alternating half-second samples.
+            long bytes = (i / 2) * 2_000_000L;
+            Sample(estimate, i * .5, bytes);
+            if (i >= 12)
+            {
+                Assert.InRange(estimate.Rate, 1_700_000, 2_300_000);
+                Assert.NotNull(estimate.Remaining);
+                Assert.Equal((Total - bytes) / estimate.Rate, estimate.Remaining.Value.TotalSeconds, 5);
+            }
+        }
+    }
+
+    [Fact]
+    public void Rate_updates_at_most_once_a_second_and_tracks_a_sustained_change()
+    {
+        var estimate = new TransferEstimate();
+        Sample(estimate, 0, 0);
+        Sample(estimate, 1, 2_000_000);
+        double initial = estimate.Rate;
+        Sample(estimate, 1.2, 2_000_000);
+        Sample(estimate, 1.4, 3_000_000);
+        Assert.Equal(initial, estimate.Rate);
+        for (int i = 2; i <= 16; i++)
+            Sample(estimate, i, 3_000_000 + (i - 1) * 500_000);
+        Assert.InRange(estimate.Rate, 500_000, 550_000);
+    }
+
+    [Fact]
+    public void A_stall_or_restarted_partial_does_not_display_old_speed()
+    {
+        var estimate = new TransferEstimate();
+        Sample(estimate, 0, 0);
+        Sample(estimate, 1, 2_000_000);
+        Sample(estimate, 2, 2_000_000);
+        Assert.True(estimate.Rate > 0);
+        Sample(estimate, 4, 2_000_000);
+        Assert.True(estimate.WaitingForData);
+        Assert.Equal(0, estimate.Rate);
+        Assert.Null(estimate.Remaining);
+        Sample(estimate, 5, 0);
+        Assert.False(estimate.WaitingForData);
+        Assert.Equal(0, estimate.Rate);
+        Sample(estimate, 6, 250_000);
+        Assert.Equal(250_000, estimate.Rate);
+        estimate.Reset();
+        Assert.Equal(0, estimate.Rate);
+    }
+
     private static void Sample(TransferEstimate estimate, double seconds, long bytes) =>
         estimate.Sample((long)(seconds * Stopwatch.Frequency), bytes, Total);
 }
