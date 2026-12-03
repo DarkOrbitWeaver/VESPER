@@ -14,6 +14,13 @@
   const RETAINED_CHUNK_BYTES = 256 * 1024;
   const MAX_TRACK_BUFFER_BYTES = 24 * 1024 * 1024;
   const MAX_TOTAL_MSE_BYTES = 64 * 1024 * 1024;
+  const SPILL_THRESHOLD = 12 * 1024 * 1024;
+  const MAX_SPILL_BYTES = 16 * 1024 * 1024 * 1024;
+  const spillAvailable = typeof globalThis.navigator?.storage?.getDirectory === 'function';
+  let totalSpillBytes = 0;
+  let spillSerial = 0;
+  let scratchDirectory;
+  const scratchName = () => 'vesper-playback-' + crypto.randomUUID();
   const TTL = 120_000;
   const apply = Reflect.apply;
   const now = Date.now.bind(Date);
@@ -708,7 +715,19 @@
 
   function discardTrack(track) {
     track.revision++;
-    totalRetainedBytes -= track.retainedBytes;
+    const spill = track.spill;
+    if (spill) {
+      spill.dead = true;
+      totalSpillBytes -= spill.length;
+      // Pending write buffers remain charged until the asynchronous write releases them.
+      void spill.queue.then(async () => {
+        try { await spill.writer?.abort(); } catch {}
+        try { await spill.directory?.removeEntry(spill.name); } catch {}
+      });
+      track.spill = null;
+    }
+    totalRetainedBytes -= track.memoryBytes - (spill?.pending || 0);
+    track.memoryBytes = 0;
     track.initBytes = null;
     track.initEnd = 0;
     track.prefix = null;
@@ -731,25 +750,112 @@
   }
 
   function reserveMseBytes(track, count) {
-    if (track.evicted || track.retainedBytes + count > MAX_TRACK_BUFFER_BYTES) {
+    if (track.evicted || track.retainedBytes + count > (track.spill ? MAX_SPILL_BYTES : MAX_TRACK_BUFFER_BYTES)) {
       if (!track.evicted) discardTrack(track);
       return false;
     }
     while (totalRetainedBytes + count > MAX_TOTAL_MSE_BYTES) {
       const oldest = retainedMseOrder.shift();
-      if (!oldest) return false;
+      if (!oldest) { discardTrack(track); return false; }
       if (!oldest.evicted) discardTrack(oldest);
       if (oldest === track) return false;
     }
     totalRetainedBytes += count;
     track.retainedBytes += count;
+    track.memoryBytes += count;
     return true;
   }
+
+  function queueSpill(track, bytes) {
+    const spill = track.spill;
+    const length = bytes.byteLength;
+    if (!spill || spill.dead || spill.pendingWrites >= 1024 || totalSpillBytes + length > MAX_SPILL_BYTES) {
+      discardTrack(track);
+      return false;
+    }
+    spill.pending += length;
+    spill.pendingWrites++;
+    spill.length += length;
+    totalSpillBytes += length;
+    spill.queue = spill.queue.then(async () => {
+      try {
+        if (spill.dead) return;
+        if (!spill.directory) {
+          scratchDirectory ||= navigator.storage.getDirectory().then(root =>
+            root.getDirectoryHandle(scratchName(), {create:true}).then(dir => ({root,dir})));
+          spill.directory = (await scratchDirectory).dir;
+          if (spill.dead) return;
+          spill.handle = await spill.directory.getFileHandle(spill.name, {create:true});
+        }
+        if (!spill.writer) {
+          spill.writer = await spill.handle.createWritable({keepExistingData:spill.written > 0});
+          if (spill.written) await spill.writer.seek(spill.written);
+        }
+        spill.file = null;
+        await spill.writer.write(bytes);
+        spill.written += length;
+      } catch {
+        if (track.spill === spill) discardTrack(track);
+      } finally {
+        spill.pending -= length;
+        spill.pendingWrites--;
+        totalRetainedBytes -= length;
+        if (track.spill === spill) track.memoryBytes -= length;
+      }
+    });
+    return true;
+  }
+
+  function beginSpill(track) {
+    if (!spillAvailable || track.spill || track.evicted) return;
+    track.spill = {name:'track-' + (++spillSerial), queue:Promise.resolve(), length:0, written:0, pending:0, pendingWrites:0, dead:false};
+    const chunks = track.chunks;
+    track.chunks = [];
+    track.tail = null;
+    track.tailUsed = 0;
+    for (const chunk of chunks) if (!queueSpill(track, chunk)) break;
+  }
+
+  async function readSpill(track, offset, count) {
+    const spill = track.spill;
+    if (!spill || spill.dead) throw new Error('Playback storage expired.');
+    let result;
+    const read = spill.queue.then(async () => {
+      if (spill.dead || spill.written !== spill.length) throw new Error('Playback storage incomplete.');
+      if (spill.writer) {
+        await spill.writer.close();
+        spill.writer = null;
+      }
+      spill.file ||= await spill.handle.getFile();
+      if (spill.file.size !== spill.length) throw new Error('Playback storage changed.');
+      result = new Uint8Array(await spill.file.slice(offset, offset + count).arrayBuffer());
+      if (result.byteLength !== count) throw new Error('Playback storage incomplete.');
+    });
+    spill.queue = read.catch(() => { if (track.spill === spill) discardTrack(track); });
+    await read;
+    return result;
+  }
+
+  globalThis.addEventListener?.('pagehide', event => {
+    if (event.persisted) return;
+    const spills = retainedMseOrder.map(track => track.spill).filter(Boolean);
+    for (const track of retainedMseOrder) if (!track.evicted) discardTrack(track);
+    void Promise.all(spills.map(spill => spill.queue)).then(async () => {
+      if (!scratchDirectory) return;
+      const {root,dir} = await scratchDirectory;
+      await root.removeEntry(dir.name, {recursive:true});
+    }).catch(() => {});
+  });
 
   // Small streaming appends share a fixed-size page. The byte cap also
   // bounds the number of retained objects, even for one-byte appends.
   function appendRetained(track, bytes) {
+    if (spillAvailable && track.retainedBytes + bytes.byteLength > SPILL_THRESHOLD) beginSpill(track);
     if (!reserveMseBytes(track, bytes.byteLength)) return;
+    if (track.spill) {
+      queueSpill(track, bytes.slice());
+      return;
+    }
     for (let offset = 0; offset < bytes.byteLength;) {
       if (!track.tail || track.tailUsed === RETAINED_CHUNK_BYTES) {
         track.tail = new Uint8Array(RETAINED_CHUNK_BYTES);
@@ -776,7 +882,12 @@
   // boxes. Collect the initial prefix once, with bounded geometric growth.
   function appendInitial(track, rawBytes, inspected) {
     if (!track.prefix && inspected?.hasInit && track.totalAppendedBytes === 0) {
-      if (reserveMseBytes(track, rawBytes.byteLength)) rememberInit(track, rawBytes.slice(), inspected);
+      const split = spillAvailable && inspected.container === 'mp4' && rawBytes.byteLength > SPILL_THRESHOLD
+        ? inspected.initEnd : rawBytes.byteLength;
+      if (reserveMseBytes(track, split)) {
+        rememberInit(track, rawBytes.subarray(0, split).slice(), inspected);
+        if (split < rawBytes.byteLength) appendRetained(track, rawBytes.subarray(split));
+      }
       return;
     }
     const remaining = MAX_INIT_BYTES - track.prefixLength;
@@ -913,6 +1024,8 @@
           initHasMedia: false,
           chunks: [],
           retainedBytes: 0,
+          memoryBytes: 0,
+          spill: null,
           totalAppendedBytes: 0,
           evicted: false,
           timelineAdjusted: false
@@ -1138,7 +1251,8 @@
       && !Array.from(owner.activeSourceBuffers || []).some(item => item.updating);
     return track.initBytes && !track.evicted && !track.timelineAdjusted
       && (owner?.readyState === 'ended' || finiteOpen)
-      && (track.initHasMedia || track.chunks.length > 0) && buffer && !buffer.updating
+      && (track.initHasMedia || track.chunks.length > 0 || track.spill?.length > 0)
+      && (!track.spill || !track.spill.dead && track.spill.pending === 0) && buffer && !buffer.updating
       && Number.isFinite(player.duration) && player.duration > 0
       && coversPlayback(player.buffered, player.duration)
       // AAC audio tails end up to one priming/frame group short of the video.
@@ -1226,6 +1340,7 @@
             hasInit: Boolean(track.initBytes),
             initLength: track.initBytes?.byteLength || 0,
             retainedBytes: track.retainedBytes,
+            ...(track.spill ? {diskBacked:true} : {}),
             totalAppendedBytes: track.totalAppendedBytes,
             bufferedComplete,
             payloadFingerprints: [...new Set(track.payloadSamples.map(sample=>sample.digest).filter(Boolean))],
@@ -1270,15 +1385,36 @@
       const track = active.find(t => t.id === req.trackId);
       if (!track) return;
 
-      const partCount = 1 + track.chunks.length;
+      const SLICE = 384 * 1024;
+      const spill = track.spill;
+      const partCount = 1 + (spill ? Math.ceil(spill.length / SLICE) : track.chunks.length);
       const index = req.partIndex;
       if (!Number.isSafeInteger(index) || index < 0 || index >= partCount) {
         player.setAttribute('data-vesper-mse-export-chunk', JSON.stringify({ done: true, totalParts: partCount }));
         return;
       }
+      if (spill && index > 0) {
+        if (req.subOffset !== 0 || typeof req.requestId !== 'string' || req.requestId.length > 80) return;
+        const attr = 'data-vesper-mse-export-chunk';
+        const marker = JSON.stringify({pending:true,requestId:req.requestId});
+        player.setAttribute(attr, marker);
+        const offset = (index - 1) * SLICE;
+        const revision = track.revision;
+        void readSpill(track, offset, Math.min(SLICE, spill.length - offset)).then(bytes => {
+          if (player.getAttribute(attr) !== marker) return;
+          if (player.mediaKeys || mediaSourceState(player) !== msState || track.revision !== revision
+              || track.spill !== spill || !completeTrack(player,track)
+              || !active.every(t => req.tracks.some(e => e.id === t.id && e.revision === t.revision && e.length === t.retainedBytes)
+                && completeTrack(player,t))) throw new Error('Playback changed.');
+          player.setAttribute(attr,JSON.stringify({requestId:req.requestId,done:false,chunk:encodeBase64(bytes),
+            byteLength:bytes.byteLength,nextPartIndex:index+1,nextSubOffset:0,finishedAfterThis:index+1>=partCount}));
+        }).catch(() => {
+          if (player.getAttribute(attr) === marker) player.setAttribute(attr,JSON.stringify({requestId:req.requestId,error:true}));
+        });
+        return;
+      }
       const bytes = index === 0 ? track.initBytes : track.chunks[index - 1];
       // Slice large single appends into <= 384 KiB pieces
-      const SLICE = 384 * 1024;
       const subOffset = req.subOffset;
       if (!Number.isSafeInteger(subOffset) || subOffset < 0 || subOffset >= bytes.byteLength) return;
       const slice = bytes.subarray(subOffset, Math.min(bytes.byteLength, subOffset + SLICE));

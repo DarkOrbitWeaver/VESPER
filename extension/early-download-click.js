@@ -19,6 +19,33 @@
   }, true);
 
   window.addEventListener('click', event => {
+    if (canIntercept() && event.isTrusted && !event.defaultPrevented && event.cancelable && event.button === 0
+        && !event.ctrlKey && !event.altKey && !event.shiftKey && !event.metaKey) {
+      const anchor = event.composedPath().find(node=>node?.tagName==='A');
+      const url = anchor?.href || '';
+      let torrent = false;
+      try {
+        const parsed=new URL(url);
+        torrent = parsed.protocol === 'magnet:' && parsed.searchParams.getAll('xt').some(value=>/^urn:(?:btih|btmh):/i.test(value))
+          || /^https?:$/.test(parsed.protocol) && parsed.pathname.toLowerCase().endsWith('.torrent');
+      } catch {}
+      if (torrent && url.length <= 16384 && !anchor?.hasAttribute('onclick')
+          && (!pendingUrl || pendingUrl === url)) {
+        event.preventDefault();
+        if (pendingUrl) return;
+        const original = document.createElement('a');
+        original.href = url;
+        for (const name of ['download','referrerpolicy','rel','target'])
+          if (anchor.hasAttribute(name)) original.setAttribute(name,anchor.getAttribute(name));
+        pendingUrl=url;
+        const update=announce('Opening torrent in VESPER…');
+        void chrome.runtime.sendMessage({type:'torrent-add',url}).then(reply=>{
+          if (reply?.fallback === true) { update('Continuing in Chrome…',true); original.click(); }
+          else update(reply?.ok ? 'Choose torrent files in VESPER' : 'VESPER could not open the torrent',true);
+        }).catch(()=>update('VESPER could not open the torrent',true)).finally(()=>{pendingUrl=null;});
+        return;
+      }
+    }
     if (!canReplayHttp() || document.querySelector('base[target]')) return;
     const chosen = VesperEarlyDownload.clickCandidate(event, location.href);
     if (!chosen) return;

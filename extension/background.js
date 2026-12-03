@@ -3366,7 +3366,7 @@ async function describe(url, durationSeconds) {
 // Content scripts run inside web pages, and a page that breaks out of its sandbox can forge their messages.
 // They get only what the in-page picker needs. Link submissions and settings stay with extension pages.
 const EXTENSION_PAGES = `chrome-extension://${chrome.runtime.id}/`;
-const CONTENT_COMMANDS = new Set(['early-download', 'smart-submit', 'media-element', 'media-options', 'media-select', 'media-source-select', 'browser-media-select', 'native-picker',
+const CONTENT_COMMANDS = new Set(['early-download', 'torrent-add', 'smart-submit', 'media-element', 'media-options', 'media-select', 'media-source-select', 'browser-media-select', 'native-picker',
   'diagnostic-failure', 'acquisition-outcome',
   'batch-arm', 'batch-status', 'batch-clear', 'batch-disarm', 'batch-journal-read', 'batch-journal-write', 'batch-journal-ack', 'browser-body-status', 'browser-body-media-proof']);
 const PAGE_COMMANDS = new Set([...CONTENT_COMMANDS, 'tab-state', 'hello',
@@ -3439,6 +3439,23 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return false;
   }
   (async () => {
+    if (message.type === 'torrent-add') {
+      const page = VesperPlayerSource.http(sender.url);
+      const address = typeof message.url === 'string' && message.url.length <= 16384 ? message.url : '';
+      const target = VesperPlayerSource.http(address);
+      let magnet = false;
+      try {
+        const uri = new URL(address);
+        magnet = uri.protocol === 'magnet:' && uri.searchParams.getAll('xt').some(value => /^urn:(?:btih|btmh):/i.test(value));
+      } catch {}
+      if (!page || !sender.tab || sender.tab.incognito || !magnet && !target?.pathname.toLowerCase().endsWith('.torrent'))
+        return {ok:false,code:'invalid'};
+      await siteRulesLoaded;
+      if (!await captureCanBegin() || matchesNeverCaptureHost({url:target?.href || page.href,referrer:page.href}))
+        return {ok:false,code:'site-capture-disabled',fallback:true};
+      const result = await nativeRequest(envelope('torrent-add',{url:address,page:page.href}),10000);
+      return result?.code === 'torrent-unavailable' ? {...result,fallback:true} : result;
+    }
     if (message.type === 'early-download') return earlyDirectDownload(message, sender);
     if (message.type === 'acquisition-outcome') return observeBrowserCopyOutcome(message, sender);
     if (message.type === 'diagnostic-failure') {

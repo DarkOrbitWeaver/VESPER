@@ -255,7 +255,7 @@ internal static class Program
     private static async Task<string> HandleAsync(BridgeRequest request, string rawJson, CancellationToken ct)
     {
         string pipe = BridgePipe.NameForCurrentUser();
-        bool bringReviewForward = request.Type is "batch-review" or "media-picker" or "submit" or "media-select"
+        bool bringReviewForward = request.Type is "batch-review" or "media-picker" or "submit" or "media-select" or "torrent-add"
             || request.Type == "browser-managed" && request.Operation == "connect"
             || request.Type == "browser-transfer" && request.Operation == "accept"
             || request.Type == "browser-body" && request.BrowserBody?.Operation == "finish";

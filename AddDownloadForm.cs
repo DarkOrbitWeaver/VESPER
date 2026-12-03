@@ -30,6 +30,7 @@ internal sealed class AddDownloadForm : VesperPopupForm
     private bool _suggestingDestination;
 
     public IReadOnlyList<string> DownloadUrls { get; private set; } = [];
+    public IReadOnlyList<string> TorrentFiles { get; private set; } = [];
     public IReadOnlyList<MediaDownloadChoice> MediaJobs { get; private set; } = [];
     public string? Destination { get; private set; }
     public bool QueueOnly { get; private set; }
@@ -55,8 +56,19 @@ internal sealed class AddDownloadForm : VesperPopupForm
 
         var title = TextLabel("Add download", 17, true);
         title.SetBounds(23, 18, 440, 34);
-        var description = TextLabel("Paste one or more HTTP or HTTPS links, one per line.", 8.5F, muted: true);
-        description.SetBounds(23, 52, 455, 23);
+        var description = TextLabel("Paste HTTP, HTTPS or magnet links.", 8.5F, muted: true);
+        description.SetBounds(23, 52, 300, 23);
+        var torrentFile = new LinkLabel { Text = "Open torrent file…", AutoSize = false,
+            Location = new Point(330, 52), Size = new Size(155, 23), TextAlign = ContentAlignment.MiddleRight,
+            LinkColor = _colors.Link, ActiveLinkColor = _colors.Text, Font = new Font("Segoe UI", 8.5F) };
+        torrentFile.Click += (_, _) =>
+        {
+            using var picker = new OpenFileDialog { Filter = "Torrent files (*.torrent)|*.torrent", Multiselect = true };
+            if (picker.ShowDialog(this) != DialogResult.OK) return;
+            TorrentFiles = picker.FileNames;
+            DialogResult = DialogResult.OK;
+            Close();
+        };
         var fieldLabel = TextLabel("Download link", 9, true);
         fieldLabel.SetBounds(23, 84, 310, 22);
         _multipleLinks = new LinkLabel
@@ -220,7 +232,7 @@ internal sealed class AddDownloadForm : VesperPopupForm
         _footer.Resize += (_, _) => LayoutFooter();
 
         var body = new Panel { Dock = DockStyle.Fill, BackColor = _colors.Surface };
-        body.Controls.AddRange([title, description, fieldLabel, _multipleLinks, _urlFrame, _hint,
+        body.Controls.AddRange([title, description, torrentFile, fieldLabel, _multipleLinks, _urlFrame, _hint,
             _detected, _destinationButton, _destinationPanel]);
         Controls.Add(body);
         Controls.Add(_footer);
@@ -338,6 +350,11 @@ internal sealed class AddDownloadForm : VesperPopupForm
         {
             _hint.Text = "Paste a file or media link.";
         }
+        else if (links.Length == 1 && (TorrentTransfers.IsMagnet(links[0]) || TorrentTransfers.IsTorrentUrl(links[0])))
+        {
+            _detectedTitle.Text = "Torrent";
+            _detectedNote.Text = "Choose the files and priorities before downloading.";
+        }
         else if (mediaRoute)
         {
             int mediaCount = links.Count(IsMediaLink);
@@ -398,9 +415,9 @@ internal sealed class AddDownloadForm : VesperPopupForm
     }
 
     private static bool IsSupportedUrl(string text) =>
-        Vesper.Engine.UrlPolicy.TryParse(text, out Uri url, out _)
+        TorrentTransfers.IsMagnet(text) || TorrentTransfers.IsTorrentUrl(text)
+        || Vesper.Engine.UrlPolicy.TryParse(text, out Uri url, out _)
         && !Vesper.Engine.MediaPageLinks.TryGetSite(url, out _)
-        && !url.AbsolutePath.EndsWith(".torrent", StringComparison.OrdinalIgnoreCase)
         && !url.AbsolutePath.EndsWith(".mpd", StringComparison.OrdinalIgnoreCase);
 
     private static bool IsMediaLink(string text) =>
@@ -480,7 +497,7 @@ internal sealed class AddDownloadForm : VesperPopupForm
                 MessageBoxButtons.OK, MessageBoxIcon.Information);
             return;
         }
-        DownloadUrls = links.Select(link => new Uri(link).AbsoluteUri).ToArray();
+        DownloadUrls = links.Select(link => TorrentTransfers.IsMagnet(link) ? link : new Uri(link).AbsoluteUri).ToArray();
         Destination = resolved;
         QueueOnly = queueOnly;
         DialogResult = DialogResult.OK;

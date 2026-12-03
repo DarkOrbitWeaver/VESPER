@@ -267,6 +267,7 @@ public partial class Form1 : Form
             bool pending;
             lock (_inboxLock) pending = _inboxQueued;
             if (pending) DrainInbox();
+            if (!_torrentRestoreStarted) { _torrentRestoreStarted = true; InitSavedTorrents(); }
         };
 
         VesperWindowChrome.Brand(this);
@@ -304,7 +305,7 @@ public partial class Form1 : Form
             MediaSourceRescue.ForgetAutomaticAttempt(id);
             EnqueueUpdate(id, null);
         };
-        engine.ActivityChanged += active => PostToUi(() => EngineHost.HoldAwake(active && _prefs.PreventSleep));
+        engine.ActivityChanged += active => PostToUi(() => EngineHost.HoldAwake((active || HasActiveTorrents()) && _prefs.PreventSleep));
 
         BuildTray();
         _browserHandler = new BrowserBridgeHandler(this, engine, () => _prefs);
@@ -519,7 +520,7 @@ public partial class Form1 : Form
     {
         if (_engine is null) return;
         JobSnapshot[] currentSnapshots = _engine.Snapshots().ToArray();
-        if (!QueueFinishedAfterTransitions(queueTerminations, currentSnapshots) || HasUnprocessedUnfinishedWork()) return;
+        if (!QueueFinishedAfterTransitions(queueTerminations, currentSnapshots) || HasUnprocessedUnfinishedWork() || HasUnfinishedTorrents()) return;
 
         JobSnapshot? latest = LatestCompletedQueueJob(currentSnapshots);
 
@@ -549,7 +550,7 @@ public partial class Form1 : Form
     {
         if (_completionPrompt is not null || _engine is null || _exiting || IsDisposed
             || !HasQueuePowerActionPreference() || HasUnfinishedQueueWork(_engine.Snapshots())
-            || HasUnprocessedUnfinishedWork())
+            || HasUnprocessedUnfinishedWork() || HasUnfinishedTorrents())
             return;
 
         var prompt = new QueueCompletionPrompt(_colors, 60, _prefs.SleepWhenQueueFinishes,
@@ -584,7 +585,7 @@ public partial class Form1 : Form
                 actionEnabled: () => IsQueuePowerActionEnabled(action),
                 isShuttingDown: () => _exiting || IsDisposed,
                 hasUnfinishedWork: () => _engine is null
-                    || HasUnfinishedQueueWork(_engine.Snapshots()) || HasUnprocessedUnfinishedWork(),
+                    || HasUnfinishedQueueWork(_engine.Snapshots()) || HasUnprocessedUnfinishedWork() || HasUnfinishedTorrents(),
                 releaseSleepLock: () => EngineHost.HoldAwake(false),
                 requestSleep: _requestSleep,
                 requestShutdown: _requestShutdown);
@@ -824,9 +825,20 @@ public partial class Form1 : Form
         }
         Add("Open VESPER", VesperIcon.Quality, (_, _) => ShowFromTray());
         Add("Add download…", VesperIcon.Plus, (_, _) => { ShowFromTray(); AddDownload(); });
+        Add("Open torrent…", VesperIcon.Download, (_, _) => { ShowFromTray(); OpenTorrentFile(); });
         menu.Items.Add(new ToolStripSeparator());
-        Add("Pause all", VesperIcon.Pause, (_, _) => _engine!.PauseAll());
-        Add("Resume all", VesperIcon.Play, (_, _) => _engine!.ResumeAll());
+        Add("Pause all", VesperIcon.Pause, async (_, _) =>
+        {
+            _engine!.PauseAll();
+            foreach (var item in _items.Values.Where(item => item.Torrent is not null && item.Status == JobStatus.Downloading).ToArray())
+                await ControlTorrentAsync(item.Id, false);
+        });
+        Add("Resume all", VesperIcon.Play, async (_, _) =>
+        {
+            _engine!.ResumeAll();
+            foreach (var item in _items.Values.Where(item => item.Torrent is not null && item.Status == JobStatus.Paused).ToArray())
+                await ControlTorrentAsync(item.Id, true);
+        });
         menu.Items.Add(new ToolStripSeparator());
         Add("Exit VESPER", VesperIcon.Close, (_, _) => ExitApplication());
 
@@ -862,7 +874,7 @@ public partial class Form1 : Form
         Activate();
     }
 
-    private bool HasActiveDownloads() => _hasActiveDownloads();
+    private bool HasActiveDownloads() => _hasActiveDownloads() || HasActiveTorrents();
 
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
@@ -872,6 +884,12 @@ public partial class Form1 : Form
             e.Cancel = true;
             if (_prefs.CloseToTray) Hide();
             else ExitApplication();
+            return;
+        }
+        if (_torrents is not null && !_torrentClosing && e.CloseReason == CloseReason.UserClosing)
+        {
+            e.Cancel = true;
+            _ = FinishTorrentShutdownAsync();
             return;
         }
         base.OnFormClosing(e);
@@ -973,6 +991,7 @@ public partial class Form1 : Form
         _tray?.ContextMenuStrip?.Dispose();
         _tray?.Dispose();
         EngineHost.HoldAwake(false);
+        if (!_torrentClosing) _ = CloseTorrentsAsync();
         _engine?.Dispose();
         base.OnFormClosed(e);
     }
@@ -1027,7 +1046,7 @@ public partial class Form1 : Form
     {
         drgevent.Effect = drgevent.Data?.GetDataPresent(DataFormats.Text) == true
             || drgevent.Data?.GetDataPresent(DataFormats.UnicodeText) == true
-            || UrlShortcutPaths(drgevent.Data).Length > 0
+            || UrlShortcutPaths(drgevent.Data).Length > 0 || TorrentPaths(drgevent.Data).Length > 0
             ? DragDropEffects.Copy : DragDropEffects.None;
         base.OnDragEnter(drgevent);
     }
@@ -1035,6 +1054,15 @@ public partial class Form1 : Form
     protected override void OnDragDrop(DragEventArgs drgevent)
     {
         base.OnDragDrop(drgevent);
+        string[] torrents = TorrentPaths(drgevent.Data);
+        if (torrents.Length > 0)
+        {
+            BeginInvoke((Action)(async () =>
+            {
+                foreach (string path in torrents) await AddTorrentAsync(path, _prefs.DefaultFolder, true);
+            }));
+            return;
+        }
         string[] shortcuts = UrlShortcutPaths(drgevent.Data);
         if (shortcuts.Length > 0)
         {
@@ -1115,8 +1143,17 @@ public partial class Form1 : Form
         _sort.SetItems("Newest first", "Name", "Size", "Status");
 
         _grid.CheckStateChanged += UpdateSelectedTools;
-        _grid.DetailsRequested += ShowDetails;
-        _grid.OpenRequested += item => { if (item.Snapshot is { State: JobState.Completed, FileMissing: false } s) _actions?.Open(s); };
+        _grid.DetailsRequested += item =>
+        {
+            if (item.Torrent is not null) ToggleTorrentExpansion(item);
+            else ShowDetails(item);
+        };
+        _grid.OpenRequested += item =>
+        {
+            if (item.Torrent is not null) ToggleTorrentExpansion(item);
+            else if (item.TorrentParentId is not null) OpenTorrentFolder(item);
+            else if (item.Snapshot is { State: JobState.Completed, FileMissing: false } s) _actions?.Open(s);
+        };
         _grid.MenuRequested += (record, position) =>
         {
             _menuTarget = record;
@@ -1149,13 +1186,15 @@ public partial class Form1 : Form
         _pause.Click += (_, _) =>
         {
             foreach (var row in _grid.CheckedItems)
-                if (row.BrowserFile is { Paused: false }) ControlBrowserDownload(row, "pause");
+                if (row.Torrent is not null) _ = ControlTorrentAsync(row.Id, false);
+                else if (row.BrowserFile is { Paused: false }) ControlBrowserDownload(row, "pause");
                 else if (row.Snapshot is { } s) _engine?.Pause(s.Id);
         };
         _resume.Click += (_, _) =>
         {
             foreach (var row in _grid.CheckedItems)
-                if (row.BrowserFile is { Paused: true, CanResume: true }) ControlBrowserDownload(row, "resume");
+                if (row.Torrent is not null) _ = ControlTorrentAsync(row.Id, true);
+                else if (row.BrowserFile is { Paused: true, CanResume: true }) ControlBrowserDownload(row, "resume");
                 else if (row.Snapshot is { } s) _engine?.Resume(s.Id);
         };
         _remove.Click += async (_, _) => await RemoveOrCancelSelectedAsync();
@@ -1200,6 +1239,12 @@ public partial class Form1 : Form
 
     private async Task RemoveOrCancelSelectedAsync()
     {
+        var torrents = _grid.CheckedItems.Where(row => row.Torrent is not null).ToArray();
+        if (torrents.Length > 0 && torrents.Length == _grid.CheckedCount)
+        {
+            foreach (var row in torrents) await RemoveTorrentAsync(row.Id);
+            return;
+        }
         var browserRows = _grid.CheckedItems.Where(row => row.BrowserFile is not null).ToArray();
         if (browserRows.Length > 0 && browserRows.Length == _grid.CheckedCount)
         {
@@ -1421,7 +1466,7 @@ public partial class Form1 : Form
 
     private void ShowRows(IReadOnlyList<DownloadItem> rows)
     {
-        _grid.SetItems(rows);
+        _grid.SetItems(ExpandTorrentRows(rows));
         UpdateFooter();
         UpdateSelectedTools();
     }
@@ -1551,6 +1596,7 @@ public partial class Form1 : Form
         _pause.Enabled = selected.Any(r => r.BrowserFile is { Paused: false }
             || r.BrowserFile is null && (r.Status is JobStatus.Downloading or JobStatus.Queued or JobStatus.Resolving or JobStatus.WaitingRetry or JobStatus.Waiting));
         _resume.Enabled = selected.Any(r => r.BrowserFile is { Paused: true, CanResume: true }
+            || r.Torrent is not null && r.Status is JobStatus.Paused or JobStatus.Failed or JobStatus.NeedsAttention
             || r.Snapshot is { IsCleanupPending: false, State: JobState.Paused or JobState.Failed or JobState.NeedsAttention });
         JobSnapshot[] native = [.. selected.Where(r => r.Snapshot is not null).Select(r => r.Snapshot!)];
         bool allNative = native.Length == count && count > 0;
@@ -1558,7 +1604,8 @@ public partial class Form1 : Form
         bool onlyUnfinished = allBrowser || allNative && native.All(CanCancel);
         _remove.Text = onlyUnfinished ? "Cancel" : "Remove";
         _remove.Symbol = onlyUnfinished ? VesperIcon.Close : VesperIcon.RemoveList;
-        _remove.Enabled = onlyUnfinished || native.Any(s => s.State == JobState.Completed);
+        _remove.Enabled = onlyUnfinished || native.Any(s => s.State == JobState.Completed)
+            || count > 0 && selected.All(r => r.Torrent is not null);
         LayoutSelectionToolbar();
     }
 
@@ -1566,17 +1613,29 @@ public partial class Form1 : Form
 
     private void ShowDetails(DownloadItem record)
     {
+        if (record.Torrent is not null || record.TorrentParentId is not null)
+        { _ = EditTorrentAsync(record.TorrentParentId ?? record.Id); return; }
         if (_engine is null || _actions is null || record.Snapshot is null) return;
         JobSnapshot current = _engine.Snapshot(record.Id) ?? record.Snapshot;
         using var dialog = new DownloadDetailsForm(_engine, _actions, current, _prefs);
         dialog.ShowDialog(this);
     }
 
-    private void AddDownload(string? initialText = null)
+    private async void AddDownload(string? initialText = null)
     {
         if (_engine is null) { PreviewAddRequested?.Invoke(); return; }
+        if (initialText is not null && (TorrentTransfers.IsMagnet(initialText) || TorrentTransfers.IsTorrentUrl(initialText)))
+        {
+            _ = AddTorrentAsync(initialText, _prefs.DefaultFolder, true);
+            return;
+        }
         using var dialog = new AddDownloadForm(_prefs, initialText);
         if (dialog.ShowDialog(this) != DialogResult.OK) return;
+        if (dialog.TorrentFiles.Count > 0)
+        {
+            foreach (string path in dialog.TorrentFiles) await AddTorrentAsync(path, _prefs.DefaultFolder, true);
+            return;
+        }
 
         // The dialog only passes a folder when it differs from the default, so category subfolders still apply.
         string? folder = string.Equals(dialog.Destination, _prefs.DefaultFolder, StringComparison.OrdinalIgnoreCase) ? null : dialog.Destination;
@@ -1604,6 +1663,11 @@ public partial class Form1 : Form
         }
         foreach (string url in dialog.DownloadUrls)
         {
+            if (TorrentTransfers.IsMagnet(url) || TorrentTransfers.IsTorrentUrl(url))
+            {
+                await AddTorrentAsync(url, dialog.Destination ?? _prefs.DefaultFolder, !dialog.QueueOnly);
+                continue;
+            }
             bool hls = Uri.TryCreate(url, UriKind.Absolute, out Uri? uri) && uri.AbsolutePath.EndsWith(".m3u8", StringComparison.OrdinalIgnoreCase);
             AddResult result = _engine.Add(new AddRequest(url, folder, StartNow: !dialog.QueueOnly, Kind: hls ? JobKind.Hls : JobKind.Http));
             Record(result, url);
@@ -1872,7 +1936,7 @@ public partial class Form1 : Form
         _grid.Reveal(item.Id);
     }
 
-    private void OpenSettings()
+    private async void OpenSettings()
     {
         if (_engine is null) { PreviewSettingsRequested?.Invoke(); return; }
         using var dialog = new SettingsForm(_prefs, _engine, ImportDownloadList, ExportDownloadList);
@@ -1884,6 +1948,14 @@ public partial class Form1 : Form
             || updated.EnableAdaptiveHttp2 != _prefs.EnableAdaptiveHttp2;
         bool disabledPowerAction = (_prefs.SleepWhenQueueFinishes && !updated.SleepWhenQueueFinishes)
             || (_prefs.ShutdownWhenQueueFinishes && !updated.ShutdownWhenQueueFinishes);
+        if (_torrents is not null && (updated.PauseOnMeteredNetwork
+            || !string.Equals(updated.ProxyMode, "Direct", StringComparison.OrdinalIgnoreCase)))
+        {
+            _torrentOperation?.Cancel();
+            foreach (var torrent in _torrents.Views())
+                if (torrent.State is not (MonoTorrent.Client.TorrentState.Stopped or MonoTorrent.Client.TorrentState.Paused))
+                    await ControlTorrentAsync(torrent.Record.Id, false);
+        }
         CopyPreferences(updated, _prefs);
         if (disabledPowerAction) CancelQueueCompletionPrompt();
 
@@ -1928,7 +2000,25 @@ public partial class Form1 : Form
             command.Click += (_, _) =>
             {
                 if (_menuTarget is not { } target) return;
-                if (target.BrowserFile is not null)
+                if (target.TorrentParentId is Guid parentId && target.TorrentFile is { } file)
+                {
+                    if (text == "Details") _ = EditTorrentAsync(parentId);
+                    else if (text == "Open containing folder") OpenTorrentFolder(target);
+                    else if (text == "Exclude file") _ = SetTorrentFilePriorityAsync(parentId, file.Path, MonoTorrent.Priority.DoNotDownload);
+                    else if (text == "File priority · High") _ = SetTorrentFilePriorityAsync(parentId, file.Path, MonoTorrent.Priority.High);
+                    else if (text == "File priority · Normal") _ = SetTorrentFilePriorityAsync(parentId, file.Path, MonoTorrent.Priority.Normal);
+                    else if (text == "File priority · Low") _ = SetTorrentFilePriorityAsync(parentId, file.Path, MonoTorrent.Priority.Low);
+                }
+                else if (target.Torrent is not null)
+                {
+                    if (text == "Details") _ = EditTorrentAsync(target.Id);
+                    else if (text == "Expand / collapse files") ToggleTorrentExpansion(target);
+                    else if (text == "Pause") _ = ControlTorrentAsync(target.Id, false);
+                    else if (text == "Resume") _ = ControlTorrentAsync(target.Id, true);
+                    else if (text is "Cancel download" or "Remove from list…") _ = RemoveTorrentAsync(target.Id);
+                    else if (text is "Open file" or "Open containing folder") OpenTorrentFolder(target);
+                }
+                else if (target.BrowserFile is not null)
                 {
                     if (text == "Pause") ControlBrowserDownload(target, "pause");
                     else if (text == "Resume") ControlBrowserDownload(target, "resume");
@@ -1942,6 +2032,11 @@ public partial class Form1 : Form
         }
 
         Add("Details", VesperIcon.Info, s => { if (_menuTarget is { } t) ShowDetails(t); });
+        Add("Expand / collapse files", VesperIcon.Layers, _ => {});
+        Add("File priority · High", VesperIcon.Queue, _ => {});
+        Add("File priority · Normal", VesperIcon.Queue, _ => {});
+        Add("File priority · Low", VesperIcon.Queue, _ => {});
+        Add("Exclude file", VesperIcon.Close, _ => {});
         Add("Open file", VesperIcon.File, s => _actions?.Open(s));
         Add("Open containing folder", VesperIcon.Folder, s => _actions?.ShowFolder(s));
         Add("Locate file…", VesperIcon.Folder, s => _actions?.Locate(s));
@@ -2022,6 +2117,23 @@ public partial class Form1 : Form
     /// <summary>Only toggles items whose availability actually changed; toggling all of them forced repeated menu layout.</summary>
     private void ConfigureRowMenu(object? sender, System.ComponentModel.CancelEventArgs e)
     {
+        if (_menuTarget?.TorrentFile is { } file)
+        {
+            foreach (var (name, command) in _menuCommands)
+                command.Available = name is "Details" or "Open containing folder" or "File priority · High" or "File priority · Normal" or "File priority · Low"
+                    || name == "Exclude file" && file.Priority != MonoTorrent.Priority.DoNotDownload;
+            _bandwidthMenu.Available = _priorityMenu.Available = false;
+            return;
+        }
+        if (_menuTarget?.Torrent is { } torrent)
+        {
+            foreach (var (name, command) in _menuCommands)
+                command.Available = name is "Details" or "Remove from list…" or "Open containing folder" or "Expand / collapse files"
+                    || name == "Pause" && _menuTarget.Status is JobStatus.Downloading or JobStatus.Resolving
+                    || name == "Resume" && _menuTarget.Status is JobStatus.Paused or JobStatus.Failed;
+            _bandwidthMenu.Available = _priorityMenu.Available = false;
+            return;
+        }
         if (_menuTarget?.BrowserFile is { } browser)
         {
             foreach (var (name, command) in _menuCommands)
@@ -2083,6 +2195,7 @@ public partial class Form1 : Form
     protected override bool ProcessCmdKey(ref Message msg, Keys keys)
     {
         if (keys == (Keys.Control | Keys.N)) { AddDownload(); return true; }
+        if (keys == (Keys.Control | Keys.T)) { OpenTorrentFile(); return true; }
         if (keys == (Keys.Control | Keys.F)) { _grid.ClearChecks(); _search.Focus(); return true; }
         if (_grid.ContainsFocus && keys == (Keys.Control | Keys.A)) { _grid.CheckAllVisible(); return true; }
         if (_grid.ContainsFocus && keys == Keys.Escape) { _grid.ClearChecks(); return true; }

@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 const script = name => readFileSync(new URL('../../extension/'+name+'.js', import.meta.url), 'utf8');
 
-function setup(site='https://site.test') {
+function setup(site='https://site.test', storage = undefined) {
   let time = 100_000, serial = 0;
   const listeners = new Map();
   class WitnessURL extends URL {
@@ -63,6 +63,7 @@ function setup(site='https://site.test') {
   }
   const context = vm.createContext({ URL: WitnessURL, MediaSource: Source, SourceBuffer: Buffer, btoa,
     HTMLMediaElement: Player, Response: FetchResponse, XMLHttpRequest: Xhr, WeakRef, ArrayBuffer, Blob, location:new URL(site),
+    crypto:webcrypto, navigator:{storage},
     Date: class extends Date { static now() { return time; } },
     document: { addEventListener: (type, fn) => listeners.set(type, fn) } });
   vm.runInContext(script('player-source'), context);
@@ -174,6 +175,69 @@ test('MSE keeps an identical init and refuses incomplete, inactive or edited tra
   assert.equal(fixture.provenance(el).tracks[0].bufferedComplete, false);
   source.activeSourceBuffers.length = 0;
   assert.equal(fixture.provenance(el).tracks.length, 0);
+});
+
+test('large complete MSE spills to storage and exports byte-exact slices, then removes scratch on invalidation', async () => {
+  const files = new Map();
+  const directory = {
+    async getFileHandle(name) {
+      let chunks = [];
+      files.set(name, true);
+      return {
+        async createWritable() {
+          return { async write(bytes) { chunks.push(bytes.slice()); },
+            async close() {}, async abort() { chunks = []; } };
+        },
+        async getFile() { return new Blob(chunks); }
+      };
+    },
+    async removeEntry(name) { files.delete(name); }
+  };
+  const storage = { async getDirectory() { return { async getDirectoryHandle() { return directory; } }; } };
+  const b = setup('https://site.test',storage), {el,buffer} = b.player();
+  el.duration = 10; el.buffered = buffer.buffered;
+  const init = Uint8Array.of(0,0,0,8,102,116,121,112,0,0,0,8,109,111,111,118);
+  buffer.appendBuffer(init);
+  const segment = new Uint8Array(1024*1024);
+  new DataView(segment.buffer).setUint32(0,segment.length);
+  segment.set([109,100,97,116],4);
+  for (let i=0;i<32;i++) {
+    segment[8]=i;
+    buffer.appendBuffer(segment);
+    await new Promise(resolve=>setImmediate(resolve));
+  }
+  const track = b.provenance(el).tracks[0];
+  assert.equal(track.diskBacked,true);
+  assert.equal(track.bufferedComplete,true);
+  assert.equal(track.retainedBytes,init.length+32*segment.length);
+  const tracks = [{id:track.id,revision:track.revision,length:track.retainedBytes}];
+  let partIndex=0,subOffset=0,offset=0;
+  for (;;) {
+    let part = b.exportChunk(el,{trackId:track.id,tracks,partIndex,subOffset,requestId:'test-'+partIndex});
+    if (part?.pending) {
+      for(let retries=0;part.pending && retries<100;retries++) {
+        await new Promise(resolve=>setImmediate(resolve));
+        part=JSON.parse(el.getAttribute('data-vesper-mse-export-chunk'));
+      }
+    }
+    assert.ok(part?.chunk);
+    const bytes=globalThis.Buffer.from(part.chunk,'base64');
+    for(let i=0;i<bytes.length;i++) {
+      const pos=offset+i;
+      const expected=pos<init.length?init[pos]:
+        (pos-init.length)%segment.length===8?Math.floor((pos-init.length)/segment.length):segment[(pos-init.length)%segment.length];
+      if(bytes[i]!==expected) assert.fail('mismatch at '+pos);
+    }
+    offset+=bytes.length;
+    if(part.finishedAfterThis) break;
+    partIndex=part.nextPartIndex; subOffset=part.nextSubOffset;
+  }
+  assert.equal(offset,track.retainedBytes);
+  assert.equal(files.size,1);
+  buffer.remove(0,1);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(files.size,0);
+  assert.equal(b.provenance(el).tracks[0].bufferedComplete,false);
 });
 
 test('timeline-edited MSE releases unusable playback bytes but preserves source evidence', async () => {

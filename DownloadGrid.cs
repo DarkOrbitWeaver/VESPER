@@ -20,6 +20,7 @@ public sealed class DownloadGrid : Control
     }
 
     private IReadOnlyList<DownloadItem> _items = [];
+    private int _selectableCount;
     private readonly HashSet<Guid> _checked = [];
     private readonly ToolTip _tips = new() { InitialDelay = 750, ReshowDelay = 250 };
     private readonly Font _textFont = new("Segoe UI", 9F);
@@ -113,9 +114,11 @@ public sealed class DownloadGrid : Control
         int previousFocus = _focusRow;
         var checkedItems = new HashSet<Guid>();
         int focusedIndex = -1;
+        _selectableCount = 0;
         for (int i = 0; i < items.Count; i++)
         {
             Guid id = items[i].Id;
+            if (items[i].TorrentParentId is null) _selectableCount++;
             if (focusedId == id) focusedIndex = i;
             if (_checked.Contains(id)) checkedItems.Add(id);
         }
@@ -164,9 +167,11 @@ public sealed class DownloadGrid : Control
 
     public void CheckAllVisible()
     {
-        bool all = _items.Count > 0 && _items.Count == _checked.Count;
+        int count = _selectableCount;
+        bool all = count > 0 && count == _checked.Count;
         foreach (var item in _items)
         {
+            if (item.TorrentParentId is not null) continue;
             if (all) _checked.Remove(item.Id);
             else _checked.Add(item.Id);
         }
@@ -176,6 +181,7 @@ public sealed class DownloadGrid : Control
 
     private void Toggle(DownloadItem item)
     {
+        if (item.TorrentParentId is not null) return;
         if (!_checked.Add(item.Id)) _checked.Remove(item.Id);
         int index = _focusRow;
         if (index < 0 || index >= _items.Count || _items[index].Id != item.Id)
@@ -435,7 +441,7 @@ public sealed class DownloadGrid : Control
             if (col == 0)
             {
                 PaintCheck(g, Center(rect, UiKit.Scale(this, 16)),
-                    _items.Count > 0 && _items.Count == _checked.Count);
+                    _checked.Count > 0 && _selectableCount == _checked.Count);
             }
             else if (col != 5)
             {
@@ -475,7 +481,8 @@ public sealed class DownloadGrid : Control
             g.DrawLine(pen, row.Left + UiKit.Scale(this, 12), row.Bottom - 1, row.Right - UiKit.Scale(this, 12), row.Bottom - 1);
 
         int pad = UiKit.Scale(this, 8);
-        PaintCheck(g, Center(Cell(0, row.Y, row.Height), UiKit.Scale(this, 16)), isChecked);
+        if (item.TorrentParentId is null)
+            PaintCheck(g, Center(Cell(0, row.Y, row.Height), UiKit.Scale(this, 16)), isChecked);
         PaintName(g, item, Cell(1, row.Y, row.Height), pad);
         PaintActivity(g, item, Cell(2, row.Y, row.Height), pad);
         PaintTransfer(g, item, Cell(3, row.Y, row.Height), pad);
@@ -513,13 +520,13 @@ public sealed class DownloadGrid : Control
     private void PaintName(Graphics g, DownloadItem item, Rectangle rect, int pad)
     {
         int iconSize = UiKit.Scale(this, _density == Density.ExtraCompact ? 24 : 31);
-        var icon = new Rectangle(rect.Left + pad, rect.Top + (rect.Height - iconSize) / 2, iconSize, iconSize);
+        var icon = new Rectangle(rect.Left + pad + (item.TorrentParentId is null ? 0 : UiKit.Scale(this, 18)), rect.Top + (rect.Height - iconSize) / 2, iconSize, iconSize);
         var glyph = item.FileType switch
         {
             "Audio" => VesperIcon.Audio, "Video" => VesperIcon.Video,
             "Disc image" => VesperIcon.Disc, "Archive" => VesperIcon.Archive,
             "eBook" => VesperIcon.Book, "Document" => VesperIcon.Document,
-            "Media" => VesperIcon.Layers, _ => VesperIcon.File
+            "Media" or "Torrent" => VesperIcon.Layers, _ => VesperIcon.File
         };
         int x = icon.Right + UiKit.Scale(this, 10);
         if (_density == Density.Gallery && rect.Width >= UiKit.Scale(this, 200)
@@ -549,7 +556,7 @@ public sealed class DownloadGrid : Control
         int nameY = _density == Density.ExtraCompact ? rect.Y : rect.Y + UiKit.Scale(this, _density == Density.Gallery ? 20 : 2);
         int nameH = _density == Density.ExtraCompact ? rect.Height : UiKit.Scale(this, 22);
         var bounds = new Rectangle(x, nameY, Math.Max(1, rect.Right - x - pad), nameH);
-        Draw(g, item.Name, _nameFont, item.Status == JobStatus.Missing ? _palette.Muted : _palette.Text,
+        Draw(g, item.DisplayName, _nameFont, item.Status == JobStatus.Missing ? _palette.Muted : _palette.Text,
             bounds, TextFormatFlags.SingleLine | TextFormatFlags.EndEllipsis | TextFormatFlags.VerticalCenter);
         if (item.Status == JobStatus.Missing)
         {
@@ -577,6 +584,8 @@ public sealed class DownloadGrid : Control
             "publication-pending" or "publication-file" or "finalize-lost";
         var (label, icon, color) = item.Status switch
         {
+            JobStatus.Paused when item.TorrentFile?.Priority == MonoTorrent.Priority.DoNotDownload => ("Excluded", VesperIcon.Close, _palette.Muted),
+            JobStatus.Downloading when item.Torrent?.State == MonoTorrent.Client.TorrentState.Seeding => ("Seeding", VesperIcon.Check, _palette.MutedGreen),
             JobStatus.Downloading when item.Snapshot?.IsLiveRecording == true => ("Recording", VesperIcon.Download, _palette.MutedGreen),
             JobStatus.Downloading when item.Snapshot?.FinishingTransfer == true => ("Finishing transfer", VesperIcon.Info, _palette.MutedGreen),
             JobStatus.Completed when item.Snapshot?.Reason == "live-gaps" => ("Completed with gaps", VesperIcon.Warning, _palette.ProgressAmber),

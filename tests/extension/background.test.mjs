@@ -4385,6 +4385,19 @@ test('preloaded blob media is admitted only by a recent exact witness in the sam
 const earlySender = {tab:{id:81,url:'https://example.com/releases'},frameId:0,documentId:'early-document',url:'https://example.com/releases'};
 const earlyUrl = 'https://example.com/files/setup.msi';
 
+test('torrent bridge preserves encoded magnet and remote torrent URLs', async () => {
+  const app = load({'torrent-add':{ok:true}});
+  try {
+    const magnet='magnet:?xt=urn%3Abtih%3A0123456789012345678901234567890123456789&dn=Fixture';
+    assert.equal((await app.message({type:'torrent-add',url:magnet},earlySender)).ok,true);
+    assert.equal((await app.message({type:'torrent-add',url:'https://example.com/files/fixture.torrent'},earlySender)).ok,true);
+    assert.equal((await app.message({type:'torrent-add',url:'file:///C:/private.torrent'},earlySender)).ok,false);
+    const sent=app.sent.filter(message=>message.type==='torrent-add');
+    assert.equal(sent.length,2);
+    assert.equal(sent[0].url,magnet);
+  } finally { app.stopWorker(); }
+});
+
 test('two early requests for the same click never send the second download to Chrome', async () => {
   let finishProbe, enteredProbe;
   const probeStarted = new Promise(resolve => { enteredProbe = resolve; });

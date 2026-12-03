@@ -25,6 +25,49 @@ internal sealed class DownloadItem
     public Guid Id { get; init; }
     public JobSnapshot? Snapshot { get; private set; }
     public BrowserActiveFile? BrowserFile { get; private set; }
+    public TorrentView? Torrent { get; private set; }
+    public Guid? TorrentParentId { get; private set; }
+    public TorrentFileView? TorrentFile { get; private set; }
+    public bool TorrentExpanded { get; set; }
+    public string DisplayName => Torrent is not null ? (TorrentExpanded ? "▾ " : "▸ ") + Name : Name;
+    public void UpdateTorrentFile(TorrentView parent, TorrentFileView file)
+    {
+        TorrentParentId = parent.Record.Id;
+        TorrentFile = file;
+        Name = file.Path;
+        Destination = parent.Record.Destination;
+        Extension = Path.GetExtension(file.Path).TrimStart('.').ToUpperInvariant();
+        FileType = TypeOf(Extension, null, null);
+        SizeBytes = file.Length;
+        Size = Formatting.Bytes(file.Length);
+        CreatedUtc = parent.Record.CreatedUtc;
+        Percent = file.Priority == MonoTorrent.Priority.DoNotDownload ? null : (int)Math.Clamp(file.Percent, 0, 100);
+        Status = file.Priority == MonoTorrent.Priority.DoNotDownload ? JobStatus.Paused
+            : file.Percent >= 100 ? JobStatus.Completed
+            : parent.State == MonoTorrent.Client.TorrentState.Stopped ? JobStatus.Paused : JobStatus.Downloading;
+        Transfer = file.Priority == MonoTorrent.Priority.DoNotDownload ? "Excluded" : file.Priority + " priority";
+    }
+
+    public void UpdateFromTorrent(TorrentView view)
+    {
+        Torrent = view;
+        Name = view.Record.Name;
+        FileType = "Torrent";
+        Extension = "TORRENT";
+        Destination = view.Record.Destination;
+        CreatedUtc = view.Record.CreatedUtc;
+        SizeBytes = view.Length;
+        Size = Formatting.Bytes(view.Length);
+        Percent = (int)Math.Clamp(view.Percent, 0, 100);
+        Status = view.State == MonoTorrent.Client.TorrentState.Error ? JobStatus.Failed
+            : view.Complete && view.State != MonoTorrent.Client.TorrentState.Seeding ? JobStatus.Completed
+            : view.State is MonoTorrent.Client.TorrentState.Stopped or MonoTorrent.Client.TorrentState.Paused ? JobStatus.Paused
+            : view.State == MonoTorrent.Client.TorrentState.Hashing ? JobStatus.Resolving : JobStatus.Downloading;
+        Transfer = view.Speed > 0 ? Formatting.Rate(view.Speed) : "";
+        Detail = view.Error.Length > 0 ? view.Error : view.State == MonoTorrent.Client.TorrentState.Seeding
+            ? "Seeding" : $"{view.Peers} peers · {view.Files.Count(f => f.Priority != MonoTorrent.Priority.DoNotDownload)} selected files";
+        Eta = "";
+    }
     public string? BrowserProfile { get; private set; }
     public string Name { get; set; } = "";
     public string FileType { get; set; } = "File";
@@ -78,7 +121,8 @@ internal sealed class DownloadItem
         return string.IsNullOrWhiteSpace(term) || Contains(Name) || Contains(Extension) || Contains(FileType)
             || Contains(Status.ToString()) || Contains(snapshot?.Category) || Contains(snapshot?.MediaProvider)
             || Contains(snapshot?.MediaId) || Contains(snapshot?.MediaQuality) || Contains(snapshot?.MediaFormatId)
-            || Contains(snapshot?.ContentType) || Contains(snapshot?.Reason);
+            || Contains(snapshot?.ContentType) || Contains(snapshot?.Reason)
+            || Torrent?.Files.Any(file => Contains(file.Path)) == true;
     }
 
     internal static bool MatchesSearchAddress(JobSnapshot snapshot, string term)

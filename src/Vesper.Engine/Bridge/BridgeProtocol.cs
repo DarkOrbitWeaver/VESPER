@@ -78,7 +78,7 @@ public static class BridgeProtocol
 
             string type = Str(root, "type") ?? "";
             if (type is not ("hello" or "capture-preflight" or "probe" or "submit" or "batch-review" or "media-picker" or "media-options" or "media-source-options" or "media-range-options" or "media-group-options" or "media-select" or "media-selection-status"
-                or "browser-submit" or "browser-capture" or "browser-transfer" or "browser-activity" or "browser-managed" or "browser-body" or "browser-diagnostics"))
+                or "browser-submit" or "browser-capture" or "browser-transfer" or "browser-activity" or "browser-managed" or "browser-body" or "browser-diagnostics" or "torrent-add"))
             { error = "Unknown request type."; return false; }
 
             Guid? caseId = null, attemptId = null;
@@ -103,6 +103,18 @@ public static class BridgeProtocol
                 if (!TryBrowserDiagnostics(root, out List<BrowserDiagnostic> diagnostics))
                 { error = "Invalid browser diagnostics."; return false; }
                 request = new BridgeRequest(id, type, "ask", null, [], Diagnostics: diagnostics);
+                return true;
+            }
+
+            if (type == "torrent-add")
+            {
+                string? address = Str(root, "url"), page = Str(root, "page");
+                bool magnet = address is { Length: > 8 and <= 16384 } && address.StartsWith("magnet:?", StringComparison.OrdinalIgnoreCase)
+                    && !address.Any(char.IsControl);
+                bool torrent = UrlPolicy.TryParse(address, out Uri target, out _) && target.AbsolutePath.EndsWith(".torrent", StringComparison.OrdinalIgnoreCase);
+                if ((!magnet && !torrent) || !UrlPolicy.TryParse(page, out Uri source, out _))
+                { error = "Invalid torrent link."; return false; }
+                request = new BridgeRequest(id, type, "ask", address, [new BridgeItem(address!, null, "torrent", source.AbsoluteUri, null, null, null, null)]);
                 return true;
             }
 

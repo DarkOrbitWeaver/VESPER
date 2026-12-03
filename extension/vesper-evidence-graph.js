@@ -320,7 +320,7 @@ globalThis.VesperEvidenceGraph = (() => {
           || (track.ended!==true && !(track.ended===false && Number.isSafeInteger(durationMs)
             && durationMs>0 && durationMs<=604800000 && track.durationMs===durationMs))
           ||track.timelineAdjusted!==false||track.hasInit!==true
-          || !Number.isSafeInteger(track.retainedBytes)||track.retainedBytes<=0||track.retainedBytes>24*1024*1024
+          || !Number.isSafeInteger(track.retainedBytes)||track.retainedBytes<=0||track.retainedBytes>(track.diskBacked===true?16*1024*1024*1024:24*1024*1024)
           || !Number.isSafeInteger(track.initLength)||track.initLength<=0||track.initLength>track.retainedBytes
           || !Number.isSafeInteger(track.totalAppendedBytes)||track.totalAppendedBytes<track.retainedBytes)
           return {verdict:'abstain'};
@@ -331,7 +331,7 @@ globalThis.VesperEvidenceGraph = (() => {
           {scope,kind:'retained-playback',complete:true,bytes:track.retainedBytes});
         if(!link(gen,node,'track-of')||!link(node,artifact,'representation-of'))return {verdict:'abstain'};
       }
-      if(containers.size!==1||tracks.length===2&&(!roles.has('audio')||!roles.has('video')))return {verdict:'abstain'};
+      if(size>16*1024*1024*1024||containers.size!==1||tracks.length===2&&(!roles.has('audio')||!roles.has('video')))return {verdict:'abstain'};
       const acquisition=add('acquisition',scopedKey(scope,playerKey,generation,'retained'),{
         scope,recoverability:'reconstructable-playback',originalBytes:false,bytes:size
       });

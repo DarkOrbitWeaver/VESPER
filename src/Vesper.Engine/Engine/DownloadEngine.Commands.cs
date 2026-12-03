@@ -73,6 +73,26 @@ public sealed partial class DownloadEngine
 {
     private readonly HashSet<Guid> _completedFileActions = [];
 
+    // Torrent metadata uses the same bounded, policy-aware HTTP transport.
+    public async Task<byte[]> ReadTorrentMetadataAsync(string address, CancellationToken ct)
+    {
+        if (!UrlPolicy.TryParse(address, out Uri url, out string error)) throw new ArgumentException(error);
+        using var response = await _http.SendAsync(url, new RequestSpec(), ct).ConfigureAwait(false);
+        response.EnsureSuccessStatusCode();
+        const int limit = 8 * 1024 * 1024;
+        if (response.Content.Headers.ContentLength > limit) throw new InvalidDataException("Torrent metadata exceeds 8 MiB.");
+        await using var input = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        using var output = new MemoryStream();
+        byte[] buffer = new byte[65536];
+        while (true)
+        {
+            int count = await input.ReadAsync(buffer, ct).ConfigureAwait(false);
+            if (count == 0) return output.ToArray();
+            if (output.Length + count > limit) throw new InvalidDataException("Torrent metadata exceeds 8 MiB.");
+            output.Write(buffer, 0, count);
+        }
+    }
+
     // adding
 
     public AddResult Add(AddRequest request)

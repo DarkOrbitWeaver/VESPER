@@ -502,21 +502,32 @@ globalThis.VesperBrowserBody = (() => {
       return accepted;
     }
     if (pendingReceipts.size >= MAX_PENDING_RECEIPTS) throw uncertainFinish();
-    function readSnapshot(query) {
+    let requestSerial = 0;
+    async function readSnapshot(query) {
       if (signal?.aborted || !isCurrent()) throw new Error('The selected playback changed.');
       player.removeAttribute('data-vesper-mse-export-chunk');
-      player.setAttribute('data-vesper-mse-export-query', JSON.stringify({ ...query, tracks: snapshot, ...(durationMs !== undefined ? {durationMs} : {}) }));
+      const requestId = 'copy-' + (++requestSerial);
+      player.setAttribute('data-vesper-mse-export-query', JSON.stringify({ ...query, requestId, tracks: snapshot, ...(durationMs !== undefined ? {durationMs} : {}) }));
       try {
         player.dispatchEvent(new Event('vesper-mse-export-request', { bubbles: true, composed: true }));
-        const raw = player.getAttribute('data-vesper-mse-export-chunk');
-        if (!raw) throw new Error('MSE buffer is no longer available in the player.');
-        return JSON.parse(raw);
+        const deadline = Date.now() + 30000;
+        while (true) {
+          if (signal?.aborted || !isCurrent()) throw new Error('The selected playback changed.');
+          const raw = player.getAttribute('data-vesper-mse-export-chunk');
+          if (!raw) throw new Error('MSE buffer is no longer available in the player.');
+          const parsed = JSON.parse(raw);
+          if (parsed.requestId !== undefined && parsed.requestId !== requestId || parsed.error)
+            throw new Error('Playback storage changed during the copy.');
+          if (!parsed.pending) return parsed;
+          if (Date.now() >= deadline) throw new Error('Playback storage read timed out.');
+          await new Promise(resolve => setTimeout(resolve, 10));
+        }
       } finally {
         player.removeAttribute('data-vesper-mse-export-query');
         player.removeAttribute('data-vesper-mse-export-chunk');
       }
     }
-    if (!readSnapshot({ validateOnly: true }).valid) throw new Error('The selected playback changed.');
+    if (!(await readSnapshot({ validateOnly: true })).valid) throw new Error('The selected playback changed.');
     const channel = openChannel(connect, signal);
     let transferId = null, finishing = false, sent = 0;
     const unanswered = [];
@@ -563,7 +574,7 @@ globalThis.VesperBrowserBody = (() => {
         const trackStart = sent;
         let partIndex = 0, subOffset = 0;
         while (true) {
-          const parsed = readSnapshot({ trackId: tracks[ti].id, partIndex, subOffset });
+          const parsed = await readSnapshot({ trackId: tracks[ti].id, partIndex, subOffset });
           if (parsed.done || typeof parsed.chunk !== 'string' || parsed.chunk.length > 524288
               || !Number.isSafeInteger(parsed.nextPartIndex) || !Number.isSafeInteger(parsed.nextSubOffset)
               || parsed.nextPartIndex !== partIndex + 1 && (parsed.nextPartIndex !== partIndex || parsed.nextSubOffset <= subOffset))
@@ -587,7 +598,7 @@ globalThis.VesperBrowserBody = (() => {
       }
 
       while (unanswered.length) await unanswered.shift();
-      if (sent !== totalEstimate || !readSnapshot({ validateOnly: true }).valid)
+      if (sent !== totalEstimate || !(await readSnapshot({ validateOnly: true })).valid)
         throw new Error('The selected playback changed before publication.');
       finishing = true;
       const done = await channel.send({ operation: 'finish' });

@@ -112,6 +112,11 @@ internal sealed partial class BrowserBridgeHandler(Form1 owner, DownloadEngine e
             case "media-select":
                 return SelectBrowserMedia(request);
 
+            case "torrent-add":
+                return owner.RequestTorrentFromBrowser(request.Url!, request.Items[0].Referer)
+                    ? BridgeResponse.Success(request.Id)
+                    : BridgeResponse.Fail(request.Id, "torrent-unavailable", "VESPER could not open this torrent.");
+
             case "media-selection-status":
                 return AcceptedMediaSelection(request.Id);
 
