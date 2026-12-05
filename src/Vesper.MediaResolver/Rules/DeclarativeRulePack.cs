@@ -248,8 +248,8 @@ internal sealed class DeclarativeExtractorAdapter : IMediaSourceAdapter
         {
             if (!rule.Domains.Any(d => UrlUtil.HostIs(url, d))) continue;
             if (rule.UrlPattern is null) return (rule, null);
-            var rx = new Regex(rule.UrlPattern, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
-            var m = rx.Match(url.PathAndQuery);
+            var m = Regex.Match(url.PathAndQuery, rule.UrlPattern,
+                RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
             if (m.Success) return (rule, m);
         }
         return null;
@@ -353,8 +353,9 @@ internal sealed class DeclarativeExtractorAdapter : IMediaSourceAdapter
                     string decoded = page.Content.Replace("\\/", "/", StringComparison.Ordinal).Replace("\\u002F", "/", StringComparison.OrdinalIgnoreCase).Replace("\\u0026", "&", StringComparison.OrdinalIgnoreCase);
                     foreach (string pattern in rule.HtmlStreamRegexes.Take(6))
                     {
-                        var rx = new Regex(pattern, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
-                        foreach (Match m in rx.Matches(decoded).Cast<Match>().Take(8))
+                        var matches = Regex.Matches(decoded, pattern,
+                            RegexOptions.IgnoreCase | RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
+                        foreach (Match m in matches.Cast<Match>().Take(8))
                         {
                             string raw = m.Groups.Count > 1 && m.Groups[1].Success ? m.Groups[1].Value : m.Value;
                             if (UrlUtil.Resolve(page.FinalUrl, raw) is { } streamUri)

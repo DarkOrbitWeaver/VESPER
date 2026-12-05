@@ -131,6 +131,11 @@ public sealed partial class DownloadEngine : IDisposable
         get { lock (_lock) return _sessions.Count + (_browserBodies?.ActiveCount ?? 0); }
     }
 
+    public bool HasActiveJobs
+    {
+        get { lock (_lock) return _jobs.Values.Any(job => JobStates.IsActive(job.State)); }
+    }
+
     public void SetEffectiveGlobalLimit(long bytesPerSecond) =>
         GlobalLimiter.SetRate(Math.Max(0, bytesPerSecond));
 
@@ -535,15 +540,28 @@ public sealed partial class DownloadEngine : IDisposable
 
     private DownloadJob? PickNext()
     {
-        var activePerHost = _sessions.Values.GroupBy(s => s.Host).ToDictionary(g => g.Key, g => g.Count());
-        return _jobs.Values
-            .Where(j => j.State == JobState.Queued && j.Reason != "browser-queued" && !_sessions.ContainsKey(j.Id) && !_cancelling.Contains(j.Id))
-            .Where(j => activePerHost.GetValueOrDefault(HostOf(j)) < Options.MaxJobsPerHost)
-            // Highest priority first; then the host with the fewest running jobs (fairness); then queue order.
-            .OrderByDescending(j => j.Priority)
-            .ThenBy(j => activePerHost.GetValueOrDefault(HostOf(j)))
-            .ThenBy(j => j.QueueOrder)
-            .FirstOrDefault();
+        var activePerHost = new Dictionary<string, int>(StringComparer.Ordinal);
+        foreach (JobSession session in _sessions.Values)
+            activePerHost[session.Host] = activePerHost.GetValueOrDefault(session.Host) + 1;
+
+        DownloadJob? best = null;
+        int bestHostCount = 0;
+        foreach (DownloadJob job in _jobs.Values)
+        {
+            if (job.State != JobState.Queued || job.Reason == "browser-queued"
+                || _sessions.ContainsKey(job.Id) || _cancelling.Contains(job.Id)) continue;
+            int hostCount = activePerHost.GetValueOrDefault(HostOf(job));
+            if (hostCount >= Options.MaxJobsPerHost) continue;
+            // Keep the existing priority, host fairness and queue-order comparison.
+            if (best is null || job.Priority > best.Priority
+                || job.Priority == best.Priority && (hostCount < bestHostCount
+                    || hostCount == bestHostCount && job.QueueOrder < best.QueueOrder))
+            {
+                best = job;
+                bestHostCount = hostCount;
+            }
+        }
+        return best;
     }
 
     private static string HostOf(DownloadJob job) =>

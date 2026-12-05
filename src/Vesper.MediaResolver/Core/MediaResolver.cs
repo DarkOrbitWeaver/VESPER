@@ -240,9 +240,13 @@ public sealed class DefaultMediaResolver : IMediaResolver, IDisposable
         }
 
         int packVersion = _rulePacks.Current.Version;
-        string cacheKey = $"{packVersion}|{request.Url.AbsoluteUri}|{request.Options.CollectionIntent}|{request.Options.PageToken}|{request.Options.IncludeSubtitles}|{request.Options.MaxCollectionItems}|{request.Options.ResolveEmbeds}|{request.Options.EmbedDepth}";
-        bool cacheable = _cache is not null && request.Browser is null;
-        if (cacheable && _cache!.TryGet(cacheKey, svc.Now, out var hit))
+        DiscoveryOptions options = request.Options;
+        // A proof or duration-constrained lookup must run with its own request options.
+        string? cacheKey = _cache is not null && request.Browser is null
+            && options.ExpectedPlaybackDuration is null && !options.CollectPlaybackSamples
+            ? $"{packVersion}|{request.Url.AbsoluteUri}|{options.CollectionIntent}|{options.PageToken}|{options.IncludeSubtitles}|{options.MaxCollectionItems}|{options.ResolveEmbeds}|{options.EmbedDepth}"
+            : null;
+        if (cacheKey is not null && _cache!.TryGet(cacheKey, svc.Now, out var hit))
         {
             if (DiscoveryTrace.Current.Value is { } trace) trace.CacheHit = true;
             if (_options.DevelopmentDecision is not null) EmitDecision("cache-hit", "resolver", "ok", after: hit.Item?.Representations.Count ?? 0);
@@ -328,7 +332,7 @@ public sealed class DefaultMediaResolver : IMediaResolver, IDisposable
             foreach (string missed in structuralMisses.Where(route => route != winner && (route == matches[0].Id || route == matches[1].Id)))
                 _routeLearner.Value.RecordRouteOutcome(healthScope, missed, false, now: svc.Now, receiptKey: receiptKey);
         }
-        if (cacheable && result.IsSuccess) _cache!.Set(cacheKey, result, svc.Now, _options.CacheTtl);
+        if (cacheKey is not null && result.IsSuccess) _cache!.Set(cacheKey, result, svc.Now, _options.CacheTtl);
         return result;
     }
 

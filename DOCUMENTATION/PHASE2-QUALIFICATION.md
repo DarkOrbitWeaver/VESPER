@@ -50,11 +50,13 @@ The results above are from earlier revisions. Assemble the overhaul in the engin
 - Browser copies require the exact native byte count when recovering a lost finish reply. Modern browsers encode chunks with native Base64 support and older versions use the existing encoder.
 - Automatic media recovery spends its bounded attempt budget on eligible replacements and rechecks that the job still needs recovery. The engine still verifies the original format and committed bytes.
 - Desktop queue updates gather footer counts and disk forecast inputs in one pass. Development traces include the number of observations written before the batch and explicit loss counts.
+- Queue admission compares eligible jobs without repeatedly parsing their host inside sort keys. Desktop activity and torrent sleep checks avoid building a sorted download history.
+- Public media lookups that request playback samples or a duration check use their own discovery result. Signed declarative rules reuse the runtime's bounded regex cache with the existing validation and matching options.
 
 | ID | Classification | Scope and rollback |
 | --- | --- | --- |
 | E01 | Experimental and high risk | The existing exact-origin opt-in can make one earlier follow-up decision after measuring two streams. Increasing parallelism requires a measured gain, sufficient remaining work and spare host slots. The follow-up can reach four streams. Omit the experiment origin to restore ordinary scheduling. |
-| E02 | High risk | Before discarding a handoff journal, check whether the exact parked Chrome item resumed or stopped. Qualify absent snapshots, worker restarts and Chrome requests that return without changing the item. The change preserves the existing eligibility and proof requirements. |
+| E02 | High risk | Before discarding a handoff journal, check whether the exact parked Chrome item resumed or stopped. When the journal has 32 unresolved late handoffs, leave new items in Chrome. The trace distinguishes progress limits, ended items, policy, pauses and changed proof. Qualify absent snapshots, worker restarts and Chrome requests that return without changing the item. The change preserves the existing eligibility and proof requirements. |
 | E10 | Experimental | `node scripts/train-intelligence.mjs fit - release/qa-family-balanced --family-balanced` produces an offline candidate. It balances informative cases within each family. It needs independent reviewed labels and the existing promotion gates before it can replace the packaged model. |
 
 List all experimental and high-risk changes for the owner before implementation, including the exposure, qualification and rollback for each. Record that list in this document and in the experimental and high-risk register before enabling a wider rollout.

@@ -111,7 +111,7 @@ public partial class Form1
             UpdateSelectedTools();
         }
         if (_prefs.PreventSleep)
-            EngineHost.HoldAwake((_engine?.Snapshots().Any(s => s.IsActive) == true || HasActiveTorrents()));
+            EngineHost.HoldAwake(_engine?.HasActiveJobs == true || HasActiveTorrents());
         if (_torrents.HasScheduleHeld || views.Any(v => v.State is not (TorrentState.Stopped or TorrentState.Paused or TorrentState.Error)))
             _torrentTimer?.Start();
         else _torrentTimer?.Stop();

@@ -194,6 +194,8 @@ async function armBrowserRecovery() {
 }
 
 const earlyReceiptOperations = new Set();
+const lateStages = new Set(['late-staging', 'late-parking', 'late-accepting', 'late-cancelling']);
+const MAX_LATE_HANDOFF_RECORDS = 32;
 const earlyReceipts = records => Object.entries(records).filter(([key, record]) =>
   key === 'early-' + record?.transferId && ['early-accepting', 'early-failed'].includes(record.stage));
 async function unresolvedEarlySource(records, url) {
@@ -206,6 +208,9 @@ let browserRecordWrites = Promise.resolve();
 function writeBrowserRecord(id, record) {
   const write = browserRecordWrites.then(async () => {
     const records = await readBrowserRecords();
+    if (record?.stage === 'late-staging' && !records[id]
+        && Object.values(records).filter(entry => lateStages.has(entry?.stage)).length >= MAX_LATE_HANDOFF_RECORDS)
+      return false;
     if (record?.stage === 'early-accepting' && !records[id]) {
       const early = earlyReceipts(records);
       if (early.some(([, entry]) => entry.stage === 'early-accepting' && entry.sourceHash === record.sourceHash)) return false;
@@ -296,7 +301,7 @@ function recoverChromeDownloads() {
       if (!Number.isSafeInteger(id) || !record?.transferId) continue;
       if (browserOperations.has(id)) { pending = true; continue; }
       const recovery = (async () => {
-        if (['late-staging', 'late-parking', 'late-accepting', 'late-cancelling'].includes(record.stage))
+        if (lateStages.has(record.stage))
           return recoverLateCapture(id, record);
         if (!['attempted', 'parking', 'parked', 'releasing'].includes(record.stage)) return true;
         // Older versions could park downloads. Stop the native copy before releasing a zero-byte pause.
@@ -408,7 +413,7 @@ async function tryLateCapture(item, generation, decision) {
       ...acquisitionCorrelation(correlation) });
     const record = { startTime: item.startTime, transferId: request.id, stage: 'late-staging', ...correlation };
     await armBrowserRecovery();
-    await writeBrowserRecord(item.id, record);
+    if (!await writeBrowserRecord(item.id, record)) return;
     let finished = false;
     try {
       if (!captureAllowed(generation) || matchesNeverCaptureHost(current)
@@ -425,40 +430,47 @@ async function tryLateCapture(item, generation, decision) {
         }).catch(() => {});
         return;
       }
-      const stillCurrent = async (parked = false) => {
+      const currentDecline = async (parked = false) => {
         const live = await getChromeDownload(item.id);
-        const proof = lateCaptureProof(live, parked);
-        return captureAllowed(generation) && sameDownload(live, item) && !matchesNeverCaptureHost(live)
-          && sameLateProof(proof, candidate);
+        if (!captureAllowed(generation)) return 'capture-disabled';
+        if (!live) return 'chrome-item-missing';
+        if (!sameDownload(live, item)) return 'chrome-item-changed';
+        if (matchesNeverCaptureHost(live)) return 'capture-disabled';
+        if (live.state !== 'in_progress') return 'chrome-item-ended';
+        if (!!live.paused !== parked || parked && live.canResume !== true) return 'chrome-pause-changed';
+        if (live.bytesReceived > Math.min(LATE_CAPTURE_BYTES, Math.floor(candidate.proof.length / 8)))
+          return 'chrome-byte-limit';
+        return sameLateProof(lateCaptureProof(live, parked), candidate) ? null : 'chrome-proof-changed';
       };
-      if (!await stillCurrent()) {
+      const decline = await currentDecline();
+      if (decline) {
         void recordAcquisitionEvent('late-chrome-progressed', item.referrer, candidate.url, {
           ...correlation, attempt: correlation.attemptId, stage: 'late-handoff', browserId: item.id,
-          elapsedMs: Date.now() - seen.seen
+          reason: decline, elapsedMs: Date.now() - seen.seen
         }).catch(() => {});
         return;
       }
       record.stage = 'late-parking';
       record.resumeChrome = true;
       await writeBrowserRecord(item.id, record);
-      if (!await stillCurrent()) {
+      if (await currentDecline()) {
         record.resumeChrome = false;
         await writeBrowserRecord(item.id, record);
         return;
       }
       await chrome.downloads.pause(item.id);
-      if (!await stillCurrent(true)) return;
+      if (await currentDecline(true)) return;
       record.stage = 'late-accepting';
       await writeBrowserRecord(item.id, record);
       let accepted = await transferCommand(request.id, 'accept', 5000, correlation);
       if (!accepted?.ok || !['active', 'complete'].includes(accepted.data?.state))
         accepted = await transferCommand(request.id, 'status', 5000, correlation);
-      if (!accepted?.ok || !['active', 'complete'].includes(accepted.data?.state) || !await stillCurrent(true)) return;
+      if (!accepted?.ok || !['active', 'complete'].includes(accepted.data?.state) || await currentDecline(true)) return;
 
       record.stage = 'late-cancelling';
       await writeBrowserRecord(item.id, record);
       // Only the original, still-parked item may be cancelled after native acceptance.
-      if (!await stillCurrent(true)) {
+      if (await currentDecline(true)) {
         record.stage = 'late-accepting';
         await writeBrowserRecord(item.id, record);
         return;

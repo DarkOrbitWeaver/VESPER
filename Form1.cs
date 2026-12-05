@@ -225,7 +225,7 @@ public partial class Form1 : Form
         _prefs = preferences;
         _requestSleep = requestSleep ?? EngineHost.SleepComputer;
         _requestShutdown = requestShutdown ?? EngineHost.ShutdownComputer;
-        _hasActiveDownloads = hasActiveDownloads ?? (() => engine is not null && engine.Snapshots().Any(s => s.IsActive));
+        _hasActiveDownloads = hasActiveDownloads ?? (() => engine?.HasActiveJobs == true);
         _confirmExitWithDownloads = confirmExitWithDownloads ?? ConfirmExitWithDownloads;
         Disposed += (_, _) =>
         {
