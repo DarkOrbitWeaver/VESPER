@@ -220,6 +220,7 @@ globalThis.VesperBrowserBody = (() => {
   }
 
   function decodeBase64(text) {
+    if (typeof Uint8Array.fromBase64 === 'function') return Uint8Array.fromBase64(text);
     const bin = atob(text);
     const out = new Uint8Array(bin.length);
     for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
@@ -471,6 +472,31 @@ globalThis.VesperBrowserBody = (() => {
   // Runs in the extension worker, not the page. Only content-script ports from an
   // identified browser document are accepted. Native provenance is derived here.
   // Export already-buffered MSE SourceBuffer tracks (1 or 2 tracks) directly from MAIN world into native remuxer!
+  function waitForPlaybackSlice(player, attribute, marker, deadline, signal) {
+    // Some development harnesses use a media element without DOM observers.
+    if (typeof MutationObserver !== 'function') return new Promise(resolve => setTimeout(resolve, 10));
+    return new Promise((resolve, reject) => {
+      let timer;
+      const observer = new MutationObserver(check);
+      function finish(error) {
+        observer.disconnect();
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', abort);
+        if (error) reject(error);
+        else resolve();
+      }
+      function abort() { finish(new Error('The selected playback changed.')); }
+      function check() {
+        if (player.getAttribute(attribute) !== marker) finish();
+      }
+      observer.observe(player, { attributes: true, attributeFilter: [attribute] });
+      signal?.addEventListener('abort', abort, { once: true });
+      timer = setTimeout(() => finish(new Error('Playback storage read timed out.')), Math.max(0, deadline - Date.now()));
+      if (signal?.aborted) abort();
+      else check();
+    });
+  }
+
   async function exportMseBuffer({ player, tracks, title, pageUrl, signal, onProgress = () => {}, correlation,
     isCurrent = () => true, connect = options => chrome.runtime.connect(options),
     queryReceipt = transferId => chrome.runtime.sendMessage({ type: 'browser-body-status', transferId }) }) {
@@ -506,7 +532,8 @@ globalThis.VesperBrowserBody = (() => {
     let requestSerial = 0;
     async function readSnapshot(query) {
       if (signal?.aborted || !isCurrent()) throw new Error('The selected playback changed.');
-      player.removeAttribute('data-vesper-mse-export-chunk');
+      const responseAttribute = 'data-vesper-mse-export-chunk';
+      player.removeAttribute(responseAttribute);
       const requestId = 'copy-' + (++requestSerial);
       player.setAttribute('data-vesper-mse-export-query', JSON.stringify({ ...query, requestId, tracks: snapshot, ...(durationMs !== undefined ? {durationMs} : {}) }));
       try {
@@ -514,18 +541,18 @@ globalThis.VesperBrowserBody = (() => {
         const deadline = Date.now() + 30000;
         while (true) {
           if (signal?.aborted || !isCurrent()) throw new Error('The selected playback changed.');
-          const raw = player.getAttribute('data-vesper-mse-export-chunk');
+          const raw = player.getAttribute(responseAttribute);
           if (!raw) throw new Error('MSE buffer is no longer available in the player.');
           const parsed = JSON.parse(raw);
           if (parsed.requestId !== undefined && parsed.requestId !== requestId || parsed.error)
             throw new Error('Playback storage changed during the copy.');
           if (!parsed.pending) return parsed;
           if (Date.now() >= deadline) throw new Error('Playback storage read timed out.');
-          await new Promise(resolve => setTimeout(resolve, 10));
+          await waitForPlaybackSlice(player, responseAttribute, raw, deadline, signal);
         }
       } finally {
         player.removeAttribute('data-vesper-mse-export-query');
-        player.removeAttribute('data-vesper-mse-export-chunk');
+        player.removeAttribute(responseAttribute);
       }
     }
     if (!(await readSnapshot({ validateOnly: true })).valid) throw new Error('The selected playback changed.');

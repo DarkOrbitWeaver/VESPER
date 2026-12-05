@@ -1490,7 +1490,7 @@
         void readSpill(track, offset, Math.min(SLICE, spill.length - offset)).then(bytes => {
           if (player.getAttribute(attr) !== marker) return;
           if (player.mediaKeys || mediaSourceState(player) !== msState || track.revision !== revision
-              || track.spill !== spill || !completeTrack(player,track)
+              || track.spill !== spill
               || !active.every(t => req.tracks.some(e => e.id === t.id && e.revision === t.revision && e.length === t.retainedBytes)
                 && completeTrack(player,t))) throw new Error('Playback changed.');
           player.setAttribute(attr,JSON.stringify({requestId:req.requestId,done:false,chunk:encodeBase64(bytes),

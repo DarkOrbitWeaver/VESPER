@@ -1,14 +1,17 @@
 // Offline training, evaluation, promotion and rollback for VESPER Intelligence models.
 // This script cannot load websites or authorize downloads. Runtime never retrains itself.
 //   node scripts/train-intelligence.mjs fit [corpus.json] [outDir]
+//   node scripts/train-intelligence.mjs fit-reference <teacher-observations.json>...
 //   node scripts/train-intelligence.mjs merge-reviewed <new-corpus.json> <reviewed-input.json>...
 //   node scripts/train-intelligence.mjs review <reviewed-corpus.json>
 //   node scripts/train-intelligence.mjs fit-reviewed <reviewed-corpus.json> <outDir>
 //   node scripts/train-intelligence.mjs promote <model.json> <reviewed-corpus.json>
 //   node scripts/train-intelligence.mjs rollback <schema>
 //   node scripts/train-intelligence.mjs verify
-import { readFileSync, writeFileSync, mkdirSync, existsSync, readdirSync, copyFileSync, statSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, mkdtempSync, existsSync, readdirSync, copyFileSync, statSync } from 'node:fs';
 import { createHash, sign as cryptoSign } from 'node:crypto';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import vm from 'node:vm';
 import { generate } from '../tools/intelligence/corpus.mjs';
@@ -375,7 +378,52 @@ function boundedJson(path, maxBytes) {
   if (!path || statSync(path).size > maxBytes) throw Error('Missing or oversized input');
   const raw = readFileSync(path);
   if (raw.length > maxBytes) throw Error('Oversized input');
-  return { data: JSON.parse(raw.toString('utf8')), sha256: createHash('sha256').update(raw).digest('hex') };
+  return { data: JSON.parse(raw.toString('utf8')), sha256: createHash('sha256').update(raw).digest('hex'), bytes: raw.length };
+}
+
+// External outcomes can inform a challenger. Even a matched, decoded file
+// does not prove that a player ranking or alternative delivery was optimal.
+export function fitReferenceTeachers(inputs) {
+  const corpus = generate();
+  const kinds = [['player', 'vesper.player-intent/2', '2.1.0-reference'],
+    ['source', 'vesper.source-association/1', '1.1.0-reference']];
+  const witnesses = { player: new Set(), source: new Set() };
+  const counts = { player: 0, source: 0 };
+  const references = [];
+  const token = value => typeof value === 'string' && /^[a-z0-9][a-z0-9_.-]{0,79}$/i.test(value);
+  for (const { data, sha256 } of inputs) {
+    if (data?.format !== 'vesper.reference-teacher/1' || !token(data.tool) || !token(data.version))
+      throw Error('Expected a versioned reference tool and normalized observations');
+    references.push({ tool: data.tool, version: data.version, sha256 });
+    for (const [kind, schema] of kinds) {
+      const rows = data[kind] ?? [];
+      if (!Array.isArray(rows) || rows.length > MAX_CASES - corpus[kind].train.length)
+        throw Error('Reference training exceeds the case budget');
+      const projected = rows.map(row => {
+        if (!row || !token(row.group) || !token(row.programId)
+            || (kind === 'player' ? row.evidence !== 'reviewed-player'
+              : row.evidence !== 'matched-bytes' && row.evidence !== 'decoded-tracks')
+            || typeof row.chosen !== 'string' || !Array.isArray(row.candidates) || row.candidates.length < 2)
+          throw Error('A reference case needs a positive observation and competing candidates');
+        const program = row.programId.toLowerCase();
+        if (witnesses[kind].has(program)) throw Error('Repeated reference program in ' + kind);
+        witnesses[kind].add(program);
+        return { group: 'reference.' + row.group, label: 'adapter-weak', chosen: row.chosen, candidates: row.candidates };
+      });
+      validateCases(schema, { train: projected, validation: [], holdout: [] }, { allowEmpty: true });
+      corpus[kind].train.push(...projected);
+      counts[kind] += projected.length;
+    }
+  }
+  if (!counts.player && !counts.source) throw Error('No reference observations were provided');
+  const results = {};
+  for (const [kind, schema, version] of kinds) {
+    if (!counts[kind]) continue;
+    const result = fitSchema(schema, corpus[kind], version, { balanceFamilies: true });
+    result.model.provenance.references = references;
+    results[kind] = result;
+  }
+  return { references, counts, results, promotable: false, deployed: false };
 }
 
 // Merge independent campaigns without admitting predictions, fixture labels,
@@ -588,6 +636,20 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     const report = { corpus: { schema: corpus.schema, seed: corpus.seed, holdoutArchetypes: corpus.holdoutArchetypes }, player, source };
     writeFileSync(`${out}/report.json`, JSON.stringify(report, null, 1) + '\n');
     console.log(JSON.stringify({ out, player: { holdout: player.holdout, gates: player.gates }, source: { holdout: source.holdout, gates: source.gates } }, null, 1));
+  } else if (command === 'fit-reference') {
+    if (!args.length || args.length > 16) throw Error('Specify one to sixteen normalized reference observation files');
+    let remaining = 32 * 1024 * 1024;
+    const inputs = args.map(path => {
+      const input = boundedJson(path, remaining);
+      remaining -= input.bytes;
+      return input;
+    });
+    const report = fitReferenceTeachers(inputs);
+    const out = mkdtempSync(join(tmpdir(), 'vesper-reference-'));
+    for (const [kind, result] of Object.entries(report.results))
+      writeFileSync(join(out, kind + '-experimental.json'), JSON.stringify(result.model, null, 1) + '\n', { flag: 'wx' });
+    writeFileSync(join(out, 'report.json'), JSON.stringify(report, null, 1) + '\n', { flag: 'wx' });
+    console.log(JSON.stringify({ out, counts: report.counts, promotable: false, deployed: false }));
   } else if (command === 'fit-controlled') {
     if (!args[2]) throw Error('Specify controlled input, independent reference and new output directory');
     const {data:lab,sha256:labSha256}=boundedJson(args[0],32*1024*1024);

@@ -2336,6 +2336,15 @@
     return true;
   }
 
+  function assessRetainedPlayback(player, binding, tracks, playerFacts) {
+    if (!tracks?.length) return null;
+    return globalThis.VesperEvidenceGraph?.create().assessRetained({
+      scope: location.origin, playerKey: evidenceKey(player), generation: binding.generation,
+      worker: workerMediaSource(player), tracks, protectedMedia: !!player.mediaKeys || protectedVideos.has(player),
+      live: playerFacts?.live === true, durationMs: Math.round((playerFacts?.durationSeconds || 0) * 1000)
+    });
+  }
+
   async function loadFormats(refresh = false, keepSource = true, quick = false, recovery = 0) {
     if (button?.disabled) return;
     syncPage();
@@ -2428,6 +2437,17 @@
     inspectPlayerWitnessAttributes(player);
     const attachedManifest = VesperPlayerSource.http(player?.getAttribute?.('data-vesper-player-manifest'));
     const playerWitness = current ? playerFragmentWitness(player, binding) : null;
+    let copyRequested = false;
+    if (!quick && !activeBrowserCopy && playerWitness &&
+        assessRetainedPlayback(player, binding, playerWitness.tracks, playerFacts)?.verdict === 'reconstructable-playback') {
+      const copy = element('button', 'link', 'Copy this playback');
+      copy.onclick = () => {
+        if (!copy.isConnected || !isCurrentRequest(request) || copyRequested) return;
+        copyRequested = true;
+        loading.textContent = 'Playback copy selected. Checking the source…';
+      };
+      loading.append(' ', copy);
+    }
     const bestManifest = current && !VesperPlayerSource.http(src)
       ? (attachedManifest?.href || declaredManifest(identity))
       : undefined;
@@ -2480,6 +2500,17 @@
         && current && player.readyState >= 2;
     const weakSources = result?.ok === true && formats?.weakSourceChoices === true
       && formats.sourceChoices?.length > 0 && formats.sourceChoices.every(source=>source.requiresConfirmation === true);
+    const recoverableMediaMiss = missingFormats && ['no-media', 'no-reusable-source', 'browser-context', 'unavailable',
+      'site-refused', 'source-changed', 'source-expired', 'source-unavailable', 'sign-in', 'unsupported', 'network', 'timeout'].includes(result?.code);
+    if (copyRequested && (result?.ok || localOnlyRefusal || recoverableMediaMiss)
+        && current && !activeBrowserCopy && !player.mediaKeys && !protectedVideos.has(player) && playerFacts?.live !== true) {
+      currentWitness = playerFragmentWitness(player, binding);
+      if (assessRetainedPlayback(player, binding, currentWitness.tracks, playerFacts)?.verdict === 'reconstructable-playback'
+          && isCurrentRequest(request)) {
+        return startBrowserCopy({ player, src, title, poster, duration,
+          formats: { mseExportTracks: currentWitness.tracks } });
+      }
+    }
     // Acquisition is a delivery recipe, not a second download UI. Only fall
     // back to the exact current player and never offer a speculative Blob URL.
     if ((missingFormats || weakSources || formats?.browserChoice || formats?.browserBodyAvailable)
@@ -2487,8 +2518,7 @@
         && playerFacts?.live !== true) {
       let original = formats?.browserBodyAvailable === true ? formats.browserBodyFormat : null;
       let mseExportTracks = null, localMediaProof = null;
-      if (!original && (weakSources || localOnlyRefusal || missingFormats && ['no-media', 'no-reusable-source', 'browser-context', 'unavailable',
-          'site-refused', 'source-changed', 'source-expired', 'source-unavailable', 'sign-in', 'unsupported', 'network', 'timeout'].includes(result?.code))) {
+      if (!original && (weakSources || localOnlyRefusal || recoverableMediaMiss)) {
         attemptedBody = true;
         if (!weakSources && !localOnlyRefusal) original = await globalThis.VesperBrowserBody?.inspectLocalMedia(src, location.origin,undefined,
           player.readyState>=1 && playerFacts?.durationSeconds>0 ? playerFacts.kind : null);
@@ -2499,11 +2529,7 @@
         }
         if (!original) currentWitness = playerFragmentWitness(player, binding);
         const tracks = !original && currentWitness?.tracks;
-        const retained = tracks?.length && globalThis.VesperEvidenceGraph?.create().assessRetained({
-          scope:location.origin,playerKey:evidenceKey(player),generation:binding.generation,
-          worker:workerMediaSource(player),tracks,protectedMedia:!!player.mediaKeys||protectedVideos.has(player),
-          live:playerFacts?.live===true,durationMs:Math.round((playerFacts?.durationSeconds||0)*1000)
-        });
+        const retained = assessRetainedPlayback(player, binding, tracks, playerFacts);
         playbackCopyReason = retained?.reason;
         if(retained?.verdict==='reconstructable-playback'){
           mseExportTracks=tracks;
