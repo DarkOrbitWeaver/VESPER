@@ -69,7 +69,7 @@ function vectors(schema, row) {
 
 // Pairwise logistic ranking with projected gradient descent: weights stay inside the schema's sign
 // constraints and bounds, so a learned model cannot reward ads, loops, stale or hypothesized evidence.
-export function fitWeights(schema, train, { epochs = 600, rate = 0.08, l2 = 0.002 } = {}) {
+export function fitWeights(schema, train, { epochs = 600, rate = 0.08, l2 = 0.002, balanceCases = false } = {}) {
   const spec = Inference.SCHEMAS[schema];
   const names = spec.features;
   const baseline = Inference.BASELINES[schema].weights;
@@ -79,8 +79,9 @@ export function fitWeights(schema, train, { epochs = 600, rate = 0.08, l2 = 0.00
     if (row.chosen === null) continue;
     const v = vectors(schema, row);
     const chosen = v.get(row.chosen);
-    if (!chosen) continue;
-    const weight = row.label === 'adapter-weak' ? 0.5 : 1;
+    if (!chosen || v.size < 2) continue;
+    const labelWeight = row.label === 'adapter-weak' ? 0.5 : 1;
+    const weight = balanceCases ? labelWeight / (v.size - 1) : labelWeight;
     for (const [id, other] of v) if (id !== row.chosen) pairs.push({ diff: chosen.map((x, i) => x - other[i]), weight });
   }
   if (!pairs.length) throw Error('No trainable pairs');
@@ -264,12 +265,13 @@ export function guardFailures(rank, schema) {
   return failures;
 }
 
-export function fitSchema(schema, partitions, version) {
+export function fitSchema(schema, partitions, version, { balanceCases = false } = {}) {
   validateCases(schema, partitions);
-  const weights = fitWeights(schema, partitions.train);
+  const weights = fitWeights(schema, partitions.train, { balanceCases });
   const cal = calibrate(schema, weights, partitions.validation);
   const model = { ...seal(schema, weights, cal.temperature, cal.margin, cal.minConfidence, version),
-    provenance: { labels: 'synthetic-fixture-and-adapter-weak', independentRealLabels: 0 } };
+    provenance: { labels: 'synthetic-fixture-and-adapter-weak', independentRealLabels: 0,
+      ...(balanceCases ? { experimentalWeighting: 'case-balanced' } : {}) } };
   const candidate = Inference.createRanker(model).rank;
   const authored = Inference.BASELINES[schema];
   const baseline = Inference.createRanker(authored).rank;
@@ -548,8 +550,10 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     const corpus = args[0] && args[0] !== '-' ? JSON.parse(readFileSync(args[0], 'utf8')) : generate();
     const out = args[1] || fileURLToPath(new URL('release/qa-intelligence/', root));
     mkdirSync(out, { recursive: true });
-    const player = fitSchema('vesper.player-intent/2', corpus.player, '2.1.0-candidate');
-    const source = fitSchema('vesper.source-association/1', corpus.source, '1.1.0-candidate');
+    const balanceCases = args[2] === '--case-balanced';
+    const label = balanceCases ? 'case.balanced' : 'candidate';
+    const player = fitSchema('vesper.player-intent/2', corpus.player, '2.1.0-' + label, { balanceCases });
+    const source = fitSchema('vesper.source-association/1', corpus.source, '1.1.0-' + label, { balanceCases });
     for (const result of [player, source])
     {
       writeFileSync(`${out}/${SCHEMA_FILES[result.schema]}-candidate.json`, JSON.stringify(result.model, null, 1) + '\n');

@@ -208,6 +208,20 @@ test('fitting is deterministic and respects sign constraints', () => {
   assert.ok(a.adContext <= 0 && a.incidentalLoop <= 0 && a.area >= 0);
 });
 
+test('case-balanced training assigns the same total weight to repeated equivalents', () => {
+  const schema = 'vesper.player-intent/2';
+  const example = corpus.player.train.find(row => row.chosen && row.candidates.length === 2);
+  const other = example.candidates.find(candidate => candidate.id !== example.chosen);
+  const second = { ...example, chosen: other.id };
+  const crowded = { ...example, candidates: [...example.candidates,
+    ...Array.from({ length: 3 }, (_, i) => ({ ...other, id: 'duplicate-' + i }))] };
+  const options = { epochs: 50, balanceCases: true };
+  assert.deepEqual(fitWeights(schema, [example, second], options),
+    fitWeights(schema, [crowded, second], options));
+  assert.notDeepEqual(fitWeights(schema, [example, second], { epochs: 50 }),
+    fitWeights(schema, [crowded, second], { epochs: 50 }));
+});
+
 test('the shipped models pass the safety guards and synthetic candidates cannot be promoted by default', () => {
   assert.deepEqual(guardFailures(I.rankPlayers, 'vesper.player-intent/2'), []);
   assert.deepEqual(guardFailures(I.rankSources, 'vesper.source-association/1'), []);
