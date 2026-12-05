@@ -57,8 +57,10 @@ function installRaceBridge() {
       return reply({ data: { ready: true, siteRules: { neverCaptureHosts: [] } } });
     if (message.type === 'hello')
       return setTimeout(() => reply({ data: { siteRules: { neverCaptureHosts: [] } } }), 650);
-    if (message.type === 'browser-capture' || message.type === 'browser-submit')
-      return setTimeout(() => reply({ results: [{ status: 'started', transferReady: true }] }), 400);
+    if (message.type === 'browser-capture' || message.type === 'browser-submit') {
+      const slowProof = message.items?.[0]?.url.endsWith('/race-progressed');
+      return setTimeout(() => reply({ results: [{ status: 'started', transferReady: true }] }), slowProof ? 2400 : 400);
+    }
     if (message.type === 'browser-transfer')
       return reply({ data: { state: message.operation === 'accept' ? 'active' : 'failed' } });
     throw new Error('Unexpected native request in capture race test: ' + message.type);
@@ -509,7 +511,8 @@ async function main() {
       response.end(playerClip);
       return;
     }
-    const raceBodyDelay = { '/race-fast': 0, '/race-during-check': 200, '/race-policy-window': 800, '/race-delayed': 3500 }[request.url];
+    const raceBodyDelay = { '/race-fast': 0, '/race-during-check': 200, '/race-policy-window': 800,
+      '/race-delayed': 3500, '/race-progressed': 4000, '/race-no-range': 3500 }[request.url];
     if (captureRaceTest && Number.isInteger(raceBodyDelay)) {
       const headers = {
         'Content-Type': 'application/octet-stream',
@@ -518,9 +521,9 @@ async function main() {
         'X-Content-Type-Options': 'nosniff',
         'Cache-Control': 'no-store'
       };
-      // Advertise resumability only on the deliberately delayed fixture and
-      // actually implement range responses for it. Others test the late path.
-      if (request.url === '/race-delayed') {
+      const progressed = request.url === '/race-progressed';
+      const canRange = progressed || request.url === '/race-delayed';
+      if (canRange) {
         headers['Accept-Ranges'] = 'bytes';
         const range = /^bytes=(\d+)-(\d*)$/.exec(request.headers.range || '');
         if (range) {
@@ -537,9 +540,12 @@ async function main() {
       response.writeHead(200, {...headers, 'Content-Length': bytes.length});
       response.flushHeaders();
       if (raceBodyDelay === 0) response.end(bytes);
-      else if (request.url === '/race-delayed' && browserRequest) {
+      else if (canRange && browserRequest) {
         response.write(bytes.subarray(0, 1024));
-        setTimeout(() => { if (!response.destroyed) response.end(bytes.subarray(1024)); }, raceBodyDelay);
+        const sentBeforeEnd = progressed ? bytes.length / 4 : 1024;
+        if (progressed)
+          setTimeout(() => { if (!response.destroyed) response.write(bytes.subarray(1024, sentBeforeEnd)); }, 800);
+        setTimeout(() => { if (!response.destroyed) response.end(bytes.subarray(sentBeforeEnd)); }, raceBodyDelay);
       } else setTimeout(() => { if (!response.destroyed) response.end(bytes); }, raceBodyDelay);
       return;
     }
@@ -901,7 +907,7 @@ async function main() {
       assert.equal(captures.some(call => call.type === 'browser-capture' || call.type === 'browser-submit'), false);
       managedDownloads = { blobKeptInChrome: true, oneUsePostKeptInChrome: true, imported: false };
       captureRace = [];
-      for (const fixture of ['fast', 'during-check', 'policy-window', 'delayed']) {
+      for (const fixture of ['fast', 'during-check', 'policy-window', 'delayed', 'progressed', 'no-range']) {
         const name = `vesper-race-${fixture}.bin`;
         const before = await evaluate('Read race call count', '__ownershipSmoke.raceCalls.length');
         await browser.send('Page.navigate', { url: 'http://127.0.0.1:' + port + '/race-' + fixture }, tab);
@@ -925,6 +931,13 @@ async function main() {
         assert.equal(calls.some(call => call.type === 'hello'), false, 'Unsigned capture sent a separate policy request.');
         assert.equal(reachedAccept, taken, 'Chrome cancellation must follow native acceptance.');
         if (fixture === 'delayed') assert.equal(taken, true, 'A new, resumable attachment must be captured.');
+        if (fixture === 'progressed') {
+          assert.equal(attempted, true, 'The slowed helper must see the initial proof.');
+          assert.equal(taken, false, 'A progressing Chrome download must keep its original bytes.');
+          assert.ok(calls.some(call => call.operation === 'abandon'), 'The unused native stage must be abandoned.');
+        }
+        if (fixture === 'no-range')
+          assert.equal(taken, true, 'A zero-byte paused Chrome item may be resumed even without range support.');
         await waitFor(async () => {
           const logs = await evaluate('Read capture decisions', "chrome.storage.session.get('vesperCaptureDecisions')");
           return logs.vesperCaptureDecisions?.some(entry => entry.id === file.id && entry.outcome === 'failed');

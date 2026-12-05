@@ -60,7 +60,7 @@ function permissive(path, hooks) {
   });
 }
 
-function loadExtension(item, native, fault) {
+function loadExtension(item, native, fault, rangeResumable) {
   const listeners = { created: [], changed: [], headers: [], redirect: [], alarm: [] };
   const on = list => ({ addListener: listener => list.push(listener) });
   const actions = [], cancellations = [];
@@ -72,8 +72,16 @@ function loadExtension(item, native, fault) {
     'chrome.webRequest.onHeadersReceived': on(listeners.headers), 'chrome.webRequest.onBeforeRedirect': on(listeners.redirect),
     'chrome.alarms.onAlarm': on(listeners.alarm),
     'chrome.downloads.search': async ({ id } = {}) => id === undefined || id === item.id ? [{ ...item }] : [],
-    'chrome.downloads.pause': async id => { actions.push('pause'); if (id === item.id) item.paused = true; },
-    'chrome.downloads.resume': async id => { actions.push('resume'); if (id === item.id) item.paused = false; },
+    'chrome.downloads.pause': async id => {
+      actions.push('pause');
+      // The real Chrome zero-byte fixture can resume a paused transfer even
+      // with an origin that does not serve ranges.
+      if (id === item.id) Object.assign(item, { paused: true, canResume: item.bytesReceived === 0 || rangeResumable });
+    },
+    'chrome.downloads.resume': async id => {
+      actions.push('resume');
+      if (id === item.id) Object.assign(item, { paused: false, canResume: false });
+    },
     'chrome.downloads.cancel': async id => {
       actions.push('cancel');
       const receipt = native.snapshot();
@@ -158,7 +166,7 @@ async function replay(base, testCase, scenario, sequence, fault) {
   const item = { id: 100 + sequence, url: start, finalUrl: start, state: 'in_progress', danger: 'safe', paused: false,
     incognito: testCase.incognito === true, startTime: new Date().toISOString(), bytesReceived: 0,
     totalBytes: 0, fileSize: 0, filename: 'C:\\Downloads\\fixture.bin', mime: 'application/octet-stream',
-    referrer: base + '/', exists: true, canResume: testCase.chromeResumable === true };
+    referrer: base + '/', exists: true, canResume: false };
   const expected = { id: item.id, startTime: item.startTime };
   const transferCommands = [];
   let length = 0;
@@ -169,7 +177,7 @@ async function replay(base, testCase, scenario, sequence, fault) {
     return native(message);
   };
   dispatch.snapshot = () => native.snapshot();
-  const extension = loadExtension(item, dispatch, fault);
+  const extension = loadExtension(item, dispatch, fault, testCase.chromeResumable === true);
   await sleep(5);
 
   if (!testCase.blob) {

@@ -30,7 +30,7 @@
       "note": "No Content-Disposition, so nothing warms the helper before the download exists." },
     { "id": "redirect-chain-200m", "expectedVesper": ["warm-start", "warm-headstart"], "path": "/redirect/3/file/etag/200m", "eligible": true, "chromeResumable": true },
     { "id": "signed-valid-200m", "expectedVesper": ["warm-start", "warm-headstart"], "path": "/file/expiring/200m?ttl=60000", "eligible": true, "chromeResumable": true },
-    { "id": "no-range-200m", "path": "/file/norange/200m", "eligible": true, "chromeResumable": false,
+    { "id": "no-range-200m", "expectedVesper": ["warm-start"], "path": "/file/norange/200m", "eligible": true, "chromeResumable": false,
       "note": "Strong ETag but the server ignores Range: eligible only while Chrome holds no bytes (E6)." },
     { "id": "weak-etag-200m", "path": "/file/weak/200m", "eligible": false, "why": "E4: weak ETag" },
     { "id": "no-validator-200m", "path": "/file/bare/200m", "eligible": false, "why": "E4: no validator" },
