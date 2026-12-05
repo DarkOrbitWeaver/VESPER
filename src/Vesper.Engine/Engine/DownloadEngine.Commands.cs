@@ -303,13 +303,18 @@ public sealed partial class DownloadEngine
             if (existing is not null)
                 return new AddResult(AddStatus.Duplicate, existing.Id, $"This link is already in your list ({existing.FileName}).");
 
+            long order = 0;
             if (_jobs.Count > 0)
             {
                 long boundary = request.StartNow
                     ? _jobs.Values.Min(j => j.QueueOrder)
                     : _jobs.Values.Max(j => j.QueueOrder);
                 if (request.StartNow ? boundary == long.MinValue : boundary == long.MaxValue)
+                {
                     RebaseQueueOrdersLocked();
+                    boundary = request.StartNow ? 0 : _jobs.Count - 1;
+                }
+                order = request.StartNow ? boundary - 1 : boundary + 1;
             }
 
             var id = Guid.NewGuid();
@@ -317,8 +322,6 @@ public sealed partial class DownloadEngine
             try { PartialFile.PreparePrivateFolder(PartialsFolder); }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
             { return new AddResult(AddStatus.Invalid, Guid.Empty, "The partials folder is unavailable. " + ex.Message); }
-            long order = _jobs.Count == 0 ? 0 : request.StartNow ? _jobs.Values.Min(j => j.QueueOrder) - 1 : _jobs.Values.Max(j => j.QueueOrder) + 1;
-
             var job = new DownloadJob
             {
                 Id = id, Kind = request.Kind, SourceUrl = uri.AbsoluteUri, FileName = name, NameLocked = request.FileName is { Length: > 0 },

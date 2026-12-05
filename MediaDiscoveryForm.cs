@@ -1378,26 +1378,38 @@ internal sealed class MediaDiscoveryForm : VesperPopupForm
                 if (selected.Length == 0) { _status.Text = "Select at least one item."; return; }
                 var preparedItems = new (MediaDownloadChoice? Choice, string? Error)[selected.Length];
                 int completed = 0;
+                int displayed = 0;
+                bool preparing = true;
                 var progress = new Progress<int>(count =>
-                { if (!IsDisposed) _status.Text = $"Checked {count} of {selected.Length} selected media…"; });
-                int concurrency = _collectionProvider == "youtube" ? 1 : 4;
-                await Task.Run(() => Parallel.ForEachAsync(Enumerable.Range(0, selected.Length),
-                    new ParallelOptions { MaxDegreeOfParallelism = concurrency,
-                        CancellationToken = _lifetime.Token }, async (i, token) =>
                 {
-                    CollectionEntry entry = collection[selected[i]];
-                    try
+                    if (IsDisposed || !preparing || count <= displayed) return;
+                    displayed = count;
+                    _status.Text = $"Checked {count} of {selected.Length} selected media…";
+                });
+                int concurrency = _collectionProvider == "youtube" ? 1 : 4;
+                CancellationToken cancellation = _lifetime.Token;
+                try
+                {
+                    await Task.Run(() => Parallel.ForEachAsync(Enumerable.Range(0, selected.Length),
+                        new ParallelOptions { MaxDegreeOfParallelism = concurrency,
+                            CancellationToken = cancellation }, async (i, token) =>
                     {
-                        MediaDiscoveryResult result = entry.Resolved is { } ready ? MediaDiscoveryResult.FromItem(ready)
-                            : await _resolver.ResolveAsync(new MediaDiscoveryRequest
-                            { Url = entry.Url, Options = new DiscoveryOptions { CollectionIntent = CollectionIntent.ItemOnly } }, token);
-                        preparedItems[i] = result.Item is { } item ? PrepareCollectionEntry(item, prefs, output)
-                            : (null, result.Error?.UserMessage ?? "Unavailable");
-                    }
-                    catch (OperationCanceledException) { throw; }
-                    catch (Exception) { preparedItems[i] = (null, "This item could not be prepared."); }
-                    ((IProgress<int>)progress).Report(Interlocked.Increment(ref completed));
-                }), _lifetime.Token);
+                        CollectionEntry entry = collection[selected[i]];
+                        try
+                        {
+                            MediaDiscoveryResult result = entry.Resolved is { } ready ? MediaDiscoveryResult.FromItem(ready)
+                                : await _resolver.ResolveAsync(new MediaDiscoveryRequest
+                                { Url = entry.Url, Options = new DiscoveryOptions { CollectionIntent = CollectionIntent.ItemOnly } }, token);
+                            preparedItems[i] = result.Item is { } item ? PrepareCollectionEntry(item, prefs, output)
+                                : (null, result.Error?.UserMessage ?? "Unavailable");
+                        }
+                        catch (OperationCanceledException) { throw; }
+                        catch (Exception) { preparedItems[i] = (null, "This item could not be prepared."); }
+                        ((IProgress<int>)progress).Report(Interlocked.Increment(ref completed));
+                    }), cancellation);
+                }
+                finally { preparing = false; }
+                if (IsDisposed || cancellation.IsCancellationRequested) return;
                 for (int i = 0; i < preparedItems.Length; i++)
                 {
                     string title = Limit(collection[selected[i]].Title ?? collection[selected[i]].MediaId, 35);

@@ -105,8 +105,10 @@ public static class HttpFacts
     public static string? SuggestedFileName(HttpResponseMessage response)
     {
         ContentDispositionHeaderValue? disposition = response.Content.Headers.ContentDisposition;
-        string? name = disposition?.FileNameStar ?? disposition?.FileName;
-        return string.IsNullOrWhiteSpace(name) ? null : name.Trim('"', ' ');
+        string? extended = disposition?.FileNameStar?.Trim('"', ' ');
+        if (!string.IsNullOrWhiteSpace(extended)) return extended;
+        string? name = disposition?.FileName?.Trim('"', ' ');
+        return string.IsNullOrWhiteSpace(name) ? null : name;
     }
 }
 

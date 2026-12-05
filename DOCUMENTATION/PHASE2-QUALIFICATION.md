@@ -57,6 +57,8 @@ The results above are from earlier revisions. Assemble the overhaul in the engin
 - When a current player has only unconfirmed sources or a supported discovery miss, the picker can open an explicit same-origin page lookup in the desktop chooser. The chooser requires its own confirmation.
 - Playback storage can recover on later tracks after a failed scratch-directory open or a temporary quota limit. The picker distinguishes storage failures from missing track starts. The existing retention limits and full-track requirement still apply.
 - Offline evaluation reports whether the reviewed target appears in the ranked candidates and whether it reaches the first five. These metrics describe the supplied candidates. Live candidate discovery and verified delivery need their own measurements.
+- Valid server filenames keep intentional extensionless names. An empty extended name falls back to the ordinary disposition name before URL and MIME-derived hints are considered.
+- Adding a job computes its queue position in one history scan. Late collection progress reports cannot overwrite the final ready/skipped summary or touch a closed chooser.
 
 | ID | Classification | Scope and rollback |
 | --- | --- | --- |

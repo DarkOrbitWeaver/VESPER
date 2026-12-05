@@ -432,18 +432,19 @@ internal sealed class JobRunner(DownloadEngine engine, JobSession session, HttpT
             j.ContentType ??= HttpFacts.ContentType(r);
             if (!j.NameLocked && fresh)
             {
-                string? suggestedName = HttpFacts.SuggestedFileName(r);
                 Uri source = new(j.SourceUrl);
-                string name = suggestedName is null ? FileNames.FromResponseUrls(source, finalUri, j.ContentType)
-                    : FileNames.Sanitize(suggestedName, j.FileName);
-                name = FileNames.WithExtensionFor(name, j.ContentType);
-                if (suggestedName is null && j.BrowserProof?.ChromeNameHint is { } browserName)
+                string name = FileNames.Sanitize(HttpFacts.SuggestedFileName(r), "");
+                if (name.Length == 0)
                 {
-                    string hint = FileNames.Sanitize(browserName, "");
-                    // Chrome's basename is advisory. The native response or URL
-                    // must already support the suffix before we can carry it over.
-                    if (hint.Length > 0 && string.Equals(Path.GetExtension(hint), Path.GetExtension(name), StringComparison.OrdinalIgnoreCase))
-                        name = hint;
+                    name = FileNames.WithExtensionFor(FileNames.FromResponseUrls(source, finalUri, j.ContentType), j.ContentType);
+                    if (j.BrowserProof?.ChromeNameHint is { } browserName)
+                    {
+                        string hint = FileNames.Sanitize(browserName, "");
+                        // Chrome's basename is advisory. The verified response or
+                        // original URL must support its suffix.
+                        if (hint.Length > 0 && string.Equals(Path.GetExtension(hint), Path.GetExtension(name), StringComparison.OrdinalIgnoreCase))
+                            name = hint;
+                    }
                 }
                 j.FileName = FileNames.ApplyTemplate(name, _o.FileNameTemplate, source);
                 j.Category = FileNames.CategoryFor(j.FileName);
