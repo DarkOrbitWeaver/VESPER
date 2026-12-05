@@ -127,6 +127,7 @@ let siteRulesLoaded = chrome.storage.local.get(SITE_CAPTURE_RULES_KEY).then(asyn
   siteNeverCaptureHosts = new Set(hosts);
 }).catch(() => {});
 let siteRulesRefresh = null;
+let siteRulesCacheWrites = Promise.resolve();
 
 function normalizeRuleHost(value) {
   if (typeof value !== 'string' || value.length > 253) return null;
@@ -153,12 +154,20 @@ function normalizeNeverCaptureHosts(value) {
 }
 
 async function cacheNeverCaptureHosts(reply) {
-  await siteRulesLoaded;
   const hosts = normalizeNeverCaptureHosts(reply?.data?.siteRules?.neverCaptureHosts);
   if (reply?.ok !== true || !hosts) return false;
-  await chrome.storage.local.set({ [SITE_CAPTURE_RULES_KEY]: hosts });
-  siteNeverCaptureHosts = new Set(hosts);
-  return true;
+  const write = siteRulesCacheWrites.then(async () => {
+    await siteRulesLoaded;
+    // The native reply remains the authority. Write to disk only when its
+    // current host rules differ from the list already loaded or saved.
+    if (hosts.length !== siteNeverCaptureHosts.size || hosts.some(host => !siteNeverCaptureHosts.has(host))) {
+      await chrome.storage.local.set({ [SITE_CAPTURE_RULES_KEY]: hosts });
+      siteNeverCaptureHosts = new Set(hosts);
+    }
+    return true;
+  });
+  siteRulesCacheWrites = write.catch(() => {});
+  return write;
 }
 
 async function refreshNeverCaptureHosts() {
@@ -2937,16 +2946,14 @@ async function playerOptions(message, sender) {
       ? [sender.documentId, frame, message.playerKey, message.generation].join(':') : null;
     let adapterPromising = true;
     if (bothRoutes) {
-      const [promising, adapterScore, trafficScore, adapterPace, trafficPace] = await Promise.all([
-        VesperExperience.promising(page.hostname, lookupStrategy),
-        VesperExperience.score(page.hostname, lookupStrategy),
-        VesperExperience.score(page.hostname, trafficStrategy),
-        VesperExperience.pace(page.hostname, lookupStrategy),
-        VesperExperience.pace(page.hostname, trafficStrategy)
+      const observedAt = Date.now();
+      const [adapter, traffic] = await Promise.all([
+        VesperExperience.lookupMetrics(page.hostname, lookupStrategy, observedAt),
+        VesperExperience.lookupMetrics(page.hostname, trafficStrategy, observedAt)
       ]);
       // Reliability gates both routes; among reliable routes, one that verified clearly faster here goes first.
-      adapterPromising = promising && trafficScore <= adapterScore + 0.35
-        && !VesperExperience.clearlyFaster(trafficPace, adapterPace);
+      adapterPromising = adapter.promising && traffic.score <= adapter.score + 0.35
+        && !VesperExperience.clearlyFaster(traffic.pace, adapter.pace);
     }
     const lookupRun = bothRoutes ? lookupPlan({ scope: [tab, frame, sender.documentId].join(':'), message, source,
       possibleSources, changedAt, adapterPromising }) : null;

@@ -60,6 +60,7 @@ The results above are from earlier revisions. Assemble the overhaul in the engin
 - Valid server filenames keep intentional extensionless names. An empty extended name falls back to the ordinary disposition name before URL and MIME-derived hints are considered.
 - Adding a job computes its queue position in one history scan. Late collection progress reports cannot overwrite the final ready/skipped summary or touch a closed chooser.
 - The browser-body receiver checks available space once when staging and destination share a volume.
+- Media discovery reads each route's history once per decision. A site-rule refresh still asks the running desktop for its current rules and skips the browser storage write when the verified rules match the saved rules.
 
 | ID | Classification | Scope and rollback |
 | --- | --- | --- |

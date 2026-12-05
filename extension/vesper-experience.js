@@ -72,7 +72,7 @@ const release = (() => { try { const manifest = globalThis.chrome?.runtime?.getM
     return writes;
   }
 
-  async function standing(site, strategy, now = Date.now()) {
+  async function evidence(site, strategy, now) {
     const loaded = load();
     const memory = await loaded;
     // Skip hashing when there is no saved evidence.
@@ -81,6 +81,11 @@ const release = (() => { try { const manifest = globalThis.chrome?.runtime?.getM
     const entry = state === loaded && key && memory.entries[key];
     if (!entry) return { verified: 0, refused: 0 };
     const [verified, refused] = faded(entry, now);
+    return { verified, refused, elapsed: entry[3] };
+  }
+
+  async function standing(site, strategy, now = Date.now()) {
+    const { verified, refused } = await evidence(site, strategy, now);
     return { verified, refused };
   }
 
@@ -122,6 +127,10 @@ const release = (() => { try { const manifest = globalThis.chrome?.runtime?.getM
 
   async function score(site, strategy) {
     const { verified, refused } = await standing(site, strategy);
+    return confidence(verified, refused);
+  }
+
+  function confidence(verified, refused) {
     const alpha = verified + 1, beta = refused + 1;
     const total = alpha + beta;
     return alpha / total + Math.sqrt(alpha * beta / (total * total * (total + 1)));
@@ -130,16 +139,22 @@ const release = (() => { try { const manifest = globalThis.chrome?.runtime?.getM
   // Expected time to a verified result here: measured pace divided by the chance of success. Null until a verified
 // result was timed, so an unmeasured route is never treated as slow or fast.
 async function pace(site, strategy, now = Date.now()) {
-  const loaded = load();
-  const memory = await loaded;
-  if (Object.keys(memory.entries).length === 0) return null;
-  const key = await keyFor(memory, site, strategy);
-  const entry = state === loaded && key && memory.entries[key];
-  if (!entry?.[3]) return null;
-  const [verified, refused] = faded(entry, now);
-  return entry[3] * (verified + refused + 2) / (verified + 1);
+  return expectedTime(await evidence(site, strategy, now));
+}
+
+function expectedTime({ verified, refused, elapsed }) {
+  return elapsed ? elapsed * (verified + refused + 2) / (verified + 1) : null;
+}
+
+async function lookupMetrics(site, strategy, now) {
+  const row = await evidence(site, strategy, now);
+  return {
+    promising: row.refused < STAND_DOWN || row.verified >= row.refused,
+    score: confidence(row.verified, row.refused),
+    pace: expectedTime(row)
+  };
 }
 const clearlyFaster = (candidate, incumbent) => Number.isFinite(candidate) && Number.isFinite(incumbent)
   && candidate * FASTER_RATIO < incumbent;
-return { note, promising, standing, score, pace, clearlyFaster, clear };
+return { note, promising, standing, score, pace, lookupMetrics, clearlyFaster, clear };
 })();
