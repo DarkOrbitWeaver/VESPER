@@ -83,9 +83,9 @@ internal sealed partial class BrowserBridgeHandler
 
         using var timing = ProcessingTiming.Measure(Guid.TryParse(request.Id, out var id) ? id : Guid.Empty, ProcessingPhase.Discovery);
         using var discovery = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        discovery.CancelAfter(TimeSpan.FromSeconds(42)); // Leave time for the browser helper's cold start.
+        discovery.CancelAfter(TimeSpan.FromMilliseconds(request.DiscoveryBudgetMs ?? 42_000));
         var resolver = SharedResolver;
-        MediaDiscoveryResult resolved = await resolver.ResolveAsync(new MediaDiscoveryRequest
+        var lookup = new MediaDiscoveryRequest
         {
             Url = page, Browser = MediaHints(request, page),
             Options = new DiscoveryOptions
@@ -96,7 +96,13 @@ internal sealed partial class BrowserBridgeHandler
                 ExpectedPlaybackDuration = request.ExpectedPlaybackDuration,
                 CollectPlaybackSamples = request.PlaybackPayloadFingerprints is { Count: > 0 }
             }
-        }, discovery.Token);
+        };
+        MediaDiscoveryResult resolved;
+        try { resolved = await resolver.ResolveAsync(lookup, discovery.Token); }
+        catch (OperationCanceledException) when (discovery.IsCancellationRequested && !ct.IsCancellationRequested)
+        {
+            return BridgeResponse.Fail(request.Id, "timeout", "VESPER ran out of time checking this source.");
+        }
         if (resolved.Collection is { } collection)
             return BridgeResponse.Success(request.Id, data: new
             {

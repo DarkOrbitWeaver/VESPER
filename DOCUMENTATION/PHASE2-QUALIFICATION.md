@@ -61,6 +61,7 @@ The results above are from earlier revisions. Assemble the overhaul in the engin
 - Adding a job computes its queue position in one history scan. Late collection progress reports cannot overwrite the final ready/skipped summary or touch a closed chooser.
 - The browser-body receiver checks available space once when staging and destination share a volume.
 - Media discovery reads each route's history once per decision. A site-rule refresh still asks the running desktop for its current rules and skips the browser storage write when the verified rules match the saved rules.
+- Exact observed-source lookups pass their remaining budget to the desktop. If that budget expires, the resolver cancels the outstanding check and reports a timeout. Browser-side timeouts, source verification, and transfer ownership rules still apply.
 
 | ID | Classification | Scope and rollback |
 | --- | --- | --- |

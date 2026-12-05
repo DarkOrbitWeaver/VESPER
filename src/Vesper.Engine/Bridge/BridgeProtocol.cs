@@ -22,7 +22,8 @@ public sealed record BridgeRequest(string Id, string Type, string Mode, string? 
     bool EmbedSubtitles = false, BrowserCompletedFile? CompletedFile = null, BrowserBodyRequest? BrowserBody = null,
     IReadOnlyList<string>? PlaybackFingerprints = null, IReadOnlyList<BridgeHostCredential>? HostCredentials = null,
     IReadOnlyList<BrowserDiagnostic>? Diagnostics = null, Guid? CaseId = null, Guid? AttemptId = null,
-    double? ExpectedPlaybackDuration = null, IReadOnlyList<string>? PlaybackPayloadFingerprints = null);
+    double? ExpectedPlaybackDuration = null, IReadOnlyList<string>? PlaybackPayloadFingerprints = null,
+    int? DiscoveryBudgetMs = null);
 
 public sealed record BrowserDiagnostic(Guid Id, DateTimeOffset Utc, string Build, string Kind, string Code,
     string? Page, string? Resource, JsonElement Facts);
@@ -139,6 +140,15 @@ public static class BridgeProtocol
             BrowserActivity? activity = null;
             string? transferId = null, operation = null;
             bool mediaLookup = type is "media-picker" or "media-options" or "media-source-options" or "media-range-options" or "media-group-options";
+            int? discoveryBudgetMs = null;
+            if (root.TryGetProperty("discoveryBudgetMs", out var budget))
+            {
+                if (type is not ("media-source-options" or "media-range-options" or "media-group-options")
+                    || budget.ValueKind != JsonValueKind.Number || !budget.TryGetInt32(out int milliseconds)
+                    || milliseconds is < 1 or > 42_000)
+                { error = "Invalid source discovery budget."; return false; }
+                discoveryBudgetMs = milliseconds;
+            }
             double? expectedPlaybackDuration = null;
             if (root.TryGetProperty("expectedPlaybackDuration", out var expected))
             {
@@ -387,7 +397,8 @@ public static class BridgeProtocol
                 confirmTransfer, mediaSession, formatChoice, browserProof, transferId, operation, activity, clip, mediaAuth,
                 audioTrack, subtitleLanguages, autoSubtitles, embedSubtitles, completedFile, browserBody, playbackFingerprints,
                 hostCredentials.Count > 0 ? hostCredentials : null, CaseId: caseId, AttemptId: attemptId,
-                ExpectedPlaybackDuration: expectedPlaybackDuration, PlaybackPayloadFingerprints: playbackPayloadFingerprints);
+                ExpectedPlaybackDuration: expectedPlaybackDuration, PlaybackPayloadFingerprints: playbackPayloadFingerprints,
+                DiscoveryBudgetMs: discoveryBudgetMs);
             return true;
         }
         catch (Exception ex) when (ex is JsonException or InvalidOperationException or FormatException)

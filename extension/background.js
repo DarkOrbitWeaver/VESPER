@@ -1012,7 +1012,9 @@ async function verifyObservedSource(source, { auth, pageUrl, title, playbackFing
     trace?.('candidate-verification-started', { sourceKind:source.kind, bytes:source.bytes, groups:source.group?.length || 0,
       signedIn:auth.authorized === true }, source.url);
     const remaining = deadline - Date.now();
-    const reply = remaining > 0 ? explainMediaProtocol(await nativeRequest(request, remaining)) : timedOut();
+    const reply = remaining > 0
+      ? explainMediaProtocol(await nativeRequest({ ...request, discoveryBudgetMs: Math.min(42_000, remaining) }, remaining))
+      : timedOut();
     if (trace) {
       const facts = VesperMediaEvidence.mediaFacts(reply);
       trace('candidate-verification-returned', { sourceKind:source.kind, native:mediaLookupTrace(reply),
