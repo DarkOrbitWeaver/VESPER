@@ -141,9 +141,12 @@ public sealed partial class DownloadEngine
         try
         {
             long reserve = Math.Max(0, Options.FreeSpaceReserve);
-            var staging = new DriveInfo(Path.GetPathRoot(PartialsFolder)!);
+            string stagingRoot = Path.GetPathRoot(PartialsFolder)!;
+            string destinationRoot = Path.GetPathRoot(folder)!;
+            var staging = new DriveInfo(stagingRoot);
             if (!staging.IsReady || staging.AvailableFreeSpace - reserve < requiredBytes) return false;
-            var drive = new DriveInfo(Path.GetPathRoot(folder)!);
+            if (string.Equals(stagingRoot, destinationRoot, StringComparison.OrdinalIgnoreCase)) return true;
+            var drive = new DriveInfo(destinationRoot);
             return drive.IsReady && drive.AvailableFreeSpace - reserve >= requiredBytes;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException) { return false; }

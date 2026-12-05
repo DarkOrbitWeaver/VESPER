@@ -59,6 +59,7 @@ The results above are from earlier revisions. Assemble the overhaul in the engin
 - Offline evaluation reports whether the reviewed target appears in the ranked candidates and whether it reaches the first five. These metrics describe the supplied candidates. Live candidate discovery and verified delivery need their own measurements.
 - Valid server filenames keep intentional extensionless names. An empty extended name falls back to the ordinary disposition name before URL and MIME-derived hints are considered.
 - Adding a job computes its queue position in one history scan. Late collection progress reports cannot overwrite the final ready/skipped summary or touch a closed chooser.
+- The browser-body receiver checks available space once when staging and destination share a volume.
 
 | ID | Classification | Scope and rollback |
 | --- | --- | --- |
@@ -71,3 +72,5 @@ The results above are from earlier revisions. Assemble the overhaul in the engin
 List all experimental and high-risk changes for the owner before implementation, including the exposure, qualification and rollback for each. Record that list in this document and in the experimental and high-risk register before enabling a wider rollout.
 
 The earlier GD3 measurements are the comparison baseline. The final paced comparison uses the same four-worker limit for the control and E01, checks the published hash, and records the request count. Broader qualification still needs interrupted handoffs, failed Instagram and Facebook examples, long browser playback, installed readiness, mixed transfers, and reviewed model labels. Source inspection alone cannot establish how often those failures recur or whether the candidate closes the GD3 speed gap.
+
+The temporary Windows family-balanced fit on `7ca289f` used the existing controlled corpus. On its synthetic holdout it reported 157 correct decisive player choices and 89 correct decisive source choices, with zero wrong or ambiguous decisive choices in that run. It incorporated no new GD3 labels and did not qualify either model for release. The reference trainer is available for redacted, versioned outcomes tied to competing candidates.
