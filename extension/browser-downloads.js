@@ -380,8 +380,6 @@ async function tryLateCapture(item, generation, decision) {
       recentDownloadFact(nativeAttempts, address) || blocksLateCapture(address)
         || [...earlyDirectInFlight.values()].includes(address))) return;
   if (decision?.reason && decision.reason !== 'chrome-created' && !seen.retryAfterResponse) { seen.skipLate = true; return; }
-  seen.lateAttempted = true;
-
   const operation = (async () => {
     await siteRulesLoaded;
     if (!captureAllowed(generation) || matchesNeverCaptureHost(item)
@@ -404,6 +402,11 @@ async function tryLateCapture(item, generation, decision) {
     await writeBrowserRecord(item.id, record);
     let finished = false;
     try {
+      if (!captureAllowed(generation) || matchesNeverCaptureHost(current)
+          || !sameLateProof(lateCaptureProof(current), candidate)) return;
+      // A missing or outdated Chrome snapshot can be checked again. Once a
+      // native request is sent, only the existing receipt recovery may act.
+      seen.lateAttempted = true;
       const staged = await nativeRequest(request, 10000);
       if (!staged?.ok || staged.results?.[0]?.transferReady !== true) {
         void recordAcquisitionEvent('late-stage-refused', item.referrer, candidate.url, {
@@ -463,7 +466,7 @@ async function tryLateCapture(item, generation, decision) {
     } finally {
       // A refusal, timeout or user action keeps Chrome running. If cancellation
       // was already successful, recovery keeps the accepted native job instead.
-      if (finished || await recoverLateCapture(item.id, record).catch(() => false))
+      if (!seen.lateAttempted || finished || await recoverLateCapture(item.id, record).catch(() => false))
         await writeBrowserRecord(item.id, null);
       else await armBrowserRecovery();
     }

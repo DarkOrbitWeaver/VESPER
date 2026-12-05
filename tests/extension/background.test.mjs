@@ -471,6 +471,47 @@ test('a repeated Chrome notification cannot replay a refused late capture', asyn
   } finally { app.stopWorker(); }
 });
 
+test('late capture can retry after Chrome temporarily omits the observed item before staging', async () => {
+  const file = newLargeAttachment();
+  const app = load({ 'browser-capture': started,
+    'browser-transfer': message => transfer(message.operation === 'accept' ? 'active' : 'failed') },
+  { download: file });
+  try {
+    await app.evaluate('capturePreferencesReady');
+    await observe(app, file);
+    // The event can arrive while an authoritative search still returns no item.
+    app.downloadHistory.length = 0;
+    await app.onCreated(file);
+    assert.equal(app.sent.filter(isBrowserSubmission).length, 0);
+    assert.deepEqual(app.actions, []);
+
+    app.downloadHistory.push(file);
+    await app.onChanged({ id: file.id, filename: { current: file.filename } });
+    assert.equal(app.sent.filter(isBrowserSubmission).length, 1);
+    assert.deepEqual(app.actions, ['native', 'pause', 'native', 'cancel']);
+    assert.equal(file.error, 'USER_CANCELED');
+  } finally { app.stopWorker(); }
+});
+
+test('pausing integration as the late capture journal is written prevents native staging', async () => {
+  const file = newLargeAttachment();
+  const app = load({ 'browser-capture': started, 'browser-transfer': transfer('failed') }, { download: file });
+  try {
+    await app.evaluate('capturePreferencesReady');
+    await observe(app, file);
+    const save = app.local.set;
+    app.local.set = async values => {
+      await save(values);
+      if (values.browserDownloads?.[file.id]?.stage === 'late-staging') await save({ vesperPaused: true });
+    };
+    await app.onCreated(file);
+    assert.equal(app.localData.vesperPaused, true);
+    assert.deepEqual(app.actions, []);
+    assert.equal(Object.keys(app.localData.browserDownloads).length, 0);
+    assert.equal(file.state, 'in_progress');
+  } finally { app.stopWorker(); }
+});
+
 test('late capture does not act on old, POST, private, paused or already progressing files', async () => {
   for (const scenario of ['old', 'post', 'private', 'paused', 'progress', 'downgrade', 'dangerous', 'ambiguous']) {
     const file = newLargeAttachment();
