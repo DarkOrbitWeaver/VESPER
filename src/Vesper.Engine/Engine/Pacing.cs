@@ -312,7 +312,10 @@ public sealed class ConnectionAdvisor
         _preferDown = false;
     }
 
-    public int Recommend(int current, double bytesPerSecond, TimeSpan sinceLastChange, TimeSpan rampInterval)
+    public int Recommend(int current, double bytesPerSecond, TimeSpan sinceLastChange, TimeSpan rampInterval) =>
+        Recommend(current, bytesPerSecond, sinceLastChange, rampInterval, Maximum);
+
+    internal int Recommend(int current, double bytesPerSecond, TimeSpan sinceLastChange, TimeSpan rampInterval, int probeCeiling)
     {
         current = Math.Clamp(current, 1, Math.Max(1, _ceiling));
         if (_throttled || sinceLastChange < rampInterval || !double.IsFinite(bytesPerSecond) || bytesPerSecond <= 0)
@@ -361,7 +364,7 @@ public sealed class ConnectionAdvisor
         // After a plateau, test whether fewer workers sustain the same rate.
         // A rejected down-probe schedules an up-probe on the next cruise.
         int next = current > 1 && (current == _ceiling || cruising && _preferDown)
-            ? current - 1 : Math.Min(_ceiling, current + step);
+            ? current - 1 : Math.Min(Math.Min(_ceiling, Math.Max(current, probeCeiling)), current + step);
         if (next < 1 || next == current) return current;
         _probeCount = next;
         return next;

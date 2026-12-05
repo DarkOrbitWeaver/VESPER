@@ -41,3 +41,20 @@ On the paced case, median fresh-process times were 4.37 s, 2.47 s and 1.29 s res
 Use the experimental and high-risk register to record scope, default exposure, evidence and rollback before widening an experiment. Broader GD3 workloads, additional live Instagram and Facebook cases, long browser playback copy, and independent model labels are open.
 
 Reproduce the E01 comparison with `dotnet test tests/Vesper.Tests/Vesper.Tests.csproj -c Release --filter Experiment=E01 --logger "console;verbosity=detailed"`. Reproduce the E10 challenger with `node scripts/train-intelligence.mjs fit - release/qa-case-balanced --case-balanced`. Use a separate directory for the per-pair control and omit the final switch.
+
+## Integrated overhaul awaiting qualification
+
+The results above are from earlier revisions. Assemble the overhaul in the engineering worktree, then run Windows package, browser, media, transfer and model qualification together on the final revision.
+
+- Redirect filenames use the final response URL when the original suffix or response type supports it. Server disposition and explicit names keep precedence.
+- Browser copies require the exact native byte count when recovering a lost finish reply. Modern browsers encode chunks with native Base64 support and older versions use the existing encoder.
+- Automatic media recovery spends its bounded attempt budget on eligible replacements and rechecks that the job still needs recovery. The engine still verifies the original format and committed bytes.
+- Desktop queue updates gather footer counts and disk forecast inputs in one pass. Development traces include the number of observations written before the batch and explicit loss counts.
+
+| ID | Classification | Scope and rollback |
+| --- | --- | --- |
+| E01 | Experimental and high risk | The existing exact-origin opt-in can make one earlier follow-up decision after measuring two streams. Increasing parallelism requires a measured gain, sufficient remaining work and spare host slots. The follow-up can reach four streams. Omit the experiment origin to restore ordinary scheduling. |
+| E02 | High risk | Before discarding a handoff journal, check whether the exact parked Chrome item resumed or stopped. Qualify absent snapshots, worker restarts and Chrome requests that return without changing the item. The change preserves the existing eligibility and proof requirements. |
+| E10 | Experimental | `node scripts/train-intelligence.mjs fit - release/qa-family-balanced --family-balanced` produces an offline candidate. It balances informative cases within each family. It needs independent reviewed labels and the existing promotion gates before it can replace the packaged model. |
+
+List all experimental and high-risk changes for the owner before implementation, including the exposure, qualification and rollback for each. Record that list in this document and in the experimental and high-risk register before enabling a wider rollout.

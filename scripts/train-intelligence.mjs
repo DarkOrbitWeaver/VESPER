@@ -69,22 +69,34 @@ function vectors(schema, row) {
 
 // Pairwise logistic ranking with projected gradient descent: weights stay inside the schema's sign
 // constraints and bounds, so a learned model cannot reward ads, loops, stale or hypothesized evidence.
-export function fitWeights(schema, train, { epochs = 600, rate = 0.08, l2 = 0.002, balanceCases = false } = {}) {
+export function fitWeights(schema, train, { epochs = 600, rate = 0.08, l2 = 0.002, balanceCases = false, balanceFamilies = false } = {}) {
   const spec = Inference.SCHEMAS[schema];
   const names = spec.features;
   const baseline = Inference.BASELINES[schema].weights;
   let w = names.map(name => baseline[name]);
   const pairs = [];
+  const familyCases = new Map();
   for (const row of train) {
     if (row.chosen === null) continue;
     const v = vectors(schema, row);
     const chosen = v.get(row.chosen);
     if (!chosen || v.size < 2) continue;
+    const diffs = [];
+    for (const [id, other] of v) {
+      if (id === row.chosen) continue;
+      const diff = chosen.map((x, i) => x - other[i]);
+      if (!balanceFamilies || diff.some(x => x !== 0)) diffs.push(diff);
+    }
+    if (!diffs.length) continue;
     const labelWeight = row.label === 'adapter-weak' ? 0.5 : 1;
-    const weight = balanceCases ? labelWeight / (v.size - 1) : labelWeight;
-    for (const [id, other] of v) if (id !== row.chosen) pairs.push({ diff: chosen.map((x, i) => x - other[i]), weight });
+    const weight = balanceCases || balanceFamilies ? labelWeight / diffs.length : labelWeight;
+    const family = balanceFamilies ? row.group.toLowerCase() : null;
+    if (family !== null) familyCases.set(family, (familyCases.get(family) || 0) + 1);
+    for (const diff of diffs) pairs.push({ diff, weight, family });
   }
   if (!pairs.length) throw Error('No trainable pairs');
+  if (balanceFamilies)
+    for (const pair of pairs) pair.weight /= familyCases.get(pair.family);
   const total = pairs.reduce((a, p) => a + p.weight, 0);
   for (let epoch = 0; epoch < epochs; epoch++) {
     const grad = names.map((_, i) => l2 * (w[i] - baseline[names[i]]));
@@ -265,13 +277,14 @@ export function guardFailures(rank, schema) {
   return failures;
 }
 
-export function fitSchema(schema, partitions, version, { balanceCases = false } = {}) {
+export function fitSchema(schema, partitions, version, { balanceCases = false, balanceFamilies = false } = {}) {
   validateCases(schema, partitions);
-  const weights = fitWeights(schema, partitions.train, { balanceCases });
+  const weights = fitWeights(schema, partitions.train, { balanceCases, balanceFamilies });
   const cal = calibrate(schema, weights, partitions.validation);
   const model = { ...seal(schema, weights, cal.temperature, cal.margin, cal.minConfidence, version),
     provenance: { labels: 'synthetic-fixture-and-adapter-weak', independentRealLabels: 0,
-      ...(balanceCases ? { experimentalWeighting: 'case-balanced' } : {}) } };
+      ...(balanceFamilies ? { experimentalWeighting: 'family-balanced' }
+        : balanceCases ? { experimentalWeighting: 'case-balanced' } : {}) } };
   const candidate = Inference.createRanker(model).rank;
   const authored = Inference.BASELINES[schema];
   const baseline = Inference.createRanker(authored).rank;
@@ -550,10 +563,13 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     const corpus = args[0] && args[0] !== '-' ? JSON.parse(readFileSync(args[0], 'utf8')) : generate();
     const out = args[1] || fileURLToPath(new URL('release/qa-intelligence/', root));
     mkdirSync(out, { recursive: true });
-    const balanceCases = args[2] === '--case-balanced';
-    const label = balanceCases ? 'case.balanced' : 'candidate';
-    const player = fitSchema('vesper.player-intent/2', corpus.player, '2.1.0-' + label, { balanceCases });
-    const source = fitSchema('vesper.source-association/1', corpus.source, '1.1.0-' + label, { balanceCases });
+    const weighting = args[2];
+    if (weighting && weighting !== '--case-balanced' && weighting !== '--family-balanced')
+      throw Error('Choose --case-balanced or --family-balanced for an experimental weighting.');
+    const options = { balanceCases: weighting === '--case-balanced', balanceFamilies: weighting === '--family-balanced' };
+    const label = options.balanceFamilies ? 'family.balanced' : options.balanceCases ? 'case.balanced' : 'candidate';
+    const player = fitSchema('vesper.player-intent/2', corpus.player, '2.1.0-' + label, options);
+    const source = fitSchema('vesper.source-association/1', corpus.source, '1.1.0-' + label, options);
     for (const result of [player, source])
     {
       writeFileSync(`${out}/${SCHEMA_FILES[result.schema]}-candidate.json`, JSON.stringify(result.model, null, 1) + '\n');

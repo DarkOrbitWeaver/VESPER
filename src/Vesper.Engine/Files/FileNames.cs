@@ -54,6 +54,25 @@ public static class FileNames
         return Sanitize(segment.TrimEnd('/'), fallback);
     }
 
+    internal static string FromResponseUrls(Uri source, Uri final, string? contentType)
+    {
+        string original = FromUrl(source);
+        if (source.Equals(final)) return original;
+
+        string redirected = FromUrl(final, "");
+        string suffix = Path.GetExtension(redirected);
+        if (suffix.Length == 0) return original;
+
+        // A redirect can choose a basename only if the original URL or the
+        // verified response type supports its suffix.
+        string originalSuffix = Path.GetExtension(original);
+        string typeSuffix = Path.GetExtension(WithExtensionFor("download", contentType));
+        if (suffix.Equals(originalSuffix, StringComparison.OrdinalIgnoreCase)
+            || originalSuffix.Length == 0 && suffix.Equals(typeSuffix, StringComparison.OrdinalIgnoreCase))
+            return redirected;
+        return original;
+    }
+
     public static bool TryValidateTemplate(string? template, out string error)
     {
         error = "";

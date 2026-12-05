@@ -434,7 +434,7 @@ internal sealed class JobRunner(DownloadEngine engine, JobSession session, HttpT
             {
                 string? suggestedName = HttpFacts.SuggestedFileName(r);
                 Uri source = new(j.SourceUrl);
-                string name = suggestedName is null ? FileNames.FromUrl(source)
+                string name = suggestedName is null ? FileNames.FromResponseUrls(source, finalUri, j.ContentType)
                     : FileNames.Sanitize(suggestedName, j.FileName);
                 name = FileNames.WithExtensionFor(name, j.ContentType);
                 if (suggestedName is null && j.BrowserProof?.ChromeNameHint is { } browserName)
@@ -492,7 +492,7 @@ internal sealed class JobRunner(DownloadEngine engine, JobSession session, HttpT
         bool adaptiveSmall = canSplit && !segmented && !pieceMode && !recentlyThrottled
             && Job.Identity == IdentityLevel.StrongEtag && total >= ConnectionAdvisor.SmallFileMinimum
             && session.Limiter.BytesPerSecond == 0 && engine.GlobalLimiter.BytesPerSecond == 0;
-        // E01. Learn from one stream before trying a single earlier probe on
+        // E01. Learn from one stream before trying bounded earlier probes on
         // an explicitly selected, fresh, public, strongly validated origin.
         bool earlyRangeExperiment = _o.EarlyRangeExperimentOrigin is { } experimentOrigin
             && responseUri is not null && UrlPolicy.IsSameOrigin(responseUri, experimentOrigin)
@@ -565,7 +565,9 @@ internal sealed class JobRunner(DownloadEngine engine, JobSession session, HttpT
         bool wasLimited = false;
         bool smallProbeStarted = false;
         bool earlySampleTaken = false;
+        long? earlyProbeStarted = null;
         TimeSpan earlySampleInterval = TimeSpan.FromMilliseconds(125);
+        TimeSpan earlyFollowupWindow = TimeSpan.FromMilliseconds(500);
         try
         {
             while (true)
@@ -580,6 +582,7 @@ internal sealed class JobRunner(DownloadEngine engine, JobSession session, HttpT
                     lastChange = Stopwatch.GetTimestamp();
                     sampleBytes = session.RunBytes;
                     samplePopulation = 1;
+                    earlyProbeStarted = null;
                     advisor.ResetMeasurement();
                 }
 
@@ -593,6 +596,10 @@ internal sealed class JobRunner(DownloadEngine engine, JobSession session, HttpT
                     long bytes = session.RunBytes - sampleBytes;
                     double rate = elapsed.TotalSeconds > 0 ? bytes / elapsed.TotalSeconds : 0;
                     bool limited = session.Limiter.BytesPerSecond > 0 || engine.GlobalLimiter.BytesPerSecond > 0;
+                    if (earlyProbeStarted is long probeStart && (limited || running != active || target != 2
+                        || Stopwatch.GetElapsedTime(probeStart) >= earlyFollowupWindow
+                        || _o.Cooldown.WasRecentlyThrottled(responseUri!)))
+                        earlyProbeStarted = null;
                     if (limited != wasLimited)
                     {
                         advisor.ResetMeasurement();
@@ -616,10 +623,27 @@ internal sealed class JobRunner(DownloadEngine engine, JobSession session, HttpT
                         bool earlyProbe = earlySample && hostGate.CurrentCount >= 2
                             && !_o.Cooldown.WasRecentlyThrottled(responseUri!)
                             && board.RemainingBytes / rate > 1.5;
-                        if (earlyProbe || elapsed >= interval && stableFor >= interval
+                        bool earlyFollowup = earlyProbeStarted.HasValue && active == 2
+                            && elapsed >= earlySampleInterval && stableFor >= earlySampleInterval && bytes >= 128 * 1024;
+                        if (earlyFollowup)
+                        {
+                            // The advisor compares this two-stream sample with the
+                            // original baseline before adding any more workers.
+                            int spareSlots = Math.Max(0, hostGate.CurrentCount - 1);
+                            int probeCeiling = board.RemainingBytes / rate > 0.75
+                                ? active + Math.Min(2, spareSlots) : active;
+                            target = advisor.Recommend(active, rate, elapsed, earlySampleInterval, probeCeiling);
+                            earlyProbeStarted = null;
+                            lastChange = Stopwatch.GetTimestamp();
+                            sampleBytes = session.RunBytes;
+                        }
+                        else if (earlyProbe || elapsed >= interval && stableFor >= interval
                             && ConnectionAdvisor.WorthParallelProbe(active, rate, board.RemainingBytes))
                         {
-                            target = advisor.Recommend(active, rate, elapsed, earlyProbe ? earlySampleInterval : interval);
+                            target = earlyProbe
+                                ? advisor.Recommend(active, rate, elapsed, earlySampleInterval, 2)
+                                : advisor.Recommend(active, rate, elapsed, interval);
+                            if (earlyProbe && target == 2) earlyProbeStarted = Stopwatch.GetTimestamp();
                             lastChange = Stopwatch.GetTimestamp();
                             sampleBytes = session.RunBytes;
                         }
@@ -650,7 +674,7 @@ internal sealed class JobRunner(DownloadEngine engine, JobSession session, HttpT
                     smallProbeStarted = true;
                     StartWorker();
                 }
-                int pollMs = earlyRangeExperiment && !earlySampleTaken ? 125
+                int pollMs = earlyRangeExperiment && (!earlySampleTaken || earlyProbeStarted.HasValue) && board.HasWork ? 125
                     : adaptiveSmall && !smallProbeStarted ? 250 : 1000;
                 await Task.WhenAny(Task.WhenAny(workers.Select(w => w.Task)), Task.Delay(pollMs, CancellationToken.None)).ConfigureAwait(false);
             }

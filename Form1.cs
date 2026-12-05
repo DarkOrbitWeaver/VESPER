@@ -453,7 +453,7 @@ public partial class Form1 : Form
         bool sortBySize = _sort.SelectedText == "Size";
         bool structural = false;
         bool removedRows = false;
-        var queueTerminations = new List<JobSnapshot>();
+        List<JobSnapshot>? queueTerminations = null;
         foreach (var (id, snapshot) in batch)
         {
             if (snapshot is null || snapshot.IsUnacceptedBrowserCapture)
@@ -477,7 +477,7 @@ public partial class Form1 : Form
                 bool sortKeyChanged = SortKeyChanged(item, before, name, size, created);
                 if (before != item.Status || sortKeyChanged) InvalidateSortedFilterItems();
                 if (IsQueueTermination(snapshot) && previousState != snapshot.State)
-                    queueTerminations.Add(snapshot);
+                    (queueTerminations ??= []).Add(snapshot);
                 structural |= sortKeyChanged || NeedsListRefresh(item, before, name, size, matched, searchTerm, sortBySize);
                 Announce(before, item);
             }
@@ -490,14 +490,14 @@ public partial class Form1 : Form
                     ShowOnTaskbar();
                 if (added.Status == JobStatus.Completed) Announce(JobStatus.Queued, added);
                 if (IsQueueTermination(snapshot))
-                    queueTerminations.Add(snapshot);
+                    (queueTerminations ??= []).Add(snapshot);
                 structural = true;
             }
         }
         if (removedRows) _grid.PruneChecks(_items.Keys);
         if (structural || removedRows) RefreshList();
         else { _grid.RefreshRows(batch, static row => row.Key); UpdateFooter(); }
-        if (!cancelledCompletionPrompt && queueTerminations.Count > 0) HandleQueueFinished(queueTerminations);
+        if (!cancelledCompletionPrompt && queueTerminations is not null) HandleQueueFinished(queueTerminations);
     }
 
     private static bool IsUnfinishedQueueWork(JobSnapshot snapshot) =>
@@ -1512,10 +1512,22 @@ public partial class Form1 : Form
 
     private void UpdateFooter()
     {
-        int active = _items.Values.Count(r => r.Status is JobStatus.Downloading or JobStatus.Resolving);
-        int queued = _items.Values.Count(r => r.Status is JobStatus.Queued or JobStatus.Waiting or JobStatus.WaitingRetry);
-        int attention = _items.Values.Count(r => r.Status is JobStatus.NeedsLink or JobStatus.NeedsAttention or JobStatus.Failed or JobStatus.Suspect);
-        double speed = _items.Values.Where(r => r.Snapshot is { State: JobState.Downloading }).Sum(r => r.Snapshot!.SpeedBytesPerSecond);
+        int active = 0, queued = 0, attention = 0, missing = 0;
+        double speed = 0;
+        List<JobSnapshot>? pending = null;
+        foreach (DownloadItem item in _items.Values)
+        {
+            switch (item.Status)
+            {
+                case JobStatus.Downloading or JobStatus.Resolving: active++; break;
+                case JobStatus.Queued or JobStatus.Waiting or JobStatus.WaitingRetry: queued++; break;
+                case JobStatus.NeedsLink or JobStatus.NeedsAttention or JobStatus.Failed or JobStatus.Suspect: attention++; break;
+                case JobStatus.Missing: missing++; break;
+            }
+            if (item.Snapshot is not { } snapshot) continue;
+            if (snapshot.State == JobState.Downloading) speed += snapshot.SpeedBytesPerSecond;
+            if (QueueDiskForecast.IsPending(snapshot)) (pending ??= []).Add(snapshot);
+        }
 
         var parts = new List<string>();
         if (active > 0) parts.Add($"{active} downloading");
@@ -1523,14 +1535,12 @@ public partial class Form1 : Form
         if (attention > 0) parts.Add($"{attention} need attention");
         if (parts.Count == 0)
         {
-            int count = _prefs.ShowMissingCompleted ? _items.Count : _items.Values.Count(r => r.Status != JobStatus.Missing);
+            int count = _items.Count - (_prefs.ShowMissingCompleted ? 0 : missing);
             if (count > 0) parts.Add($"{count} download{(count == 1 ? "" : "s")}");
         }
         if (speed > 0) parts.Add("↓ " + Formatting.Rate(speed));
 
-        JobSnapshot[] pending = _items.Values.Select(item => item.Snapshot).OfType<JobSnapshot>()
-            .Where(QueueDiskForecast.IsPending).ToArray();
-        if (_engine is not null && pending.Length > 0)
+        if (_engine is not null && pending is not null)
         {
             _diskForecastTimer.Start();
             if (!_diskProbeRunning && DateTime.UtcNow - _lastDiskProbeUtc >= TimeSpan.FromMinutes(1))
@@ -1543,19 +1553,23 @@ public partial class Form1 : Form
             _lastDiskProbeUtc = DateTime.MinValue;
         }
 
-        DiskForecastVolume[] lowSpace = QueueDiskForecast.Calculate(pending, _availableDiskSpace,
-            _engine?.Options.FreeSpaceReserve ?? 0).Where(volume => volume.IsShort).ToArray();
+        DiskForecastVolume[] lowSpace = pending is null || _availableDiskSpace.Count == 0 ? []
+            : QueueDiskForecast.Calculate(pending, _availableDiskSpace,
+                _engine?.Options.FreeSpaceReserve ?? 0).Where(volume => volume.IsShort).ToArray();
         if (lowSpace.Length > 0) parts.Add(QueueDiskForecast.Summary(lowSpace));
         string details = QueueDiskForecast.Details(lowSpace);
-        _footerLabel.AccessibleDescription = details;
-        _tooltips.SetToolTip(_footerLabel, details);
+        if (_footerLabel.AccessibleDescription != details)
+        {
+            _footerLabel.AccessibleDescription = details;
+            _tooltips.SetToolTip(_footerLabel, details);
+        }
         _footerLabel.ForeColor = lowSpace.Length > 0 ? _colors.ProgressRed : _colors.Muted;
 
         string text = string.Join("    |    ", parts);
         if (_footerLabel.Text != text) _footerLabel.Text = text;
     }
 
-    private async Task RefreshDiskSpaceAsync(JobSnapshot[]? pending = null)
+    private async Task RefreshDiskSpaceAsync(IReadOnlyList<JobSnapshot>? pending = null)
     {
         if (_engine is null || _diskProbeRunning || IsDisposed) return;
         pending ??= _items.Values.Select(item => item.Snapshot).OfType<JobSnapshot>()

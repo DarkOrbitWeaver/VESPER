@@ -212,6 +212,7 @@ globalThis.VesperBrowserBody = (() => {
   }
 
   function encode(bytes) {
+    if (typeof bytes.toBase64 === 'function') return bytes.toBase64();
     let binary = '';
     for (let offset = 0; offset < bytes.length; offset += 8192)
       binary += String.fromCharCode(...bytes.subarray(offset, offset + 8192));
@@ -294,7 +295,7 @@ globalThis.VesperBrowserBody = (() => {
     try {
       const reply = await queryReceipt(receipt.transferId);
       if (reply?.ok && reply.data?.accepted && typeof reply.data.jobId === 'string'
-          && (!receipt.length || reply.data.offset === receipt.length))
+          && reply.data.offset === receipt.length)
         return reply.data;
     } catch {}
     return null;

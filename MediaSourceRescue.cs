@@ -114,17 +114,19 @@ internal static class MediaSourceRescue
             JobKind.Hls => StreamProtocol.Hls,
             _ => StreamProtocol.Http
         };
-        var exact = item.Representations.Where(r => r.Id == job.MediaFormatId && (r.ExpiresAt is null || r.ExpiresAt > DateTimeOffset.UtcNow))
+        DateTimeOffset now = DateTimeOffset.UtcNow;
+        bool deliveryFailed = DownloadEngine.IsRecoverableDeliveryFailure(job.State, job.Reason);
+        var exact = item.Representations.Where(r => r.Id == job.MediaFormatId && (r.ExpiresAt is null || r.ExpiresAt > now))
             .GroupBy(r => (r.Protocol, r.Url.AbsoluteUri)).Select(group => group.First()).ToArray();
         RescueResult last = new(false, RescueMode.None, "The exact selected format is unavailable. Saved data was kept.", 0);
         // Try the original delivery first. Different URLs with the exact format ID are not
         // assumed equivalent: each goes through the engine's independent identity checks.
-        foreach (MediaRepresentation format in exact.Where(r => r.Protocol == protocol
-            && !DownloadEngine.IsRecoverableDeliveryFailure(job.State, job.Reason)).Take(3))
+        foreach (MediaRepresentation format in exact.Where(r => r.Protocol == protocol && !deliveryFailed
+            && (!automatic || job.Kind != JobKind.Http || r.Context.HasCredentials
+                || !AlreadyFailed(job.Id, job.Kind, r.Url.AbsoluteUri))).Take(3))
         {
             ct.ThrowIfCancellationRequested();
-            if (automatic && job.Kind == JobKind.Http && AlreadyFailed(job.Id, job.Kind, format.Url.AbsoluteUri)
-                && !format.Context.HasCredentials) continue;
+            if (automatic && !StillAwaitingSource(engine, job)) return last;
             MediaItem narrowed = item with { Representations = [format] };
             last = job.Kind switch
             {
@@ -135,8 +137,7 @@ internal static class MediaSourceRescue
             if (last.Accepted) return last;
             if (automatic && !StillAwaitingSource(engine, job)) return last;
         }
-        if (!(job.State == JobState.NeedsLink && job.Reason is ("expired" or "forbidden")
-                || DownloadEngine.IsRecoverableDeliveryFailure(job.State, job.Reason))
+        if (!(job.State == JobState.NeedsLink && job.Reason is ("expired" or "forbidden") || deliveryFailed)
             || job.Output != MediaOutput.Original || job.IsLiveRecording || !StillAwaitingSource(engine, job))
             return last;
         var preferred = engine.PreferredMediaDelivery(item.Provider, exact.Select(r => r.Protocol switch
@@ -144,6 +145,7 @@ internal static class MediaSourceRescue
             StreamProtocol.Http => JobKind.Http, StreamProtocol.Hls => JobKind.Hls,
             StreamProtocol.Dash => JobKind.Dash, _ => JobKind.Merge
         }).Distinct().ToArray(), pageUrl: job.OriginalPageUrl);
+        int probesRemaining = 3;
         foreach (MediaRepresentation format in exact.Where(r => !r.IsLive
             && (r.Protocol != protocol && r.Protocol is (StreamProtocol.Http or StreamProtocol.Dash or StreamProtocol.Hls)
                 || r.Protocol == protocol && r.Url.AbsoluteUri != job.SourceUrl))
@@ -151,9 +153,10 @@ internal static class MediaSourceRescue
             {
                 StreamProtocol.Http => JobKind.Http, StreamProtocol.Hls => JobKind.Hls,
                 StreamProtocol.Dash => JobKind.Dash, _ => JobKind.Merge
-            })).Take(3))
+            })))
         {
             ct.ThrowIfCancellationRequested();
+            if (!StillAwaitingSource(engine, job)) return last;
             if (!TryRefreshCredentials(format, out var secrets, out _)) continue;
             var prefs = format.HasVideo ? FormatPreferences.BestQuality : FormatPreferences.AudioOnly with { AudioCodecs = [] };
             (MediaDownloadChoice? choice, _) = MediaTransferBridge.Prepare(item with { Representations = [format] }, prefs);
@@ -171,7 +174,7 @@ internal static class MediaSourceRescue
                     choice.Url, choice.ExpiresAt, secrets, format.Context.HostCookies, format.Context.Origin), choice.Kind, fileName, choice.Quality!,
                     choice.MediaPlanJson, format.FileSizeIsEstimate ? null : format.FileSize, choice.Referer, choice.UserAgent),
                 job.SourceUrl, ct).ConfigureAwait(false);
-            if (last.Accepted || !StillAwaitingSource(engine, job)) return last;
+            if (last.Accepted || --probesRemaining == 0 || !StillAwaitingSource(engine, job)) return last;
         }
         return last;
     }
