@@ -652,7 +652,7 @@ public static class BridgeProtocol
         "source", "ready", "generation", "playing", "height", "durationMs", "preview", "refresh", "quick", "serviceWorker",
         "route", "reason", "worker", "multiplePlayers", "sourceKind", "scoped", "eligible", "rejected", "ranked", "verified", "compatible", "selected", "expired", "conflict", "expectedDurationMs", "actualDurationMs", "expectedHeight", "actualHeight", "fingerprints", "paths", "groups", "direct", "witnessed", "index", "budget", "hasAudio", "hasVideo", "cacheHit", "prefetch", "policy", "dropped",
         "boundPlayer", "boundPost", "responses", "exactMatches", "directMatches", "candidates", "postLookup", "observedLookups",
-        "witnesses", "witnessPaths", "objectKind", "contentBuild", "tracks", "completeTracks", "retainedBytes", "bodyProof", "attemptedBody", "subtitleFailures"
+        "witnesses", "witnessPaths", "objectKind", "contentBuild", "tracks", "completeTracks", "retainedBytes", "bodyProof", "attemptedBody", "subtitleFailures", "reservedParents"
     ];
 
     private static bool TryBrowserDiagnostics(JsonElement root, out List<BrowserDiagnostic> entries)

@@ -11,6 +11,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="..\..\src\Vesper.NativeHost\Program.cs" Link="Program.cs" />
+    <Compile Include="..\..\src\Shared\BuildInfo.cs" Link="BuildInfo.cs" />
     <ProjectReference Include="..\..\src\Vesper.Engine\Vesper.Engine.csproj" />
   </ItemGroup>
 </Project>
