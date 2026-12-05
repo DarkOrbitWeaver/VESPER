@@ -10,7 +10,7 @@ const isBrowserSubmission = message => ['browser-capture', 'browser-submit'].inc
 function load(nativeReplies = {}, { download, downloadHistory = [], signInPermission = false, prefs = {}, activity = false, sessionData = {},
   failDownloadSearch = false, failDownloadCancel = false, failDownloadResume = false, deferDownloadCancel = false,
   localData = {}, syncData = { ...prefs }, cookies = [{ name: 'session', value: 'test-value', path: '/' }],
-  preflightReady = false, preflightDelay = 0, playerPicker = false, currentProbe, helperProofs, earlyFetch, diagnosticBuild } = {}) {
+  preflightReady = false, preflightDelay = 0, playerPicker = false, currentProbe, helperProofs, earlyFetch, diagnosticBuild, uuidSeed = 0 } = {}) {
   const listeners = [];
   const event = { addListener: (fn) => listeners.push(fn) };
   const storage = (data = {}) => {
@@ -211,7 +211,7 @@ function load(nativeReplies = {}, { download, downloadHistory = [], signInPermis
     ports.push(port);
     return port;
   };
-  let sequence = 0;
+  let sequence = uuidSeed;
   let now = Date.now();
   const TestDate = class extends Date { static now() { return now; } };
   const subtle = { digest: async (...args) => {
@@ -722,6 +722,29 @@ test('browser failure diagnostics survive a worker restart and export once when 
     assert.equal(media.facts.responses, 12);
     assert.doesNotMatch(JSON.stringify(batch), /SECRET|PRIVATE_USER|123456789|private-name|user-name/);
     assert.ok(second.localData.vesperFailureLog.every(entry => entry.exported));
+  } finally { second.stopWorker(); }
+});
+
+test('repeated Chrome observations share a miss across worker restart without merging reused IDs', async () => {
+  const item = activeDownload();
+  const sessionData = {};
+  const first = load({}, { download: item, sessionData, diagnosticBuild: 'case-test' });
+  let localData;
+  try {
+    await Promise.all([first.onCreated(item), first.onCreated(item)]);
+    localData = first.localData;
+  } finally { first.stopWorker(); }
+
+  const reused = { ...item, startTime: new Date(Date.parse(item.startTime) + 1000).toISOString() };
+  const second = load({}, { download: reused, localData, sessionData, diagnosticBuild: 'case-test', uuidSeed: 100 });
+  try {
+    await second.onCreated(item);
+    await second.onCreated(reused);
+    await second.onCreated(item);
+    const misses = second.localData.vesperFailureLog.filter(event => event.kind === 'chrome-miss');
+    assert.equal(misses.length, 2);
+    assert.equal(misses[0].facts.browserId, misses[1].facts.browserId);
+    assert.notEqual(misses[0].facts.caseId, misses[1].facts.caseId);
   } finally { second.stopWorker(); }
 });
 

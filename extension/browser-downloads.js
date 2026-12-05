@@ -129,7 +129,8 @@ async function logChromeMiss(item, generation, useEarlyFailure = true) {
     if (!captureAllowed(generation)) return;
     const { [DECISIONS_KEY]: saved } = await chrome.storage.session.get(DECISIONS_KEY);
     const older = Array.isArray(saved) ? saved : [];
-    const prior = older.find(old => old.id === entry.id && old.startTime === entry.startTime);
+    const sameItem = old => old.id === entry.id && old.startTime === entry.startTime;
+    const prior = older.find(sameItem);
     if (!useEarlyFailure && !prior) return;
     if (prior) {
       entry.reason = prior.reason;
@@ -139,13 +140,15 @@ async function logChromeMiss(item, generation, useEarlyFailure = true) {
       entry.received = Math.max(entry.received ?? 0, prior.received ?? 0);
       entry.response ??= prior.response;
     }
-    await chrome.storage.session.set({ [DECISIONS_KEY]: [entry, ...older.filter(old => old.id !== entry.id)].slice(0, MAX_DECISIONS) });
-    return entry;
+    await chrome.storage.session.set({ [DECISIONS_KEY]: [entry, ...older.filter(old => !sameItem(old))].slice(0, MAX_DECISIONS) });
+    return { entry, firstObservation: !prior };
   });
   decisionWrites = write.catch(() => {});
-  const savedEntry = await decisionWrites;
-  if (!savedEntry) return;
-  if (useEarlyFailure) {
+  const saved = await decisionWrites;
+  if (!saved) return;
+  // Progress updates and repeated observations share a case. Only the first
+  // observation of this Chrome item contributes a miss to the timeline.
+  if (useEarlyFailure && saved.firstObservation) {
     await recordFailure('chrome-miss', entry.reason, item.referrer, original, {
       caseId: entry.caseId, attempt: entry.attempt, job: entry.job, native: native?.state,
       browserId: item.id, chromeStarted: true, state: item.state,
@@ -154,7 +157,7 @@ async function logChromeMiss(item, generation, useEarlyFailure = true) {
       attachment: observed?.attachment, ranges: observed?.ranges, proof: observed?.strongEtag ? 'etag' : observed?.lastModified ? 'last-modified' : undefined
     });
   }
-  return savedEntry;
+  return saved.entry;
 }
 
 // RFC 9110 permits a one-second difference with trusted clocks. Use 60 seconds here.
