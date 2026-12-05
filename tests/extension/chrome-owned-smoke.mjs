@@ -58,7 +58,7 @@ function installRaceBridge() {
     if (message.type === 'hello')
       return setTimeout(() => reply({ data: { siteRules: { neverCaptureHosts: [] } } }), 650);
     if (message.type === 'browser-capture' || message.type === 'browser-submit') {
-      const slowProof = message.items?.[0]?.url.endsWith('/race-progressed');
+      const slowProof = /\/race-(?:progressed|same-url)$/.test(message.items?.[0]?.url || '');
       return setTimeout(() => reply({ results: [{ status: 'started', transferReady: true }] }), slowProof ? 2400 : 400);
     }
     if (message.type === 'browser-transfer')
@@ -175,6 +175,7 @@ async function main() {
   const downloadFolder = join(profile, 'downloads');
   await mkdir(downloadFolder);
   const bytes = Buffer.alloc(256 * 1024, 0x5a);
+  let sameUrlRequests = 0;
   const serverRequests = [];
   const server = createServer((request, response) => {
     const browserRequest = request.headers['sec-fetch-mode'] === 'navigate';
@@ -509,6 +510,21 @@ async function main() {
     if (request.url === '/player.webm' || request.url.startsWith('/player.webm?')) {
       response.writeHead(200, { 'Content-Type': 'video/webm', 'Content-Length': playerClip.length });
       response.end(playerClip);
+      return;
+    }
+    if (captureRaceTest && request.url === '/race-same-url') {
+      const variant = ++sameUrlRequests;
+      const payload = Buffer.alloc(bytes.length, variant);
+      response.writeHead(200, {
+        'Content-Type': 'application/octet-stream',
+        'Content-Disposition': `attachment; filename="vesper-race-same-url-${variant}.bin"`,
+        'Content-Length': payload.length,
+        'ETag': `"vesper-same-url-${variant}"`,
+        'X-Content-Type-Options': 'nosniff',
+        'Cache-Control': 'no-store'
+      });
+      response.write(payload.subarray(0, 1024));
+      setTimeout(() => { if (!response.destroyed) response.end(payload.subarray(1024)); }, 3200);
       return;
     }
     const raceBodyDelay = { '/race-fast': 0, '/race-during-check': 200, '/race-policy-window': 800,
@@ -942,6 +958,34 @@ async function main() {
           const logs = await evaluate('Read capture decisions', "chrome.storage.session.get('vesperCaptureDecisions')");
           return logs.vesperCaptureDecisions?.some(entry => entry.id === file.id && entry.outcome === 'failed');
         }, 5000, 'The extension did not record the Chrome miss.');
+      }
+      const parallelAddress = 'http://127.0.0.1:' + port + '/race-same-url';
+      const parallelStart = await evaluate('Count native calls before concurrent downloads', '__ownershipSmoke.raceCalls.length');
+      const tabs = [];
+      for (let i = 0; i < 2; i++) {
+        const { targetId } = await browser.send('Target.createTarget', { url: 'about:blank' });
+        const { sessionId } = await browser.send('Target.attachToTarget', { targetId, flatten: true });
+        tabs.push({ targetId, sessionId });
+      }
+      try {
+        await Promise.all(tabs.map(({ sessionId }) => browser.send('Page.navigate', { url: parallelAddress }, sessionId)));
+        const files = await waitFor(async () => {
+          const items = await evaluate('Read same-URL downloads', 'chrome.downloads.search({})');
+          const matches = items.filter(item => item.url === parallelAddress);
+          return matches.length === 2 && matches.every(item => item.state === 'complete') ? matches : null;
+        }, 15000, 'Both same-URL downloads must stay in Chrome and complete.');
+        assert.equal(sameUrlRequests, 2);
+        assert.notEqual(files[0].id, files[1].id);
+        const parallelCalls = await evaluate('Read concurrent handoff calls', `__ownershipSmoke.raceCalls.slice(${parallelStart})`);
+        assert.equal(parallelCalls.some(call => call.operation === 'accept'), false);
+        for (const variant of [1, 2]) {
+          const file = files.find(item => item.filename.endsWith(`vesper-race-same-url-${variant}.bin`));
+          assert.ok(file?.filename.startsWith(downloadFolder));
+          assert.equal((await readFile(file.filename)).compare(Buffer.alloc(bytes.length, variant)), 0);
+        }
+        managedDownloads.sameUrlRepresentationsVerified = files.length;
+      } finally {
+        for (const { targetId } of tabs) await browser.send('Target.closeTarget', { targetId });
       }
       const createdBefore = await evaluate('Count Chrome download entries', '__ownershipSmoke.created.length');
       const earlyBefore = await evaluate('Count previous native calls', '__ownershipSmoke.raceCalls.length');
