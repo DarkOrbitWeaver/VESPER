@@ -8,6 +8,28 @@ function settingsStatus(message = '') {
   status.hidden = !message;
 }
 
+const connectionButton = $('check-connection');
+const connectionStatus = $('connection-status');
+connectionButton.onclick = async () => {
+  connectionButton.disabled = true;
+  connectionStatus.hidden = false;
+  connectionStatus.textContent = 'Checking the desktop connection…';
+  try {
+    const reply = await chrome.runtime.sendMessage({ type: 'hello' });
+    if (!reply?.ok) {
+      connectionStatus.textContent = reply?.code === 'host-missing'
+        ? 'Open VESPER → Settings → Browser to connect the helper.'
+        : reply?.message || 'Could not reach the VESPER desktop app.';
+      return;
+    }
+    const desktop = reply.data?.build ? 'Desktop ' + reply.data.build : 'Desktop connected';
+    const helper = reply.data?.helperBuild ? 'Helper ' + reply.data.helperBuild : 'Helper version unavailable';
+    connectionStatus.textContent = desktop + ' · ' + helper;
+  } catch {
+    connectionStatus.textContent = 'Could not check the VESPER desktop connection.';
+  } finally { connectionButton.disabled = false; }
+};
+
 $('copy-diagnostics').onclick = async () => {
   try {
     const saved = await chrome.storage.local.get(['vesperFailureLog', 'vesperStartupTimings']);

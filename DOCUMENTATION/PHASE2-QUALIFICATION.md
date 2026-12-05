@@ -53,6 +53,7 @@ The results above are from earlier revisions. Assemble the overhaul in the engin
 - Queue admission compares eligible jobs without repeatedly parsing their host inside sort keys. Desktop activity and torrent sleep checks avoid building a sorted download history.
 - Public media lookups that request playback samples or a duration check use their own discovery result. Signed declarative rules reuse the runtime's bounded regex cache with the existing validation and matching options.
 - Observed-source verification respects each caller's deadline, including when it shares an in-progress lookup. The trace records the budget after reserving parent probes and filtering blocked candidates. The picker names missing track starts and edited playback timelines when retained bytes cannot produce a complete file.
+- The browser popup can check the desktop connection on demand and show the responding desktop and helper builds beside the extension's own version. Older helpers can still connect and may omit their version.
 
 | ID | Classification | Scope and rollback |
 | --- | --- | --- |

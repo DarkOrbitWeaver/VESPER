@@ -15,6 +15,7 @@ globalThis.VesperNativeSession = (() => {
   const timedOut = () => ({ ok: false, code: 'timeout', message: 'VESPER did not answer in time.' });
   const MISSING = /not found|forbidden|access to the specified native messaging host/i;
   let port = null;
+  let helperBuild = null;
   let opening = null;
   let cancelOpening = null;
   let multiplexed = null;          // null: unknown, true: host supports sessions, false: use one-shot messages
@@ -52,6 +53,7 @@ globalThis.VesperNativeSession = (() => {
     const current = port;
     const cancel = cancelOpening;
     port = null;
+    helperBuild = null;
     opening = null;
     cancelOpening = null;
     cancel?.();
@@ -115,6 +117,7 @@ globalThis.VesperNativeSession = (() => {
           if (reply?.ok === true && reply.id === handshakeId && reply.data?.mux === true) {
             multiplexed = true;
             port = connection;
+            helperBuild = typeof reply.data.build === 'string' && reply.data.build.length <= 128 ? reply.data.build : null;
             decide({ ok: true });
             scheduleIdle();
           } else if (reply?.id === handshakeId && (reply.code === 'invalid' || reply.code === 'unsupported' || reply.ok === true && reply.data?.mux !== true)) unsupported();
@@ -134,6 +137,7 @@ globalThis.VesperNativeSession = (() => {
         }
         if (port !== connection) return;
         port = null;
+        helperBuild = null;
         opening = null;
         clearTimeout(idleTimer);
         failInFlight({ ok: false, code: missing ? 'host-missing' : 'host-error',
@@ -151,6 +155,7 @@ globalThis.VesperNativeSession = (() => {
 
   function sendOverPort(job, remainingMs) {
     const connection = port;
+    const connectedBuild = helperBuild;
     const id = job.message?.id;
     if (!connection) return Promise.resolve(null);
     if (typeof id !== 'string' || inFlight.has(id))
@@ -160,7 +165,8 @@ globalThis.VesperNativeSession = (() => {
         if (inFlight.get(id) !== settle) return;
         inFlight.delete(id);
         clearTimeout(timer);
-        resolve(reply);
+        resolve(reply?.ok && connectedBuild && job.message.type === 'hello'
+          ? { ...reply, data: { ...reply.data, helperBuild: connectedBuild } } : reply);
       };
       const timer = setTimeout(() => settle({ ok: false, code: 'timeout', message: 'VESPER did not answer in time.' }), remainingMs);
       inFlight.set(id, settle);

@@ -51,7 +51,8 @@ internal static class Program
         // Answered locally: the handshake must not wake the desktop app.
         try
         {
-            await replies.WriteAsync(Serialize(BridgeResponse.Success(sessionId, data: new { mux = true, maxInFlight = MaxInFlight })),
+            await replies.WriteAsync(Serialize(BridgeResponse.Success(sessionId, data: new
+                { mux = true, maxInFlight = MaxInFlight, build = Vesper.Shared.BuildInfo.Version(typeof(Program).Assembly) })),
                 CancellationToken.None);
         }
         catch (IOException) { return 0; }   // The browser gave up on the handshake and closed the port.
