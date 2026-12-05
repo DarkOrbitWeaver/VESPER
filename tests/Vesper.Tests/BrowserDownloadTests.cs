@@ -23,6 +23,33 @@ public sealed class BrowserDownloadTests
         Assert.True(harness.Engine.Add(request).Ok);
     }
 
+    [Theory]
+    [InlineData("/opaque", "Monthly report.pdf", null, "Monthly report.pdf")]
+    [InlineData("/opaque", "Monthly report.exe", null, "opaque.pdf")]
+    [InlineData("/opaque", "Monthly report.pdf", "My export.pdf", "My export.pdf")]
+    [InlineData("/opaque", null, null, "opaque.pdf")]
+    [InlineData("/browser-named", "Monthly report.pdf", null, "native report.pdf")]
+    public async Task Browser_name_is_a_fallback_without_changing_the_verified_extension(
+        string path, string? hint, string? explicitName, string expected)
+    {
+        await using var server = new FaultServer(64 * 1024);
+        server.Extra["/opaque"] = server.V1;
+        server.ExtraContentTypes["/opaque"] = "application/pdf";
+        await server.StartAsync();
+        using var harness = new Harness();
+        var proof = new BrowserTransferProof(server.V1.Length, path == "/opaque" ? "\"x\"" : "\"p1\"", "application/pdf",
+            ChromeNameHint: hint);
+        AddResult added = harness.Engine.Add(new AddRequest(server.Url(path), FileName: explicitName,
+            RequestId: TransferId + ":0", BrowserProof: proof));
+        Assert.True(added.Ok, added.Message);
+        await harness.WaitAsync(added.JobId, job => job.Reason == "browser-ready");
+        Assert.True(harness.Engine.AcceptBrowserTransfer(TransferId));
+        JobSnapshot complete = await harness.WaitForStateAsync(added.JobId, JobState.Completed);
+        Assert.Equal(expected, Path.GetFileName(complete.FinalPath));
+        Assert.Equal(server.V1, await File.ReadAllBytesAsync(complete.FinalPath!));
+        Assert.Equal(1, server.Hits(path));
+    }
+
     [Fact]
     public void ActivityCarriesOnlyBoundedDisplayFactsAndRejectsForeignIds()
     {

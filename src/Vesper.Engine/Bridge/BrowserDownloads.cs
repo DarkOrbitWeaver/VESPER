@@ -13,7 +13,8 @@ namespace Vesper.Engine;
 /// </summary>
 public sealed record BrowserTransferProof(long? Length, string? ETag, string? ContentType, bool AwaitingConfirmation = true,
     string? LastModified = null, string? FileName = null, bool? Attachment = null, string? Basis = null, bool Adopted = false,
-    string? AdoptionTransferId = null, bool AdoptionReleased = false, bool? AcceptsRanges = null, bool AllowDeferredQueue = false)
+    string? AdoptionTransferId = null, bool AdoptionReleased = false, bool? AcceptsRanges = null, bool AllowDeferredQueue = false,
+    string? ChromeNameHint = null)
 {
     internal const long MinimumMetadataLength = 256 * 1024;
 

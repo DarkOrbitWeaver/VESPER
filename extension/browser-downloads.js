@@ -394,7 +394,9 @@ async function tryLateCapture(item, generation, decision) {
         || (await readBrowserRecords())[item.id]) return;
     const correlation = { caseId: diagnosticCaseId(decision?.caseId) || seen.caseId || crypto.randomUUID(), attemptId: crypto.randomUUID() };
     const referer = VesperEarlyDownload.referrer(item.referrer, candidate.url);
-    const request = envelope('browser-capture', { mode: 'download', browserProof: candidate.proof,
+    const chromeNameHint = chromeFileName(current);
+    const request = envelope('browser-capture', { mode: 'download',
+      browserProof: { ...candidate.proof, ...(chromeNameHint ? { chromeNameHint } : {}) },
       items: [{ url: candidate.url, originalUrl: candidate.original, ...(referer ? { referer } : {}), userAgent: navigator.userAgent }],
       ...acquisitionCorrelation(correlation) });
     const record = { startTime: item.startTime, transferId: request.id, stage: 'late-staging', ...correlation };

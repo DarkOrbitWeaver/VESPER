@@ -130,6 +130,10 @@ internal sealed class FaultServer : IAsyncDisposable
         switch (path)
         {
             case "/file": await Serve(ctx, V1, "\"p1\"", Modified); break;
+            case "/browser-named":
+                res.Headers.ContentDisposition = "attachment; filename=\"fallback.pdf\"; filename*=UTF-8''native%20report.pdf";
+                await Serve(ctx, V1, "\"p1\"", Modified, contentType: "application/pdf");
+                break;
             case "/signed.iso":
                 if (ctx.Request.QueryString.Value != "?t=test-ticket&P1=1796392514&P2=602&P3=2&P4=opaque%2f%2b%3d")
                     res.StatusCode = 403;

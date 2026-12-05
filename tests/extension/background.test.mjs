@@ -352,10 +352,11 @@ test('a fresh opaque-path GET attachment is staged without a HEAD probe and tran
   try {
     await app.evaluate('capturePreferencesReady');
     await observe(app, file, { acceptsRanges: false });
-    await app.onCreated(file);
+    await app.onCreated({ ...file, filename: '' });
     const capture = app.sent.find(isBrowserSubmission);
     assert.equal(capture.items[0].url, file.url);
     assert.equal(capture.browserProof.etag, '"version-1"');
+    assert.equal(capture.browserProof.chromeNameHint, 'archive.zip');
     assert.equal(capture.browserProof.acceptsRanges, false);
     assert.equal(capture.browserProof.length, file.fileSize);
     assert.deepEqual(app.actions, ['native', 'pause', 'native', 'cancel']);

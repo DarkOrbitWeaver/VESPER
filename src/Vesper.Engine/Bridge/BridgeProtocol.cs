@@ -333,7 +333,9 @@ public static class BridgeProtocol
                         LastModified: Str(proof, "lastModified"), FileName: Str(proof, "fileName"),
                         Attachment: attachment, Basis: Str(proof, "basis"), AcceptsRanges: acceptsRanges,
                         AllowDeferredQueue: type == "browser-capture" && proof.TryGetProperty("allowDeferredQueue", out var defer)
-                            && defer.ValueKind == JsonValueKind.True);
+                            && defer.ValueKind == JsonValueKind.True,
+                        ChromeNameHint: Header(proof, "chromeNameHint", 255) is { } hint && !hint.Contains('/') && !hint.Contains('\\')
+                            ? hint : null);
                     if (!browserProof.IsValid)
                     { error = "Invalid browser download proof."; return false; }
                 }
