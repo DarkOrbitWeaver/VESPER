@@ -173,8 +173,16 @@ internal static class PublicMetaEmbed
             kind = "watch";
             return true;
         }
-        if (path.Length is < 2 or > 3) return false;
-        kind = path[^2];
+        // Facebook video links can include a descriptive title before the
+        // numeric ID. The rest of the embed path still requires an exact match.
+        if (!instagram && path.Length == 4 && path[1] == "videos" && path[2].Length is > 0 and <= 160
+            && path[2].All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_' or '.'))
+            kind = "videos";
+        else
+        {
+            if (path.Length is < 2 or > 3) return false;
+            kind = path[^2];
+        }
         string value = path[^1];
         if (instagram)
         {
