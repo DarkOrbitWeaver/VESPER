@@ -2540,6 +2540,10 @@
       const message = errorMessage(result, current && player.readyState >= 1);
       if (playbackCopyReason === 'playback-incomplete')
         message.append(' Chrome has only part of this playback available to copy.');
+      else if (playbackCopyReason === 'playback-start-missing')
+        message.append(' Chrome did not retain the start of every track.');
+      else if (playbackCopyReason === 'playback-edited-timeline')
+        message.append(' The player edited the playback timeline, so VESPER cannot make a complete copy.');
       if (!['protected', 'blocked', 'region-restricted'].includes(result?.code))
         appendRetry(message, () => loadFormats(true), result?.data?.retryAt);
       appendMediaFailureDetails(message, reportMediaFailure('formats', result?.ok ? 'no-choices' : result?.code,

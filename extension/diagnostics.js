@@ -24,7 +24,7 @@ const failureFields = new Set([
   'source', 'ready', 'generation', 'playing', 'height', 'durationMs', 'preview', 'refresh', 'quick', 'serviceWorker',
   'route', 'reason', 'worker', 'multiplePlayers', 'sourceKind', 'scoped', 'eligible', 'rejected', 'ranked', 'verified', 'compatible', 'selected', 'expired', 'conflict', 'expectedDurationMs', 'actualDurationMs', 'expectedHeight', 'actualHeight', 'fingerprints', 'paths', 'groups', 'direct', 'witnessed', 'index', 'budget', 'hasAudio', 'hasVideo', 'cacheHit', 'prefetch', 'policy', 'dropped',
   'boundPlayer', 'boundPost', 'responses', 'exactMatches', 'directMatches', 'candidates', 'postLookup', 'observedLookups',
-  'witnesses', 'witnessPaths', 'objectKind', 'contentBuild', 'tracks', 'completeTracks', 'retainedBytes', 'bodyProof', 'attemptedBody', 'subtitleFailures'
+  'witnesses', 'witnessPaths', 'objectKind', 'contentBuild', 'tracks', 'completeTracks', 'retainedBytes', 'bodyProof', 'attemptedBody', 'subtitleFailures', 'reservedParents'
 ]);
 
 const diagnosticCaseId = value => typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value) ? value.toLowerCase() : undefined;

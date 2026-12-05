@@ -338,7 +338,7 @@ public class BenchmarkTests(ITestOutputHelper output)
             {
                 using var harness = new Harness(tweak: options =>
                 {
-                    options.MaxConnectionsPerJob = 2;
+                    options.MaxConnectionsPerJob = 4;
                     if (experiment) options.EarlyRangeExperimentOrigin = new Uri(server.BaseUrl);
                 });
                 int previousHits = server.Hits(path);

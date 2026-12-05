@@ -52,6 +52,7 @@ The results above are from earlier revisions. Assemble the overhaul in the engin
 - Desktop queue updates gather footer counts and disk forecast inputs in one pass. Development traces include the number of observations written before the batch and explicit loss counts.
 - Queue admission compares eligible jobs without repeatedly parsing their host inside sort keys. Desktop activity and torrent sleep checks avoid building a sorted download history.
 - Public media lookups that request playback samples or a duration check use their own discovery result. Signed declarative rules reuse the runtime's bounded regex cache with the existing validation and matching options.
+- Observed-source verification respects each caller's deadline, including when it shares an in-progress lookup. The trace records the budget after reserving parent probes and filtering blocked candidates. The picker names missing track starts and edited playback timelines when retained bytes cannot produce a complete file.
 
 | ID | Classification | Scope and rollback |
 | --- | --- | --- |
@@ -60,3 +61,5 @@ The results above are from earlier revisions. Assemble the overhaul in the engin
 | E10 | Experimental | `node scripts/train-intelligence.mjs fit - release/qa-family-balanced --family-balanced` produces an offline candidate. It balances informative cases within each family. It needs independent reviewed labels and the existing promotion gates before it can replace the packaged model. |
 
 List all experimental and high-risk changes for the owner before implementation, including the exposure, qualification and rollback for each. Record that list in this document and in the experimental and high-risk register before enabling a wider rollout.
+
+The earlier GD3 measurements are the comparison baseline. The final paced comparison uses the same four-worker limit for the control and E01, checks the published hash, and records the request count. Broader qualification still needs interrupted handoffs, failed Instagram and Facebook examples, long browser playback, installed readiness, mixed transfers, and reviewed model labels. Source inspection alone cannot establish how often those failures recur or whether the candidate closes the GD3 speed gap.

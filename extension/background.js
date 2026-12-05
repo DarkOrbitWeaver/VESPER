@@ -996,11 +996,14 @@ function exactSourceRequest(source, auth, pageUrl, title, playbackFingerprints, 
 
 async function verifyObservedSource(source, { auth, pageUrl, title, playbackFingerprints, tab, verificationScope,
   deadline = Date.now() + VERIFY_DEADLINE_MS, trace, expectedPlaybackDuration, playbackPayloadFingerprints }) {
+  const timedOut = () => ({ ok: false, code: 'timeout', message: 'VESPER ran out of time checking this source.' });
+  if (Date.now() >= deadline) return timedOut();
   const request = exactSourceRequest(source, auth, pageUrl, title, playbackFingerprints, expectedPlaybackDuration, playbackPayloadFingerprints);
   const verify = async () => {
     trace?.('candidate-verification-started', { sourceKind:source.kind, bytes:source.bytes, groups:source.group?.length || 0,
       signedIn:auth.authorized === true }, source.url);
-    const reply = explainMediaProtocol(await nativeRequest(request, Math.max(1000, deadline - Date.now())));
+    const remaining = deadline - Date.now();
+    const reply = remaining > 0 ? explainMediaProtocol(await nativeRequest(request, remaining)) : timedOut();
     if (trace) {
       const facts = VesperMediaEvidence.mediaFacts(reply);
       trace('candidate-verification-returned', { sourceKind:source.kind, native:mediaLookupTrace(reply),
@@ -1015,7 +1018,14 @@ async function verifyObservedSource(source, { auth, pageUrl, title, playbackFing
   const cached = cachedMediaOptions(key);
   if (cached) { trace?.('candidate-cache-hit', { sourceKind:source.kind }, source.url); return cached; }
   const inFlight = formatLookups.get(key);
-  if (inFlight) { trace?.('candidate-shared-lookup', { sourceKind:source.kind }, source.url); return inFlight; }
+  if (inFlight) {
+    trace?.('candidate-shared-lookup', { sourceKind:source.kind }, source.url);
+    let timer;
+    try {
+      return await Promise.race([inFlight,
+        new Promise(resolve => { timer = setTimeout(() => resolve(timedOut()), Math.max(0, deadline - Date.now())); })]);
+    } finally { clearTimeout(timer); }
+  }
   const generation = captureGeneration;
   const work = verify();
   formatLookups.set(key, work);
@@ -2386,7 +2396,6 @@ async function independentObjectOptions(message, sender, page, player, missedPos
     ranked = ranked.map((item,index)=>({item,index,priority:durationPriority(item,player.durationSeconds),preference:preference(item)}))
       .sort((a,b)=>b.priority-a.priority || b.preference-a.preference || a.index-b.index).map(row=>row.item);
   }
-  trace?.('independent-probe-budget', { ranked:ranked.length, budget:VERIFY_LIMIT, eligible:Math.min(ranked.length,VERIFY_LIMIT) });
   const deadline=Date.now()+VERIFY_DEADLINE_MS;
   // Preserve room for a stronger catalogue investigation when standalone
   // candidates are structurally unusable. Never repeat a probed parent or
@@ -2394,7 +2403,10 @@ async function independentObjectOptions(message, sender, page, player, missedPos
   const parents = !requireExact && !direct ? reservedParentCandidates(message,sender,state,ranked,now) : [];
   const reserve = parents.length;
   const budget = VERIFY_LIMIT-reserve;
-  const options=ranked.filter(item=>!(item.group||[item]).some(member=>matchesNeverCaptureHost({url:member.url,referrer:sender.url}))).slice(0,budget);
+  const permitted = ranked.filter(item=>!(item.group||[item]).some(member=>matchesNeverCaptureHost({url:member.url,referrer:sender.url})));
+  const options = permitted.slice(0,budget);
+  trace?.('independent-probe-budget', { ranked:ranked.length, budget, eligible:options.length,
+    rejected:ranked.length - permitted.length, reservedParents:reserve });
   const auth=sampleOnly ? {} : await mediaAuthorization(page.href,sender,{userGesture:true,candidateUrls:options.flatMap(item=>(item.group||[item]).map(member=>member.url))});
   if((requireExact || options.some(item=>item.postDeclaration)) && !auth.authorized) return null;
   const fingerprints=playbackWitnesses(message.playerResourceFingerprints);
