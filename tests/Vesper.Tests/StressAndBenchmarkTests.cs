@@ -322,6 +322,42 @@ public class BenchmarkTests(ITestOutputHelper output)
     }
 
     [Fact]
+    [Trait("Experiment", "E01")]
+    public async Task Measure_early_range_experiment_on_a_paced_origin()
+    {
+        const int size = 32 * 1024 * 1024;
+        const string path = "/paced";
+        await using var server = new FaultServer(size);
+        await server.StartAsync();
+        string expectedHash = Payloads.Sha256(server.V1);
+
+        for (int pair = 0; pair < 4; pair++)
+        {
+            bool[] order = pair % 2 == 0 ? [false, true] : [true, false];
+            foreach (bool experiment in order)
+            {
+                using var harness = new Harness(tweak: options =>
+                {
+                    options.MaxConnectionsPerJob = 2;
+                    if (experiment) options.EarlyRangeExperimentOrigin = new Uri(server.BaseUrl);
+                });
+                int previousHits = server.Hits(path);
+                var watch = Stopwatch.StartNew();
+                Guid id = harness.Add(server.Url(path), "paced.bin");
+                JobSnapshot done = await harness.WaitForStateAsync(id, JobState.Completed, 30);
+                watch.Stop();
+                Assert.Equal(expectedHash, await HashFileAsync(done.FinalPath!));
+                Assert.Single(harness.Files());
+                output.WriteLine("E01 " + JsonSerializer.Serialize(new
+                {
+                    pair, experiment, elapsedMs = watch.Elapsed.TotalMilliseconds,
+                    requests = server.Hits(path) - previousHits, bytes = size, hashVerified = true
+                }));
+            }
+        }
+    }
+
+    [Fact]
     public void Measure_adding_two_thousand_queued_items()
     {
         const int count = 2_000;

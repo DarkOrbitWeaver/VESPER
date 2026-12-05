@@ -485,12 +485,21 @@ internal sealed class JobRunner(DownloadEngine engine, JobSession session, HttpT
             throw Stop(RunOutcome.NeedsAttention("piece-map", "The server's file size differs from the trusted piece list. Saved data was kept."));
         bool canSplit = _o.MaxConnectionsPerJob > 1 && !_singleConnection && !Job.NonResumable;
         bool segmented = canSplit && (pieceMode || (total >= _o.MinSegmentedSize && Job.Identity >= IdentityLevel.LastModified));
-        bool recentlyThrottled = first.Response.RequestMessage?.RequestUri is { } origin && _o.Cooldown.WasRecentlyThrottled(origin);
+        Uri? responseUri = first.Response.RequestMessage?.RequestUri;
+        bool recentlyThrottled = responseUri is not null && _o.Cooldown.WasRecentlyThrottled(responseUri);
         // A small file on a slow connection can take much longer than a large file on a fast one.
         // Permit one measured extra range only with a strong validator, never on a limited or throttled link.
         bool adaptiveSmall = canSplit && !segmented && !pieceMode && !recentlyThrottled
             && Job.Identity == IdentityLevel.StrongEtag && total >= ConnectionAdvisor.SmallFileMinimum
             && session.Limiter.BytesPerSecond == 0 && engine.GlobalLimiter.BytesPerSecond == 0;
+        // E01. Learn from one stream before trying a single earlier probe on
+        // an explicitly selected, fresh, public, strongly validated origin.
+        bool earlyRangeExperiment = _o.EarlyRangeExperimentOrigin is { } experimentOrigin
+            && responseUri is not null && UrlPolicy.IsSameOrigin(responseUri, experimentOrigin)
+            && UrlPolicy.IsSameOrigin(_url, responseUri) && _url.Query.Length == 0 && responseUri.Query.Length == 0
+            && segmented && !pieceMode && !recentlyThrottled && first.Start == 0 && Job.Extents.IsEmpty
+            && Job.Identity == IdentityLevel.StrongEtag && total >= 16L * 1024 * 1024
+            && Job.BrowserProof is null && engine.CredentialsFor(Job.Id) is null;
 
         var board = new SegmentBoard(pieceMode ? long.MaxValue / 4 :
             adaptiveSmall ? Math.Min(_o.MinSplitBytes, ConnectionAdvisor.SmallSplitMinimum) : _o.MinSplitBytes,
@@ -555,6 +564,8 @@ internal sealed class JobRunner(DownloadEngine engine, JobSession session, HttpT
         int samplePopulation = target;
         bool wasLimited = false;
         bool smallProbeStarted = false;
+        bool earlySampleTaken = false;
+        TimeSpan earlySampleInterval = TimeSpan.FromMilliseconds(125);
         try
         {
             while (true)
@@ -596,13 +607,22 @@ internal sealed class JobRunner(DownloadEngine engine, JobSession session, HttpT
                     }
                     if (limited) target = 1;
                     else if (active == target && running == active && active == samplePopulation
-                        && elapsed >= interval && bytes >= 64 * 1024 && rate > 0
-                        && ConnectionAdvisor.WorthParallelProbe(active, rate, board.RemainingBytes)
-                        && Stopwatch.GetElapsedTime(lastChange) >= interval)
+                        && bytes >= 64 * 1024 && rate > 0)
                     {
-                        target = advisor.Recommend(active, rate, elapsed, interval);
-                        lastChange = Stopwatch.GetTimestamp();
-                        sampleBytes = session.RunBytes;
+                        TimeSpan stableFor = Stopwatch.GetElapsedTime(lastChange);
+                        bool earlySample = earlyRangeExperiment && !earlySampleTaken && active == 1
+                            && elapsed >= earlySampleInterval && stableFor >= earlySampleInterval && bytes >= 128 * 1024;
+                        if (earlySample) earlySampleTaken = true;
+                        bool earlyProbe = earlySample && hostGate.CurrentCount >= 2
+                            && !_o.Cooldown.WasRecentlyThrottled(responseUri!)
+                            && board.RemainingBytes / rate > 1.5;
+                        if (earlyProbe || elapsed >= interval && stableFor >= interval
+                            && ConnectionAdvisor.WorthParallelProbe(active, rate, board.RemainingBytes))
+                        {
+                            target = advisor.Recommend(active, rate, elapsed, earlyProbe ? earlySampleInterval : interval);
+                            lastChange = Stopwatch.GetTimestamp();
+                            sampleBytes = session.RunBytes;
+                        }
                     }
                     // Drain only after a completed write (or a verified piece). Never cancel a claimed chunk.
                     foreach (var worker in workers.Where(w => !w.Task.IsCompleted && !w.Draining).Reverse().Take(Math.Max(0, active - target)))
@@ -630,7 +650,8 @@ internal sealed class JobRunner(DownloadEngine engine, JobSession session, HttpT
                     smallProbeStarted = true;
                     StartWorker();
                 }
-                int pollMs = adaptiveSmall && !smallProbeStarted ? 250 : 1000;
+                int pollMs = earlyRangeExperiment && !earlySampleTaken ? 125
+                    : adaptiveSmall && !smallProbeStarted ? 250 : 1000;
                 await Task.WhenAny(Task.WhenAny(workers.Select(w => w.Task)), Task.Delay(pollMs, CancellationToken.None)).ConfigureAwait(false);
             }
         }

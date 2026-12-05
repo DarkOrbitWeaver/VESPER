@@ -265,6 +265,9 @@ internal sealed class FaultServer : IAsyncDisposable
             case "/small-slow": await Serve(ctx, V1, "\"p1\"", Modified, delayPerChunkMs: 60); break;
             case "/small-slow-no-validator": await Serve(ctx, V1, null, Modified, delayPerChunkMs: 60); break;
             case "/slow": await Serve(ctx, V1, "\"p1\"", Modified, delayPerChunkMs: 15); break;
+            case "/paced":
+                await Serve(ctx, V1, "\"p1\"", Modified, delayPerChunkMs: 8, chunkSize: 128 * 1024);
+                break;
             default: res.StatusCode = 404; break;
         }
     }
@@ -365,7 +368,8 @@ internal sealed class FaultServer : IAsyncDisposable
     }
 
     private static async Task Serve(HttpContext ctx, byte[] data, string? etag, DateTimeOffset? modified,
-        bool ranges = true, double? truncate = null, bool wrongStartAfterZero = false, int delayPerChunkMs = 0, string? contentType = null)
+        bool ranges = true, double? truncate = null, bool wrongStartAfterZero = false, int delayPerChunkMs = 0,
+        string? contentType = null, int chunkSize = 16 * 1024)
     {
         HttpResponse res = ctx.Response;
         long start = 0, end = data.Length - 1;
@@ -395,7 +399,7 @@ internal sealed class FaultServer : IAsyncDisposable
         long sent = 0;
         while (sent < toSend)
         {
-            int n = (int)Math.Min(16 * 1024, toSend - sent);
+            int n = (int)Math.Min(chunkSize, toSend - sent);
             await res.Body.WriteAsync(data.AsMemory((int)(start + sent), n));
             await res.Body.FlushAsync();
             sent += n;

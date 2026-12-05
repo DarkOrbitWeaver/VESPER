@@ -66,6 +66,8 @@ public sealed class EngineOptions
     /// <summary>Smart HTTP/2 + HTTP/1.1 multiplexing with automatic per-CDN fallback and multi-connection scaling.</summary>
     public bool EnableAdaptiveHttp2 { get; init; }
     internal bool Http2Experiment { get; init; }
+    // E01 experimental qualification. No production setting enables it.
+    internal Uri? EarlyRangeExperimentOrigin { get; set; }
 
     public RetryOptions Retry { get; init; } = new();
     public TimeSpan ConnectTimeout { get; init; } = TimeSpan.FromSeconds(20);
