@@ -315,6 +315,9 @@ globalThis.VesperEvidenceGraph = (() => {
       for(const track of tracks){
         const match=/^(audio|video)\/(mp4|webm)(?:;|$)/i.exec(track?.mimeType||'');
         if (match && track.timelineAdjusted === true) return {verdict:'abstain',reason:'playback-edited-timeline'};
+        if (match && track.bufferedComplete === false
+            && ['playback-storage-limit', 'playback-storage-unavailable'].includes(track.retentionLoss))
+          return {verdict:'abstain',reason:track.retentionLoss};
         if (match && track.hasInit === false) return {verdict:'abstain',reason:'playback-start-missing'};
         if (match && track.bufferedComplete === false) return {verdict:'abstain',reason:'playback-incomplete'};
         if(!match||typeof track.id!=='string'||track.id.length>100||ids.has(track.id)

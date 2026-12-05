@@ -351,6 +351,8 @@ public class SiteAdapterTests
     [InlineData("canonical-slug", true)]
     [InlineData("slug-wrong-canonical", false)]
     [InlineData("slug-refusal", false)]
+    [InlineData("dead-page-video", true)]
+    [InlineData("refused-page-video", false)]
     [InlineData("neighbor", false)]
     [InlineData("mixed", false)]
     [InlineData("live", false)]
@@ -363,6 +365,7 @@ public class SiteAdapterTests
             : "https://www.facebook.com/reel/" + (mode == "slug-wrong-canonical" ? "123456789012346" : id) + "/";
         string embed = "https://www.facebook.com/plugins/video.php?href=" + Uri.EscapeDataString(page);
         const string video = "https://video.fbcdn.net/video.mp4";
+        const string pageVideo = "https://video.fbcdn.net/page-video.mp4";
         var record = new { video_id = mode == "neighbor" ? "123456789012346" : id,
             is_live_stream = mode == "live", is_hls = false, sd_src = video };
         string body = "<script>s.handle(" + JsonSerializer.Serialize(new
@@ -370,12 +373,16 @@ public class SiteAdapterTests
             video_id = id, videoData = mode == "mixed" ? new[] { record, record } : new[] { record }
         }) + ");</script>";
         string refusal = mode == "slug-refusal" ? "<script>{\"login_required\":true}</script>" : "";
+        string pageSource = mode is "dead-page-video" or "refused-page-video"
+            ? "<video src=\"" + pageVideo + "\"></video>" : "";
         var h = new FakeHttpHandler()
-            .Add(page, "<html><title>Fixture</title><link rel=\"canonical\" href=\"" + canonical + "\">" + refusal + "</html>")
+            .Add(page, "<html><title>Fixture</title><link rel=\"canonical\" href=\"" + canonical + "\">" + refusal + pageSource + "</html>")
             .Add(embed, body).AddMedia(video, "video/mp4", 12000);
+        if (pageSource.Length > 0)
+            h.Add(pageVideo, "", status: mode == "dead-page-video" ? 404 : 403);
         var result = await Resolve(h, page);
         Assert.Equal(success, result.IsSuccess);
-        Assert.Equal(mode is "slug-wrong-canonical" or "slug-refusal" ? 0 : 1, h.Count(embed));
+        Assert.Equal(mode is "slug-wrong-canonical" or "slug-refusal" or "refused-page-video" ? 0 : 1, h.Count(embed));
         Assert.Equal(success ? 1 : 0, h.Requests.Count(r => r.Url.AbsoluteUri == video));
         if (success) Assert.Equal(id, result.Item!.VerifiedPostId);
     }

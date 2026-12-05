@@ -767,7 +767,7 @@
     }
   }
 
-  function discardTrack(track) {
+  function discardTrack(track, reason = null) {
     track.revision++;
     const spill = track.spill;
     if (spill) {
@@ -793,6 +793,7 @@
     track.chunks = [];
     track.retainedBytes = 0;
     track.evicted = true;
+    track.retentionLoss = reason;
     track.awaitingEmpty = false;
   }
 
@@ -809,19 +810,19 @@
   function retainTrack(track) {
     const previous = retainedMseOrder.indexOf(track);
     if (previous >= 0) retainedMseOrder.splice(previous, 1);
-    if (retainedMseOrder.length >= 32) discardTrack(retainedMseOrder.shift());
+    if (retainedMseOrder.length >= 32) discardTrack(retainedMseOrder.shift(), 'playback-storage-limit');
     retainedMseOrder.push(track);
   }
 
   function reserveMseBytes(track, count) {
     if (track.evicted || track.retainedBytes + count > (track.spill ? MAX_SPILL_BYTES : MAX_TRACK_BUFFER_BYTES)) {
-      if (!track.evicted) discardTrack(track);
+      if (!track.evicted) discardTrack(track, 'playback-storage-limit');
       return false;
     }
     while (totalRetainedBytes + count > MAX_TOTAL_MSE_BYTES) {
       const oldest = retainedMseOrder.shift();
-      if (!oldest) { discardTrack(track); return false; }
-      if (!oldest.evicted) discardTrack(oldest);
+      if (!oldest) { discardTrack(track, 'playback-storage-limit'); return false; }
+      if (!oldest.evicted) discardTrack(oldest, 'playback-storage-limit');
       if (oldest === track) return false;
     }
     totalRetainedBytes += count;
@@ -830,12 +831,20 @@
     return true;
   }
 
+  function playbackScratch() {
+    if (scratchDirectory) return scratchDirectory;
+    const opening = navigator.storage.getDirectory().then(openScratch);
+    scratchDirectory = opening;
+    void opening.catch(() => { if (scratchDirectory === opening) scratchDirectory = undefined; });
+    return opening;
+  }
+
   function queueSpill(track, bytes) {
     const spill = track.spill;
     const length = bytes.byteLength;
     if (!spill || spill.dead || spill.pendingWrites >= 1024 || spillQuotaBlocked
         || totalSpillBytes + length > MAX_SPILL_BYTES) {
-      discardTrack(track);
+      discardTrack(track, 'playback-storage-limit');
       return false;
     }
     spill.pending += length;
@@ -846,8 +855,7 @@
       try {
         if (spill.dead) return;
         if (!spill.directory) {
-          scratchDirectory ||= navigator.storage.getDirectory().then(openScratch);
-          spill.directory = (await scratchDirectory).dir;
+          spill.directory = (await playbackScratch()).dir;
           if (spill.dead) return;
           spill.handle = await spill.directory.getFileHandle(spill.name, {create:true});
         }
@@ -859,8 +867,9 @@
         await spill.writer.write(bytes);
         spill.written += length;
         void refreshSpillQuota();
-      } catch {
-        if (track.spill === spill) discardTrack(track);
+      } catch (error) {
+        if (track.spill === spill) discardTrack(track, spillQuotaBlocked || error?.name === 'QuotaExceededError'
+          ? 'playback-storage-limit' : 'playback-storage-unavailable');
       } finally {
         spill.pending -= length;
         spill.pendingWrites--;
@@ -872,7 +881,12 @@
   }
 
   function beginSpill(track) {
-    if (!spillAvailable || track.spill || track.evicted || spillQuotaBlocked) return;
+    if (!spillAvailable || track.spill || track.evicted) return;
+    if (spillQuotaBlocked) {
+      // A low-quota result must expire even when it prevented every write.
+      void refreshSpillQuota();
+      return;
+    }
     track.spill = {name:'track-' + (++spillSerial), queue:Promise.resolve(), length:0, written:0, pending:0, pendingWrites:0, dead:false};
     const chunks = track.chunks;
     track.chunks = [];
@@ -896,7 +910,7 @@
       result = new Uint8Array(await spill.file.slice(offset, offset + count).arrayBuffer());
       if (result.byteLength !== count) throw new Error('Playback storage incomplete.');
     });
-    spill.queue = read.catch(() => { if (track.spill === spill) discardTrack(track); });
+    spill.queue = read.catch(() => { if (track.spill === spill) discardTrack(track, 'playback-storage-unavailable'); });
     await read;
     return result;
   }
@@ -1192,6 +1206,7 @@
         if (empty && inspected?.hasInit) {
           track.awaitingEmpty = false;
           track.evicted = false;
+          track.retentionLoss = null;
           track.timelineAdjusted = false;
           track.totalAppendedBytes = 0;
           retainTrack(track);
@@ -1249,6 +1264,7 @@
   hookNetwork();
 
   function encodeBase64(bytes) {
+    if (typeof bytes.toBase64 === 'function') return bytes.toBase64();
     let binary = '';
     for (let offset = 0; offset < bytes.length; offset += 8192)
       binary += String.fromCharCode(...bytes.subarray(offset, offset + 8192));
@@ -1412,6 +1428,7 @@
             ...(track.spill ? {diskBacked:true} : {}),
             totalAppendedBytes: track.totalAppendedBytes,
             bufferedComplete,
+            ...(track.retentionLoss ? {retentionLoss:track.retentionLoss} : {}),
             payloadFingerprints: [...new Set(track.payloadSamples.map(sample=>sample.digest).filter(Boolean))],
             timelineAdjusted: track.timelineAdjusted,
             ended: track.ownerRef.deref()?.readyState === 'ended',

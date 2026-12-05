@@ -127,6 +127,7 @@ export function wilsonInterval(hits, total) {
 export function evaluate(rank, cases) {
   const scored = cases.filter(row => row.label !== 'adapter-weak');
   let decisive = 0, correct = 0, wrong = 0, ambiguousDecisive = 0, unambiguous = 0, top1 = 0, ambiguous = 0;
+  let rankedCases = 0, chosenRanked = 0, top5 = 0;
   const bins = Array.from({ length: 10 }, () => ({ n: 0, conf: 0, hit: 0 }));
   const families = new Map();
   for (const row of scored) {
@@ -145,6 +146,14 @@ export function evaluate(rank, cases) {
     family.chosen++;
     const hit = result.selected === row.chosen;
     if (hit) top1++;
+    if (Array.isArray(result.ranked)) {
+      const chosenIndex = result.ranked.findIndex(candidate => candidate.id === row.chosen);
+      rankedCases++;
+      if (chosenIndex >= 0) {
+        chosenRanked++;
+        if (chosenIndex < 5) top5++;
+      }
+    }
     if (result.decisive) {
       decisive++;
       if (hit) { correct++; family.correct++; }
@@ -166,6 +175,7 @@ export function evaluate(rank, cases) {
   return { cases: scored.length, unambiguous, ambiguous, decisive: allDecisive, correctDecisive: correct, wrongDecisive: wrong,
     ambiguousDecisive, decisivePrecision: allDecisive ? correct / allDecisive : null,
     unambiguousRecall: unambiguous ? correct / unambiguous : null, top1Accuracy: unambiguous ? top1 / unambiguous : null,
+    rankedCases, chosenOmittedByRanker: rankedCases - chosenRanked, top5Recall: rankedCases ? top5 / rankedCases : null,
     expectedCalibrationError: ece, calibratedCases,
     caseLevel95: { precision: wilsonInterval(correct, allDecisive), recall: wilsonInterval(correct, unambiguous) },
     familyCount: families.size, familyMacroPrecision: macro('correct', 'decisive'), familyMacroRecall: macro('correct', 'chosen'),

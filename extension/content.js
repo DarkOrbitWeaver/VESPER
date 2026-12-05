@@ -2544,12 +2544,19 @@
         message.append(' Chrome did not retain the start of every track.');
       else if (playbackCopyReason === 'playback-edited-timeline')
         message.append(' The player edited the playback timeline, so VESPER cannot make a complete copy.');
+      else if (playbackCopyReason === 'playback-storage-limit')
+        message.append(' Chrome reached the storage limit for this playback copy.');
+      else if (playbackCopyReason === 'playback-storage-unavailable')
+        message.append(' Chrome could not access temporary storage for this playback copy.');
       if (!['protected', 'blocked', 'region-restricted'].includes(result?.code))
         appendRetry(message, () => loadFormats(true), result?.data?.retryAt);
       appendMediaFailureDetails(message, reportMediaFailure('formats', result?.ok ? 'no-choices' : result?.code,
         lookup, { ...result?.data?.mediaFailure, refresh, quick, attemptedBody,
           ...(playbackCopyReason ? { reason: playbackCopyReason } : {}),
           status: result?.data?.status, native: result?.data?.resolver }, currentWitness));
+      if (result?.ok || ['no-media', 'no-reusable-source', 'browser-context', 'source-unavailable',
+        'source-changed', 'source-expired'].includes(result?.code))
+        return renderShell(title, poster, duration, message, ...desktopPageAction(title, request));
       return renderShell(title, poster, duration, message);
     }
     lookup.phase = 'choices';
@@ -2724,9 +2731,19 @@
       channel: 'channel', feed: 'feed', shortformfeed: 'feed' })[kind] || 'collection';
   }
 
-  function collectionPickerControls(title, request, formats) {
-    const name = collectionName(formats.collectionKind);
-    const actionLabel = `Browse ${name}`;
+  function desktopPageAction(title, request) {
+    const selected = VesperPlayerSource.http(panelMedia?.pageUrl);
+    const frame = VesperPlayerSource.http(pageAddress());
+    if (!selected || selected.origin !== frame?.origin) return [];
+    const footer = element('div', 'foot');
+    const controls = collectionPickerControls(title, request);
+    footer.append(controls.browse);
+    return [controls.status, footer];
+  }
+
+  function collectionPickerControls(title, request, formats = null) {
+    const name = formats ? collectionName(formats.collectionKind) : 'page';
+    const actionLabel = formats ? `Browse ${name}` : 'Find media on this page in VESPER';
     const openedPage = panelMedia?.documentPage || pageAddress();
     const browse = element('button', 'vesper-button collection-browse', actionLabel);
     browse.title = actionLabel;
@@ -2737,14 +2754,14 @@
     browse.onclick = async () => {
       if (!browse.isConnected || !panelMedia || !isCurrentRequest(request) || browse.disabled) return;
       const selected = VesperPlayerSource.http(panelMedia.pageUrl);
-      const collection = VesperPlayerSource.http(formats.collectionUrl);
+      const collection = VesperPlayerSource.http(formats?.collectionUrl);
       const frame = VesperPlayerSource.http(pageAddress());
       // Keep the resolver's collection URL when it belongs to this frame's origin.
       const pageUrl = collection && collection.origin === frame?.origin ? collection.href
         : selected && selected.origin === frame?.origin ? selected.href : null;
       if (!pageUrl || openedPage !== pageAddress()) {
         status.hidden = false;
-        status.textContent = 'The page changed or the collection address is unavailable. Reopen the picker.';
+        status.textContent = 'The page changed or the address is unavailable. Reopen the picker.';
         status.classList.add('bad');
         place(true);
         return;
@@ -2752,7 +2769,8 @@
       browse.disabled = true;
       browse.title = 'Opening VESPER…';
       status.hidden = false;
-      status.textContent = 'Choose checked entries and confirm in VESPER.';
+      status.textContent = formats ? 'Choose checked entries and confirm in VESPER.'
+        : 'Choose the intended media in the desktop window.';
       status.classList.remove('bad');
       place(true);
       try {
@@ -3222,8 +3240,10 @@
       ? 'Playback identity is unconfirmed. Choose a matching source before VESPER checks its formats.'
       : formats.sourceChoices.length === 1 ? 'Choose the source to see formats.'
         : 'Choose the source that matches your player.';
+    const pageAction = !retained && formats.sourceChoices.every(source => source.requiresConfirmation)
+      ? desktopPageAction(title, panelRequest) : [];
     renderShell(title, poster, seconds, element('div', 'msg', prompt), list,
-      ...(alternateList.childElementCount ? [other] : []));
+      ...(alternateList.childElementCount ? [other] : []), ...pageAction);
   }
 
   // Explicitly selected post metadata is an independent rendition hint.
