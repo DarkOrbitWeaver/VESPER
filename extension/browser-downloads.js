@@ -483,7 +483,11 @@ chrome.downloads.onCreated.addListener(async item => {
   }
   try {
     if (!await captureCanBegin(generation)) return;
-    if (item?.state === 'in_progress' && !item.byExtensionId && !item.incognito)
+    const prior = recentDownloadFact(observedDownloads, item?.id);
+    // A repeated notification for the same item must retain the earlier
+    // late-attempt and cancellation state. A reused ID gets a new record.
+    if (item?.state === 'in_progress' && !item.byExtensionId && !item.incognito
+        && (!prior || !sameDownload(item, prior)))
       rememberDownloadFact(observedDownloads, item.id, { startTime: item.startTime,
         caseId: recentDownloadFact(earlyFailures, item.url?.split('#', 1)[0])?.caseId
           || recentDownloadFact(nativeAttempts, item.url?.split('#', 1)[0])?.caseId || crypto.randomUUID(),

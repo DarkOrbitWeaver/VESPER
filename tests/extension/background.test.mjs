@@ -451,6 +451,25 @@ test('late capture refusal and cancellation errors retain the original Chrome tr
   }
 });
 
+test('a repeated Chrome notification cannot replay a refused late capture', async () => {
+  const file = newLargeAttachment();
+  const app = load({
+    'browser-capture': { ok: false, code: 'site-refused' },
+    'browser-transfer': transfer('failed')
+  }, { download: file });
+  try {
+    await app.evaluate('capturePreferencesReady');
+    await observe(app, file);
+    await app.onCreated(file);
+    await app.onCreated(file);
+    await app.onChanged({ id: file.id, bytesReceived: { current: 1 } });
+    assert.equal(app.sent.filter(isBrowserSubmission).length, 1);
+    assert.equal(file.state, 'in_progress');
+    assert.equal(file.paused, false);
+    assert.equal(app.actions.includes('cancel'), false);
+  } finally { app.stopWorker(); }
+});
+
 test('late capture does not act on old, POST, private, paused or already progressing files', async () => {
   for (const scenario of ['old', 'post', 'private', 'paused', 'progress', 'downgrade', 'dangerous', 'ambiguous']) {
     const file = newLargeAttachment();
