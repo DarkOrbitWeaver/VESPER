@@ -2471,6 +2471,7 @@
     let formats = result?.data;
     let currentWitness = playerWitness;
     let attemptedBody = false;
+    let playbackCopyReason;
     const missingFormats = !result?.ok || (!formats?.choices?.length && !formats?.sourceChoices?.length);
     // A desktop page lookup can be region restricted while Chrome already
     // holds the complete clear playback. This does not authorize a new HTTP request.
@@ -2503,6 +2504,7 @@
           worker:workerMediaSource(player),tracks,protectedMedia:!!player.mediaKeys||protectedVideos.has(player),
           live:playerFacts?.live===true,durationMs:Math.round((playerFacts?.durationSeconds||0)*1000)
         });
+        playbackCopyReason = retained?.reason;
         if(retained?.verdict==='reconstructable-playback'){
           mseExportTracks=tracks;
           original=retained;
@@ -2536,10 +2538,13 @@
       if (!isCurrentRequest(request)) return;
       lookup.phase = 'choices';
       const message = errorMessage(result, current && player.readyState >= 1);
+      if (playbackCopyReason === 'playback-incomplete')
+        message.append(' Chrome has only part of this playback available to copy.');
       if (!['protected', 'blocked', 'region-restricted'].includes(result?.code))
         appendRetry(message, () => loadFormats(true), result?.data?.retryAt);
       appendMediaFailureDetails(message, reportMediaFailure('formats', result?.ok ? 'no-choices' : result?.code,
         lookup, { ...result?.data?.mediaFailure, refresh, quick, attemptedBody,
+          ...(playbackCopyReason ? { reason: playbackCopyReason } : {}),
           status: result?.data?.status, native: result?.data?.resolver }, currentWitness));
       return renderShell(title, poster, duration, message);
     }

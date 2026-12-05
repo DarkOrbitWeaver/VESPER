@@ -900,6 +900,12 @@ test('a region-restricted lookup does not hide a complete retained clear playbac
     const text=pickerText(h.context.testPanel());
     if(mode==='region') assert.match(text,/Playback copy/);
     else assert.doesNotMatch(text,/Playback copy/);
+    if(mode==='incomplete') {
+      assert.match(text,/only part of this playback/);
+      assert.ok(h.sentMessages.some(m=>m.type==='diagnostic-failure'&&m.facts.reason==='playback-incomplete'));
+    } else {
+      assert.doesNotMatch(text,/only part of this playback/);
+    }
     assert.equal(requests().length,1,mode);
     assert.equal(h.fetchCalls.length,0,mode);
     assert.equal(h.sentMessages.filter(m=>m.type==='media-select').length,0,mode);

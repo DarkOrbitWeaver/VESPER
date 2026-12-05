@@ -314,6 +314,7 @@ globalThis.VesperEvidenceGraph = (() => {
       let size=0;
       for(const track of tracks){
         const match=/^(audio|video)\/(mp4|webm)(?:;|$)/i.exec(track?.mimeType||'');
+        if(match&&track.bufferedComplete===false)return {verdict:'abstain',reason:'playback-incomplete'};
         if(!match||typeof track.id!=='string'||track.id.length>100||ids.has(track.id)
           || !Number.isSafeInteger(track.revision)||track.revision<0
           || !['audio','video','muxed'].includes(track.role)||track.bufferedComplete!==true
