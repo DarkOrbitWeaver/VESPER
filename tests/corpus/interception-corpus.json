@@ -1,5 +1,5 @@
 {
-  "about": "Ordinary-download interception corpus. Eligibility is defined here, before anything is measured, and every case is reported whether eligible or not. Run it with: node scripts/replay-interception-corpus.mjs",
+  "about": "Ordinary-download interception corpus. Eligibility describes the research target. expectedVesper lists the scenarios where the current late-handoff baseline should transfer ownership to VESPER. All other scenarios should preserve Chrome ownership. Run it with: node scripts/replay-interception-corpus.mjs",
   "eligibility": [
     "E1  The download is a GET over http(s) with no request body.",
     "E2  It is not from a private (Incognito) window and not a blob: or data: address built by the page.",
@@ -21,15 +21,15 @@
       "meaning": "Chrome is at 60 % by the time VESPER could park it: past halfway, so Chrome should keep it." }
   ],
   "cases": [
-    { "id": "etag-5m", "path": "/file/etag/5m", "eligible": true, "chromeResumable": true },
-    { "id": "etag-200m", "path": "/file/etag/200m", "eligible": true, "chromeResumable": true },
-    { "id": "etag-2g", "path": "/file/etag/2g", "eligible": true, "chromeResumable": true },
-    { "id": "last-modified-200m", "path": "/file/dated/200m", "eligible": true, "chromeResumable": true,
+    { "id": "etag-5m", "expectedVesper": ["warm-start", "warm-headstart"], "path": "/file/etag/5m", "eligible": true, "chromeResumable": true },
+    { "id": "etag-200m", "expectedVesper": ["warm-start", "warm-headstart"], "path": "/file/etag/200m", "eligible": true, "chromeResumable": true },
+    { "id": "etag-2g", "expectedVesper": ["warm-start"], "path": "/file/etag/2g", "eligible": true, "chromeResumable": true },
+    { "id": "last-modified-200m", "expectedVesper": ["warm-start", "warm-headstart"], "path": "/file/dated/200m", "eligible": true, "chromeResumable": true,
       "note": "No ETag; strong Last-Modified with an exact length (E4)." },
-    { "id": "direct-link-200m", "path": "/file/inline/200m", "eligible": true, "chromeResumable": true,
+    { "id": "direct-link-200m", "expectedVesper": ["warm-start", "warm-headstart"], "path": "/file/inline/200m", "eligible": true, "chromeResumable": true,
       "note": "No Content-Disposition, so nothing warms the helper before the download exists." },
-    { "id": "redirect-chain-200m", "path": "/redirect/3/file/etag/200m", "eligible": true, "chromeResumable": true },
-    { "id": "signed-valid-200m", "path": "/file/expiring/200m?ttl=60000", "eligible": true, "chromeResumable": true },
+    { "id": "redirect-chain-200m", "expectedVesper": ["warm-start", "warm-headstart"], "path": "/redirect/3/file/etag/200m", "eligible": true, "chromeResumable": true },
+    { "id": "signed-valid-200m", "expectedVesper": ["warm-start", "warm-headstart"], "path": "/file/expiring/200m?ttl=60000", "eligible": true, "chromeResumable": true },
     { "id": "no-range-200m", "path": "/file/norange/200m", "eligible": true, "chromeResumable": false,
       "note": "Strong ETag but the server ignores Range: eligible only while Chrome holds no bytes (E6)." },
     { "id": "weak-etag-200m", "path": "/file/weak/200m", "eligible": false, "why": "E4: weak ETag" },

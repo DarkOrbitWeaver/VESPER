@@ -54,5 +54,10 @@ Query options, combinable: `?rate=<bytes per second>` throttles, `?stall=<ms>` d
 
 `node scripts/replay-interception-corpus.mjs` starts this server in-process and runs every case of
 `tests/corpus/interception-corpus.json` through the extension's real takeover code. The HTTP responses and the
-extension scripts are real; the browser's download item and the desktop app's answer are modeled. It reports
-which branch the code takes for each response. It does not measure a browser.
+extension scripts are real. The browser item and desktop transfer receipt are modeled. The replay checks
+ownership and cancellation against those states and includes a lost accept reply and a cancellation that has
+no effect. File integrity requires a real Chrome and desktop run.
+
+The default exit code gates the current outcomes declared in the corpus. The report also shows misses against
+the more permissive research eligibility target. Pass `--require-target` to make target misses fail the run.
+Use `--json=<file>` to save the case and fault results.
