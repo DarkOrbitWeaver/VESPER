@@ -477,10 +477,11 @@ public sealed partial class DownloadEngine : IDisposable
         }
     }
 
-    private void SaveLocked(DownloadJob job, string? submissionId = null, Guid? caseId = null, Guid? attemptId = null)
+    private void SaveLocked(DownloadJob job, string? submissionId = null, Guid? caseId = null, Guid? attemptId = null,
+        string? addedDetail = null)
     {
         if (_crashed) throw new FailpointCrash("(after crash) save");
-        try { _store.Save(job, submissionId, caseId, attemptId); }
+        try { _store.Save(job, submissionId, caseId, attemptId, addedDetail); }
         catch (SqliteException ex) { throw new LocalStorageException("The download database could not be written: " + ex.Message, ex); }
     }
 

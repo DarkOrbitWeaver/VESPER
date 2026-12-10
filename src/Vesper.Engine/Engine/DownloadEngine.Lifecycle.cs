@@ -27,7 +27,10 @@ public sealed partial class DownloadEngine
         if (file.Length < total)
             return RunOutcome.NeedsAttention("incomplete", "The saved file is shorter than its committed data. Saved bytes were kept; resume or recover this download.");
         if (file.Length > total) file.Truncate(total);     // stale tail from an older, longer file never ships
-        using (ProcessingTiming.Measure(job.Id, ProcessingPhase.DiskFlush, total)) file.Flush();
+        // A final checkpoint can already have made the settled partial durable. A reopened,
+        // changed, or just-truncated handle still needs its own barrier before publication.
+        if (file.NeedsFinalFlush)
+            using (ProcessingTiming.Measure(job.Id, ProcessingPhase.DiskFlush, total)) file.Flush();
         if (!HttpFacts.IsHtmlFileName(job.FileName) && LooksLikeHtmlFile(file, total))
             return RunOutcome.NeedsAttention("html", "The server sent a web page instead of the selected file. Saved data was kept; nothing was published.");
         bool hasPreparedConversion = job.PendingConversionBytes is not null

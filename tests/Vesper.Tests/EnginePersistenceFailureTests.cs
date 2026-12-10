@@ -5,6 +5,47 @@ namespace Vesper.Tests;
 
 public sealed class EnginePersistenceFailureTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Durable_admission_does_not_depend_on_the_added_diagnostic(bool rejectDiagnostic)
+    {
+        using var harness = new Harness(tweak: options => options.MaxConcurrentJobs = 0);
+        string database = Path.Combine(harness.Data, "vesper.db");
+        using var connection = new SqliteConnection($"Data Source={database};Pooling=False");
+        connection.Open();
+        using var command = connection.CreateCommand();
+        if (rejectDiagnostic)
+        {
+            command.CommandText = """
+                CREATE TRIGGER refuse_added_diagnostic BEFORE INSERT ON events
+                WHEN NEW.kind = 'added'
+                BEGIN SELECT RAISE(ABORT, 'diagnostic write refused'); END;
+                """;
+            command.ExecuteNonQuery();
+        }
+
+        const string requestId = "durable-add-with-diagnostic";
+        AddResult added = harness.Engine.Add(new AddRequest("http://127.0.0.1:65530/fixture?secret=token",
+            FileName: "fixture.bin", RequestId: requestId, InitiallyPaused: true));
+
+        Assert.Equal(AddStatus.Added, added.Status);
+        Assert.Equal(JobState.Paused, Assert.IsType<JobSnapshot>(harness.Engine.Snapshot(added.JobId)).State);
+        using var store = JobStore.Open(database);
+        Assert.Equal(added.JobId, Assert.Single(store.LoadAll()).Id);
+        Assert.True(store.TryGetSubmission(requestId, out Guid durableId));
+        Assert.Equal(added.JobId, durableId);
+        command.CommandText = "SELECT detail FROM events WHERE kind = 'added' AND job_id = $id;";
+        command.Parameters.AddWithValue("$id", added.JobId.ToString("D"));
+        using var reader = command.ExecuteReader();
+        Assert.Equal(!rejectDiagnostic, reader.Read());
+        if (!rejectDiagnostic)
+        {
+            Assert.DoesNotContain("token", reader.GetString(0), StringComparison.Ordinal);
+            Assert.False(reader.Read());
+        }
+    }
+
     [Fact]
     public async Task Failed_run_completion_write_retries_after_database_recovers()
     {

@@ -55,29 +55,43 @@ public sealed class DownloadGrid : Control
     internal string EmptyHint { get; set; } = "";
 
     [DesignerSerializationVisibility(DesignerSerializationVisibility.Hidden)]
-    internal Image? EmptyIllustration { get; set; }
+    internal Func<Image?>? LoadEmptyIllustration { get; set; }
 
     private readonly Dictionary<string, Bitmap?> _posters = [];
     private readonly CancellationTokenSource _posterLifetime = new();
     private bool _loadingPosters;
 
-    private readonly Font _emptyFont = new("Georgia", 19F, FontStyle.Italic);
+    private Font? _emptyFont;
 
     /// <summary>Repaints rows after an in-place change (progress tick). Only visible rows are drawn.</summary>
     internal void RefreshRows<T>(IReadOnlyList<T> changes, Func<T, Guid> idOf)
     {
+        if (changes.Count == 0) return;
         int first = Math.Clamp(ScrollOffset / Math.Max(1, _rowHeight), 0, _items.Count);
         int last = Math.Min(_items.Count, first + Math.Max(0, (ClientSize.Height - _headerHeight) / Math.Max(1, _rowHeight) + 2));
+        if (first == last) return;
+
+        // Small progress batches stay on the stack. Large batches index each ID
+        // once instead of walking the entire batch for every visible row.
+        Span<Guid> small = stackalloc Guid[8];
+        HashSet<Guid>? ids = null;
+        if (changes.Count <= small.Length)
+        {
+            small = small[..changes.Count];
+            for (int i = 0; i < changes.Count; i++) small[i] = idOf(changes[i]);
+        }
+        else
+        {
+            ids = new HashSet<Guid>(changes.Count);
+            foreach (T change in changes) ids.Add(idOf(change));
+        }
+
         for (int index = first; index < last; index++)
         {
             Guid id = _items[index].Id;
-            foreach (T change in changes)
-            {
-                if (idOf(change) != id) continue;
-                var row = Rectangle.Intersect(RowRectangle(index), BodyBounds);
-                if (!row.IsEmpty) Invalidate(row);
-                break;
-            }
+            if (!(ids?.Contains(id) ?? small.Contains(id))) continue;
+            var row = Rectangle.Intersect(RowRectangle(index), BodyBounds);
+            if (!row.IsEmpty) Invalidate(row);
         }
     }
 
@@ -408,10 +422,11 @@ public sealed class DownloadGrid : Control
             PaintHeader(g);
             g.Restore(original);
         }
-        if (_items.Count == 0)
+        if (dirtyRows.Height > 0 && _items.Count == 0)
         {
             var text = new Rectangle(20, _headerHeight + Math.Max(40, (Height - _headerHeight) / 3), Width - 40, 50);
-            if (EmptyIllustration is { } illustration && EmptyTitle == "No downloads yet")
+            Image? illustration = EmptyTitle == "No downloads yet" ? LoadEmptyIllustration?.Invoke() : null;
+            if (illustration is not null)
             {
                 int area = ClientSize.Height - _headerHeight;
                 int width = Math.Min(UiKit.Scale(this, 345), Math.Min(Width / 2, Math.Max(1, area - 64)));
@@ -420,7 +435,8 @@ public sealed class DownloadGrid : Control
                 g.DrawImage(illustration, (Width - width) / 2, top, width, height);
                 text.Y = top + height;
             }
-            Draw(g, EmptyTitle, EmptyIllustration is not null && EmptyTitle == "No downloads yet" ? _emptyFont : _nameFont, _palette.Text, text,
+            Font font = illustration is not null ? _emptyFont ??= new Font("Georgia", 19F, FontStyle.Italic) : _nameFont;
+            Draw(g, EmptyTitle, font, _palette.Text, text,
                 TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
             if (EmptyHint.Length > 0)
                 Draw(g, EmptyHint, _subFont, _palette.Muted, new Rectangle(text.X, text.Bottom - 6, text.Width, 40),
@@ -904,7 +920,7 @@ public sealed class DownloadGrid : Control
             _posterLifetime.Cancel();
             _posterLifetime.Dispose();
             ClearPosters();
-            _emptyFont.Dispose();
+            _emptyFont?.Dispose();
             _tips.Dispose();
             _textFont.Dispose(); _headerFont.Dispose(); _nameFont.Dispose(); _subFont.Dispose();
         }

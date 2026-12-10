@@ -410,7 +410,21 @@ public sealed class JobStore : IDisposable
         """;
 
     /// <summary>Durably writes the job and optional browser submission ID together.</summary>
-    public void Save(DownloadJob job, string? submissionId = null, Guid? caseId = null, Guid? attemptId = null)
+    public void Save(DownloadJob job, string? submissionId = null, Guid? caseId = null, Guid? attemptId = null,
+        string? addedDetail = null)
+    {
+        bool writingOptionalEvent = false;
+        try { SaveCore(job, submissionId, caseId, attemptId, addedDetail, ref writingOptionalEvent); }
+        catch (SqliteException) when (writingOptionalEvent)
+        {
+            // Diagnostics must not reject an otherwise valid admission. The failed
+            // transaction is disposed before retrying only the durable job and receipt.
+            SaveCore(job, submissionId, caseId, attemptId, null, ref writingOptionalEvent);
+        }
+    }
+
+    private void SaveCore(DownloadJob job, string? submissionId, Guid? caseId, Guid? attemptId,
+        string? addedDetail, ref bool writingOptionalEvent)
     {
         lock (_gate)
         {
@@ -479,7 +493,21 @@ public sealed class JobStore : IDisposable
                 linked.Parameters.AddWithValue("$t", Iso(DateTime.UtcNow));
                 if (linked.ExecuteNonQuery() > 0) admissionEvent = eventId;
             }
+            DateTime? addedUtc = null;
+            if (addedDetail is not null)
+            {
+                writingOptionalEvent = true;
+                addedUtc = DateTime.UtcNow;
+                using var added = _db.CreateCommand();
+                added.Transaction = tx;
+                added.CommandText = "INSERT INTO events(job_id, utc, kind, detail) VALUES($j,$t,'added',$d);";
+                added.Parameters.AddWithValue("$j", job.Id.ToString("D"));
+                added.Parameters.AddWithValue("$t", Iso(addedUtc.Value));
+                added.Parameters.AddWithValue("$d", addedDetail);
+                added.ExecuteNonQuery();
+            }
             tx.Commit();
+            writingOptionalEvent = false;
             if (admissionEvent.HasValue)
                 TraceEvent(admissionEvent, caseId, attemptId, job.Id, DateTime.UtcNow, "native-acquisition", "", "job-created", "native-admission", "admitted");
             if (traceTransition)
@@ -490,6 +518,12 @@ public sealed class JobStore : IDisposable
                     identity = job.Identity.ToString(), message = job.Message }, BridgeProtocol.Json);
                 TraceEvent(null, caseId, attemptId, job.Id, DateTime.UtcNow, "job-state", detail, job.Reason,
                     "native-state", AcquisitionTimelineEvent.NativeOutcome(job.State));
+            }
+            if (addedUtc is { } timestamp)
+            {
+                TraceEvent(null, null, null, job.Id, timestamp, "added", addedDetail!, null, null, null);
+                try { TrimEvents(); }
+                catch (SqliteException) { /* admission is already committed */ }
             }
             if (caseId.HasValue && attemptId.HasValue)
             {

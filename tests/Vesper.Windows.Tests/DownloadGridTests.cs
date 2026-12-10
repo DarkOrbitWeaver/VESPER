@@ -351,6 +351,60 @@ public sealed class DownloadGridTests
         });
     }
 
+    [Fact]
+    public void EmptyIllustrationLoadsOnlyForTheActualEmptyInbox()
+    {
+        RunOnSta(() =>
+        {
+            using var image = new Bitmap(100, 40);
+            using var grid = new DownloadGrid { Size = new Size(640, 320) };
+            int loads = 0;
+            grid.LoadEmptyIllustration = () => { loads++; return image; };
+            using var canvas = new Bitmap(grid.Width, grid.Height);
+
+            grid.EmptyTitle = "No downloads yet";
+            grid.SetItems([new DownloadItem { Id = Guid.NewGuid(), Name = "download.bin" }]);
+            grid.DrawToBitmap(canvas, grid.ClientRectangle);
+            Assert.Equal(0, loads);
+
+            grid.SetItems([]);
+            grid.EmptyTitle = "No matching downloads";
+            grid.DrawToBitmap(canvas, grid.ClientRectangle);
+            Assert.Equal(0, loads);
+
+            grid.EmptyTitle = "No downloads yet";
+            grid.DrawToBitmap(canvas, grid.ClientRectangle);
+            Assert.True(loads > 0);
+        });
+    }
+
+    [Theory]
+    [InlineData(1)]
+    [InlineData(64)]
+    public void ProgressChangesReadEachIdOnceAndInvalidateOnlyVisibleMatches(int batchSize)
+    {
+        RunOnSta(() =>
+        {
+            using var grid = new DownloadGrid { Size = new Size(640, 320) };
+            grid.CreateControl();
+            var items = Enumerable.Range(0, 100)
+                .Select(i => new DownloadItem { Id = Guid.NewGuid(), Name = $"file-{i}.bin" }).ToArray();
+            grid.SetItems(items);
+            Guid[] changes = Enumerable.Repeat(items[1].Id, batchSize).ToArray();
+            if (batchSize > 1) changes[^1] = items[^1].Id;
+            var invalidated = new List<Rectangle>();
+            grid.Invalidated += (_, e) => invalidated.Add(e.InvalidRect);
+            int inspected = 0;
+
+            grid.RefreshRows(changes, id => { inspected++; return id; });
+
+            Assert.Equal(batchSize, inspected);
+            Rectangle row = Assert.Single(invalidated);
+            Assert.True(row.Top > 0);
+            Assert.True(row.Bottom <= grid.ClientSize.Height);
+        });
+    }
+
     [System.Runtime.InteropServices.DllImport("user32.dll")]
     private static extern IntPtr SendMessage(IntPtr handle, int message, IntPtr wParam, IntPtr lParam);
 

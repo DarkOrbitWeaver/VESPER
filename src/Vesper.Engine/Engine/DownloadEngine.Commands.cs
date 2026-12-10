@@ -356,7 +356,8 @@ public sealed partial class DownloadEngine
                 job.NextRetryUtc = DateTime.UtcNow.AddSeconds(20);
                 job.TotalBytes = request.BrowserProof!.Length;
             }
-            SaveLocked(job, request.RequestId, request.CaseId, request.AttemptId); // Durably commit before exposing the job in memory.
+            // Commit the job and receipt before exposing either; avoid a second full-sync transaction for the diagnostic.
+            SaveLocked(job, request.RequestId, request.CaseId, request.AttemptId, LogDetail(UrlPolicy.Redact(job.SourceUrl)));
             _jobs[id] = job;
             AddDuplicateCandidateLocked(job);
             if (request.Kind == JobKind.Merge)
@@ -375,7 +376,6 @@ public sealed partial class DownloadEngine
             // "Download" goes to the front of the queue and starts at once if a slot is free; otherwise it waits its turn.
             // Only the explicit "Start now" command may exceed the concurrency limit.
             Changed(job);
-            Log(id, "added", UrlPolicy.Redact(job.SourceUrl));
             return new AddResult(AddStatus.Added, id, "", StartDeferred: deferred);
         }
     }

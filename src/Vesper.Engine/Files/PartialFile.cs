@@ -30,6 +30,9 @@ internal sealed class PartialFile : IDisposable
     }
 
     private readonly SafeFileHandle _handle;
+    // A reopened handle has no flush proof in this session.
+    private long _mutationVersion = 1;
+    private long _flushedVersion;
     private bool _unclaimedNewFile;
     private string? _capturedIdentity;
     public string Path { get; }
@@ -120,16 +123,22 @@ internal sealed class PartialFile : IDisposable
     /// <summary>Reserves the final size up front so a full disk is discovered before hours of transfer.</summary>
     public void EnsureLength(long length)
     {
-        try { if (Length < length) RandomAccess.SetLength(_handle, length); }
+        try { if (Length < length) SetLength(length); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         { throw new LocalStorageException("Could not reserve disk space: " + ex.Message, ex); }
     }
 
     public void Truncate(long length)
     {
-        try { RandomAccess.SetLength(_handle, length); }
+        try { SetLength(length); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         { throw new LocalStorageException("Could not resize the partial file: " + ex.Message, ex); }
+    }
+
+    private void SetLength(long length)
+    {
+        try { RandomAccess.SetLength(_handle, length); }
+        finally { Interlocked.Increment(ref _mutationVersion); }
     }
 
     public async ValueTask WriteAsync(ReadOnlyMemory<byte> data, long offset, CancellationToken ct)
@@ -137,16 +146,23 @@ internal sealed class PartialFile : IDisposable
         try { await RandomAccess.WriteAsync(_handle, data, offset, ct).ConfigureAwait(false); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         { throw new LocalStorageException("Writing to disk failed: " + ex.Message, ex); }
+        finally { Interlocked.Increment(ref _mutationVersion); }
     }
 
     public int Read(Span<byte> buffer, long offset) => RandomAccess.Read(_handle, buffer, offset);
 
+    // Only consult this after writers have settled. Checkpoints always flush.
+    internal bool NeedsFinalFlush => Volatile.Read(ref _mutationVersion) != Volatile.Read(ref _flushedVersion);
+
     /// <summary>Everything whose write has completed before this call is on stable storage afterwards.</summary>
     public void Flush()
     {
+        // A write that finishes during this flush must not be assumed durable.
+        long coveredVersion = Volatile.Read(ref _mutationVersion);
         try { RandomAccess.FlushToDisk(_handle); }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         { throw new LocalStorageException("Flushing to disk failed: " + ex.Message, ex); }
+        Volatile.Write(ref _flushedVersion, coveredVersion);
     }
 
     public void Dispose() => _handle.Dispose();

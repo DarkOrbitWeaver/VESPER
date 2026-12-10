@@ -66,6 +66,11 @@ internal static class PageScanner
             _max = max;
         }
 
+        private bool IncludeTag(string name, bool closing) => closing
+            ? name is "video" or "audio"
+            : name is "base" or "title" or "meta" or "video" or "audio" or "source" or "track" or "link" or "iframe" or "script"
+                || (_lazyBudget > 0 && name is "div" or "a" or "span");
+
         public PageMetadata Run(string html)
         {
             string? docTitle = null;
@@ -75,7 +80,7 @@ internal static class PageScanner
             string? currentMedia = null;
             bool mutedLoop = false;
 
-            foreach (var tag in HtmlScanner.Scan(html))
+            foreach (var tag in HtmlScanner.ScanSelected(html, IncludeTag))
             {
                 if (tag.IsClosing)
                 {

@@ -20,7 +20,14 @@ public sealed class HtmlTag
 /// </summary>
 public static class HtmlScanner
 {
-    public static IEnumerable<HtmlTag> Scan(string html, int maxTags = 30_000)
+    public static IEnumerable<HtmlTag> Scan(string html, int maxTags = 30_000) =>
+        ScanCore(html, maxTags, include: null);
+
+    // Keep the same tokenizer and source-tag cap; only avoid materializing unused values.
+    internal static IEnumerable<HtmlTag> ScanSelected(string html, Func<string, bool, bool> include, int maxTags = 30_000) =>
+        ScanCore(html, maxTags, include);
+
+    private static IEnumerable<HtmlTag> ScanCore(string html, int maxTags, Func<string, bool, bool>? include)
     {
         int i = 0, n = html.Length, count = 0;
         while (i < n && count < maxTags)
@@ -52,7 +59,8 @@ public static class HtmlScanner
             if (p == nameStart) { i = lt + 1; continue; }
             string name = html.Substring(nameStart, p - nameStart).ToLowerInvariant();
 
-            var attrs = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            var attrs = include is null || include(name, closing)
+                ? new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) : null;
             while (p < n)
             {
                 while (p < n && (char.IsWhiteSpace(html[p]) || html[p] == '/')) p++;
@@ -60,7 +68,7 @@ public static class HtmlScanner
 
                 int aStart = p;
                 while (p < n && !char.IsWhiteSpace(html[p]) && html[p] is not ('=' or '>' or '/')) p++;
-                string aName = html.Substring(aStart, p - aStart);
+                string? aName = attrs is not null && p > aStart ? html.Substring(aStart, p - aStart) : null;
                 while (p < n && char.IsWhiteSpace(html[p])) p++;
 
                 string aVal = "";
@@ -73,17 +81,18 @@ public static class HtmlScanner
                         char q = html[p++];
                         int ve = html.IndexOf(q, p);
                         if (ve < 0) ve = n;
-                        aVal = html.Substring(p, ve - p);
+                        if (aName is not null) aVal = html.Substring(p, ve - p);
                         p = Math.Min(n, ve + 1);
                     }
                     else
                     {
                         int vs = p;
                         while (p < n && !char.IsWhiteSpace(html[p]) && html[p] != '>') p++;
-                        aVal = html.Substring(vs, p - vs);
+                        if (aName is not null) aVal = html.Substring(vs, p - vs);
                     }
                 }
-                if (aName.Length > 0 && !attrs.ContainsKey(aName)) attrs[aName] = WebUtility.HtmlDecode(aVal);
+                if (attrs is not null && aName is not null && !attrs.ContainsKey(aName))
+                    attrs[aName] = WebUtility.HtmlDecode(aVal);
             }
             if (p < n) p++; // consume '>'
 
@@ -91,10 +100,10 @@ public static class HtmlScanner
             if (!closing && name is "script" or "style" or "title" or "textarea")
             {
                 int close = html.IndexOf("</" + name, p, StringComparison.OrdinalIgnoreCase);
-                if (close < 0) { body = html.Substring(p); p = n; }
+                if (close < 0) { if (attrs is not null) body = html.Substring(p); p = n; }
                 else
                 {
-                    body = html.Substring(p, close - p);
+                    if (attrs is not null) body = html.Substring(p, close - p);
                     int gt = html.IndexOf('>', close);
                     p = gt < 0 ? n : gt + 1;
                 }
@@ -102,7 +111,8 @@ public static class HtmlScanner
 
             i = p;
             count++;
-            yield return new HtmlTag { Name = name, Attributes = attrs, IsClosing = closing, Body = body };
+            if (attrs is not null)
+                yield return new HtmlTag { Name = name, Attributes = attrs, IsClosing = closing, Body = body };
         }
     }
 }

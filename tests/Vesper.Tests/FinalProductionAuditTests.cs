@@ -13,6 +13,36 @@ namespace Vesper.Tests;
 
 public sealed class FinalProductionAuditTests
 {
+    [Fact]
+    public async Task Publication_reuses_only_an_unchanged_successfully_flushed_handle()
+    {
+        using var harness = new Harness(tweak: options => options.MaxConcurrentJobs = 0);
+        string partial = Path.Combine(harness.Data, "durability.vpart");
+        using (var file = PartialFile.Open(partial, FileMode.CreateNew))
+        {
+            Assert.True(file.NeedsFinalFlush);
+            await file.WriteAsync(new byte[] { 1, 2, 3 }, 0, default);
+            file.Flush();
+            Assert.False(file.NeedsFinalFlush);
+
+            file.EnsureLength(3);
+            Assert.False(file.NeedsFinalFlush);
+            await file.WriteAsync(new byte[] { 1 }, 0, default);
+            Assert.True(file.NeedsFinalFlush);
+            file.Flush();
+            file.EnsureLength(4);
+            Assert.True(file.NeedsFinalFlush);
+            file.Flush();
+            file.Truncate(3);
+            Assert.True(file.NeedsFinalFlush);
+            file.Flush();
+            Assert.False(file.NeedsFinalFlush);
+        }
+
+        using var reopened = PartialFile.Open(partial, create: false);
+        Assert.True(reopened.NeedsFinalFlush);
+    }
+
     [Theory]
     [InlineData(JobKind.Http)]
     [InlineData(JobKind.Hls)]

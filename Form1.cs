@@ -245,6 +245,7 @@ public partial class Form1 : Form
         _startHidden = startHidden;
         _allowVisible = !startHidden;
         InitializeComponent();
+        _grid.LoadEmptyIllustration = () => _botanicalArt?.EmptyHero;
         _settings.TabIndex = 1;
         _footerLabel.AutoEllipsis = true;
         _footerLabel.AccessibleName = "Download status";
@@ -1349,11 +1350,10 @@ public partial class Form1 : Form
         if (_colors.Botanical) _botanicalArt ??= BotanicalArt.Acquire(_colors);
         else
         {
-            _grid.EmptyIllustration = _brandIcon.Image = null;
+            _brandIcon.Image = null;
             _botanicalArt?.Dispose();
             _botanicalArt = null;
         }
-        _grid.EmptyIllustration = _botanicalArt?.EmptyHero;
         _brandIcon.Image = _botanicalArt?.Butterfly;
         _brandIcon.Visible = _brandIcon.Image is not null;
         VesperWindowChrome.Apply(this, _colors);
