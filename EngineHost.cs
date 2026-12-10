@@ -88,6 +88,7 @@ internal static class EngineHost
         options.DefaultFolder = PathSafety.TryGetFullPath(p.DefaultFolder, out string folder, out _)
             ? folder : p.DefaultFolder;
         options.MaxConcurrentJobs = Math.Max(1, p.ConcurrentTransfers);
+        options.MaxJobsPerHost = Math.Clamp(p.ConcurrentDownloadsPerHost, 1, 8);
         options.MaxConnectionsPerJob = Math.Clamp(p.MaxConnectionsPerJob, 1, 8);
         options.GlobalLimitBytesPerSecond = p.GlobalRateLimitKbs * 1000L;
         options.CategorySubfolders = p.CategoryFolders;

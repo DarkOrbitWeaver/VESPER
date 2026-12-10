@@ -223,6 +223,7 @@ internal sealed class VesperPreferences
     public string DefaultFolder { get; set; } = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads");
     public string FileNameTemplate { get; set; } = "";
     public int ConcurrentTransfers { get; set; } = 3;
+    public int ConcurrentDownloadsPerHost { get; set; } = 2;
     public int GlobalRateLimitKbs { get; set; }
     public int PerTransferRateLimitKbs { get; set; }
     public List<int> BandwidthPresetsKbs { get; set; } = [128, 512, 2000];

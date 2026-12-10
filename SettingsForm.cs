@@ -565,43 +565,50 @@ internal sealed class SettingsForm : VesperPopupForm
             Math.Max(0, Array.IndexOf(counts, _draft.ConcurrentTransfers)), 126, "Simultaneous downloads");
         concurrency.SetBounds(404, 109, 126, 33);
         concurrency.SelectedIndexChanged += (_, _) => _draft.ConcurrentTransfers = int.Parse(concurrency.SelectedText);
-        var separator1 = Divider(169);
-        _globalEnabled = Check("Enable global speed limit", 25, 185, _draft.GlobalRateLimitKbs > 0,
+        var hostConcurrencyLabel = Label("Downloads per host", 9, bold: true);
+        hostConcurrencyLabel.SetBounds(25, 150, 280, 22);
+        var hostConcurrency = Choice(["1", "2", "3", "4", "5", "6", "7", "8"],
+            Math.Clamp(_draft.ConcurrentDownloadsPerHost, 1, 8) - 1, 126, "Downloads per host");
+        hostConcurrency.SetBounds(404, 151, 126, 33);
+        hostConcurrency.SelectedIndexChanged += (_, _) => _draft.ConcurrentDownloadsPerHost = int.Parse(hostConcurrency.SelectedText);
+        var separator1 = Divider(211);
+        _globalEnabled = Check("Enable global speed limit", 25, 227, _draft.GlobalRateLimitKbs > 0,
             _ => UpdateGlobalEnabled());
         var globalNote = Label("Maximum combined speed across all active downloads.", 8, muted: true);
-        globalNote.SetBounds(45, 211, 490, 20);
+        globalNote.SetBounds(45, 253, 490, 20);
         (_globalFrame, _globalInput) = Input(_draft.GlobalRateLimitKbs > 0
             ? _draft.GlobalRateLimitKbs.ToString() : "1024", 143);
-        _globalFrame.SetBounds(25, 240, 143, 34);
+        _globalFrame.SetBounds(25, 282, 143, 34);
         var unit = Label("KB/s · disable the option for unlimited speed", 8, muted: true);
-        unit.SetBounds(179, 243, 346, 27);
-        var separator2 = Divider(291);
+        unit.SetBounds(179, 285, 346, 27);
+        var separator2 = Divider(333);
         var presetHeading = Label("Per-download bandwidth presets", 9, bold: true);
-        presetHeading.SetBounds(25, 303, 420, 22);
+        presetHeading.SetBounds(25, 345, 420, 22);
         var presetDescription = Label("Shown in the download's right-click Bandwidth menu.", 8, muted: true);
-        presetDescription.SetBounds(25, 326, 470, 21);
+        presetDescription.SetBounds(25, 368, 470, 21);
         _presetArea = new Panel
         {
-            Location = new Point(25, 354), Size = new Size(485, 105),
+            Location = new Point(25, 396), Size = new Size(485, 105),
             BackColor = _colors.Surface, Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right
         };
         _addPreset = Button("Add preset", 112, symbol: VesperIcon.Plus);
         _addPreset.Click += (_, _) => { if (_presets.Count < 8) AddPreset(2048); };
-        page.Controls.AddRange([concurrencyLabel, concurrency, separator1,
+        page.Controls.AddRange([concurrencyLabel, concurrency, hostConcurrencyLabel, hostConcurrency, separator1,
             _globalEnabled, globalNote, _globalFrame, unit, separator2,
             presetHeading, presetDescription, _presetArea, _addPreset]);
         void Layout()
         {
             concurrency.Left = Math.Max(S(292), page.ClientSize.Width - S(25) - concurrency.Width);
+            hostConcurrency.Left = concurrency.Left;
             globalNote.Width = Math.Max(S(200), page.ClientSize.Width - S(70));
             unit.Width = Math.Max(S(160), page.ClientSize.Width - S(204));
             bool showLimit = _globalEnabled.Checked;
             _globalFrame.Visible = unit.Visible = showLimit;
             int offset = showLimit ? 0 : -S(44);
-            separator2.Top = S(291) + offset;
-            presetHeading.Top = S(303) + offset;
-            presetDescription.Top = S(326) + offset;
-            _presetArea.Top = S(354) + offset;
+            separator2.Top = S(333) + offset;
+            presetHeading.Top = S(345) + offset;
+            presetDescription.Top = S(368) + offset;
+            _presetArea.Top = S(396) + offset;
             _presetArea.Width = Math.Max(S(315), page.ClientSize.Width - S(50));
             LayoutPresets();
         }

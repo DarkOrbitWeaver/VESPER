@@ -687,6 +687,43 @@ public class CrashRecoveryTests
     }
 
     [Fact]
+    public async Task Fast_http_checkpoint_never_claims_flushed_but_uncommitted_bytes()
+    {
+        await using var server = new FaultServer(12 * 1024 * 1024);
+        await server.StartAsync();
+        string root = Directory.CreateTempSubdirectory("vesper-fast-checkpoint-").FullName;
+        try
+        {
+            var reachedFlush = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            const string point = "checkpoint.afterFlush";
+            var options = new EngineOptions
+            {
+                DataDirectory = Path.Combine(root, "data"),
+                DefaultFolder = Path.Combine(root, "files"),
+                AllowPrivateNetworks = true,
+                MaxConnectionsPerJob = 1,
+                Failpoint = name =>
+                {
+                    if (name != point) return;
+                    reachedFlush.TrySetResult();
+                    throw new FailpointCrash(point);
+                }
+            };
+            Guid id;
+            using (var engine = DownloadEngine.Start(options))
+            {
+                var result = engine.Add(new AddRequest(server.Url("/file"), FileName: "fast.bin"));
+                Assert.True(result.Ok, result.Message);
+                id = result.JobId;
+                await reachedFlush.Task.WaitAsync(TimeSpan.FromSeconds(15));
+            }
+            using var store = JobStore.Open(Path.Combine(options.DataDirectory, "vesper.db"));
+            Assert.True(store.LoadAll().Single(job => job.Id == id).Extents.IsEmpty);
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
+    [Fact]
     public async Task Committed_bytes_never_exceed_what_the_partial_file_contains_after_a_crash()
     {
         await using var server = new FaultServer(3 * 1024 * 1024); await server.StartAsync();

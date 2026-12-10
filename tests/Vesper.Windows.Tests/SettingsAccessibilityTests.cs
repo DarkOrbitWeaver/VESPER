@@ -180,7 +180,7 @@ public sealed class SettingsAccessibilityTests
 
             string[] expectedNames =
             [
-                "Simultaneous downloads", "Preset 1 unit", "Preset 2 unit", "Preset 3 unit",
+                "Simultaneous downloads", "Downloads per host", "Preset 1 unit", "Preset 2 unit", "Preset 3 unit",
                 "Connections per download", "Proxy mode",
                 "Color theme", "Download row height"
             ];
@@ -194,6 +194,11 @@ public sealed class SettingsAccessibilityTests
                 Assert.Equal(choice.AccessibleName, choice.AccessibilityObject.Name);
                 Assert.Equal(choice.SelectedText, choice.AccessibilityObject.Value);
             }
+
+            VesperChoice host = choices.Single(choice => choice.AccessibleName == "Downloads per host");
+            Assert.Equal("2", host.SelectedText);
+            host.AccessibilityObject.Value = "8";
+            Assert.Equal("8", host.SelectedText);
 
             VesperChoice theme = choices.Single(choice => choice.AccessibleName == "Color theme");
             theme.AccessibilityObject.Value = "Dark";

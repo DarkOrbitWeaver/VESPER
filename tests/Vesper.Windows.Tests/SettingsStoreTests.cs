@@ -65,6 +65,29 @@ public sealed class SettingsStoreTests : IDisposable
     }
 
     [Fact]
+    public void DownloadsPerHostDefaultsToTwoAndSurvivesSettingsRoundTrip()
+    {
+        File.WriteAllText(Path.Combine(_root, "settings.json"), """{"ConcurrentTransfers":8}""");
+        Assert.Equal(2, SettingsStore.Load(_root).ConcurrentDownloadsPerHost);
+        var preferences = new VesperPreferences();
+        Form1.CopyPreferences(new VesperPreferences { ConcurrentTransfers = 8, ConcurrentDownloadsPerHost = 8 }, preferences);
+        Assert.Null(SettingsStore.Save(preferences, _root));
+
+        using var engine = Vesper.Engine.DownloadEngine.Start(new Vesper.Engine.EngineOptions
+        {
+            DataDirectory = Path.Combine(_root, "queue"),
+            DefaultFolder = _root
+        });
+        EngineHost.Apply(engine, SettingsStore.Load(_root));
+        Assert.Equal(8, engine.Options.MaxConcurrentJobs);
+        Assert.Equal(8, engine.Options.MaxJobsPerHost);
+
+        preferences.ConcurrentDownloadsPerHost = 99;
+        EngineHost.Apply(engine, preferences);
+        Assert.Equal(8, engine.Options.MaxJobsPerHost);
+    }
+
+    [Fact]
     public void TaskbarFlashKeepsTheExistingCompletionPreference()
     {
         Assert.True(SettingsStore.Load(_root).FlashTaskbarOnCompletion);

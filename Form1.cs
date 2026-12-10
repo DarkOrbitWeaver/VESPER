@@ -1995,6 +1995,7 @@ public partial class Form1 : Form
         to.FileNameTemplate = from.FileNameTemplate;
         to.SiteRules = SiteRule.Normalize(from.SiteRules);
         to.ConcurrentTransfers = from.ConcurrentTransfers; to.GlobalRateLimitKbs = from.GlobalRateLimitKbs;
+        to.ConcurrentDownloadsPerHost = from.ConcurrentDownloadsPerHost;
         to.PerTransferRateLimitKbs = from.PerTransferRateLimitKbs; to.BandwidthPresetsKbs = [.. from.BandwidthPresetsKbs];
         to.MaxConnectionsPerJob = from.MaxConnectionsPerJob; to.NotifyOnFinish = from.NotifyOnFinish; to.WatchClipboard = from.WatchClipboard;
         to.PlayCompletionSound = from.PlayCompletionSound;
