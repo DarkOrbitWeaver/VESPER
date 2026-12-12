@@ -31,7 +31,7 @@
 
   <ItemGroup>
     <None Update="LICENSE" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
-    <Content Include="Assets\VESPER-Illustrated.ico;Assets\Botanical\butterfly.png;Assets\Botanical\empty-hero.png;Assets\Botanical\header.png;Assets\Botanical\sprig.png;Assets\Botanical\hills-left.png;Assets\Botanical\hills.png;Assets\Botanical\grain-baked.png;Assets\Botanical\footer-light-baked.png;Assets\Botanical\footer-dark-baked.png" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="Assets\VESPER-Illustrated.ico;Assets\VESPER-Torrent.ico;Assets\Botanical\butterfly.png;Assets\Botanical\empty-hero.png;Assets\Botanical\header.png;Assets\Botanical\sprig.png;Assets\Botanical\hills-left.png;Assets\Botanical\hills.png;Assets\Botanical\grain-baked.png;Assets\Botanical\footer-light-baked.png;Assets\Botanical\footer-dark-baked.png" CopyToOutputDirectory="PreserveNewest" />
     <ProjectReference Include="src\Vesper.MediaPlanning\Vesper.MediaPlanning.csproj" />
     <ProjectReference Include="src\Vesper.Engine\Vesper.Engine.csproj" />
     <PackageReference Include="MonoTorrent" Version="3.0.2" />

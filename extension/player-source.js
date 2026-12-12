@@ -278,6 +278,21 @@ globalThis.VesperPlayerSource = (() => {
     return [...records.values()].filter(row=>!ambiguous.has(row.identity)).slice(0,64);
   }
 
+  // Reverse identity binding is allowed only by exact resource equality.
+  // Duration is a corroboration, never a way to choose a neighbouring post.
+  function postIdentityForPlayback(records, addresses, duration, site) {
+    if (!['tiktok','instagram'].includes(site) || !Number.isFinite(duration) || duration <= 0) return null;
+    const actual = new Set((Array.isArray(addresses) ? addresses : []).slice(0,24)
+      .map(value => declaredMediaUrl(value, site)).filter(Boolean));
+    if (!actual.size) return null;
+    const matches = (Array.isArray(records) ? records : []).slice(0,64).filter(row =>
+      typeof row?.identity === 'string' && row.identity.startsWith(site+':')
+      && Array.isArray(row.urls) && row.urls.some(url => actual.has(url)));
+    if (matches.length !== 1 || !Number.isFinite(matches[0].duration)
+        || Math.abs(matches[0].duration-duration) > Math.max(1,duration*.03)) return null;
+    return matches[0].identity;
+  }
+
   function tiktokPostMedia(page, scripts, playbackDuration) {
     const match = /^tiktok:(\d{10,24})$/.exec(identity(page) || '');
     if (!match || !Number.isFinite(playbackDuration) || playbackDuration <= 0) return [];
@@ -347,5 +362,5 @@ globalThis.VesperPlayerSource = (() => {
   }
 
   return { http, identity, cardPage, kind, playbackKind, isSocialFeedSite, blocksPassiveProbe, instagramPost, isFacebookHost,
-    tiktokMediaUrl, tiktokPostMedia, declaredMediaUrl, responsePostRecords };
+    tiktokMediaUrl, tiktokPostMedia, declaredMediaUrl, responsePostRecords, postIdentityForPlayback };
 })();

@@ -621,14 +621,40 @@
     return page.href;
   }
 
+  const witnessedPostPages = new WeakMap();
+  function witnessedSocialPage(player) {
+    if (player?.tagName !== 'VIDEO' || player.readyState < 2 || player.mediaKeys
+        || protectedVideos.has(player) || !VesperPlayerSource.isSocialFeedSite(pageAddress())) return null;
+    const site=/(?:^|\.)tiktok\.com$/.test(location.hostname||'')?'tiktok':
+      /(?:^|\.)instagram\.com$/.test(location.hostname||'')?'instagram':null;
+    if (!site) return null;
+    const src=playerSource(player), duration=player.duration, at=Date.now();
+    if ((!src && !player.srcObject) || !Number.isFinite(duration) || duration<=0) return null;
+    const prior=witnessedPostPages.get(player);
+    if(prior && prior.src===src && prior.object===player.srcObject && prior.duration===duration
+        && prior.document===pageAddress() && at-prior.at<300) return prior.page;
+    let page=null;
+    const attribute='data-vesper-playback-post';
+    try {
+      player.removeAttribute(attribute);
+      player.dispatchEvent(new Event('vesper-playback-post-request',{bubbles:true,composed:true}));
+      const id=player.getAttribute(attribute)||'';
+      if (site==='tiktok' && /^tiktok:\d{10,24}$/.test(id)) page=new URL('/embed/v2/'+id.slice(7),location.origin).href;
+      else if(site==='instagram' && /^instagram:[\w-]{1,128}$/.test(id)) page=new URL('/reel/'+id.slice(10)+'/',location.origin).href;
+    } catch {} finally { player.removeAttribute?.(attribute); }
+    witnessedPostPages.set(player,{src,object:player.srcObject,duration,document:pageAddress(),at,page});
+    return page;
+  }
+
   function pageForPlayer(el) {
     const page = pageAddress();
     if (VesperPlayerSource.isFacebookHost(location.hostname || '') && VesperPlayerSource.identity(page)?.startsWith('facebook:story:'))
       return page;
     const contextPage = cardPage(el) || (activePreview?.player === el ? activePreview.page : page);
-    return activeYouTubePage(el, contextPage) || activeTikTokPage(el, contextPage) || instagramSlide(contextPage);
+    const explicit=activeYouTubePage(el, contextPage) || activeTikTokPage(el, contextPage) || instagramSlide(contextPage);
+    const identity=VesperPlayerSource.identity(explicit);
+    return identity && /^https?:/.test(identity) ? witnessedSocialPage(el) || explicit : explicit;
   }
-
   function instagramSlide(contextPage) {
     if (!/(?:^|\.)instagram\.com$/i.test(location.hostname || '')) return contextPage;
     const page = new URL(pageAddress());
@@ -909,8 +935,15 @@
         || !player.isConnected || player.mediaKeys || protectedVideos.has(player)
         || lookup.documentIdentity !== VesperPlayerSource.identity(pageAddress())) return false;
     const identity = VesperPlayerSource.identity(page);
-    return !!identity && identity === VesperPlayerSource.identity(lookup.pageUrl)
-      && (!/^https?:/.test(identity) || !!src && src === lookup.src);
+    const old=VesperPlayerSource.identity(lookup.pageUrl);
+    if (identity && identity===old)
+      return !/^https?:/.test(identity) || !!src && src===lookup.src;
+    // Only promote a generic feed binding if exact playback evidence names
+    // this very player; a new neighbouring card is not a recovery target.
+    return lookup.phase==='discover' && !!old && /^https?:/.test(old)
+      && /^(?:tiktok|instagram):/.test(identity||'') && !!lookup.playerState
+      && src===lookup.src && (player.srcObject||null)===lookup.playerState.srcObject
+      && VesperPlayerSource.identity(witnessedSocialPage(player))===identity;
   }
 
   function holdDiscoveryReload(player, page) {
@@ -2352,6 +2385,18 @@
     if (stage === 'submit' ? !stale : !transient && !stale && !missing) return false;
     lookup.recovery = 1;
     await new Promise(resolve => setTimeout(resolve, 350));
+    // Evidence may arrive during the short recovery delay. Rebind before
+    // the ordinary stale-request check invalidates the generic feed lookup.
+    if (stage === 'formats' && panelMedia === lookup && panelRequest === request
+        && lookup.player === video && !document.hidden && !butterflyHidden()) {
+      const player = lookup.player, discovered = pageForPlayer(player);
+      if (VesperPlayerSource.identity(discovered) !== VesperPlayerSource.identity(lookup.pageUrl)
+          && sameRecoveryTarget(lookup, player, playerSource(player), discovered)) {
+        lookup.recovery = 0;
+        consider(player);
+        return true;
+      }
+    }
     if (!isCurrentRequest(request)) return true;
     if (document.hidden || butterflyHidden()) { closePanel(); return true; }
     if (stage === 'formats' && missing) {
@@ -2361,8 +2406,10 @@
         value?.payloadFingerprints, value?.recent, value?.tracks?.map(t=>[t.retainedBytes,t.bufferedComplete])]);
       // Structural misses warrant another lookup only when evidence changes
       // or the original request started during initial playback.
-      if (evidence(current) === evidence(witness) && lookup.started - (binding?.changedAt ?? 0) > 2000
-          && lookup.initialReady >= 2) return false;
+      const declarations = freshPostEvidence(lookup.player, lookup.pageUrl).postResourceUrls || [];
+      const newDeclaration = declarations.some(url=>!(lookup.postEvidence||[]).includes(url));
+      if (evidence(current) === evidence(witness) && !newDeclaration
+          && lookup.started - (binding?.changedAt ?? 0) > 2000 && lookup.initialReady >= 2) return false;
     }
     retainedPickerDraft = null;
     chosenSources.delete(lookup.player);
@@ -2502,6 +2549,8 @@
     const bestManifest = current && !VesperPlayerSource.http(src)
       ? (attachedManifest?.href || declaredManifest(identity))
       : undefined;
+    const initialPostEvidence = current && !isPreview ? freshPostEvidence(player, targetPage) : {};
+    lookup.postEvidence = initialPostEvidence.postResourceUrls || [];
     const result = await Promise.race([
       send({ type: 'media-options', caseId, attempt, refresh, pageUrl: targetPage, multiplePlayers: hasOtherPlayer(player),
       firstVerifiedFormat: !refresh && !quick,
@@ -2519,12 +2568,26 @@
       playerResourceFingerprints: playerWitness?.fingerprints, playerSampleFingerprints: playerWitness?.sampleFingerprints,
       playerPayloadFingerprints: playerWitness?.payloadFingerprints,
       playerPartialFingerprints: playerWitness?.partial, recentAppendFingerprints: playerWitness?.recent,
-      ...(current && !isPreview ? freshPostEvidence(player, targetPage) : {}),
+      ...initialPostEvidence,
       manifestUrl: bestManifest, manifestOnPlayer: Boolean(bestManifest && attachedManifest),
       workerMediaSource: current && workerMediaSource(player), serviceWorkerPlayback: current && serviceWorkerPlayback(player) }),
       copyShortcut
     ]);
     lookup.discoverySettled = true;
+    if ((!result?.ok || !result.data?.choices?.length && !result.data?.sourceChoices?.length && !result.data?.hasRelatedCollection)
+        && !result?.__vesperCopyGate && !result?.__vesperCopyReady
+        && !lookup.recovery && panelMedia===lookup && request===panelRequest
+        && lookup.player===video && !lookup.preview && !document.hidden
+        && (result?.ok || ['no-media','no-reusable-source','browser-context','unavailable','source-changed','source-expired','source-unavailable','unsupported','network','timeout'].includes(result?.code))
+        && ![401,403,404,429].includes(result?.data?.status)
+        && !(Date.parse(result?.data?.retryAt)>Date.now())) {
+      const discovered=pageForPlayer(player);
+      if (VesperPlayerSource.identity(discovered)!==VesperPlayerSource.identity(lookup.pageUrl)
+          && sameRecoveryTarget(lookup,player,playerSource(player),discovered)) {
+        consider(player); // new generation; existing recovery logic schedules one lookup
+        return;
+      }
+    }
     if (result?.__vesperCopyGate) {
       const gate = result.__vesperCopyGate;
       const msg = element('div', 'msg bad', gate?.message || 'VESPER could not confirm that this site permits native acquisition.');

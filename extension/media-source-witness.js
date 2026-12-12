@@ -163,6 +163,36 @@
     } catch {}
   },true);
 
+  // Answer a reverse lookup from the player's exact loaded source or byte
+  // provenance of its active buffers; never use feed order, titles or timing.
+  document.addEventListener('vesper-playback-post-request',event=>{
+    const player=event.composedPath?.()[0] || event.target;
+    if (!(player instanceof HTMLMediaElement) || player.mediaKeys || player.readyState<2) return;
+    try {
+      const host=location.hostname;
+      const site=/(?:^|\.)tiktok\.com$/.test(host)?'tiktok':/(?:^|\.)instagram\.com$/.test(host)?'instagram':null;
+      if (!site) return;
+      const at=now(), addresses=new Set();
+      const direct=!player.srcObject && postSource.declaredMediaUrl(player.currentSrc,site);
+      if (direct) addresses.add(direct);
+      const state=mediaSourceState(player);
+      const record=player.srcObject ? null : currentObjectRecord(player);
+      const collect=entries=>{
+        for(const item of entries) {
+          const e=item.evidence;
+          if(at-item.seen>TTL || at-e.at>TTL || e.fragmentOnly || !e.fingerprint) continue;
+          const exact=postSource.declaredMediaUrl(e.address,site);
+          if(exact && addresses.size<24) addresses.add(exact);
+        }
+      };
+      if(state) for(const track of state.tracks) { if(activeBuffer(track)) collect(track.paths.values()); }
+      else if(record?.paths) collect(record.paths.values());
+      const records=[...postRecords.values()].filter(row=>at-row.at<=TTL);
+      const identity=postSource.postIdentityForPlayback(records,[...addresses],player.duration,site);
+      if(identity) player.setAttribute('data-vesper-playback-post',identity);
+    } catch {}
+  },true);
+
   const SLICE_QUERY_KEYS = new Set(['bytestart', 'byteend', 'range', 'sq', 'segment', 'seg', 'chunk', 'frag', 'part']);
 
   function replace(object, name, wrapper) {

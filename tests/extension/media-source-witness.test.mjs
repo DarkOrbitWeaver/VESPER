@@ -99,7 +99,12 @@ function setup(site='https://site.test', storage = undefined, enabled = true, sp
     listeners.get('vesper-post-declaration-request')({target:el});
     return JSON.parse(el.getAttribute('data-vesper-post-declaration') || '[]');
   };
-  return {player, declaration, postDeclaration, request: el => provenance(el).paths, provenance, exportChunk, FetchResponse, Xhr, WitnessURL, MediaSource: Source, Player, context,
+  const postIdentity=el=>{
+    el.removeAttribute('data-vesper-playback-post');
+    listeners.get('vesper-playback-post-request')({target:el});
+    return el.getAttribute('data-vesper-playback-post') || null;
+  };
+  return {player, declaration, postDeclaration, postIdentity, request: el => provenance(el).paths, provenance, exportChunk, FetchResponse, Xhr, WitnessURL, MediaSource: Source, Player, context,
     setRetention, advance: ms => time += ms};
 }
 
@@ -140,6 +145,26 @@ test('live consumed JSON and text declare only the requested Instagram post, wit
   b.advance(120001);
   await new b.FetchResponse('https://unrelated.example/graphql/query','application/json',data).json();
   assert.deepEqual(b.postDeclaration(el,'instagram:DgY9ukQzYh9'),[]);
+});
+
+test('reverse identity binds only the selected player resource and discards stale or ambiguous records',async()=>{
+  const b=setup('https://www.tiktok.com');
+  const one='https://v16-webapp-prime.tiktok.com/video/tos/one/?sig=fixture';
+  const two='https://v16-webapp-prime.tiktok.com/video/tos/two/?sig=fixture';
+  const id='7712183433530871060', other='7712183433530871061';
+  const data={itemList:[{id,video:{duration:28,playAddr:one}},{id:other,video:{duration:28,playAddr:two}}]};
+  await new b.FetchResponse('https://www.tiktok.com/api/feed/','application/json',data).json();
+  const el=new b.Player(one);el.duration=28;
+  assert.equal(b.postIdentity(el),'tiktok:'+id);
+  el.currentSrc=two;assert.equal(b.postIdentity(el),'tiktok:'+other);
+  el.currentSrc=one.split('?')[0];assert.equal(b.postIdentity(el),null);
+  el.currentSrc=one;el.duration=60;assert.equal(b.postIdentity(el),null);
+  el.duration=28;el.mediaKeys={};assert.equal(b.postIdentity(el),null);
+  el.mediaKeys=null;
+  await new b.FetchResponse('https://www.tiktok.com/api/feed/','application/json',
+    {itemList:[{id:other,video:{duration:28,playAddr:one}}]}).json();
+  assert.equal(b.postIdentity(el),null);
+  b.advance(120001);assert.equal(b.postIdentity(el),null);
 });
 
 test('reused XHRs contribute fresh TikTok declarations, not stale or neighboring records',()=>{
@@ -902,6 +927,28 @@ test('copied signed range payloads keep a separate response digest without repla
   assert.ok(rows.some(row=>row.fingerprint && !row.sampleFingerprint));
   assert.ok(rows.some(row=>row.sampleFingerprint && !row.fingerprint && !row.canonicalUrl));
   assert.equal(rows.find(row=>row.fingerprint).fingerprint,rows.find(row=>row.sampleFingerprint).sampleFingerprint);
+});
+
+test('a blob feed player can recover its post only from an exact active-buffer source',async()=>{
+  const b=setup('https://www.tiktok.com'), a=b.player(), neighbor=b.player();
+  b.context.TextEncoder=TextEncoder;
+  b.context.crypto={subtle:{digest:async(_algorithm,input)=>new Uint8Array(32).fill(input.length%251).buffer}};
+  const url='https://v16-webapp-prime.tiktok.com/video/tos/full.mp4?sig=fixture';
+  const id='7712183433530871060';
+  await new b.FetchResponse('https://www.tiktok.com/api/feed/','application/json',
+    {itemList:[{id,video:{duration:28,playAddr:url}}]}).json();
+  a.el.duration=neighbor.el.duration=28;
+  assert.equal(b.postIdentity(a.el),null);
+  const box=type=>Uint8Array.of(0,0,0,8,...[...type].map(c=>c.charCodeAt(0)));
+  const bytes=Uint8Array.of(...box('ftyp'),...box('moov'),...fragment());
+  const response=new b.FetchResponse(url,'video/mp4',bytes.buffer);response.status=200;
+  await response.arrayBuffer();
+  await new Promise(resolve=>setImmediate(resolve));
+  a.buffer.appendBuffer(bytes);
+  assert.equal(b.postIdentity(a.el),'tiktok:'+id);
+  assert.equal(b.postIdentity(neighbor.el),null);
+  a.source.removeSourceBuffer(a.buffer);
+  assert.equal(b.postIdentity(a.el),null);
 });
 
 test('immutable fetched Blob conversion and slicing preserve only their original scoped provenance', async () => {

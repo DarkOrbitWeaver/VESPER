@@ -144,3 +144,18 @@ test('TikTok browser state yields only the selected post’s legitimate media de
   assert.deepEqual([...parse(page,feed([{...item,id:Number(id)}]),15.1)],[]);
   assert.deepEqual([...parse(page,read(item,'0'),15.1)],[url,mirror]);
 });
+
+test('reverse post identity requires one exact current resource, never duration or a normalized URL',()=>{
+  const match=context.VesperPlayerSource.postIdentityForPlayback;
+  const url='https://v16-webapp-prime.tiktok.com/video/tos/current/?sig=fixture';
+  const a={identity:'tiktok:7712183433530871060',duration:28,urls:[url]};
+  const b={identity:'tiktok:7712183433530871061',duration:28,urls:[url+'-other']};
+  assert.equal(match([a,b],[url],28,'tiktok'),a.identity);
+  assert.equal(match([a,b],[url+'-other'],28,'tiktok'),b.identity);
+  assert.equal(match([a,b],[],28,'tiktok'),null);
+  assert.equal(match([a,b],[url.split('?')[0]],28,'tiktok'),null);
+  assert.equal(match([a,b],[url],44,'tiktok'),null);
+  assert.equal(match([a,b],[url,url+'-other'],28,'tiktok'),null);
+  assert.equal(match([a,{...b,urls:[url]}],[url],28,'tiktok'),null);
+  assert.equal(match([a],[url],28,'instagram'),null);
+});

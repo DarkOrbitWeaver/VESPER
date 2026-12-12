@@ -13,10 +13,11 @@ internal static class TorrentAssociations
     {
         string command = $"\"{paths.Executable}\" --open-torrent \"%1\"";
         string icon = $"\"{paths.Executable}\",0";
+        string torrentIcon = $"\"{Path.Combine(paths.App, "Assets", "VESPER-Torrent.ico")}\",0";
         return
         [
             (Classes + TorrentId, "", "BitTorrent file"),
-            (Classes + TorrentId + @"\DefaultIcon", "", icon),
+            (Classes + TorrentId + @"\DefaultIcon", "", torrentIcon),
             (Classes + TorrentId + @"\shell\open\command", "", command),
             (Classes + @".torrent\OpenWithProgids", TorrentId, ""),
             (Classes + MagnetId, "", "VESPER magnet link"),
