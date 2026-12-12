@@ -8,7 +8,7 @@ public enum VesperIcon
 {
     None, Plus, Gear, Search, More, Audio, Video, Disc, Archive, Book, File, Check, Warning, Info, Link, Pause,
     Folder, Download, Queue, Clipboard, Close, ChevronDown, Play, Pencil, Trash, Gauge, Refresh, Clock, RemoveList,
-    Storage, Quality, Provider, Crown, Leaf, Layers, Sort, Document, Activity, Shield
+    Storage, Quality, Provider, Crown, Leaf, Layers, Sort, Document, Activity, Shield, Torrent, ChevronRight
 }
 
 internal static class VesperDrawing
@@ -150,6 +150,8 @@ internal static class VesperDrawing
                     g.DrawRectangle(pen, 5, 5, 15, 16); g.DrawRectangle(pen, 9, 2, 7, 5); break;
                 case VesperIcon.Close:
                     g.DrawLine(pen, 5, 5, 19, 19); g.DrawLine(pen, 19, 5, 5, 19); break;
+                case VesperIcon.ChevronRight:
+                    g.DrawLines(pen, [new PointF(9, 6), new PointF(15, 12), new PointF(9, 18)]); break;
                 case VesperIcon.ChevronDown:
                     g.DrawLines(pen, [new PointF(6, 9), new PointF(12, 15), new PointF(18, 9)]); break;
                 case VesperIcon.Play:
@@ -184,6 +186,9 @@ internal static class VesperDrawing
                         g.DrawPath(pen, leaf);
                     }
                     g.DrawLine(pen, 3, 21, 14, 10); break;
+                case VesperIcon.Torrent:
+                    g.DrawLine(pen, 12, 7, 6, 16); g.DrawLine(pen, 12, 7, 18, 16); g.DrawLine(pen, 6, 17, 18, 17);
+                    g.FillEllipse(brush, 9, 3, 6, 6); g.FillEllipse(brush, 3, 14, 6, 6); g.FillEllipse(brush, 15, 14, 6, 6); break;
                 case VesperIcon.Layers:
                     g.DrawPolygon(pen, [new Point(2, 8), new Point(12, 3), new Point(22, 8), new Point(12, 13)]);
                     g.DrawLines(pen, [new Point(2, 12), new Point(12, 17), new Point(22, 12)]);

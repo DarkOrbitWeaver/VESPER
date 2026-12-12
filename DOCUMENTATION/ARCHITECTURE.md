@@ -18,7 +18,7 @@ VESPER is a Windows desktop download manager with a Chromium companion. The desk
 
 ## Transfer ownership and recovery
 
-The browser retains ownership when safe replay or native acceptance cannot be verified. Early interception and late recovery are separate routes; the diagnostic export counts correlated acquisition cases rather than individual observations. The engine verifies file identity before resuming and preserves recoverable data.
+The browser retains ownership when safe replay or native acceptance cannot be verified. Early interception and late recovery are separate routes. Missed transfers remain in Chrome by default; safe late recovery is an explicit extension preference. The torrent file picker renders visible rows directly instead of using WinForms data binding. A supported pointer-inert Vimeo embed may expose a parent-page companion that opens a desktop review; the diagnostic export counts correlated acquisition cases rather than individual observations. The engine verifies file identity before resuming and preserves recoverable data.
 
 The browser bridge does not accept arbitrary filesystem paths. Windows torrent file and magnet activation uses a separate current-user channel. Credentials remain scoped to authorized origins. Public-address checks, including tracker DNS and peer endpoints, apply unless private-network access is explicitly enabled.
 

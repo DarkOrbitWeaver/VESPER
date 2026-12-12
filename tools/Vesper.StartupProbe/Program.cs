@@ -17,6 +17,10 @@ internal static class Program
         long entered = Stopwatch.GetTimestamp();
         try
         {
+            if (args is ["--torrent-picker-qa", string captureDirectory])
+                return NativeDesktopChecks.TorrentPicker(captureDirectory);
+            if (args is ["--local-torrent-compare", string fixture, string port, string digest])
+                return NativeDesktopChecks.LocalTorrentComparison(fixture, int.Parse(port, System.Globalization.CultureInfo.InvariantCulture), digest).GetAwaiter().GetResult();
             if (args is ["--torrent-qa"])
                 return NativeDesktopChecks.TorrentsAsync().GetAwaiter().GetResult();
             if (args is ["--public-torrent-qa", string metadataPath])

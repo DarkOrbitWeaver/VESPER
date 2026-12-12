@@ -38,12 +38,14 @@
   let placementTimer = 0, lastPlacementFailure = 0, navigationSettleTimer = 0;
   const placementRecoveryAt = new WeakMap();
   const still = () => motionMode === 'still';
-  const butterflyHidden = () => extensionPaused || !hiddenButterflyHosts || hiddenButterflyHosts.has((location.hostname || '').toLowerCase());
+  let embeddedParentPerch = false, refreshEmbedded = null;
+  const butterflyHidden = () => embeddedParentPerch || extensionPaused || !hiddenButterflyHosts || hiddenButterflyHosts.has((location.hostname || '').toLowerCase());
   function setHiddenButterflyHosts(hosts) {
     hiddenButterflyHosts = new Set(Array.isArray(hosts)
       ? hosts.filter(host => typeof host === 'string').map(host => host.toLowerCase()) : []);
     watchLayoutAgain = true;
     refreshPlayers();
+    refreshEmbedded?.();
   }
   function onExtensionPreferencesChanged(changes, areaName) {
     if (areaName === 'local' && changes.vesperHiddenButterflyHosts)
@@ -3934,5 +3936,19 @@
       cancelPrefetch();
     }
     refreshPlayers();
+    refreshEmbedded?.();
   });
+  if (globalThis.VesperEmbeddedCompanion) {
+    refreshEmbedded = VesperEmbeddedCompanion.start({signal, hidden: butterflyHidden, send,
+      notice: message => showContextNotice({message})});
+    // This message only controls local artwork. It cannot trigger discovery,
+    // credentials or a download. The actual review requires a trusted click.
+    if (window.parent !== window) window.addEventListener('message', e => {
+      if (e.source !== window.parent || e.data?.type !== 'vesper-parent-perch' ||
+          typeof e.data.enabled !== 'boolean') return;
+      embeddedParentPerch = e.data.enabled;
+      refreshPlayers();
+      refreshEmbedded?.();
+    }, {signal});
+  }
 })();

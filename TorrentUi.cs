@@ -249,7 +249,7 @@ public partial class Form1
         if (TorrentTransfers.IsMagnet(source) && !_torrentPrivacyAcknowledged)
         {
             if (VesperMessageBox.Show(this, "BitTorrent peers and trackers can see your network address. Continue with torrent metadata lookup?",
-                "Open torrent", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+                "Open torrent", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2, actionText: "Continue") != DialogResult.Yes) return;
             _torrentPrivacyAcknowledged = true;
         }
         _torrentBusy = true;
@@ -355,11 +355,11 @@ public partial class Form1
         finally { UpdateTorrentRows(); }
     }
 
-    private async Task RemoveTorrentAsync(Guid id)
+    private async Task RemoveTorrentAsync(Guid id, bool cancel = false)
     {
         if (_torrents is null || _torrentClosing) return;
-        if (VesperMessageBox.Show(this, "Remove this torrent from VESPER? Its existing files will be kept.",
-            "Remove torrent", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+        if (VesperMessageBox.Show(this, cancel ? "Cancel this torrent and remove it from the list? Existing files will be kept." : "Remove this torrent from VESPER? Its existing files will be kept.",
+            cancel ? "Cancel torrent" : "Remove torrent", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2, actionText: cancel ? "Stop download" : "Remove") != DialogResult.Yes) return;
         try
         {
             await _torrents.RemoveAsync(id);

@@ -420,6 +420,18 @@ chrome.alarms.onAlarm.addListener(alarm => {
   if (alarm.name === RECOVERY_ALARM) return recoverChromeDownloads().catch(() => {});
   if (alarm.name === SOURCE_EXPIRY_ALARM) return pruneObservedSources().catch(() => {});
 });
+// Notify only after confirmed transfer ownership, never during a speculative replay.
+async function notifyLateRecovery(item) {
+  if (!chrome.tabs?.query || !item.referrer) return;
+  const source = VesperPlayerSource.http(item.referrer);
+  if (!source) return;
+  const tabs = (await chrome.tabs.query({})).filter(tab =>
+    !tab.incognito && Number.isSafeInteger(tab.id) && VesperPlayerSource.http(tab.url)?.href === source.href);
+  if (tabs.length !== 1) return;
+  await chrome.tabs.sendMessage(tabs[0].id, {type:'vesper-context-notice',
+    reply:{message:'Download recovered by VESPER'}}, {frameId:0}).catch(() => {});
+}
+
 
 // Use the actual browser response, not another HEAD/GET probe. A new large
 // attachment may be parked only after native staging reproduces its identity.
@@ -482,6 +494,7 @@ async function tryLateCapture(item, generation, decision) {
   const operation = (async () => {
     await siteRulesLoaded;
     if (!captureAllowed(generation) || matchesNeverCaptureHost(item)
+        || !await VesperBrowserPreferences.readLateRecovery()
         || await VesperBrowserPreferences.readDownloadAction() !== 'download') return;
     if (!captureAllowed(generation)) return;
     // The local handshake contains no acquisition request. Overlap it with
@@ -584,6 +597,9 @@ async function tryLateCapture(item, generation, decision) {
       const cancelled = await getChromeDownload(item.id);
       if (!sameDownload(cancelled, item) || cancelled.state !== 'interrupted' || cancelled.error !== 'USER_CANCELED') return;
       finished = true;
+      // A recovered download is not an early interception. Notify only the
+      // originating page when a unique, matching tab is available.
+      void notifyLateRecovery(item).catch(() => {});
       void recordAcquisitionEvent('late-recovered', item.referrer, candidate.url, {
         ...correlation, attempt: correlation.attemptId, stage: 'late-handoff', browserId: item.id,
         state: 'accepted', bytes: byteCount(cancelled.bytesReceived), total: candidate.proof.length, stageMs, acceptMs, elapsedMs: Date.now() - seen.seen

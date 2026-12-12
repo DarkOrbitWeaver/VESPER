@@ -24,7 +24,7 @@ internal sealed class DownloadItem
     public Guid? TorrentParentId { get; private set; }
     public TorrentFileView? TorrentFile { get; private set; }
     public bool TorrentExpanded { get; set; }
-    public string DisplayName => Torrent is not null ? (TorrentExpanded ? "▾ " : "▸ ") + Name : Name;
+    public string DisplayName => Name;
     public void UpdateTorrentFile(TorrentView parent, TorrentFileView file)
     {
         TorrentParentId = parent.Record.Id;
@@ -186,7 +186,7 @@ internal sealed class DownloadItem
         if (contentType?.StartsWith("audio/", StringComparison.OrdinalIgnoreCase) == true) return "Audio";
         if (contentType?.StartsWith("video/", StringComparison.OrdinalIgnoreCase) == true) return "Video";
         if (extension is "WEBM" or "MKV" or "MP4")
-            return quality is not null && System.Text.RegularExpressions.Regex.IsMatch(quality, @"\b\d{3,4}p\b", System.Text.RegularExpressions.RegexOptions.IgnoreCase) ? "Video" : "Media";
+            return "Video";
         return extension switch
         {
             "MP3" or "WAV" or "FLAC" or "M4A" or "OGG" or "OPUS" or "AAC" or "WEBA" => "Audio",

@@ -19,8 +19,53 @@ internal static class NativeDesktopChecks
         if (!ok) throw new InvalidOperationException(description);
     }
 
+    [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "SendMessageW")]
+    private static extern nint SendMessage(nint hwnd, uint message, nint wParam, nint lParam);
+
     private static void RequireNative() => Require(!RuntimeFeature.IsDynamicCodeSupported &&
         !JsonSerializer.IsReflectionEnabledByDefault, "This gate requires Native AOT.");
+
+    internal static int TorrentPicker(string captureDirectory)
+    {
+        RequireNative();
+        ApplicationConfiguration.Initialize();
+        Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
+        string root = Path.GetFullPath(captureDirectory);
+        Directory.CreateDirectory(root);
+        var files = new TorrentFileView[] { new("Content.bin", 4L * 1024 * 1024 * 1024, Priority.High, 0),
+            new(@"Extras\Manual.pdf", 12345, Priority.Low, 0), new("Optional.zip", 123456, Priority.DoNotDownload, 0) };
+        foreach (bool dark in new[] { true, false })
+        {
+            var prefs = new VesperPreferences { Theme = dark ? ThemeChoice.Dark : ThemeChoice.Light };
+            // Use the normal preferences/palette path, not a mock renderer.
+            using var form = new TorrentFilesForm("Example torrent", files, Path.GetTempPath(), prefs, false);
+            form.Show();
+            Application.DoEvents();
+            form.PerformLayout();
+            var list = form.FileList;
+            Require(list.SelectedCount == 2, "Initial selection");
+            int y = UiKit.Scale(list, 44) * 2 + UiKit.Scale(list, 20);
+            nint coordinates = (y << 16) | UiKit.Scale(list, 24);
+            SendMessage(list.Handle, 0x0200, 0, coordinates);
+            SendMessage(list.Handle, 0x0201, 1, coordinates);
+            SendMessage(list.Handle, 0x0202, 0, coordinates);
+            Application.DoEvents();
+            Require(list.SelectedCount == 3, "Select optional row");
+            list.SelectAll(false);
+            Require(list.SelectedCount == 0, "Clear all");
+            list.SelectAll(true);
+            var selection = list.GetSelection();
+            Require(selection["Content.bin"] == Priority.High && selection[@"Extras\Manual.pdf"] == Priority.Low
+                && selection["Optional.zip"] == Priority.Normal, "Priorities not preserved");
+            list.ToggleRow(2);
+            using var bitmap = new Bitmap(form.Width, form.Height);
+            form.DrawToBitmap(bitmap, form.ClientRectangle);
+            bitmap.Save(Path.Combine(root, dark ? "torrent-picker-dark.png" : "torrent-picker-light.png"), System.Drawing.Imaging.ImageFormat.Png);
+            form.Close();
+        }
+        Console.WriteLine("PASS actual native torrent picker rendering and selection, no binding");
+        return 0;
+    }
 
     // Explicit opt-in: official public Linux distribution metadata only, no payload.
     internal static async Task<int> PublicTorrentAsync(string metadataPath)
@@ -173,7 +218,44 @@ internal static class NativeDesktopChecks
         }
         finally { Directory.Delete(root, true); }
     }
-    private static ClientEngine Loopback(string cache, int port, Factories factories)
+    // Matched independent seeder benchmark: only a fixed-size synthetic
+    // file and a loopback peer. Real production TorrentTransfers ownership.
+    internal static async Task<int> LocalTorrentComparison(string metadataPath, int port, string digest)
+    {
+        RequireNative();
+        byte[] metadata = File.ReadAllBytes(metadataPath);
+        var torrent = Torrent.Load(metadata);
+        Require(torrent.Files.Count == 1 && torrent.Files[0].Path == "vesper-peer-fixture.bin"
+            && torrent.Size == 64L * 1024 * 1024 && !torrent.AnnounceUrls.SelectMany(x => x).Any()
+            && port is > 0 and <= 65535, "Invalid controlled peer fixture.");
+        string root = Directory.CreateTempSubdirectory("vesper-peer-compare-").FullName;
+        try
+        {
+            string data = Path.Combine(root, "data"), output = Path.Combine(root, "output");
+            Directory.CreateDirectory(output);
+            using var policy = new TorrentNetworkPolicy(true);
+            ClientEngine? client = null;
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(60));
+            var watch = Stopwatch.StartNew();
+            await using var service = new TorrentTransfers(data, true, 0, createClient: () =>
+                client = Loopback(Path.Combine(data, "cache"), 0, policy.Factories(), productionLimits: true));
+            await service.AddAsync(metadata, output, torrent.Files.ToDictionary(f => f.Path, _ => Priority.Normal), true);
+            var job = client!.Torrents.Single();
+            await job.AddPeerAsync(new PeerInfo(new Uri($"ipv4://127.0.0.1:{port}")));
+            await Wait(() => service.Views().Single().Complete, deadline.Token);
+            string file = job.Files.Single().FullPath;
+            double elapsed = watch.Elapsed.TotalMilliseconds;
+            await service.StopCompletedAsync();
+            await using var input = File.OpenRead(file);
+            Require(Convert.ToHexString(await System.Security.Cryptography.SHA256.HashDataAsync(input, deadline.Token))
+                .Equals(digest, StringComparison.OrdinalIgnoreCase), "Peer fixture digest mismatch");
+            Console.WriteLine($"LOCAL engine=VESPER bytes={input.Length} elapsedMs={elapsed:F0} MiBps={64/(elapsed/1000):F2} hash=verified");
+            return 0;
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    private static ClientEngine Loopback(string cache, int port, Factories factories, bool productionLimits = false)
     {
         var settings = new EngineSettingsBuilder
         {
@@ -181,6 +263,12 @@ internal static class NativeDesktopChecks
             AutoSaveLoadDhtCache = false, AutoSaveLoadFastResume = true, FastResumeMode = FastResumeMode.Accurate,
             DhtEndPoint = null, UsePartialFiles = true
         };
+        if (productionLimits)
+        {
+            settings.MaximumConnections = 80;
+            settings.MaximumOpenFiles = 32;
+            settings.DiskCacheBytes = 4 * 1024 * 1024;
+        }
         settings.ListenEndPoints.Clear();
         settings.ListenEndPoints.Add("ipv4", new IPEndPoint(IPAddress.Loopback, port));
         return new ClientEngine(settings.ToSettings(), factories);
@@ -299,13 +387,21 @@ internal static class NativeDesktopChecks
                         Console.WriteLine($"PASS real Chrome retained playback, native body copy: {samples} exact audio/video samples");
                     }
                     var archiveRows = doc.RootElement.GetProperty("archiveRows").EnumerateArray().ToArray();
-                    Require(archiveRows.Length == (archives ? 3 : 0), "Public archive receipt count");
+                    Require(archiveRows.Length == (archives ? 4 : 0), "Public archive and release receipt count");
                     foreach (var row in archiveRows)
                     {
                         Guid id = row.GetProperty("jobId").GetGuid();
                         Require(ids.Add(id), "Duplicate archive job");
                         var snapshot = engine.Snapshot(id);
                         Require(snapshot?.State == JobState.Completed && snapshot.FinalPath is not null, "Archive did not complete");
+                        if (row.GetProperty("address").GetString() == "github-release-asset")
+                        {
+                            using var asset = File.OpenRead(snapshot!.FinalPath!);
+                            Require(asset.Length == 40333824 && Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(asset)) ==
+                                "6876BD3946155DF90ABCDF6781B737661833B4B9D7C705798FCCB1FE6DFA0FF1", "Release asset digest differs");
+                            Console.WriteLine("PASS published VESPER setup release asset exact hash and early ownership");
+                            continue;
+                        }
                         using var zip = System.IO.Compression.ZipFile.OpenRead(snapshot!.FinalPath!);
                         Require(zip.Entries.Any(e => e.Name.StartsWith("README", StringComparison.OrdinalIgnoreCase)), "Public archive content missing");
                         foreach (var entry in zip.Entries)

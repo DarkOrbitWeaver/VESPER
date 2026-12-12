@@ -34,6 +34,12 @@
         <option value="queue">Queue</option>
       </select>
     </label>
+    <label class="setting"><span>Missed downloads</span>
+      <select id="lateRecovery">
+        <option value="keep-browser">Keep in Chrome</option>
+        <option value="recover">Recover when safe</option>
+      </select>
+    </label>
     <label class="check"><input type="checkbox" id="signin" disabled><span>Use my Chrome sign-in<small id="signin-access" role="status"></small></span></label>
     <button id="signin-permission" class="action-btn" type="button" hidden>Allow Chrome sign-in access</button>
     <button id="check-connection" class="text-action" type="button">Check desktop connection</button>

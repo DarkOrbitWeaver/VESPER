@@ -79,11 +79,11 @@ internal sealed class InstallTransaction(InstallPaths paths, IInstallRegistratio
             if (journal.DeleteUserData) _ = FindUserDataFiles(journal);
             Save(journal);
             progress?.Report(new(mode == SetupMode.Uninstall ? "Removing VESPER…" : "Registering VESPER and its browser helper…"));
-            if (hadApp) Directory.Move(paths.App, backup);
+            if (hadApp) MoveDirectoryWithRetry(paths.App, backup, ct);
             if (mode == SetupMode.Uninstall) registration.Uninstall();
             else
             {
-                Directory.Move(stage, paths.App);
+                MoveDirectoryWithRetry(stage, paths.App, ct);
                 registration.Install(payload!.Version);
             }
             if (journal.DeleteUserData) StageUserDataForDeletion(journal);
@@ -116,6 +116,26 @@ internal sealed class InstallTransaction(InstallPaths paths, IInstallRegistratio
         Recover();
     }
 
+    // A native browser helper or antivirus can hold a short-lived handle after
+    // the desktop exits. Retry only sharing/locking violations; never kill
+    // unrelated processes or retry permission/path failures.
+    internal static void MoveDirectoryWithRetry(string source, string destination, CancellationToken ct)
+    {
+        for (int attempt = 0; ; attempt++)
+        {
+            ct.ThrowIfCancellationRequested();
+            try { Directory.Move(source, destination); return; }
+            catch (IOException ex) when ((ex.HResult & 0xffff) is 32 or 33 && attempt < 20)
+            {
+                if (ct.WaitHandle.WaitOne(250)) ct.ThrowIfCancellationRequested();
+            }
+            catch (IOException ex) when ((ex.HResult & 0xffff) is 32 or 33)
+            {
+                throw new IOException("VESPER files are still in use. Close VESPER and its browser helper, then retry setup.", ex);
+            }
+        }
+    }
+
     private void Recover()
     {
         CheckPath(paths.Journal);
@@ -136,8 +156,8 @@ internal sealed class InstallTransaction(InstallPaths paths, IInstallRegistratio
         CheckPath(backup);
         if (journal.Phase == InstallPhase.Switching)
         {
-            if (IsNewInstallation(paths.App, journal.Id)) Directory.Move(paths.App, stage);
-            if (Directory.Exists(backup)) Directory.Move(backup, paths.App);
+            if (IsNewInstallation(paths.App, journal.Id)) MoveDirectoryWithRetry(paths.App, stage, CancellationToken.None);
+            if (Directory.Exists(backup)) MoveDirectoryWithRetry(backup, paths.App, CancellationToken.None);
             registration.Restore(journal.Registration!);
             if (journal.DeleteUserData) RestoreStagedUserData(journal);
         }

@@ -9,7 +9,7 @@ const isBrowserSubmission = message => ['browser-capture', 'browser-submit'].inc
 
 function load(nativeReplies = {}, { download, downloadHistory = [], signInPermission = false, prefs = {}, activity = false, sessionData = {},
   failDownloadSearch = false, failDownloadCancel = false, failDownloadResume = false, deferDownloadCancel = false,
-  localData = {}, syncData = { ...prefs }, cookies = [{ name: 'session', value: 'test-value', path: '/' }],
+  localData = {}, syncData = { lateRecovery: 'recover', ...prefs }, cookies = [{ name: 'session', value: 'test-value', path: '/' }],
   preflightReady = false, preflightDelay = 0, playerPicker = false, currentProbe, helperProofs, earlyFetch, diagnosticBuild, uuidSeed = 0 } = {}) {
   const listeners = [];
   const event = { addListener: (fn) => listeners.push(fn) };
@@ -430,6 +430,18 @@ test('a late safe-download update does not wait for diagnostic storage before st
   } finally {app.stopWorker();}
 });
 
+
+test('default missed-download policy leaves the original Chrome transfer untouched', async () => {
+  const file=newLargeAttachment();
+  const app=load({'browser-capture':started,'browser-transfer':transfer('active')},{download:file,syncData:{}});
+  try {
+    await app.evaluate('capturePreferencesReady');
+    await observe(app,file);
+    await app.onCreated(file);
+    assert.deepEqual(app.actions,[]);
+    assert.equal(app.sent.filter(isBrowserSubmission).length,0);
+  } finally {app.stopWorker();}
+});
 test('actual GET proof can recover a refused HEAD without probing again', async () => {
   const file = {...newLargeAttachment(), url:earlyUrl};
   let probes=0;

@@ -48,14 +48,13 @@ internal sealed class TorrentMetadataForm : VesperPopupForm
         layout.RowStyles.Add(new RowStyle(SizeType.Absolute, 48));
         _heading = new Label
         {
-            Dock = DockStyle.Fill, Text = magnet ? "Finding torrent metadata" : "Retrieving torrent file",
+            Dock = DockStyle.Fill, Text = "Finding files…",
             Font = headingFont, ForeColor = palette.Text, TextAlign = ContentAlignment.MiddleLeft
         };
         _description = new Label
         {
             Dock = DockStyle.Fill, ForeColor = palette.Muted,
-            Text = magnet ? "Waiting for peers to provide the file list.\nNo payload downloads until you choose files."
-                : "Retrieving and checking the file list.\nYou can choose files before downloading.",
+            Text = magnet ? "Connecting to peers. You can choose your files before downloading." : "Retrieving the file list.",
             TextAlign = ContentAlignment.MiddleLeft, UseMnemonic = false
         };
         _elapsed = new Label { Dock = DockStyle.Fill, ForeColor = palette.Muted, TextAlign = ContentAlignment.MiddleLeft };
@@ -71,7 +70,23 @@ internal sealed class TorrentMetadataForm : VesperPopupForm
         PlaceCancel();
         layout.Controls.Add(_heading, 0, 0);
         layout.Controls.Add(_description, 0, 1);
-        layout.Controls.Add(_elapsed, 0, 2);
+        var indicator = new Panel { Dock = DockStyle.Fill, BackColor = palette.Surface };
+        _elapsed.Dock = DockStyle.Right; _elapsed.Width = 118; _elapsed.TextAlign = ContentAlignment.MiddleRight;
+        indicator.Controls.Add(_elapsed);
+        indicator.Paint += (_, e) =>
+        {
+            int width = Math.Max(0, indicator.ClientSize.Width - _elapsed.Width - 12);
+            if (width < 16) return;
+            int y = indicator.Height / 2 - 2;
+            using var track = new SolidBrush(palette.Border);
+            using var ink = new SolidBrush(palette.MutedGreen);
+            e.Graphics.FillRectangle(track, 0, y, width, 4);
+            int segment = Math.Max(8, width / 4);
+            int x = (int)((Math.Sin(_clock.Elapsed.TotalSeconds * 1.8) + 1) * 0.5 * (width - segment));
+            e.Graphics.FillRectangle(ink, x, y, segment, 4);
+        };
+        _timer.Tick += (_, _) => indicator.Invalidate();
+        layout.Controls.Add(indicator, 0, 2);
         layout.Controls.Add(actions, 0, 3);
         Controls.Add(layout);
         VesperDialogChrome.Attach(this, "Preparing torrent", palette, VesperIcon.Download);
@@ -100,13 +115,11 @@ internal sealed class TorrentMetadataForm : VesperPopupForm
         else if (_magnet && _discovery is not null && _clock.Elapsed >= TimeSpan.FromSeconds(2))
         {
             var progress = _discovery();
-            _description.Text = $"Tracker replies: {progress.Replies}/{progress.Started} · peer candidates: {progress.AdvertisedPeers}\n"
-                + (progress.DhtReceived > 0 ? "DHT responding" : "Waiting for DHT responses")
-                + $" · connection attempts: {progress.PeerAttempts}\nNo payload downloads until you choose files.";
-            if (_clock.Elapsed >= TimeSpan.FromSeconds(20) && progress.Replies == 0 && progress.DhtReceived == 0)
-                _description.Text += "\nNo discovery replies yet. Check network or VPN restrictions.";
+            if (_clock.Elapsed >= TimeSpan.FromSeconds(20))
+                _description.Text = progress.Replies == 0 && progress.DhtReceived == 0
+                    ? "Still connecting. Check your network or VPN settings." : "Still looking for the file list. Some peers take longer to respond.";
         }
-        _elapsed.Text = $"Elapsed  {_clock.Elapsed:mm\\:ss}   ·   Up to 3 minutes";
+        _elapsed.Text = $"Elapsed  {_clock.Elapsed:mm\\:ss}";
     }
 
     internal void RequestCancel()

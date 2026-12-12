@@ -81,14 +81,14 @@
     const url = candidate(anchor.href, page, anchor.getAttribute('download'), explicitIntent);
     return url && { anchor, url, explicitIntent };
   }
-  // Only these unambiguous default actions can be claimed before a site's
-  // bubbling listener suppresses propagation. Other clicks retain the late phase.
+  // Claim only well-defined default actions before bubbling listeners run.
   function strongDefaultClick(chosen, page) {
     try {
       const url = new URL(chosen.url), source = new URL(page);
       if (url.origin === source.origin && chosen.anchor.hasAttribute('download')) return true;
       return source.origin === 'https://github.com' && !url.search && !url.hash
-        && (url.origin === source.origin && /^\/[\w.-]+\/[\w.-]+\/archive\/.+\.(?:zip|tar\.gz)$/.test(url.pathname)
+        && (url.origin === source.origin && (/^\/[\w.-]+\/[\w.-]+\/archive\/.+\.(?:zip|tar\.gz)$/.test(url.pathname)
+          || /^\/[\w.-]+\/[\w.-]+\/releases\/download\/[^/]+\/[^/]+$/.test(url.pathname) && concreteFile(url.href))
           || url.origin === 'https://codeload.github.com' && /^\/[\w.-]+\/[\w.-]+\/(?:zip|tar\.gz)\/.+$/.test(url.pathname));
     } catch { return false; }
   }

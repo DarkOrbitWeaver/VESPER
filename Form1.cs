@@ -2116,7 +2116,7 @@ public partial class Form1 : Form
                     else if (text == "Expand / collapse files") ToggleTorrentExpansion(target);
                     else if (text == "Pause") _ = ControlTorrentAsync(target.Id, false);
                     else if (text == "Resume") _ = ControlTorrentAsync(target.Id, true);
-                    else if (text is "Cancel download" or "Remove from list…") _ = RemoveTorrentAsync(target.Id);
+                    else if (text is "Cancel download" or "Remove from list…") _ = RemoveTorrentAsync(target.Id, text == "Cancel download");
                     else if (text is "Open file" or "Open containing folder") OpenTorrentFolder(target);
                 }
                 else if (target.BrowserFile is not null)
@@ -2233,6 +2233,7 @@ public partial class Form1 : Form
         {
             foreach (var (name, command) in _menuCommands)
                 command.Available = name is "Details" or "Remove from list…" or "Open containing folder" or "Expand / collapse files"
+                    || name == "Cancel download" && _menuTarget.Status is JobStatus.Downloading or JobStatus.Resolving or JobStatus.Paused or JobStatus.Queued
                     || name == "Pause" && _menuTarget.Status is JobStatus.Downloading or JobStatus.Resolving
                     || name == "Resume" && _menuTarget.Status is JobStatus.Paused or JobStatus.Failed;
             _bandwidthMenu.Available = _priorityMenu.Available = false;

@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { cp, mkdir, readFile, writeFile, rm, readdir } from 'node:fs/promises';
 import { spawn, execFileSync } from 'node:child_process';
 import { createServer } from 'node:http';
-import { randomUUID } from 'node:crypto';
+import { randomUUID, createHash } from 'node:crypto';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -349,6 +349,26 @@ try {
     await until(()=>calls.some(c=>c.trial===trial&&c.type==='browser-transfer'&&c.operation==='accept'&&c.ok),20000);
     await until(async()=> (await readdir(downloads)).length>prior,20000);
     archiveRows.push({trial,address:'github-code-menu',jobId:staged.jobId});
+    const releaseTrial=3;
+    active={trial:releaseTrial,delayMs:0};
+    const beforeRelease=(await readdir(downloads)).length;
+    await send('Page.navigate',{url:'https://github.com/DarkOrbitWeaver/VESPER/releases/tag/v2.0.11-aaa.97'},page);
+    await until(()=>evaluate(page,'document.readyState === "complete"'),20000);
+    await delay(1500);
+    const assetSelector='a[href*="/releases/download/v2.0.11-aaa.97/VESPER-Setup.exe"]';
+    try {
+      await until(()=>evaluate(page,'location.pathname.includes("/releases/tag/v2.0.11-aaa.97")'),20000);
+      await evaluate(page,`(()=>{for(const details of document.querySelectorAll('details'))if(/^Assets\\b/i.test(details.querySelector('summary')?.innerText.trim()||'')) {details.open=true;details.scrollIntoView({block:'center'});}})()`);
+      await until(()=>evaluate(page,`!!document.querySelector(${JSON.stringify(assetSelector)})`),20000);
+      await evaluate(page,`document.querySelector(${JSON.stringify(assetSelector)}).scrollIntoView({block:'center'})`);
+      await clickAt(await until(()=>rectFor(assetSelector,null),5000));
+    } catch(error) {
+      throw Error('Release asset UI: '+await evaluate(page,`JSON.stringify({url:location.href,title:document.title,body:document.body.innerText.slice(-1800),details:[...document.querySelectorAll('details summary')].map(e=>e.innerText.slice(0,100))})`),{cause:error});
+    }
+    const release=await until(()=>calls.find(c=>c.trial===releaseTrial&&c.type==='browser-capture'&&c.ok&&c.jobId),25000);
+    await until(()=>calls.some(c=>c.trial===releaseTrial&&c.type==='browser-transfer'&&c.operation==='accept'&&c.ok),20000);
+    await until(async()=> (await readdir(downloads)).length>beforeRelease,60000);
+    archiveRows.push({trial:releaseTrial,address:'github-release-asset',jobId:release.jobId});
   }
   if(publicMedia||retainedMedia){
     // These exact public sample URLs are independently referenced by the
@@ -507,6 +527,13 @@ try {
     }
   }
   if(!publicCampaign){
+    if(publicArchive){
+      const browserItems=await evaluate(worker,"(async()=> (await chrome.downloads.search({})).map(x=>({id:x.id,filename:x.filename,state:x.state,error:x.error,bytesReceived:x.bytesReceived,totalBytes:x.totalBytes,url:x.url.split('?')[0]})))()");
+      const files=await readdir(downloads);
+      const actual=[];
+      for(const name of files) {const bytes=await readFile(join(downloads,name));actual.push({name,size:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex')});}
+      console.log('RELEASE QA '+JSON.stringify({browserItems,actual,chromeFiles:await readdir(chromeFolder),chromeDownloads}));
+    }
     assert.equal(chromeDownloads,0);
     assert.deepEqual(await readdir(chromeFolder),[]);
   }

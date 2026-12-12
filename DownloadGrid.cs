@@ -569,13 +569,17 @@ public sealed class DownloadGrid : Control
     private void PaintName(Graphics g, DownloadItem item, Rectangle rect, int pad)
     {
         int iconSize = UiKit.Scale(this, _density == Density.ExtraCompact ? 24 : 31);
-        var icon = new Rectangle(rect.Left + pad + (item.TorrentParentId is null ? 0 : UiKit.Scale(this, 18)), rect.Top + (rect.Height - iconSize) / 2, iconSize, iconSize);
+        int indent = item.Torrent is not null || item.TorrentParentId is not null ? UiKit.Scale(this, 18) : 0;
+        var icon = new Rectangle(rect.Left + pad + indent, rect.Top + (rect.Height - iconSize) / 2, iconSize, iconSize);
+        if (item.Torrent is not null)
+            VesperDrawing.Icon(g, item.TorrentExpanded ? VesperIcon.ChevronDown : VesperIcon.ChevronRight,
+                new Rectangle(rect.Left + pad, rect.Top + (rect.Height - UiKit.Scale(this, 14)) / 2, UiKit.Scale(this, 14), UiKit.Scale(this, 14)), _palette.Muted);
         var glyph = item.FileType switch
         {
             "Audio" => VesperIcon.Audio, "Video" => VesperIcon.Video,
             "Disc image" => VesperIcon.Disc, "Archive" => VesperIcon.Archive,
             "eBook" => VesperIcon.Book, "Document" => VesperIcon.Document,
-            "Media" or "Torrent" => VesperIcon.Layers, _ => VesperIcon.File
+            "Torrent" => VesperIcon.Torrent, "Media" => VesperIcon.Video, _ => VesperIcon.File
         };
         int x = icon.Right + UiKit.Scale(this, 10);
         if (_density == Density.Gallery && rect.Width >= UiKit.Scale(this, 200)
@@ -828,6 +832,11 @@ public sealed class DownloadGrid : Control
         else if (e.Button == MouseButtons.Left && col == 0) Toggle(item);
         else if (e.Button == MouseButtons.Left && col == 1)
         {
+            if (item.Torrent is not null)
+            {
+                if (e.Clicks == 1) DetailsRequested?.Invoke(item);
+                return;
+            }
             bool details = e.X < Cell(1, 0, 0).Left + UiKit.Scale(this, 48);
             if (CanDragFile(item))
             {
@@ -874,7 +883,7 @@ public sealed class DownloadGrid : Control
         _filePress = null;
         var (row, column) = Hit(e.Location);
         // The owner revalidates the path and only opens a genuinely completed, present file.
-        if (e.Button == MouseButtons.Left && row >= 0 && column is not (0 or 5)) OpenRequested?.Invoke(_items[row]);
+        if (e.Button == MouseButtons.Left && row >= 0 && column is not (0 or 5) && _items[row].Torrent is null) OpenRequested?.Invoke(_items[row]);
     }
 
     protected override bool IsInputKey(Keys keyData) => (keyData & Keys.KeyCode) switch
