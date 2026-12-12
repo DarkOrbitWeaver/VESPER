@@ -2449,6 +2449,9 @@
     const player = video;
     const watchPreview = activePreview?.player === player && watchPreviewCurrent(activePreview) ? activePreview : null;
     cancelPrefetch(false);
+    // Give the explicit picker target short-lived retention priority.
+    if (!watchPreview && !player.mediaKeys && !protectedVideos.has(player))
+      try { player.dispatchEvent(new Event('vesper-retention-focus',{bubbles:true,composed:true})); } catch {}
     // The first click can arrive before the observer has bound a loaded player.
     // Establish the current generation synchronously before opening the picker.
     if (player?.isConnected && player.readyState >= 1 && !activeBrowserCopy && !watchPreview) consider(player);
@@ -3630,6 +3633,10 @@
       height: player?.videoHeight, durationMs: Number.isFinite(player?.duration) ? Math.round(player.duration * 1000) : undefined,
       preview: !!lookup?.preview || extra.preview, witnesses: witness?.fingerprints?.length,
       tracks: tracks?.length, completeTracks: tracks?.filter(track => track.bufferedComplete).length,
+      retentionCause: [...new Set((tracks||[]).map(t=>t.retentionCause).filter(c=>
+        ['track-count','document-memory','track-bytes','origin-quota','disk-budget','pending-writes','disk-write'].includes(c)))].join('+') || undefined,
+      boundPost: !!lookup?.pageUrl && /^(?:tiktok|instagram):/.test(VesperPlayerSource.identity(lookup.pageUrl)||''),
+      postDeclarations: lookup?.postEvidence?.length,
       retainedBytes: tracks?.reduce((sum, track) => sum + (Number.isSafeInteger(track.retainedBytes) ? track.retainedBytes : 0), 0)
     };
     const category = stage === 'browser-copy' || stage === 'submit' ? 'download' : 'media';

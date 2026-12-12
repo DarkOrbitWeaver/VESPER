@@ -95,6 +95,8 @@
   const bufferRing = [];
   const retainedMseOrder = [];
   let totalRetainedBytes = 0;
+  let activePlayback, selectedPlayback;
+  const MAX_RETAINED_TRACKS = 32;
   // The isolated extension supplies this policy. Until it has loaded, keep
   // only cheap attribution, never copied playback bytes.
   let retentionEnabled = false;
@@ -106,12 +108,13 @@
 
   function postResponseSite(address, type) {
     const url = parseHttpUrl(address);
-    if (!postSource || !url || url.origin !== globalThis.location?.origin
-        || !/json/i.test(type || '')) return null;
-    if (/(?:^|\.)tiktok\.com$/.test(url.hostname)
+    if (!postSource || !url || url.origin !== globalThis.location?.origin) return null;
+    const json = /json/i.test(type || '');
+    if (json && /(?:^|\.)tiktok\.com$/.test(url.hostname)
         && /^\/(?:api\/|aweme\/)/.test(url.pathname)) return 'tiktok';
     if (/(?:^|\.)instagram\.com$/.test(url.hostname)
-        && /^\/(?:api\/v1\/|graphql\/query)/.test(url.pathname)) return 'instagram';
+        && (json && /^\/(?:api\/v1\/|graphql\/query(?:\/|$))/.test(url.pathname)
+          || /^\/graphql\/query\/?$/.test(url.pathname) && /^text\/plain(?:;|$)/i.test(type||''))) return 'instagram';
     return null;
   }
 
@@ -135,7 +138,17 @@
     // original successful response, not arbitrary page-created JSON.
     try {
       const raw = value.replace(/^for\s*\(;;\);\s*/, '');
-      rememberPostResponse(response,address,type,JSON.parse(raw));
+      let parsed;
+      try { parsed = JSON.parse(raw); }
+      catch {
+        // Relay may deliver several independent JSON envelopes in one
+        // consumed response. Parse only bounded, wholly valid records.
+        if (postResponseSite(address,type)!=='instagram') return;
+        const lines=raw.split(/\r?\n/).filter(line=>line.trim());
+        if (lines.length<2 || lines.length>32) return;
+        parsed=lines.map(line=>JSON.parse(line.replace(/^\s*for\s*\(;;\);\s*/, '')));
+      }
+      rememberPostResponse(response,address,type,parsed);
     } catch {}
   }
 
@@ -560,6 +573,16 @@
         replace(Response.prototype, method, original => function (...args) {
           const promise = apply(original, this, args);
           try {
+            const type=this.headers?.get('content-type');
+            if (method!=='blob' && this.ok && postResponseSite(this.url,type)) {
+              promise.then(value=>{
+                const bytes=ArrayBuffer.isView(value)
+                  ? new Uint8Array(value.buffer,value.byteOffset,value.byteLength)
+                  : value instanceof ArrayBuffer ? new Uint8Array(value) : null;
+                if(bytes && bytes.byteLength<=MAX_POST_JSON && typeof TextDecoder==='function')
+                  rememberPostText(this,this.url,type,new TextDecoder('utf-8',{fatal:true}).decode(bytes));
+              },()=>{}).catch(()=>{});
+            }
             const meta = streamProvenance.get(this);
             const desc = describeNetworkSource(
               this.url,
@@ -802,7 +825,9 @@
     }
   }
 
-  function discardTrack(track, reason = null) {
+  function discardTrack(track, reason = null, cause = null) {
+    const index = retainedMseOrder.indexOf(track);
+    if (index >= 0) retainedMseOrder.splice(index, 1);
     track.revision++;
     const spill = track.spill;
     if (spill) {
@@ -837,6 +862,7 @@
     track.retainedBytes = 0;
     track.evicted = true;
     track.retentionLoss = reason;
+    track.retentionCause = cause;
     track.awaitingEmpty = false;
   }
 
@@ -844,30 +870,70 @@
     if (typeof event.detail !== 'boolean' || retentionEnabled === event.detail) return;
     retentionEnabled = event.detail;
     if (!retentionEnabled) {
-      for (const track of retainedMseOrder) if (!track.evicted) discardTrack(track);
+      for (const track of [...retainedMseOrder]) if (!track.evicted) discardTrack(track);
       retainedMseOrder.length = 0;
     }
   });
   if (typeof Event === 'function') document.dispatchEvent?.(new Event('vesper-retention-policy-request'));
 
+  function markPlayback(player, selected = false) {
+    if (!(player instanceof HTMLMediaElement) || player.mediaKeys) return;
+    if (!selected && (player.paused || player.ended || player.isConnected === false)) return;
+    const state = mediaSourceState(player);
+    if (!state) return;
+    const mark = {player:new WeakRef(player), state:new WeakRef(state), at:now()};
+    if (selected) selectedPlayback = mark;
+    else activePlayback = mark;
+  }
+
+  function protectedState(mark, lifetime) {
+    if (!mark || now()-mark.at > lifetime) return null;
+    const player = mark.player.deref(), state = mark.state.deref();
+    return player && player.isConnected !== false && state && mediaSourceState(player) === state ? state : null;
+  }
+
+  function priority(track, selected, playing) {
+    const owner = track.ownerRef.deref();
+    const group = owner && mediaSources.get(owner);
+    if (!group || !track.bufferRef.deref()) return -1;
+    return group === selected ? 2 : group === playing ? 1 : 0;
+  }
+
+  function evictFor(incoming, cause) {
+    const selected = protectedState(selectedPlayback, 15000);
+    const playing = protectedState(activePlayback, 8000);
+    const incomingPriority = priority(incoming, selected, playing);
+    let victim = null, lowest = Infinity;
+    for (const candidate of retainedMseOrder) {
+      if (candidate === incoming || candidate.evicted) continue;
+      const rank = priority(candidate, selected, playing);
+      // Do not sacrifice the current program for a preload or its own companion track.
+      if (rank > incomingPriority || rank > 0 && rank === incomingPriority) continue;
+      if (rank < lowest) { victim = candidate; lowest = rank; }
+    }
+    if (!victim) { discardTrack(incoming, 'playback-storage-limit', cause); return false; }
+    discardTrack(victim, 'playback-storage-limit', cause);
+    return true;
+  }
+
   function retainTrack(track) {
+    if (track.evicted) return false;
     const previous = retainedMseOrder.indexOf(track);
     if (previous >= 0) retainedMseOrder.splice(previous, 1);
-    if (retainedMseOrder.length >= 32) discardTrack(retainedMseOrder.shift(), 'playback-storage-limit');
+    while (retainedMseOrder.length >= MAX_RETAINED_TRACKS)
+      if (!evictFor(track, 'track-count')) return false;
     retainedMseOrder.push(track);
+    return true;
   }
 
   function reserveMseBytes(track, count) {
     if (track.evicted || track.retainedBytes + count > (track.spill ? MAX_SPILL_BYTES : MAX_TRACK_BUFFER_BYTES)) {
-      if (!track.evicted) discardTrack(track, 'playback-storage-limit');
+      if (!track.evicted) discardTrack(track, 'playback-storage-limit', 'track-bytes');
       return false;
     }
-    while (totalRetainedBytes + count > MAX_TOTAL_MSE_BYTES) {
-      const oldest = retainedMseOrder.shift();
-      if (!oldest) { discardTrack(track, 'playback-storage-limit'); return false; }
-      if (!oldest.evicted) discardTrack(oldest, 'playback-storage-limit');
-      if (oldest === track) return false;
-    }
+    if (!retainTrack(track)) return false;
+    while (totalRetainedBytes + count > MAX_TOTAL_MSE_BYTES)
+      if (!evictFor(track, 'document-memory')) return false;
     totalRetainedBytes += count;
     track.retainedBytes += count;
     track.memoryBytes += count;
@@ -887,7 +953,8 @@
     const length = bytes.byteLength;
     if (!spill || spill.dead || spill.pendingWrites >= 1024 || spillQuotaBlocked
         || totalSpillBytes + length > MAX_SPILL_BYTES) {
-      discardTrack(track, 'playback-storage-limit');
+      discardTrack(track, 'playback-storage-limit', spillQuotaBlocked ? 'origin-quota'
+        : totalSpillBytes + length > MAX_SPILL_BYTES ? 'disk-budget' : 'pending-writes');
       return false;
     }
     spill.pending += length;
@@ -912,7 +979,8 @@
         void refreshSpillQuota();
       } catch (error) {
         if (track.spill === spill) discardTrack(track, spillQuotaBlocked || error?.name === 'QuotaExceededError'
-          ? 'playback-storage-limit' : 'playback-storage-unavailable');
+          ? 'playback-storage-limit' : 'playback-storage-unavailable',
+          spillQuotaBlocked || error?.name === 'QuotaExceededError' ? 'origin-quota' : 'disk-write');
       } finally {
         spill.pending -= length;
         spill.pendingWrites--;
@@ -969,7 +1037,7 @@
   globalThis.addEventListener?.('pagehide', event => {
     if (event.persisted) return;
     retentionEnabled = false;
-    for (const track of retainedMseOrder) if (!track.evicted) discardTrack(track);
+    for (const track of [...retainedMseOrder]) if (!track.evicted) discardTrack(track);
     void Promise.all([...retiringSpills]).then(async () => {
       if (!scratchDirectory) return;
       const {root,dir} = await scratchDirectory;
@@ -1167,7 +1235,7 @@
           track.payloadSamples = [];
           discardTrack(track);
         });
-        retainTrack(track);
+        // Admit only when bytes are retained, not for empty preload buffers.
       } catch {}
       return sb;
     });
@@ -1222,7 +1290,7 @@
       const track = sourceOwners.get(this);
       let empty = false;
       // changeType can leave old frames buffered. Those frames cannot prove a new copy is complete.
-      try { empty = track?.awaitingEmpty && this.buffered.length === 0; } catch {}
+      try { empty = Boolean(track && (track.awaitingEmpty || track.evicted) && this.buffered.length === 0); } catch {}
       const res = apply(original, this, [data, ...rest]);
       try {
         if (!track) return res;
@@ -1258,9 +1326,9 @@
           track.awaitingEmpty = false;
           track.evicted = false;
           track.retentionLoss = null;
+          track.retentionCause = null;
           track.timelineAdjusted = false;
           track.totalAppendedBytes = 0;
-          retainTrack(track);
         }
         // Raw retained bytes cannot reproduce a SourceBuffer timeline that
         // applies sequence mode, offsets, or clipping. Keep attribution but
@@ -1420,6 +1488,7 @@
       if (!(player instanceof HTMLMediaElement)) return;
       if (type === 'emptied') playerRecords.delete(player);
       else if (player.currentSrc) currentObjectRecord(player);
+      if (type === 'playing') markPlayback(player);
     }, true);
   }
 
@@ -1430,6 +1499,15 @@
     const record = currentObjectRecord(player);
     return record?.kind === 'mse' ? record.msState : null;
   }
+
+  document.addEventListener('vesper-retention-focus', event => {
+    markPlayback(event.composedPath?.()[0] || event.target, true);
+  }, true);
+  document.addEventListener('timeupdate', event => {
+    const player = event.composedPath?.()[0] || event.target;
+    if (activePlayback?.player.deref() === player && now()-activePlayback.at < 1000) return;
+    markPlayback(player);
+  }, true);
 
   // Rich provenance inspection for isolated content script
   document.addEventListener('vesper-media-provenance-request', event => {
@@ -1483,6 +1561,7 @@
             totalAppendedBytes: track.totalAppendedBytes,
             bufferedComplete,
             ...(track.retentionLoss ? {retentionLoss:track.retentionLoss} : {}),
+            ...(track.retentionCause ? {retentionCause:track.retentionCause} : {}),
             payloadFingerprints: [...new Set(track.payloadSamples.map(sample=>sample.digest).filter(Boolean))],
             timelineAdjusted: track.timelineAdjusted,
             ended: track.ownerRef.deref()?.readyState === 'ended',

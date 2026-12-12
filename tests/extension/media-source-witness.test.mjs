@@ -105,7 +105,7 @@ function setup(site='https://site.test', storage = undefined, enabled = true, sp
     return el.getAttribute('data-vesper-playback-post') || null;
   };
   return {player, declaration, postDeclaration, postIdentity, request: el => provenance(el).paths, provenance, exportChunk, FetchResponse, Xhr, WitnessURL, MediaSource: Source, Player, context,
-    setRetention, advance: ms => time += ms};
+    setRetention, focus: el=>listeners.get('vesper-retention-focus')({target:el}), playing: el=>listeners.get('playing')({target:el}), advance: ms => time += ms};
 }
 
 test('static witness ignores a preseeded page marker and does not expose a new one',()=>{
@@ -1022,4 +1022,95 @@ test('MP4 samples survive split headers and payloads without scanning nested box
   reset.buffer.appendBuffer(inner.subarray(100));
   await new Promise(r=>setTimeout(r,10));
   assert.deepEqual(b.provenance(reset.el).tracks[0].payloadFingerprints,[]);
+});
+
+
+test('empty and retired preload buffers cannot evict retained active playback',()=>{
+  const b=setup('https://www.instagram.com');
+  const init=Uint8Array.of(0,0,0,8,102,116,121,112,0,0,0,8,109,111,111,118);
+  const data=Uint8Array.of(0,0,0,8,109,100,97,116);
+  const current=b.player();current.el.duration=10;current.el.buffered=current.buffer.buffered;
+  current.buffer.appendBuffer(init);current.buffer.appendBuffer(data);
+  b.focus(current.el);
+  const empty=Array.from({length:40},()=>b.player());
+  assert.equal(b.provenance(current.el).tracks[0].bufferedComplete,true);
+  for (const row of empty) {
+    row.buffer.appendBuffer(init);row.buffer.appendBuffer(data);
+    row.source.removeSourceBuffer(row.buffer);
+  }
+  assert.equal(b.provenance(current.el).tracks[0].bufferedComplete,true);
+});
+
+test('active audio and video survive feed track pressure within the unchanged budget',()=>{
+  const b=setup('https://www.instagram.com');
+  const init=Uint8Array.of(0,0,0,8,102,116,121,112,0,0,0,8,109,111,111,118);
+  const data=Uint8Array.of(0,0,0,8,109,100,97,116);
+  const current=b.player();current.el.duration=10;current.el.buffered=current.buffer.buffered;
+  const audio=current.source.addSourceBuffer('audio/mp4');
+  for(const track of [current.buffer,audio]){track.appendBuffer(init);track.appendBuffer(data);}
+  b.playing(current.el);
+  const others=Array.from({length:40},()=>{const row=b.player();b.provenance(row.el);return row;});
+  for(const row of others){row.buffer.appendBuffer(init);row.buffer.appendBuffer(data);}
+  const tracks=b.provenance(current.el).tracks;
+  assert.equal(tracks.length,2);
+  assert(tracks.every(t=>t.bufferedComplete && t.retainedBytes===24));
+  assert.equal(b.provenance(others[0].el).tracks[0].retentionCause,'track-count');
+  b.advance(16000);
+  const more=Array.from({length:35},()=>b.player());
+  for(const row of more){row.buffer.appendBuffer(init);row.buffer.appendBuffer(data);}
+  assert.equal(b.provenance(current.el).tracks[0].retentionCause,'track-count');
+});
+
+test('document-memory eviction preserves explicit picker target and records cause',()=>{
+  const b=setup('https://www.instagram.com');
+  const init=Uint8Array.of(0,0,0,8,102,116,121,112,0,0,0,8,109,111,111,118);
+  const data=new Uint8Array(16*1024*1024);
+  new DataView(data.buffer).setUint32(0,data.length);data.set([109,100,97,116],4);
+  const current=b.player();current.el.duration=10;current.el.buffered=current.buffer.buffered;
+  current.buffer.appendBuffer(init);current.buffer.appendBuffer(data);b.focus(current.el);
+  const others=Array.from({length:5},()=>b.player());
+  for(const row of others){row.buffer.appendBuffer(init);row.buffer.appendBuffer(data);}
+  assert.equal(b.provenance(current.el).tracks[0].bufferedComplete,true);
+  assert.equal(b.provenance(others[0].el).tracks[0].retentionCause,'document-memory');
+  const total=[current,...others].reduce((sum,row)=>sum+b.provenance(row.el).tracks[0].retainedBytes,0);
+  assert(total<=64*1024*1024);
+});
+
+test('an evicted track recovers only after a genuinely empty buffer and fresh initialization',()=>{
+  const b=setup('https://www.instagram.com');
+  const init=Uint8Array.of(0,0,0,8,102,116,121,112,0,0,0,8,109,111,111,118);
+  const data=Uint8Array.of(0,0,0,8,109,100,97,116);
+  const first=b.player();first.el.duration=10;first.el.buffered=first.buffer.buffered;
+  first.buffer.appendBuffer(init);first.buffer.appendBuffer(data);
+  b.provenance(first.el); // Pin its exact object across the bounded URL registry.
+  const others=Array.from({length:33},()=>b.player());
+  for(const row of others){row.buffer.appendBuffer(init);row.buffer.appendBuffer(data);}
+  assert.equal(b.provenance(first.el).tracks[0].retentionCause,'track-count');
+  first.buffer.appendBuffer(init);first.buffer.appendBuffer(data);
+  assert.equal(b.provenance(first.el).tracks[0].retainedBytes,0);
+  first.buffer.buffered={length:0};
+  first.buffer.appendBuffer(init);
+  first.buffer.buffered={length:1,start:()=>0,end:()=>10};first.el.buffered=first.buffer.buffered;
+  first.buffer.appendBuffer(data);
+  assert.equal(b.provenance(first.el).tracks[0].bufferedComplete,true);
+});
+test('Instagram Relay text and consumed byte responses yield bounded post declarations',async()=>{
+  const b=setup('https://www.instagram.com');
+  const url='https://www.instagram.com/graphql/query';
+  const one='https://scontent.cdninstagram.com/fixture.mp4?sig=one';
+  const two='https://scontent.cdninstagram.com/fixture.mp4?sig=two';
+  const id='FixtureReel1',other='FixtureReel2';
+  const row=(code,video_url)=>({data:{media:{code,video_duration:10,video_url}}});
+  const raw='for (;;);'+JSON.stringify(row(id,one))+'\n'+JSON.stringify(row(other,two));
+  await new b.FetchResponse(url,'text/plain; charset=utf-8',raw).text();
+  const player=new b.Player(one);player.duration=10;
+  assert.deepEqual(b.postDeclaration(player,'instagram:'+id),[one]);
+  assert.equal(b.postIdentity(player),'instagram:'+id);
+  b.context.TextDecoder=TextDecoder;
+  const three='https://scontent.cdninstagram.com/fixture3.mp4';
+  await new b.FetchResponse(url,'application/json',new TextEncoder().encode(JSON.stringify(row('FixtureReel3',three))).buffer).arrayBuffer();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(b.postDeclaration(player,'instagram:FixtureReel3'),[three]);
+  await new b.FetchResponse('https://www.instagram.com/unrelated','text/plain',JSON.stringify(row('Ignored',one))).text();
+  assert.deepEqual(b.postDeclaration(player,'instagram:Ignored'),[]);
 });
