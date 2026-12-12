@@ -9,12 +9,81 @@ namespace VESPER;
 internal sealed partial class BrowserBridgeHandler
 {
     private sealed record ChoiceRecipe(FormatPreferences Preferences, MediaRepresentation? Exact, MediaOutputPreference Output);
-    private sealed record MediaSession(DateTimeOffset Expires, MediaDownloadChoice[] Choices, MediaItem Item, ChoiceRecipe[] Recipes);
-    private sealed record BrowserOption(int Index, string Label, string Detail, string? Container, bool CanClip, bool ClipUsesWholeFile,
-        int? Height = null, bool? HasVideo = null, bool? HasAudio = null, long? SizeBytes = null, bool SizeEstimated = false);
+    private sealed record MediaSession(DateTimeOffset Expires, MediaDownloadChoice[] Choices, MediaItem Item, ChoiceRecipe[] Recipes, bool Speculative);
     private readonly Dictionary<Guid, MediaSession> _mediaSessions = [];
     private readonly object _mediaSessionsLock = new();
+    private const int MediaSessionLimit = 12;
+    private ITimer? _mediaSessionSweepTimer;
+    private bool _mediaSessionsDisposed;
+    internal TimeProvider SessionClock { get; init; } = TimeProvider.System;
+    internal int ActiveMediaSessionCount { get { lock (_mediaSessionsLock) return _mediaSessions.Count; } }
 
+    // Call only under the session lock. Expiry never extends on promotion.
+    private void PruneMediaSessions(DateTimeOffset now)
+    {
+        foreach (Guid expired in _mediaSessions.Where(entry => entry.Value.Expires <= now).Select(entry => entry.Key).ToArray())
+            _mediaSessions.Remove(expired);
+        ScheduleMediaSessionSweepLocked(now);
+    }
+
+    private void ScheduleMediaSessionSweepLocked(DateTimeOffset now)
+    {
+        if (_mediaSessionsDisposed) return;
+        if (_mediaSessions.Count == 0)
+        {
+            _mediaSessionSweepTimer?.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+            return;
+        }
+        DateTimeOffset earliest = _mediaSessions.Values.Min(entry => entry.Expires);
+        TimeSpan delay = earliest - now + TimeSpan.FromMilliseconds(25);
+        if (delay < TimeSpan.FromMilliseconds(25)) delay = TimeSpan.FromMilliseconds(25);
+        _mediaSessionSweepTimer ??= SessionClock.CreateTimer(SweepExpiredMediaSessions, null,
+            Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+        _mediaSessionSweepTimer.Change(delay, Timeout.InfiniteTimeSpan);
+    }
+
+    private void SweepExpiredMediaSessions(object? _)
+    {
+        lock (_mediaSessionsLock)
+        {
+            if (_mediaSessionsDisposed) return;
+            PruneMediaSessions(SessionClock.GetUtcNow());
+        }
+    }
+
+    private void DisposeMediaSessions()
+    {
+        ITimer? timer;
+        lock (_mediaSessionsLock)
+        {
+            _mediaSessionsDisposed = true;
+            _mediaSessions.Clear();
+            timer = _mediaSessionSweepTimer;
+            _mediaSessionSweepTimer = null;
+        }
+        timer?.Dispose();
+    }
+
+    private bool CanSpeculateMedia()
+    {
+        lock (_mediaSessionsLock)
+        {
+            PruneMediaSessions(SessionClock.GetUtcNow());
+            return _mediaSessions.Count < MediaSessionLimit || _mediaSessions.Values.Any(s => s.Speculative);
+        }
+    }
+
+    private BridgeResponse PromoteMediaSession(BridgeRequest request)
+    {
+        lock (_mediaSessionsLock)
+        {
+            PruneMediaSessions(SessionClock.GetUtcNow());
+            if (request.MediaSession is not Guid id || !_mediaSessions.TryGetValue(id, out var session))
+                return BridgeResponse.Fail(request.Id, "expired-selection", "The formats expired. Refresh the formats.");
+            if (session.Speculative) _mediaSessions[id] = session with { Speculative = false };
+            return BridgeResponse.Success(request.Id);
+        }
+    }
     internal static bool HasRelatedCollection(MediaItem item) => item.Related is
         { Url: { IsAbsoluteUri: true, Scheme: "http" or "https" } };
 
@@ -81,57 +150,72 @@ internal sealed partial class BrowserBridgeHandler
         if (!Uri.TryCreate(request.Url, UriKind.Absolute, out Uri? page))
             return BridgeResponse.Fail(request.Id, "invalid", "This page address is invalid.");
 
+        if (request.SpeculativeMedia && !CanSpeculateMedia())
+            return BridgeResponse.Fail(request.Id, "session-pressure", "All format sessions are in use.");
+
+        CodecCapabilities.Prime();
         using var timing = ProcessingTiming.Measure(Guid.TryParse(request.Id, out var id) ? id : Guid.Empty, ProcessingPhase.Discovery);
         using var discovery = CancellationTokenSource.CreateLinkedTokenSource(ct);
         discovery.CancelAfter(TimeSpan.FromMilliseconds(request.DiscoveryBudgetMs ?? 42_000));
         var resolver = SharedResolver;
-        var lookup = new MediaDiscoveryRequest
+        var hints = MediaHints(request, page);
+        bool first = request.FirstVerifiedFormat && request.Type == "media-options"
+            && request.MediaAuth is null && request.HostCredentials is not { Count: > 0 }
+            && request.PlaybackFingerprints is not { Count: > 0 } && request.PlaybackPayloadFingerprints is not { Count: > 0 }
+            && SiteRule.ForPage(preferences().SiteRules, page.AbsoluteUri)?.AlwaysAudio != true;
+        try
         {
-            Url = page, Browser = MediaHints(request, page),
-            Options = new DiscoveryOptions
+            while (true)
             {
-                CollectionIntent = CollectionIntent.ItemOnly,
-                ExactBrowserSource = request.Type is "media-source-options" or "media-range-options",
-                ExactBrowserAssetGroup = request.Type == "media-group-options",
-                ExpectedPlaybackDuration = request.ExpectedPlaybackDuration,
-                CollectPlaybackSamples = request.PlaybackPayloadFingerprints is { Count: > 0 }
+                var lookup = new MediaDiscoveryRequest
+                {
+                    Url = page, Browser = hints,
+                    Options = new DiscoveryOptions
+                    {
+                        CollectionIntent = CollectionIntent.ItemOnly,
+                        FirstVerifiedFormat = first,
+                        ExactBrowserSource = request.Type is "media-source-options" or "media-range-options",
+                        ExactBrowserAssetGroup = request.Type == "media-group-options",
+                        ExpectedPlaybackDuration = request.ExpectedPlaybackDuration,
+                        CollectPlaybackSamples = request.PlaybackPayloadFingerprints is { Count: > 0 }
+                    }
+                };
+                var resolved = await resolver.ResolveAsync(lookup, discovery.Token);
+                if (resolved.Collection is { } collection)
+                    return BridgeResponse.Success(request.Id, data: BrowserReplyJson.Element(new BrowserCollection(collection.Title, collection.Provider, true,
+                        collection.Kind.ToString().ToLowerInvariant(), collection.SourceUrl.AbsoluteUri,
+                        collection.IsDynamic, collection.IsComplete), BrowserReplyJson.Default.BrowserCollection));
+                if (resolved.Item is not { } item)
+                {
+                    var error = resolved.Error;
+                    var data = BrowserReplyJson.Element(new BrowserMediaError(error?.RetryAt, error?.HttpStatus, error?.Code.ToString(),
+                        error?.IsFragmentInsteadOfFile == true), BrowserReplyJson.Default.BrowserMediaError);
+                    if (request.Type is "media-source-options" or "media-range-options" or "media-group-options" && error?.Code == MediaErrorCode.NoDownloadableMedia)
+                        return BridgeResponse.Fail(request.Id, "source-unavailable", "VESPER couldn't verify this source. Go back to try another source.") with { Data = data };
+                    string code = MapResolverError(error?.Code);
+                    var failure = BridgeResponse.Fail(request.Id, code, error?.UserMessage ?? "No downloadable media was found.");
+                    return failure with { Data = data };
+                }
+
+                var reply = CreateBrowserOptions(request.Id, item, page.AbsoluteUri, discovery.Token, request.PlaybackFingerprints, request.PlaybackPayloadFingerprints, request.SpeculativeMedia);
+                if (reply.Ok || !first || !item.HasMoreUnverifiedFormats) return reply;
+                // A verified representation must still yield an executable recipe.
+                // If planning rejects it, complete one ordinary comparison using
+                // the remaining original deadline rather than a new time budget.
+                first = false;
             }
-        };
-        MediaDiscoveryResult resolved;
-        try { resolved = await resolver.ResolveAsync(lookup, discovery.Token); }
+        }
         catch (OperationCanceledException) when (discovery.IsCancellationRequested && !ct.IsCancellationRequested)
         {
             return BridgeResponse.Fail(request.Id, "timeout", "VESPER ran out of time checking this source.");
         }
-        if (resolved.Collection is { } collection)
-            return BridgeResponse.Success(request.Id, data: new
-            {
-                title = collection.Title,
-                provider = collection.Provider,
-                hasRelatedCollection = true,
-                collectionKind = collection.Kind.ToString().ToLowerInvariant(),
-                collectionUrl = collection.SourceUrl.AbsoluteUri,
-                collectionIsDynamic = collection.IsDynamic,
-                collectionIsComplete = collection.IsComplete
-            });
-        if (resolved.Item is not { } item)
-        {
-            var error = resolved.Error;
-            object data = new { retryAt = error?.RetryAt, status = error?.HttpStatus, resolver = error?.Code.ToString(),
-                fragmentInsteadOfFile = error?.IsFragmentInsteadOfFile == true };
-            if (request.Type is "media-source-options" or "media-range-options" or "media-group-options" && error?.Code == MediaErrorCode.NoDownloadableMedia)
-                return BridgeResponse.Fail(request.Id, "source-unavailable", "VESPER couldn't verify this source. Go back to try another source.") with { Data = data };
-            string code = MapResolverError(error?.Code);
-            var failure = BridgeResponse.Fail(request.Id, code, error?.UserMessage ?? "No downloadable media was found.");
-            return failure with { Data = data };
-        }
-
-        return CreateBrowserOptions(request.Id, item, page.AbsoluteUri, discovery.Token, request.PlaybackFingerprints, request.PlaybackPayloadFingerprints);
     }
 
     internal BridgeResponse CreateBrowserOptions(string requestId, MediaItem item, string pageUrl, CancellationToken ct, IReadOnlyList<string>? playbackFingerprints = null,
-        IReadOnlyList<string>? playbackPayloadFingerprints = null)
+        IReadOnlyList<string>? playbackPayloadFingerprints = null, bool speculative = false)
     {
+        if (speculative && !CanSpeculateMedia())
+            return BridgeResponse.Fail(requestId, "session-pressure", "All format sessions are in use.");
         var playable = PlayableOnly(item);
         JobKind[] deliveries = playable.Representations.Where(r => r.Content == StreamContent.VideoAndAudio)
             .Select(r => r.Protocol switch
@@ -171,7 +255,7 @@ internal sealed partial class BrowserBridgeHandler
         var originalPresets = new List<BrowserOption>();
         var exact = new List<BrowserOption>();
         long cacheBytes = 0;
-        DateTimeOffset now = DateTimeOffset.UtcNow;
+        DateTimeOffset now = SessionClock.GetUtcNow();
         static bool SameRecipe(MediaDownloadChoice a, MediaDownloadChoice b) =>
             a.Url == b.Url && a.Kind == b.Kind && a.Output == b.Output
             && a.FormatId == b.FormatId && a.MediaPlanJson == b.MediaPlanJson
@@ -247,38 +331,42 @@ internal sealed partial class BrowserBridgeHandler
                 options.Add(option);
         }
 
-        (string Label, FormatPreferences Preferences)[] quality =
-        [
-            ("Best quality", FormatPreferences.BestQuality), ("Balanced", FormatPreferences.BalancedQuality),
-            ("Smallest", FormatPreferences.SmallestSuitable)
-        ];
-        if (playable.Representations.Any(r => r.HasVideo))
+        BrowserOption? audioM4a = null;
+        var audioOutputs = new List<BrowserAudioOutput>();
+        if (!item.HasMoreUnverifiedFormats)
         {
-            foreach (var (label, preference) in quality)
+            (string Label, FormatPreferences Preferences)[] quality =
+            [
+                ("Best quality", FormatPreferences.BestQuality), ("Balanced", FormatPreferences.BalancedQuality),
+                ("Smallest", FormatPreferences.SmallestSuitable)
+            ];
+            if (playable.Representations.Any(r => r.HasVideo))
             {
-                Offer(Plan(preference, output: MediaOutputPreference.CompatibleVideo).Choice, label, presets, preset: true);
-                Offer(Plan(preference).Choice, label, originalPresets, preset: true);
+                foreach (var (label, preference) in quality)
+                {
+                    Offer(Plan(preference, output: MediaOutputPreference.CompatibleVideo).Choice, label, presets, preset: true);
+                    Offer(Plan(preference).Choice, label, originalPresets, preset: true);
+                }
             }
-        }
-        MediaDownloadChoice? sourceAudio = Plan(FormatPreferences.AudioOnly).Choice;
-        Offer(sourceAudio, "Audio only", presets, preset: true);
-        Offer(sourceAudio, "Audio only", originalPresets, preset: true);
-        MediaDownloadChoice? alternate = Plan(FormatPreferences.AudioOnly, output: MediaOutputPreference.M4a).Choice;
-        BrowserOption? audioM4a = alternate != sourceAudio && presets.Any(c => c.Label == "Audio only")
-            ? OptionFor(alternate, "Audio only", preset: true) : null;
+            MediaDownloadChoice? sourceAudio = Plan(FormatPreferences.AudioOnly).Choice;
+            Offer(sourceAudio, "Audio only", presets, preset: true);
+            Offer(sourceAudio, "Audio only", originalPresets, preset: true);
+            MediaDownloadChoice? alternate = Plan(FormatPreferences.AudioOnly, output: MediaOutputPreference.M4a).Choice;
+            audioM4a = alternate != sourceAudio && presets.Any(c => c.Label == "Audio only")
+                ? OptionFor(alternate, "Audio only", preset: true) : null;
 
-        var audioOutputs = new List<object>();
-        void AudioOutput(MediaOutputPreference output, string label)
-        {
-            var planned = Plan(FormatPreferences.AudioOnly, output: output).Choice;
-            if (planned is null || output == MediaOutputPreference.M4a && planned.DisplayContainer != "M4A") return;
-            if (OptionFor(planned, "Audio only") is { } option) audioOutputs.Add(new { label, choice = option });
+            void AudioOutput(MediaOutputPreference output, string label)
+            {
+                var planned = Plan(FormatPreferences.AudioOnly, output: output).Choice;
+                if (planned is null || output == MediaOutputPreference.M4a && planned.DisplayContainer != "M4A") return;
+                if (OptionFor(planned, "Audio only") is { } option) audioOutputs.Add(new BrowserAudioOutput(label, option));
+            }
+            AudioOutput(MediaOutputPreference.M4a, "M4A (compatible)");
+            AudioOutput(MediaOutputPreference.Original, "Original audio");
+            AudioOutput(MediaOutputPreference.Opus, "Opus (original)");
+            AudioOutput(MediaOutputPreference.Wav, "WAV (uncompressed)");
+            AudioOutput(MediaOutputPreference.Mp3, "MP3 (universal)");
         }
-        AudioOutput(MediaOutputPreference.M4a, "M4A (compatible)");
-        AudioOutput(MediaOutputPreference.Original, "Original audio");
-        AudioOutput(MediaOutputPreference.Opus, "Opus (original)");
-        AudioOutput(MediaOutputPreference.Wav, "WAV (uncompressed)");
-        AudioOutput(MediaOutputPreference.Mp3, "MP3 (universal)");
 
         foreach (var format in playable.Representations.OrderByDescending(r => r.Height ?? 0)
                      .ThenByDescending(r => r.FrameRate ?? 0).ThenByDescending(r => r.BitrateKbps ?? 0).Take(56))
@@ -295,15 +383,9 @@ internal sealed partial class BrowserBridgeHandler
         if (jobs.Count == 0)
         {
             if (HasRelatedCollection(item))
-                return BridgeResponse.Success(requestId, data: new
-                {
-                    item.Title,
-                    item.Provider,
-                    hasRelatedCollection = true,
-                    collectionKind = item.Related!.Kind.ToString().ToLowerInvariant(),
-                    collectionUrl = item.Related!.Url.AbsoluteUri,
-                    collectionIsDynamic = item.Related!.IsDynamic
-                });
+                return BridgeResponse.Success(requestId, data: BrowserReplyJson.Element(new BrowserCollection(item.Title, item.Provider, true,
+                    item.Related!.Kind.ToString().ToLowerInvariant(), item.Related!.Url.AbsoluteUri,
+                    item.Related!.IsDynamic, null), BrowserReplyJson.Default.BrowserCollection));
             return BridgeResponse.Fail(requestId, "unavailable", playable.Representations.Count == 0
                 ? "The page supplied metadata but no supported clear media address. Play the video and refresh formats; sign-in, DRM or a changed provider response may prevent access."
                 : problems.FirstOrDefault() ?? "All source addresses have expired. Refresh the page and try again.");
@@ -334,28 +416,37 @@ internal sealed partial class BrowserBridgeHandler
         DateTimeOffset formatsExpire = jobs.Where(job => job.ExpiresAt.HasValue)
             .Select(job => job.ExpiresAt!.Value).DefaultIfEmpty(sessionExpires).Min();
         if (formatsExpire > sessionExpires) formatsExpire = sessionExpires;
+        ct.ThrowIfCancellationRequested();
         lock (_mediaSessionsLock)
         {
-            foreach (Guid expired in _mediaSessions.Where(entry => entry.Value.Expires <= now).Select(entry => entry.Key).ToArray())
-                _mediaSessions.Remove(expired);
-            if (_mediaSessions.Count >= 12) _mediaSessions.Remove(_mediaSessions.MinBy(entry => entry.Value.Expires).Key);
-            _mediaSessions[session] = new MediaSession(sessionExpires, jobs.ToArray(), playable, recipes.ToArray());
+            PruneMediaSessions(SessionClock.GetUtcNow());
+            if (_mediaSessions.Count >= MediaSessionLimit)
+            {
+                var victim = _mediaSessions.Where(entry => entry.Value.Speculative).OrderBy(entry => entry.Value.Expires).FirstOrDefault();
+                if (victim.Key == Guid.Empty)
+                {
+                    if (speculative)
+                        return BridgeResponse.Fail(requestId, "session-pressure", "All format sessions are in use.");
+                    victim = _mediaSessions.MinBy(entry => entry.Value.Expires);
+                }
+                _mediaSessions.Remove(victim.Key);
+            }
+            _mediaSessions[session] = new MediaSession(sessionExpires, jobs.ToArray(), playable, recipes.ToArray(), speculative);
+            ScheduleMediaSessionSweepLocked(SessionClock.GetUtcNow());
         }
         // Compare actual executable transfer recipes, not quality labels or
         // duration. Different URLs, track plans or outputs are not equivalent.
         // Only an opaque digest leaves the native resolver.
-        var deliveryRecipes = jobs.Select(job => System.Text.Json.JsonSerializer.Serialize(new
-        {
+        var deliveryRecipes = jobs.Select(job => System.Text.Json.JsonSerializer.Serialize(new BrowserDeliveryRecipe(
             job.Url, job.Kind, job.MediaPlanJson, job.Output, job.FormatId,
             job.Quality, job.Referer, job.UserAgent, job.MediaMetadataJson,
-            Subtitles = job.SubtitleTracks?.Select(track => new { track.Url, track.Language, track.Format })
-        })).Distinct(StringComparer.Ordinal).OrderBy(recipe => recipe, StringComparer.Ordinal).ToArray();
+            job.SubtitleTracks?.Select(track => new BrowserDeliverySubtitle(track.Url, track.Language, track.Format)).ToArray()), BrowserFingerprintJson.Default.BrowserDeliveryRecipe)).Distinct(StringComparer.Ordinal).OrderBy(recipe => recipe, StringComparer.Ordinal).ToArray();
         string deliveryFingerprint = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
-            System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(deliveryRecipes)));
+            System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(deliveryRecipes, BrowserFingerprintJson.Default.StringArray)));
         var deliveryRecipeFingerprints = deliveryRecipes.Select(recipe =>
             Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(recipe)))).ToArray();
         string deliveryTrackFingerprint = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
-            System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new { item.AudioTracks, item.Subtitles, item.Duration, item.IsLive, item.Related })));
+            System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new BrowserDeliveryTracks(item.AudioTracks, item.Subtitles, item.Duration, item.IsLive, item.Related), BrowserFingerprintJson.Default.BrowserDeliveryTracks)));
         // A whole-object digest pins delivery bytes, not the player identity.
         bool DigestBound(string? identity) => identity is { Length: 74 }
             && identity.StartsWith("sha256-v1:", StringComparison.Ordinal) && identity[10..].All(Uri.IsHexDigit);
@@ -363,15 +454,11 @@ internal sealed partial class BrowserBridgeHandler
             && rep.FileSize is > 0 && DigestBound(rep.ContentIdentity))
             && jobs.All(job => job.Kind == JobKind.Merge
                 && job.MediaPlanJson is { } json
-                && System.Text.Json.JsonSerializer.Deserialize<MediaMergePlan>(json) is { } merge
+                && System.Text.Json.JsonSerializer.Deserialize(json, MediaPlanJson.Default.MediaMergePlan) is { } merge
                 && merge.Tracks.Count > 0
                 && merge.Tracks.All(track => DigestBound(track.Identity)))
-            ? playable.Representations.Select(rep => new
-            {
-                urlDigest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
-                    System.Text.Encoding.UTF8.GetBytes(rep.Url.AbsoluteUri))),
-                bytes = rep.FileSize!.Value
-            }).Distinct().ToArray() : null;
+            ? playable.Representations.Select(rep => new BrowserWholeResource(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(
+                    System.Text.Encoding.UTF8.GetBytes(rep.Url.AbsoluteUri))), rep.FileSize!.Value)).Distinct().ToArray() : null;
         var playbackWitnesses = ManifestPlaybackEvidence.MatchingWitnesses(playable.Representations, playbackFingerprints, ct);
         bool playbackCatalogueComplete = playbackFingerprints is { Count: > 0 and <= ManifestPlaybackEvidence.MaxWitnesses }
             && item.Representations.Count == 1 && ManifestPlaybackEvidence.IsWholeSegmentCatalogue(playable.Representations);
@@ -380,32 +467,23 @@ internal sealed partial class BrowserBridgeHandler
             .Where(rep => rep.Protocol == StreamProtocol.Http && rep.HasVideo == video)
             .SelectMany(rep => rep.PlaybackPayloadFingerprints).Where(payloadSet.Contains)
             .Distinct(StringComparer.OrdinalIgnoreCase).Take(16).ToArray();
-        return BridgeResponse.Success(requestId, data: new
-        {
-            playbackVideoSamples = PayloadMatches(true), playbackAudioSamples = PayloadMatches(false),
-            playbackMatches = playbackWitnesses.Count, playbackCatalogueComplete,
-            playbackWitnesses = playbackCatalogueComplete ? playbackWitnesses : [], wholeObjectResources,
-            mediaSession = session.ToString("N"), formatsExpireAt = formatsExpire, deliveryFingerprint, deliveryRecipeFingerprints, deliveryTrackFingerprint, item.Title, item.Provider, item.MediaId, item.VerifiedPostId, duration = item.Duration?.TotalSeconds,
-            isLive = item.IsLive,
-            thumbnail = item.Thumbnail is { Scheme: "https" } thumb ? thumb.AbsoluteUri : null,
-            choices = presets, originalChoices = originalPresets.SequenceEqual(presets) ? [] : originalPresets, audioM4a, audioOutputs, more = exact,
-            hasRelatedCollection = HasRelatedCollection(item),
-            collectionKind = item.Related?.Kind.ToString().ToLowerInvariant(),
-            collectionUrl = HasRelatedCollection(item) ? item.Related!.Url.AbsoluteUri : null,
-            audioTracks = item.AudioTracks.Select((track, index) => new { track.Id,
-                label = (track.Name ?? track.Language ?? "Audio") + (track.IsDefault ? " · original" : "") + " · " + (index + 1) }),
-            subtitleOptions = SelectableSubtitleTracks(item.Subtitles)
-                .Select(track => new
-                {
-                    Language = Vesper.MediaResolver.Utilities.TextUtil.NormalizeLang(track.Language),
-                    label = string.IsNullOrWhiteSpace(track.Name) ? track.Language : track.Name,
-                    auto = track.IsAutoGenerated,
-                    format = track.Format.ToLowerInvariant(),
-                    embedSupported = IsEmbeddableSubtitle(track)
-                })
-        });
+        return BridgeResponse.Success(requestId, data: BrowserReplyJson.Element(new BrowserMediaOptionsData(
+            PayloadMatches(true), PayloadMatches(false), playbackWitnesses.Count, playbackCatalogueComplete,
+            playbackCatalogueComplete ? playbackWitnesses : [], wholeObjectResources,
+            session.ToString("N"), formatsExpire, deliveryFingerprint, deliveryRecipeFingerprints, deliveryTrackFingerprint,
+            item.Title, item.Provider, item.MediaId, item.VerifiedPostId, item.Duration?.TotalSeconds, item.IsLive,
+            item.Thumbnail is { Scheme: "https" } thumb ? thumb.AbsoluteUri : null,
+            presets, originalPresets.SequenceEqual(presets) ? [] : originalPresets, audioM4a, audioOutputs, exact,
+            HasRelatedCollection(item), item.Related?.Kind.ToString().ToLowerInvariant(),
+            HasRelatedCollection(item) ? item.Related!.Url.AbsoluteUri : null,
+            item.AudioTracks.Select((track, index) => new BrowserAudioChoice(track.Id,
+                (track.Name ?? track.Language ?? "Audio") + (track.IsDefault ? " · original" : "") + " · " + (index + 1))).ToArray(),
+            SelectableSubtitleTracks(item.Subtitles).Select(track => new BrowserSubtitleChoice(
+                Vesper.MediaResolver.Utilities.TextUtil.NormalizeLang(track.Language),
+                string.IsNullOrWhiteSpace(track.Name) ? track.Language : track.Name,
+                track.IsAutoGenerated, track.Format.ToLowerInvariant(), IsEmbeddableSubtitle(track))).ToArray(),
+            item.HasMoreUnverifiedFormats ? true : null, speculative ? true : null), BrowserReplyJson.Default.BrowserMediaOptionsData));
     }
-
     // A receipt query is read-only, even if the original session is still live.
     private BridgeResponse AcceptedMediaSelection(string requestId)
     {
@@ -425,8 +503,9 @@ internal sealed partial class BrowserBridgeHandler
         ChoiceRecipe? how = null;
         lock (_mediaSessionsLock)
         {
+            PruneMediaSessions(SessionClock.GetUtcNow());
             if (request.MediaSession is Guid id && request.FormatChoice is int index
-                && _mediaSessions.TryGetValue(id, out var session) && session.Expires > DateTimeOffset.UtcNow
+                && _mediaSessions.TryGetValue(id, out var session) && session.Expires > SessionClock.GetUtcNow()
                 && index >= 0 && index < session.Choices.Length)
             {
                 job = session.Choices[index];
@@ -489,8 +568,8 @@ internal sealed partial class BrowserBridgeHandler
         try
         {
             if (job.Kind == JobKind.Dash)
-                return System.Text.Json.JsonSerializer.Deserialize<DashDownloadPlan>(json) is not { } dash || DashBlocked(dash);
-            var merge = System.Text.Json.JsonSerializer.Deserialize<MediaMergePlan>(json);
+                return System.Text.Json.JsonSerializer.Deserialize(json, MediaPlanJson.Default.DashDownloadPlan) is not { } dash || DashBlocked(dash);
+            var merge = System.Text.Json.JsonSerializer.Deserialize(json, MediaPlanJson.Default.MediaMergePlan);
             return merge is null || merge.Tracks.Any(track => Blocked(track.Url) || Blocked(track.Source?.PlaylistUrl)
                 || track.Source?.Dash is { } nested && DashBlocked(nested)) || merge.Subtitles.Any(track => Blocked(track.Url));
         }

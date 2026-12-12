@@ -14,7 +14,7 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <ProjectReference Include="..\Vesper.Engine\Vesper.Engine.csproj" />
+    <ProjectReference Include="..\Vesper.Protocol\Vesper.Protocol.csproj" />
     <Compile Include="..\Shared\BuildInfo.cs" Link="BuildInfo.cs" />
     <InternalsVisibleTo Include="Vesper.Tests" />
   </ItemGroup>

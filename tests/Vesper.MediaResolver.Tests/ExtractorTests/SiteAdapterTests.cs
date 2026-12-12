@@ -6,6 +6,7 @@ using Vesper.MediaResolver.Models;
 using Vesper.MediaResolver.Playlists;
 using Vesper.MediaResolver.Tests.TestSupport;
 using Xunit;
+using Xunit.Abstractions;
 
 namespace Vesper.MediaResolver.Tests.ExtractorTests;
 
@@ -13,7 +14,7 @@ namespace Vesper.MediaResolver.Tests.ExtractorTests;
 /// Offline regression tests against synthetic fixtures (see Fixtures/FIXTURES.md). They prove parsing and typed behaviour,
 /// not that the live site still serves this shape.
 /// </summary>
-public class SiteAdapterTests
+public class SiteAdapterTests(ITestOutputHelper output)
 {
     private const string HlsMime = "application/vnd.apple.mpegurl";
     private const string DashMime = "application/dash+xml";
@@ -85,6 +86,7 @@ public class SiteAdapterTests
                 {
                     if_not_gated_logged_out = new
                     {
+                        shortcode = "FixtureCode",
                         caption = new { text = "Two clips" },
                         owner = new { username = "fixture_creator" },
                         carousel_media = slides
@@ -451,6 +453,46 @@ public class SiteAdapterTests
         // Only the requested clip is touched: one probe and one bounded read of its start.
         Assert.Single(h.Requests.Where(request => request.Url.Host == "scontent.cdninstagram.com")
             .Select(request => request.Url.AbsoluteUri).Distinct());
+    }
+
+    [Theory]
+    [InlineData("1", false, "clip-one")]
+    [InlineData("2", false, null)]
+    [InlineData("3", false, "clip-two")]
+    [InlineData("3", true, null)]
+    [InlineData("4", false, null)]
+    [InlineData("0", false, null)]
+    [InlineData("01", false, null)]
+    [InlineData("abc", false, null)]
+    [InlineData("1,3", false, null)]
+    public async Task Instagram_ExplicitSlideNeverSubstitutesAnotherVideo(string index, bool unavailable, string? expected)
+    {
+        const string first = "https://scontent.cdninstagram.com/clip-one.mp4?token=short";
+        const string second = "https://scontent.cdninstagram.com/clip-two.mp4?token=short";
+        string page = InstagramPage + "?img_index=" + Uri.EscapeDataString(index);
+        var h = new FakeHttpHandler()
+            .Add(page, InstagramCarouselPage(first, second) + "<video src=\"" + first + "\"></video>")
+            .AddMedia(first, "video/mp4", 7200);
+        if (unavailable) h.Add(second, "", status: 404);
+        else h.AddMedia(second, "video/mp4", 7200);
+        var result = await Resolve(h, page, CollectionIntent.ItemOnly);
+        Assert.Equal(expected is not null, result.IsSuccess);
+        if (expected is not null) Assert.Equal(expected, result.Item!.MediaId);
+        if (index != "1") Assert.Equal(0, h.Count(first));
+        if (index != "3") Assert.Equal(0, h.Count(second));
+    }
+
+    [Fact]
+    public async Task Instagram_ExplicitCollectionStillReviewsAllSlides()
+    {
+        const string first = "https://scontent.cdninstagram.com/clip-one.mp4?token=short";
+        const string second = "https://scontent.cdninstagram.com/clip-two.mp4?token=short";
+        string page = InstagramPage + "?img_index=3";
+        var h = new FakeHttpHandler().Add(page, InstagramCarouselPage(first, second))
+            .AddMedia(first).AddMedia(second);
+        var result = await Resolve(h, page, CollectionIntent.CollectionOnly);
+        Assert.True(result.IsSuccess, result.Error?.Diagnostic);
+        Assert.Equal(["clip-one", "clip-two"], result.Collection!.Entries.Select(x => x.MediaId).ToArray());
     }
 
     // ---------------------------------------------------------------------------------------------- Vimeo
@@ -1190,6 +1232,7 @@ public class SiteAdapterTests
         Assert.Equal(CollectionKind.DynamicMix, item.Related!.Kind);
         Assert.True(item.Related.IsDynamic);
         Assert.Equal("RDEK3tCffac5k", item.Related.Id);
+        Assert.Contains("start_radio=1", item.Related.Url.Query);
 
         Assert.Equal(5, item.Representations.Count);                        // ciphered and n-challenge formats omitted, not faked
         Assert.DoesNotContain(item.Representations, r => r.Id is "yt-299" or "yt-136");
@@ -1225,7 +1268,7 @@ public class SiteAdapterTests
             ]}}}}}
             """;
         var h = new FakeHttpHandler()
-            .AddFile("https://www.youtube.com/watch?v=EK3tCffac5k&list=RDEK3tCffac5k", "youtube_mix.html", "text/html")
+            .AddFile("https://www.youtube.com/watch?v=EK3tCffac5k&list=RDEK3tCffac5k&start_radio=1", "youtube_mix.html", "text/html")
             .Add("https://www.youtube.com/youtubei/v1/next?prettyPrint=false", next, "application/json");
         var res = await Resolve(h, MixUrl, CollectionIntent.CollectionOnly);
 
@@ -1255,11 +1298,35 @@ public class SiteAdapterTests
         Assert.Contains(res.Warnings, w => w.Code == MediaErrorCode.PlaylistPartiallyResolved);
     }
 
+    [Theory]
+    [InlineData("RDwrong123", false)]
+    [InlineData("RDEK3tCffac5k", true)]
+    public async Task YouTube_MixRejectsWrongPanelAndIgnoresUnrelatedPlaylist(string declared, bool success)
+    {
+        const string watch = "https://www.youtube.com/watch?v=EK3tCffac5k&list=RDEK3tCffac5k&start_radio=1";
+        string html = """
+            <script>var ytInitialData = {"contents":{"twoColumnWatchNextResults":{"playlist":{"playlist":{
+            "title":"Exact Mix","playlistId":"DECLARED","contents":[
+            {"playlistPanelVideoRenderer":{"videoId":"EK3tCffac5k"}},
+            {"lockupViewModel":{"contentId":"CCCCCCCCCCC","contentType":"LOCKUP_CONTENT_TYPE_VIDEO"}},
+            {"playlistPanelVideoRenderer":{"videoId":"DDDDDDDDDDD"}}
+            ]}}}},"unrelated":{"playlist":{"title":"Wrong","contents":[{"playlistPanelVideoRenderer":{"videoId":"AAAAAAAAAAA"}}]}}};</script>
+            """.Replace("DECLARED", declared, StringComparison.Ordinal);
+        var h = new FakeHttpHandler().Add(watch, html);
+        var result = await Resolve(h, MixUrl, CollectionIntent.CollectionOnly);
+        Assert.Equal(success, result.IsSuccess);
+        if (success)
+        {
+            Assert.Equal("Exact Mix", result.Collection!.Title);
+            Assert.Equal(["EK3tCffac5k","CCCCCCCCCCC","DDDDDDDDDDD"], result.Collection.Entries.Select(e => e.MediaId));
+        }
+    }
+
     [Fact]
     public async Task YouTube_MixContinuationFailureKeepsTheWatchPageSnapshot()
     {
         var h = new FakeHttpHandler()
-            .AddFile("https://www.youtube.com/watch?v=EK3tCffac5k&list=RDEK3tCffac5k", "youtube_mix.html", "text/html");
+            .AddFile("https://www.youtube.com/watch?v=EK3tCffac5k&list=RDEK3tCffac5k&start_radio=1", "youtube_mix.html", "text/html");
         var res = await Resolve(h, MixUrl, CollectionIntent.CollectionOnly);
 
         Assert.Equal(DiscoveryStatus.Partial, res.Status);
@@ -1278,7 +1345,7 @@ public class SiteAdapterTests
             ]}}}}}
             """;
         var h = new FakeHttpHandler()
-            .AddFile("https://www.youtube.com/watch?v=EK3tCffac5k&list=RDEK3tCffac5k", "youtube_mix.html", "text/html")
+            .AddFile("https://www.youtube.com/watch?v=EK3tCffac5k&list=RDEK3tCffac5k&start_radio=1", "youtube_mix.html", "text/html")
             .Add("https://www.youtube.com/youtubei/v1/next?prettyPrint=false", next, "application/json");
         using var resolver = new DefaultMediaResolver(new ResolverOptions { MaxCollectionPages = 1 }, h);
         var res = await resolver.ResolveAsync(new()
@@ -1293,7 +1360,7 @@ public class SiteAdapterTests
     }
 
     [Fact]
-    public async Task YouTube_Playlist_DedupesAndAdmitsItIsOnlyTheFirstPage()
+    public async Task YouTube_Playlist_PreservesOccurrencesAndAdmitsItIsOnlyTheFirstPage()
     {
         var h = new FakeHttpHandler().AddFile("https://www.youtube.com/playlist?list=PLabc123", "youtube_playlist.html", "text/html");
         var res = await Resolve(h, "https://www.youtube.com/playlist?list=PLabc123");
@@ -1301,7 +1368,7 @@ public class SiteAdapterTests
         Assert.Equal(DiscoveryStatus.Partial, res.Status);
         var c = res.Collection!;
         Assert.Equal("Fixture Playlist", c.Title);
-        Assert.Equal(2, c.Entries.Count);                                    // duplicate AAAAAAAAAAA removed
+        Assert.Equal(["AAAAAAAAAAA", "BBBBBBBBBBB", "AAAAAAAAAAA"], c.Entries.Select(e => e.MediaId));
         Assert.False(c.IsComplete);
         Assert.Null(c.NextPageToken);
         Assert.Equal(CollectionKind.Playlist, c.Kind);
@@ -1326,6 +1393,7 @@ public class SiteAdapterTests
     public void YouTube_MixDetection()
     {
         Assert.True(YouTubeAdapter.Parse(new Uri(MixUrl))!.IsDynamicMix);
+        Assert.True(YouTubeAdapter.Parse(new Uri("https://www.youtube.com/watch?v=EK3tCffac5k&list=PLabc123&start_radio=1"))!.IsDynamicMix);
         Assert.True(YouTubeAdapter.Parse(new Uri("https://www.youtube.com/watch?v=EK3tCffac5k&list=RDMM"))!.IsDynamicMix);
         Assert.False(YouTubeAdapter.Parse(new Uri("https://www.youtube.com/watch?v=EK3tCffac5k&list=PLabc123"))!.IsDynamicMix);
         Assert.False(YouTubeAdapter.Parse(new Uri("https://www.youtube.com/playlist?list=RDCLAK5uy_abc"))!.IsDynamicMix);
@@ -1660,6 +1728,96 @@ public class SiteAdapterTests
         Assert.False(result.IsSuccess);
         Assert.Equal(MediaErrorCode.NoDownloadableMedia, result.Error!.Code);
         Assert.Contains("no MP4 signature", result.Error.Diagnostic);
+    }
+
+    private sealed class PlaybackObserver(Action<DiscoveryProgress> report) : IProgress<DiscoveryProgress>
+    {
+        public void Report(DiscoveryProgress value) => report(value);
+    }
+
+    [Fact]
+    public async Task TikTok_PlaybackFirstMovesVerifiedProgressAheadOfSlowAlternativesWithoutDroppingFormats()
+    {
+        const string play = "https://v16.tiktokcdn.com/fixture-play.mp4";
+        string[] alternatives = Enumerable.Range(0, 3).Select(i => $"https://v16.tiktokcdn.com/quality-{i}.mp4").ToArray();
+        string qualities = string.Join(",", alternatives.Select((url, i) =>
+            $"{{\"GearName\":\"q{i}\",\"CodecType\":\"h264\",\"PlayAddr\":{{\"Width\":{640 + 160 * i},\"Height\":{360 + 90 * i},\"UrlList\":[\"{url}\"]}}}}"));
+        string page = TikTokState("{\"duration\":9,\"playAddr\":\"" + play + "\",\"bitrateInfo\":[" + qualities + "]}");
+        async Task<(MediaDiscoveryResult Result, int FirstRequestCount, double FirstMs, int Total)> Run(bool early)
+        {
+            var h = new FakeHttpHandler { DelayFor = url => url.AbsolutePath.Contains("quality-") ? TimeSpan.FromMilliseconds(180) : TimeSpan.Zero };
+            h.Add(TikTokUrl, page).AddMedia(play);
+            foreach (string url in alternatives) h.AddMedia(url);
+            using var resolver = T.Resolver(h);
+            var clock = System.Diagnostics.Stopwatch.StartNew();
+            int firstCount = -1;
+            double firstMs = -1;
+            var res = await resolver.ResolveAsync(new MediaDiscoveryRequest
+            {
+                Url = new(TikTokUrl), Options = new DiscoveryOptions { PreferPlaybackFirst = early },
+                Progress = new PlaybackObserver(p =>
+                {
+                    if (p.RepresentationCount > 0 && firstCount < 0)
+                    {
+                        firstCount = h.Requests.Count;
+                        firstMs = clock.Elapsed.TotalMilliseconds;
+                    }
+                })
+            }, CancellationToken.None);
+            Assert.True(res.IsSuccess, res.Error?.Diagnostic);
+            Assert.Equal(early ? play : alternatives[0], h.Requests.First(r => r.Url.Host.EndsWith("tiktokcdn.com")).Url.AbsoluteUri);
+            Assert.Equal(1, h.Count(play));
+            return (res, firstCount, firstMs, h.Requests.Count);
+        }
+        var baseline = await Run(false);
+        var candidate = await Run(true);
+        Assert.Equal(baseline.Result.Item!.Representations.Select(r => r.Url.AbsoluteUri).Order(),
+            candidate.Result.Item!.Representations.Select(r => r.Url.AbsoluteUri).Order());
+        Assert.Equal(baseline.Total, candidate.Total);
+        Assert.Equal(2, baseline.FirstRequestCount);
+        Assert.Equal(2, candidate.FirstRequestCount);
+        output.WriteLine($"First representation: baseline {baseline.FirstMs:F2} ms, candidate {candidate.FirstMs:F2} ms; {candidate.Total} requests each.");
+    }
+
+    [Fact]
+    public async Task TikTok_EarlyPlaybackTimeoutLeavesOtherQualitiesAndAllowsBoundedRetry()
+    {
+        const string play = "https://v16.tiktokcdn.com/slow.mp4";
+        const string alternate = "https://v16.tiktokcdn.com/other.mp4";
+        string page = TikTokState("{\"duration\":9,\"playAddr\":\"" + play +
+            "\",\"bitrateInfo\":[{\"PlayAddr\":{\"UrlList\":[\"" + alternate + "\"]}}]}");
+        var h = new FakeHttpHandler().Add(TikTokUrl, page).AddMedia(play).AddMedia(alternate);
+        h.DelayFor = uri => uri.AbsoluteUri == play && h.Count(play) == 1
+            ? TimeSpan.FromSeconds(5) : TimeSpan.Zero;
+        using var resolver = T.Resolver(h);
+        var result = await resolver.ResolveAsync(new MediaDiscoveryRequest
+        {
+            Url = new(TikTokUrl), Options = new DiscoveryOptions { PreferPlaybackFirst = true }
+        }, CancellationToken.None);
+        Assert.True(result.IsSuccess, result.Error?.Diagnostic);
+        Assert.Equal(new[] { play, alternate }.Order(), result.Item!.Representations.Select(r => r.Url.AbsoluteUri).Order());
+        Assert.Equal(2, h.Count(play));
+        Assert.Equal(1, h.Count(alternate));
+        Assert.Equal(4, h.Requests.Count);
+    }
+
+    [Fact]
+    public async Task TikTok_PlaybackFirstKeepsMatchingQualityMetadataAndAvoidsDuplicateProbe()
+    {
+        const string play = "https://v16.tiktokcdn.com/matched.mp4";
+        string page = TikTokState("{\"duration\":9,\"playAddr\":\"" + play +
+            "\",\"bitrateInfo\":[{\"GearName\":\"hd\",\"CodecType\":\"h265_hvc1\",\"PlayAddr\":{\"Width\":1080,\"Height\":1920,\"UrlList\":[\"" + play + "\"]}}]}");
+        var h = new FakeHttpHandler().Add(TikTokUrl, page).AddMedia(play);
+        using var resolver = T.Resolver(h);
+        var result = await resolver.ResolveAsync(new MediaDiscoveryRequest
+        {
+            Url = new(TikTokUrl), Options = new DiscoveryOptions { PreferPlaybackFirst = true }
+        }, CancellationToken.None);
+        Assert.True(result.IsSuccess, result.Error?.Diagnostic);
+        var rep = Assert.Single(result.Item!.Representations);
+        Assert.Equal("h265", rep.VideoCodec);
+        Assert.Equal(1920, rep.Height);
+        Assert.Equal(1, h.Count(play));
     }
 
     [Fact]

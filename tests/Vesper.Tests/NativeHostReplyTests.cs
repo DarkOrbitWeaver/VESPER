@@ -12,6 +12,124 @@ namespace Vesper.Tests;
 public sealed class NativeHostReplyTests
 {
     [Fact]
+    public async Task Continuous_connection_wait_accepts_late_listener_without_resending()
+    {
+        string pipe = "vesper-host-late-" + Guid.NewGuid().ToString("N");
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        string message = JsonSerializer.Serialize(new { v = 2, id = NewId(), type = "hello" });
+        Task<string?> pending = Vesper.NativeHost.Program.TryRequestAsync(pipe, message,
+            deadline.Token, false, TimeSpan.FromSeconds(5));
+        // Exceed the original short probe window. There must still be one
+        // outstanding connection attempt, not an already failed request.
+        await Task.Delay(750, deadline.Token);
+        Assert.False(pending.IsCompleted);
+        await using var server = new NamedPipeServerStream(pipe, PipeDirection.InOut, 1,
+            PipeTransmissionMode.Byte, PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+        await server.WaitForConnectionAsync(deadline.Token);
+        Assert.Equal(message, await BridgeProtocol.ReadFrameAsync(server, deadline.Token));
+        await BridgeProtocol.WriteFrameAsync(server, "{\"ok\":true}", deadline.Token);
+        Assert.Equal("{\"ok\":true}", await pending);
+    }
+
+    [Fact]
+    public async Task Continuous_connection_wait_respects_cancellation_and_timeout()
+    {
+        string pipe = "vesper-host-missing-" + Guid.NewGuid().ToString("N");
+        using var cancel = new CancellationTokenSource(TimeSpan.FromMilliseconds(150));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            Vesper.NativeHost.Program.TryConnectAsync(pipe, TimeSpan.FromSeconds(5), cancel.Token));
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        Assert.Null(await Vesper.NativeHost.Program.TryConnectAsync(pipe, TimeSpan.FromMilliseconds(150), deadline.Token));
+    }
+
+    [Fact]
+    public void MissingMutexIsDistinctFromLiveOrAmbiguousWindowsObject()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        string name = @"Local\vesper-qa-" + Guid.NewGuid().ToString("N");
+        Assert.True(Vesper.NativeHost.Program.DesktopDefinitelyAbsent(name));
+        using (var mutex = new Mutex(false, name))
+            Assert.False(Vesper.NativeHost.Program.DesktopDefinitelyAbsent(name));
+        Assert.True(Vesper.NativeHost.Program.DesktopDefinitelyAbsent(name));
+        using var other = new EventWaitHandle(false, EventResetMode.AutoReset, name);
+        Assert.False(Vesper.NativeHost.Program.DesktopDefinitelyAbsent(name));
+    }
+
+    [Fact]
+    public async Task FastColdConnectionUsesRealPipeAndAvoidsUnnecessaryPrelaunchWait()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        async Task<double> Trial(bool fast)
+        {
+            string suffix = Guid.NewGuid().ToString("N");
+            string pipe = "vesper-qa-" + suffix;
+            string mutex = @"Local\vesper-qa-" + suffix;
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+            NamedPipeServerStream? server = null;
+            int launches = 0;
+            var clock = Stopwatch.StartNew();
+            double launchMs = -1;
+            try
+            {
+                using var client = await Vesper.NativeHost.Program.ConnectOrLaunchAsync(pipe, mutex, true, () =>
+                {
+                    launches++;
+                    launchMs = clock.Elapsed.TotalMilliseconds;
+                    server = new NamedPipeServerStream(pipe, PipeDirection.InOut, 1, PipeTransmissionMode.Byte,
+                        PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+                    return true;
+                }, deadline.Token, fast);
+                Assert.NotNull(client);
+                Assert.Equal(1, launches);
+                Assert.NotNull(server);
+                await server.WaitForConnectionAsync(deadline.Token);
+                var read = BridgeProtocol.ReadFrameAsync(server, deadline.Token);
+                await BridgeProtocol.WriteFrameAsync(client, "exact request", deadline.Token);
+                Assert.Equal("exact request", await read);
+                return launchMs;
+            }
+            finally { server?.Dispose(); }
+        }
+        var baseline = new List<double>();
+        var candidate = new List<double>();
+        for (int i = 0; i < 5; i++)
+        {
+            if (i % 2 == 0) { baseline.Add(await Trial(false)); candidate.Add(await Trial(true)); }
+            else { candidate.Add(await Trial(true)); baseline.Add(await Trial(false)); }
+        }
+        baseline.Sort();
+        candidate.Sort();
+        Assert.True(baseline[2] - candidate[2] >= 250,
+            $"Cold prelaunch p50: {baseline[2]:F2} ms vs {candidate[2]:F2} ms.");
+        Console.WriteLine($"Cold prelaunch p50: {baseline[2]:F2} ms vs {candidate[2]:F2} ms.");
+    }
+
+    [Fact]
+    public async Task FastConnectionWaitsForStartingInstanceAndNeverLaunchesForPassiveQuery()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        string suffix = Guid.NewGuid().ToString("N");
+        string pipe = "vesper-qa-" + suffix;
+        string name = @"Local\vesper-qa-" + suffix;
+        using var mutex = new Mutex(false, name);
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+        int launches = 0;
+        bool Launch() { launches++; return false; }
+        var pending = Vesper.NativeHost.Program.ConnectOrLaunchAsync(pipe, name, true, Launch, deadline.Token, true);
+        await Task.Delay(650, deadline.Token);
+        Assert.False(pending.IsCompleted);
+        await using var server = new NamedPipeServerStream(pipe, PipeDirection.InOut, 1, PipeTransmissionMode.Byte,
+            PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+        await using var client = await pending;
+        Assert.NotNull(client);
+        await server.WaitForConnectionAsync(deadline.Token);
+        Assert.Equal(0, launches);
+        string missing = pipe + "-passive";
+        Assert.Null(await Vesper.NativeHost.Program.ConnectOrLaunchAsync(missing, name + "-passive", false, Launch, deadline.Token, true));
+        Assert.Equal(0, launches);
+    }
+
+    [Fact]
     public void Every_relay_failure_maps_to_one_typed_reply()
     {
         var privileges = BridgeFailure.FromException("request-0001", new UnauthorizedAccessException());

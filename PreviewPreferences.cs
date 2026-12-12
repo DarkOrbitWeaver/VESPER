@@ -14,7 +14,7 @@ internal static class PreviewPreferences
         try
         {
             if (File.Exists(FileName))
-                return JsonSerializer.Deserialize<VesperPreferences>(File.ReadAllText(FileName)) ?? new VesperPreferences();
+                return JsonSerializer.Deserialize(File.ReadAllText(FileName), SettingsJson.Default.VesperPreferences) ?? new VesperPreferences();
         }
         catch (Exception) { /* Corrupt/old preview preferences are safe to ignore. */ }
         return new VesperPreferences();
@@ -26,7 +26,7 @@ internal static class PreviewPreferences
         {
             string path = FileName;
             Directory.CreateDirectory(Path.GetDirectoryName(path)!);
-            File.WriteAllText(path, JsonSerializer.Serialize(preferences));
+            File.WriteAllText(path, JsonSerializer.Serialize(preferences, SettingsJson.Default.VesperPreferences));
         }
         catch (Exception) { /* Nonessential to UI preview; the session still retains changes. */ }
     }

@@ -11,6 +11,7 @@ internal sealed class SegmentBufferLimiter
     private readonly LinkedList<Waiter> _waiters = [];
     private int _activeSlots;
     private long _activeBytes;
+    private long _peakBytes;
 
     internal SegmentBufferLimiter(int maxSlots = MaxRetainedSegments, long maxBytes = 256L * 1024 * 1024)
     {
@@ -21,6 +22,7 @@ internal sealed class SegmentBufferLimiter
     }
 
     internal long ActiveBytes { get { lock (_gate) return _activeBytes; } }
+    internal long PeakBytes { get { lock (_gate) return _peakBytes; } }
     internal int ActiveSlots { get { lock (_gate) return _activeSlots; } }
     internal (int Slots, long Bytes) Usage { get { lock (_gate) return (_activeSlots, _activeBytes); } }
 
@@ -63,6 +65,7 @@ internal sealed class SegmentBufferLimiter
             {
                 _activeSlots++;
                 _activeBytes += bytes;
+                _peakBytes = Math.Max(_peakBytes, _activeBytes);
                 return ValueTask.FromResult(new SegmentBufferLease(this, bytes));
             }
             waiter = new Waiter(bytes, ct);
@@ -88,7 +91,7 @@ internal sealed class SegmentBufferLimiter
 
     private void Cancel(Waiter waiter)
     {
-        List<Waiter> granted;
+        List<Waiter>? granted;
         lock (_gate)
         {
             if (waiter.Node is null) return;
@@ -102,7 +105,7 @@ internal sealed class SegmentBufferLimiter
 
     internal void Release(SegmentBufferLease lease)
     {
-        List<Waiter> granted;
+        List<Waiter>? granted;
         lock (_gate)
         {
             if (!lease.Detach(this, out long bytes)) return;
@@ -115,7 +118,7 @@ internal sealed class SegmentBufferLimiter
 
     internal void Resize(SegmentBufferLease lease, long bytes)
     {
-        List<Waiter> granted;
+        List<Waiter>? granted;
         lock (_gate)
         {
             if (!lease.TryGetBytes(this, out long current)) throw new ObjectDisposedException(nameof(SegmentBufferLease));
@@ -127,9 +130,10 @@ internal sealed class SegmentBufferLimiter
         Complete(granted);
     }
 
-    private List<Waiter> GrantWaitersLocked()
+    private List<Waiter>? GrantWaitersLocked()
     {
-        List<Waiter> granted = [];
+        // Most releases and resizes have no waiting transfers.
+        List<Waiter>? granted = null;
         while (_waiters.First is { } node)
         {
             Waiter waiter = node.Value;
@@ -138,7 +142,7 @@ internal sealed class SegmentBufferLimiter
                 _waiters.RemoveFirst();
                 waiter.Node = null;
                 waiter.Cancelled = true;
-                granted.Add(waiter);
+                (granted ??= []).Add(waiter);
                 continue;
             }
             if (!CanGrant(waiter.Bytes)) break;
@@ -146,13 +150,15 @@ internal sealed class SegmentBufferLimiter
             waiter.Node = null;
             _activeSlots++;
             _activeBytes += waiter.Bytes;
-            granted.Add(waiter);
+            _peakBytes = Math.Max(_peakBytes, _activeBytes);
+            (granted ??= []).Add(waiter);
         }
         return granted;
     }
 
-    private void Complete(List<Waiter> waiters)
+    private void Complete(List<Waiter>? waiters)
     {
+        if (waiters is null) return;
         foreach (Waiter waiter in waiters)
         {
             if (waiter.Cancelled) waiter.Completion.TrySetCanceled(waiter.CancellationToken);

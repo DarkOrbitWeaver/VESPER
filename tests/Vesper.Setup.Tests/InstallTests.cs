@@ -13,6 +13,19 @@ public sealed class InstallTests : IDisposable
     private readonly Registration _registration = new();
     private InstallPaths Paths => new(Path.Combine(_root, "Programs"), Path.Combine(_root, "VESPER"), Path.Combine(_root, "StartMenu"));
 
+    [Fact]
+    public void TypedRegistrySnapshotsPreserveTheHistoricalJsonFormat()
+    {
+        object[] values = ["quoted \"text\" é", new[] { "a", "", "é" }, int.MinValue, long.MaxValue, new byte[] { 0, 1, 255 }];
+        foreach (object value in values)
+        {
+            JsonElement expected = JsonSerializer.SerializeToElement(value, value.GetType());
+            JsonElement actual = WindowsInstallRegistration.SerializeRegistryValue(value);
+            Assert.Equal(expected.GetRawText(), actual.GetRawText());
+        }
+        Assert.Throws<InvalidDataException>(() => WindowsInstallRegistration.SerializeRegistryValue(new object()));
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

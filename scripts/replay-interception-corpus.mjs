@@ -60,7 +60,7 @@ function permissive(path, hooks) {
   });
 }
 
-function loadExtension(item, native, fault, rangeResumable) {
+function loadExtension(item, native, fault, rangeResumable, clock) {
   const listeners = { created: [], changed: [], headers: [], redirect: [], alarm: [] };
   const on = list => ({ addListener: listener => list.push(listener) });
   const actions = [], cancellations = [];
@@ -94,7 +94,7 @@ function loadExtension(item, native, fault, rangeResumable) {
     'chrome.downloads.erase': async () => { actions.push('erase'); }
   });
   const context = { chrome, URL, URLSearchParams, TextEncoder, TextDecoder, Uint8Array, crypto: webcrypto, structuredClone,
-    navigator: { userAgent: 'Mozilla/5.0 (replay) Chrome/140.0.0.0' }, setTimeout, clearTimeout, setInterval, clearInterval, console };
+    Date: clock?.Date || Date, navigator: { userAgent: 'Mozilla/5.0 (replay) Chrome/140.0.0.0' }, setTimeout, clearTimeout, setInterval, clearInterval, console };
   vm.createContext(context);
   context.self = context;
   context.importScripts = (...files) => {
@@ -110,24 +110,29 @@ function loadExtension(item, native, fault, rangeResumable) {
 }
 
 // The desktop app, modeled: one real request, judged by the rule in JobRunner.CheckBrowserResponse.
-function nativeModel(item, scenario, length, counters, fault) {
+function nativeModel(item, scenario, length, counters, fault, clock) {
   let transferId = null, state = 'failed', accepted = false;
   const request = async message => {
     if (message.type === 'hello' || message.type === 'capture-preflight') {
-      if (message.type === 'capture-preflight' && scenario.helper === 'cold') {
-        // A helper that has to wake up answers late, and Chrome keeps receiving while it does.
-        await sleep(400);
-        if (!item.paused && item.state === 'in_progress')
-          item.bytesReceived = Math.max(item.bytesReceived, Math.floor(length * scenario.duringProof));
-      }
+
       return { ok: true, data: { ready: true, siteRules: { neverCaptureHosts: [] }, proofs: ['etag', 'last-modified'] } };
     }
     if (message.type === 'browser-capture' || message.type === 'browser-submit') {
       counters.secondRequests++;
       const proof = message.browserProof || {};
       const answer = await headers(message.items[0].url, { cookie: message.items[0].cookie });
-      // Chrome keeps receiving while VESPER proves the file, unless the extension parked it first.
-      if (!item.paused && item.state === 'in_progress') item.bytesReceived = Math.max(item.bytesReceived, Math.floor(length * scenario.duringProof));
+      // Charge the actual browser-capture request, not the unused preflight.
+      // The fixed corpus keeps its original progress snapshots. The timing
+      // fixtures derive received bytes from elapsed virtual transfer time.
+      if (clock) {
+        const elapsed = scenario.stageMs;
+        clock.advance(elapsed);
+        if (!item.paused && item.state === 'in_progress')
+          item.bytesReceived = Math.min(length, item.bytesReceived + Math.floor(scenario.bytesPerSecond * elapsed / 1000));
+      } else if (!item.paused && item.state === 'in_progress') {
+        item.bytesReceived = Math.max(item.bytesReceived, Math.floor(length * scenario.duringProof));
+      }
+      counters.bytesAtStage = item.bytesReceived;
       const refusal = { 401: 'auth', 403: 'forbidden', 404: 'expired', 410: 'expired' }[answer.status]
         || (![200, 206].includes(answer.status) ? 'unavailable' : null);
       const etag = answer.get('etag');
@@ -161,23 +166,31 @@ function nativeModel(item, scenario, length, counters, fault) {
 
 async function replay(base, testCase, scenario, sequence, fault) {
   const counters = { secondRequests: 0 };
+  let now = Date.now();
+  const clock = scenario.stageMs === undefined ? null : {
+    Date: class extends Date {
+      constructor(...args) { super(...(args.length ? args : [now])); }
+      static now() { return now; }
+    },
+    advance(ms) { now += ms; }
+  };
   const start = testCase.blob ? 'blob:' + base + '/' + webcrypto.randomUUID()
     : base + testCase.path + (testCase.uniqueToken ? `?token=${webcrypto.randomUUID()}` : '');
   const item = { id: 100 + sequence, url: start, finalUrl: start, state: 'in_progress', danger: 'safe', paused: false,
-    incognito: testCase.incognito === true, startTime: new Date().toISOString(), bytesReceived: 0,
+    incognito: testCase.incognito === true, startTime: new Date(now).toISOString(), bytesReceived: 0,
     totalBytes: 0, fileSize: 0, filename: 'C:\\Downloads\\fixture.bin', mime: 'application/octet-stream',
     referrer: base + '/', exists: true, canResume: false };
   const expected = { id: item.id, startTime: item.startTime };
   const transferCommands = [];
   let length = 0;
-  let native = nativeModel(item, scenario, length, counters, fault);
+  let native = nativeModel(item, scenario, length, counters, fault, clock);
   const dispatch = message => {
     if (message.type === 'browser-capture' || message.type === 'browser-submit') expected.transferId = message.id;
     if (message.type === 'browser-transfer') transferCommands.push(message.operation);
     return native(message);
   };
   dispatch.snapshot = () => native.snapshot();
-  const extension = loadExtension(item, dispatch, fault, testCase.chromeResumable === true);
+  const extension = loadExtension(item, dispatch, fault, testCase.chromeResumable === true, clock);
   await sleep(5);
 
   if (!testCase.blob) {
@@ -196,7 +209,7 @@ async function replay(base, testCase, scenario, sequence, fault) {
     await extension.headers({ requestId, url, method, type: 'main_frame', statusCode: answer.status,
       responseHeaders: answer.list, tabId: 1, frameId: 0, incognito: item.incognito });
   }
-  native = nativeModel(item, scenario, length, counters, fault);
+  native = nativeModel(item, scenario, length, counters, fault, clock);
   await sleep(scenario.helper === 'warm' ? 30 : 5);
   item.bytesReceived = Math.floor(length * scenario.atCreation);
   await extension.created({ ...item });
@@ -216,7 +229,7 @@ async function replay(base, testCase, scenario, sequence, fault) {
   return { case: testCase.id, scenario: scenario.id, ...(fault ? { fault } : {}), currentOwner, ...outcome,
     ...(fault ? { exercisedFault } : {}),
     diagnostic: diagnostic?.reason || (item.incognito ? 'private' : 'none'),
-    secondRequests: counters.secondRequests, chromePaused: item.paused, chromeState: item.state,
+    secondRequests: counters.secondRequests, bytesAtStage: counters.bytesAtStage, chromePaused: item.paused, chromeState: item.state,
     nativeState: receipt.state, nativeAccepted: receipt.accepted, journalPending, actions: [...extension.actions] };
 }
 
@@ -227,7 +240,7 @@ const eligible = (testCase, scenario) => testCase.eligible === true
 const fixture = createFixtureServer({ port: 0 });
 const base = await fixture.listen();
 const rows = [];
-const faultRows = [];
+const faultRows = [], timingRows = [];
 let sequence = 0;
 try {
   for (const scenario of corpus.scenarios)
@@ -239,6 +252,12 @@ try {
     }
   for (const fault of ['accept-reply-lost', 'cancel-noop'])
     faultRows.push(await replay(base, corpus.cases[0], corpus.scenarios[0], ++sequence, fault));
+  const timingCase = { ...corpus.cases[0], expectedVesper: ['stage-fast'] };
+  for (const [id, stageMs] of [['stage-fast', 100], ['stage-slow', 400]]) {
+    timingRows.push(await replay(base, timingCase, {
+      id, helper: 'warm', atCreation: 0, duringProof: 0, stageMs, bytesPerSecond: 2 * 1024 * 1024
+    }, ++sequence));
+  }
 } finally {
   await fixture.close();
 }
@@ -256,9 +275,10 @@ const summary = {
   unsafeCancels: count(row => row.unsafeCancel),
   unexpectedCurrentOutcomes: count(row => !row.matchesPolicy),
   faultChecks: faultRows.length, faultFailures: faultRows.filter(row => !row.matchesPolicy || !row.exercisedFault).length,
+  timingChecks: timingRows.length, timingFailures: timingRows.filter(row => !row.matchesPolicy || row.unsafeCancel || row.chromePaused || row.journalPending).length,
   secondRequestsOnIneligible: rows.filter(row => !row.eligible).reduce((sum, row) => sum + row.secondRequests, 0)
 };
-if (option('json')) writeFileSync(option('json'), JSON.stringify({ summary, rows, faultRows }, null, 2));
+if (option('json')) writeFileSync(option('json'), JSON.stringify({ summary, rows, faultRows, timingRows }, null, 2));
 
 const pad = (text, width) => String(text).padEnd(width);
 console.log(pad('case', 22) + corpus.scenarios.map(scenario => pad(scenario.id, 30)).join(''));
@@ -268,6 +288,6 @@ for (const testCase of corpus.cases)
     return pad(`${row.eligible ? 'E' : '-'} ${row.owner}${row.asDefined ? '' : ' (!)'}${row.matchesPolicy ? '' : ' [regression]'}`, 30);
   }).join(''));
 console.log('\nE = eligible under the research target, (!) = target unmet, [regression] = current outcome changed.');
-console.log(JSON.stringify(summary, null, 2));
-if (summary.unexpectedCurrentOutcomes || summary.faultFailures || (process.argv.includes('--require-target')
+console.log(JSON.stringify({summary, timingRows}, null, 2));
+if (summary.unexpectedCurrentOutcomes || summary.faultFailures || summary.timingFailures || (process.argv.includes('--require-target')
     && rows.some(row => !row.asDefined))) process.exitCode = 1;

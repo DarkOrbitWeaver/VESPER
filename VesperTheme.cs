@@ -55,7 +55,7 @@ internal static partial class UiKit
         string[] roots =
         [
             AppContext.BaseDirectory,
-#if !VESPER_SETUP
+#if !VESPER_SETUP && !VESPER_NATIVE_AOT
             Path.GetDirectoryName(typeof(UiKit).Assembly.Location) ?? AppContext.BaseDirectory,
 #endif
             Environment.CurrentDirectory

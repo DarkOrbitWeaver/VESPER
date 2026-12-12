@@ -3,7 +3,7 @@
   'use strict';
   const file = /\.(?:zip|7z|rar|tar|gz|xz|bz2|zst|tgz|msi|exe|msix|msixbundle|appx|apk|appimage|pkg|iso|dmg|deb|rpm|bin|whl|patch|diff)$/i;
   const archivePath = /(?:^|\/)(?:zip|tar\.gz|tarball|archive)(?:\/|$)/i;
-  const downloadLabel = /^(?:download(?:\s+(?:file|archive|attachment|document|report|video|audio|pdf|zip))?|télécharger(?:\s+le\s+fichier)?|descargar(?:\s+archivo)?|تنزيل(?:\s+الملف)?|تحميل(?:\s+الملف)?)$/iu;
+  const downloadLabel = /^(?:download(?:\s+(?:file|archive|attachment|document|report|video|audio|pdf|zip|now|installer|setup|exe|msi|apk|csv|iso|dmg|7z|rar))?|télécharger(?:\s+le\s+fichier)?|descargar(?:\s+archivo)?|تنزيل(?:\s+الملف)?|تحميل(?:\s+الملف)?)$/iu;
   const queryKeys = new Set(['id','file','filename','name','format','download','version','arch','platform','lang',
     'ref','tag','branch','commit','sha','rev','release','path']);
   const signedKey = /^(?:x-amz-(?:algorithm|credential|date|expires|signedheaders|signature|security-token)|x-goog-(?:algorithm|credential|date|expires|signedheaders|signature)|response-content-(?:disposition|type)|sv|sp|st|se|sr|spr|sig|rscd)$/i;
@@ -76,9 +76,21 @@
     if (!anchor || anchor.hasAttribute('ping') || anchor.hasAttribute('onclick')
         || anchor.hasAttribute('attributionsrc')) return null;
     const label = (anchor.getAttribute('aria-label') || anchor.textContent || '').trim().replace(/\s+/g, ' ');
-    const explicitIntent = label.length <= 80 && downloadLabel.test(label);
+    const explicitIntent = label.length <= 120 && (downloadLabel.test(label)
+      || /^download\s+(?:[\w .()+-]+)\.(?:zip|7z|rar|tar\.gz|exe|msi|apk|pdf|csv|iso|dmg|deb|rpm|bin)$/i.test(label));
     const url = candidate(anchor.href, page, anchor.getAttribute('download'), explicitIntent);
     return url && { anchor, url, explicitIntent };
   }
-  globalThis.VesperEarlyDownload = Object.freeze({candidate, clickCandidate, explicitName, signedDownload, concreteFile, referrer, probeEligible});
+  // Only these unambiguous default actions can be claimed before a site's
+  // bubbling listener suppresses propagation. Other clicks retain the late phase.
+  function strongDefaultClick(chosen, page) {
+    try {
+      const url = new URL(chosen.url), source = new URL(page);
+      if (url.origin === source.origin && chosen.anchor.hasAttribute('download')) return true;
+      return source.origin === 'https://github.com' && !url.search && !url.hash
+        && (url.origin === source.origin && /^\/[\w.-]+\/[\w.-]+\/archive\/.+\.(?:zip|tar\.gz)$/.test(url.pathname)
+          || url.origin === 'https://codeload.github.com' && /^\/[\w.-]+\/[\w.-]+\/(?:zip|tar\.gz)\/.+$/.test(url.pathname));
+    } catch { return false; }
+  }
+  globalThis.VesperEarlyDownload = Object.freeze({candidate, clickCandidate, strongDefaultClick, explicitName, signedDownload, concreteFile, referrer, probeEligible});
 })();

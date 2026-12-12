@@ -18,9 +18,11 @@ internal sealed partial class BrowserBridgeHandler(Form1 owner, DownloadEngine e
     {
         BridgeRequest? request = _developmentRequest?.Value;
         engine.RecordDevelopmentStep("resolver", decision.Phase, "observation",
-            new { decision, requestId = Guid.TryParse(request?.Id, out var id) ? id : (Guid?)null },
+            new ResolverDecisionTrace(decision, Guid.TryParse(request?.Id, out var id) ? id : (Guid?)null), ResolverDiagnosticJson.Default.ResolverDecisionTrace,
             request?.CaseId, request?.AttemptId);
     }
+    private readonly MediaReviewReceipts _mediaReviews = new();
+    internal Func<Uri, BrowserDiscoveryMessage, bool, MediaDiscoveryForm>? ReviewFactory { get; set; }
     private DefaultMediaResolver? _sharedResolver;
     private bool _resolverClosed;
     private DefaultMediaResolver SharedResolver
@@ -43,6 +45,7 @@ internal sealed partial class BrowserBridgeHandler(Form1 owner, DownloadEngine e
             _sharedResolver?.Dispose();
             _sharedResolver = null;
         }
+        DisposeMediaSessions();
     }
 
     public async Task<BridgeResponse> HandleAsync(BridgeRequest request, CancellationToken ct)
@@ -85,29 +88,36 @@ internal sealed partial class BrowserBridgeHandler(Form1 owner, DownloadEngine e
             {
                 VesperPreferences current = preferences();
                 return BridgeResponse.Success(request.Id, "VESPER is running.",
-                    data: new { app = "VESPER", handoff = current.BrowserAction.ToString().ToLowerInvariant(),
-                        siteRules = CurrentBrowserSiteRules(),
-                        proofs = BrowserTransferProof.AcceptedBases,
-                        managedDownloads = true,
-                        build = Vesper.Shared.BuildInfo.Version(typeof(BrowserBridgeHandler).Assembly) },
+                    data: BrowserReplyJson.Element(new BrowserHello("VESPER", current.BrowserAction.ToString().ToLowerInvariant(),
+                        CurrentBrowserSiteRules(), BrowserTransferProof.AcceptedBases, true,
+                        Vesper.Shared.BuildInfo.Version(typeof(BrowserBridgeHandler).Assembly)), BrowserReplyJson.Default.BrowserHello),
                     version: Vesper.Shared.BuildInfo.Number(typeof(BrowserBridgeHandler).Assembly));
             }
 
             case "capture-preflight":
                 return BridgeResponse.Success(request.Id, "VESPER is ready for a browser download.",
-                    data: new { ready = true, siteRules = CurrentBrowserSiteRules(), proofs = BrowserTransferProof.AcceptedBases });
+                    data: BrowserReplyJson.Element(new BrowserPreflight(true, CurrentBrowserSiteRules(), BrowserTransferProof.AcceptedBases), BrowserReplyJson.Default.BrowserPreflight));
 
             case "probe":
-                return BridgeResponse.Success(request.Id, data: await engine.ProbeMediaAsync(request.Url!, ct));
+                return BridgeResponse.Success(request.Id, data: BrowserReplyJson.Element(await engine.ProbeMediaAsync(request.Url!, ct), BrowserReplyJson.Default.MediaProbeResult));
 
             case "media-picker":
                 return await NativeMediaPickerAsync(request, ct);
+
+            case "media-review-open":
+                return await OpenMediaReviewAsync(request, ct);
+
+            case "media-review-status":
+                return _mediaReviews.Status(request.Id);
 
             case "media-options":
             case "media-source-options":
             case "media-range-options":
             case "media-group-options":
                 return await MediaOptionsAsync(request, ct);
+
+            case "media-session-promote":
+                return PromoteMediaSession(request);
 
             case "media-select":
                 return SelectBrowserMedia(request);
@@ -171,7 +181,7 @@ internal sealed partial class BrowserBridgeHandler(Form1 owner, DownloadEngine e
             await owner.ApplyBrowserActivityAsync(allowed, ct, reconcile: false);
             IReadOnlyList<string> neverCaptureHosts = SiteRule.Normalize(preferences().SiteRules)
                 .Where(rule => rule.NeverCapture).Select(rule => rule.Host).ToArray();
-            return BridgeResponse.Success(request.Id, data: new { managedDownloads = true, siteRules = new { neverCaptureHosts }, blocked });
+            return BridgeResponse.Success(request.Id, data: BrowserReplyJson.Element(new BrowserManagedConnect(true, new BrowserSiteRules(neverCaptureHosts), blocked), BrowserReplyJson.Default.BrowserManagedConnect));
         }
 
         return await WatchManagedBrowserActivityAsync(request.Id, allowed, blocked, ct);
@@ -206,6 +216,105 @@ internal sealed partial class BrowserBridgeHandler(Form1 owner, DownloadEngine e
     /// Browser and native Add Download share the same quality picker, resolver, format rules
     /// and engine. The browser may supply only validated media hints, never filenames or paths.
     /// </summary>
+    // The request owns only opening the review. After Shown the desktop owns
+    // consent, cancellation and submission; a disconnected browser cannot
+    // close the dialog or authorize a second submission.
+    private async Task<BridgeResponse> OpenMediaReviewAsync(BridgeRequest request, CancellationToken ct)
+    {
+        if (!Uri.TryCreate(request.Url, UriKind.Absolute, out Uri? page))
+            return BridgeResponse.Fail(request.Id, "invalid", "The media page address is invalid.");
+        var hints = MediaHints(request, page);
+        if (!_mediaReviews.TryBegin(request.Id, out var opened))
+            return opened;
+        try
+        {
+            owner.BeginInvoke(async () =>
+            {
+                BridgeResponse result = BridgeResponse.Fail(request.Id, "cancelled", "No media was added.");
+                try
+                {
+                    if (ct.IsCancellationRequested || !owner.CanRunStartupMaintenance)
+                    {
+                        result = BridgeResponse.Fail(request.Id, "review-unavailable", "Close the current desktop dialog and try again.");
+                        return;
+                    }
+                    owner.ShowFromTray();
+                    using var picker = ReviewFactory?.Invoke(page, hints, request.ReviewCollection)
+                        ?? new MediaDiscoveryForm(preferences(), page, hints, request.ReviewCollection);
+                    picker.Shown += (_, _) =>
+                    {
+                        _mediaReviews.Opened(request.Id);
+                        picker.Activate();
+                    };
+                    if (picker.ShowDialog(owner) != DialogResult.OK || !owner.CanRunStartupMaintenance) return;
+                    var jobs = picker.Selections.ToArray();
+                    bool queue = picker.QueueOnly;
+                    _mediaReviews.Preparing(request.Id);
+                    result = await Task.Run(() => SubmitReviewedMedia(request, jobs, queue));
+                    if (!owner.IsDisposed && !owner.Disposing)
+                    {
+                        int accepted = result.Results?.Count(x => x.Subtitle is not true && x.JobId is not null) ?? 0;
+                        int rejected = result.Results?.Count(x => x.JobId is null) ?? 0;
+                        if (!result.Ok || rejected > 0)
+                            VesperMessageBox.Show(owner, accepted > 0 ? $"{accepted} media item(s) added; {rejected} selection(s) could not be added."
+                                : result.Message, "Media review", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+                    }
+                }
+                catch (Exception ex)
+                {
+                    System.Diagnostics.Trace.WriteLine(ex.GetType().Name, "VESPER media review");
+                    result = BridgeResponse.Fail(request.Id, "review-failed", "The media review could not finish. Check VESPER before retrying.");
+                }
+                finally
+                {
+                    engine.RecordBridgeAcquisition(request, result);
+                    _mediaReviews.Finish(request.Id, result);
+                }
+            });
+            return await _mediaReviews.WaitForOpeningAsync(request.Id, ct);
+        }
+        catch (OperationCanceledException)
+        {
+            // The caller can reconcile the same request ID. Never close an
+            // already-open review or replay an uncertain submission.
+            return BridgeResponse.Fail(request.Id, "review-uncertain", "Check the desktop media review before retrying.");
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or ObjectDisposedException)
+        {
+            var failure = BridgeResponse.Fail(request.Id, "app-unavailable", "VESPER couldn't open its media chooser.");
+            _mediaReviews.Finish(request.Id, failure);
+            return failure;
+        }
+    }
+
+    private BridgeResponse SubmitReviewedMedia(BridgeRequest request, IReadOnlyList<MediaDownloadChoice> jobs, bool queue)
+    {
+        if (jobs.Count == 0) return BridgeResponse.Fail(request.Id, "cancelled", "No media was added.");
+        var results = new List<BridgeResult>();
+        bool primaryAccepted = false;
+        for (int index = 0; index < jobs.Count; index++)
+        {
+            var job = jobs[index];
+            if (job.IsSubtitle && !primaryAccepted)
+            {
+                results.Add(new BridgeResult(UrlPolicy.Redact(job.Url), "rejected", null, "The parent media was not accepted.", Subtitle: true));
+                continue;
+            }
+            BridgeResult result;
+            try { result = QueueMedia(job, queue, $"{request.Id}:{index}", request.CaseId, request.AttemptId); }
+            catch (Exception ex) when (ex is InvalidOperationException or IOException or ObjectDisposedException)
+            {
+                result = new BridgeResult(UrlPolicy.Redact(job.Url), "rejected", null,
+                    "VESPER could not submit this selection. Check existing downloads.", Subtitle: job.IsSubtitle ? true : null);
+            }
+            results.Add(result);
+            if (!job.IsSubtitle) primaryAccepted = result.JobId is not null;
+        }
+        return results.Any(x => x.Subtitle is not true && x.JobId is not null)
+            ? BridgeResponse.Success(request.Id, results: results)
+            : BridgeResponse.Fail(request.Id, "rejected", "No compatible media was accepted.") with { Results = results };
+    }
+
     private async Task<BridgeResponse> NativeMediaPickerAsync(BridgeRequest request, CancellationToken ct)
     {
         if (!Uri.TryCreate(request.Url, UriKind.Absolute, out Uri? page))
@@ -221,7 +330,7 @@ internal sealed partial class BrowserBridgeHandler(Form1 owner, DownloadEngine e
                 try
                 {
                     owner.ShowFromTray();
-                    using var picker = new MediaDiscoveryForm(preferences(), page, hints);
+                    using var picker = new MediaDiscoveryForm(preferences(), page, hints, request.ReviewCollection);
                     using var registration = ActivateReview(picker, ct);
                     DialogResult outcome = picker.ShowDialog(owner);
                     finished.TrySetResult(outcome == DialogResult.OK
@@ -234,20 +343,7 @@ internal sealed partial class BrowserBridgeHandler(Form1 owner, DownloadEngine e
                 }
             });
             (IReadOnlyList<MediaDownloadChoice> jobs, bool queue) = await finished.Task.WaitAsync(ct);
-            if (jobs.Count == 0) return BridgeResponse.Fail(request.Id, "cancelled", "No media was added.");
-            var results = new List<BridgeResult>();
-            bool primaryAccepted = false;
-            for (int index = 0; index < jobs.Count; index++)
-            {
-                var job = jobs[index];
-                if (job.IsSubtitle && !primaryAccepted) continue;
-                var result = QueueMedia(job, queue, $"{request.Id}:{index}", request.CaseId, request.AttemptId);
-                results.Add(result);
-                if (!job.IsSubtitle) primaryAccepted = result.JobId is not null;
-            }
-            return results.Any(x => x.Subtitle is not true && x.JobId is not null)
-                ? BridgeResponse.Success(request.Id, results: results)
-                : BridgeResponse.Fail(request.Id, "rejected", "No compatible media was accepted.");
+            return SubmitReviewedMedia(request, jobs, queue);
         }
         catch (OperationCanceledException)
         {
@@ -360,11 +456,8 @@ internal sealed partial class BrowserBridgeHandler(Form1 owner, DownloadEngine e
         || SiteRule.ForPage(siteRules, item.OriginalUrl)?.NeverCapture == true
         || SiteRule.ForPage(siteRules, item.Url)?.NeverCapture == true;
 
-    private object CurrentBrowserSiteRules() => new
-    {
-        neverCaptureHosts = SiteRule.Normalize(preferences().SiteRules)
-            .Where(rule => rule.NeverCapture).Select(rule => rule.Host).ToArray()
-    };
+    private BrowserSiteRules CurrentBrowserSiteRules() => new(SiteRule.Normalize(preferences().SiteRules)
+        .Where(rule => rule.NeverCapture).Select(rule => rule.Host).ToArray());
 
     internal string? SiteFolderFor(IReadOnlyList<BridgeItem> items)
     {
@@ -479,7 +572,7 @@ internal sealed partial class BrowserBridgeHandler(Form1 owner, DownloadEngine e
             finally { engine.JobChanged -= Changed; engine.JobRemoved -= Removed; }
             state = State();
         }
-        return BridgeResponse.Success(request.Id, data: new { state, accepted });
+        return BridgeResponse.Success(request.Id, data: BrowserReplyJson.Element(new BrowserTransferStatus(state, accepted), BrowserReplyJson.Default.BrowserTransferStatus));
     }
 
     private static string BrowserTransferState(JobSnapshot? snapshot) => snapshot switch
@@ -575,7 +668,7 @@ internal sealed partial class BrowserBridgeHandler(Form1 owner, DownloadEngine e
         if (probe.ContentLength is long length) parts.Add(Formatting.Bytes(length));
         if (probe.DurationSeconds is double seconds) parts.Add(TimeSpan.FromSeconds(seconds).ToString(seconds >= 3600 ? @"h\:mm\:ss" : @"m\:ss"));
         if (probe.Kind is "unreachable" or "unsupported" or "invalid") parts.Add(probe.Message);
-        return parts.Count == 0 ? "Details are not available until the download starts." : string.Join(" · ", parts);
+        return parts.Count == 0 ? "Details are not available until the download starts." : string.Join(" Â· ", parts);
     }
 
     private static string FriendlyType(string? mime) => mime switch
@@ -583,4 +676,78 @@ internal sealed partial class BrowserBridgeHandler(Form1 owner, DownloadEngine e
         "video/mp4" => "MP4 video", "video/webm" => "WebM video", "audio/mpeg" => "MP3 audio", "audio/mp4" => "M4A audio",
         "application/zip" => "ZIP archive", "application/pdf" => "PDF document", null => "", _ => mime
     };
+}
+// No credentials or media plans retained here. One active desktop-owned review,
+// plus a bounded in-process receipt history. Status cannot create a job.
+internal sealed class MediaReviewReceipts
+{
+    private readonly object _gate = new();
+    private readonly Dictionary<string, BridgeResponse> _finished = new(StringComparer.Ordinal);
+    private readonly Queue<string> _order = new();
+    private string? _active;
+    private BridgeResponse? _state;
+    private TaskCompletionSource<BridgeResponse>? _opening;
+
+    internal bool TryBegin(string id, out BridgeResponse reply)
+    {
+        lock (_gate)
+        {
+            if (_finished.TryGetValue(id, out reply!)) return false;
+            if (_active is not null)
+            {
+                reply = _active == id ? _state! : BridgeResponse.Fail(id, "review-busy", "Finish the open desktop media review first.");
+                return false;
+            }
+            _active = id;
+            _state = reply = BridgeResponse.Fail(id, "review-pending", "The desktop media review is opening.");
+            _opening = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            return true;
+        }
+    }
+
+    internal BridgeResponse Status(string id)
+    {
+        lock (_gate)
+            return _active == id ? _state!
+                : _finished.TryGetValue(id, out var reply) ? reply
+                : BridgeResponse.Fail(id, "review-unknown", "No current review receipt. Check VESPER before retrying.");
+    }
+
+    internal Task<BridgeResponse> WaitForOpeningAsync(string id, CancellationToken ct)
+    {
+        lock (_gate)
+            return _active == id ? _opening!.Task.WaitAsync(ct) : Task.FromResult(Status(id));
+    }
+
+    internal void Opened(string id)
+    {
+        lock (_gate)
+        {
+            if (_active != id) return;
+            _state = BridgeResponse.Success(id, "Continue in the desktop media review.") with { Code = "review-opened" };
+            _opening!.TrySetResult(_state);
+        }
+    }
+
+    internal void Preparing(string id)
+    {
+        lock (_gate)
+            if (_active == id)
+                _state = BridgeResponse.Success(id, "VESPER is submitting the selected media.") with { Code = "review-submitting" };
+    }
+
+    internal void Finish(string id, BridgeResponse result)
+    {
+        lock (_gate)
+        {
+            if (_active != id) return;
+            _opening!.TrySetResult(result);
+            _finished[id] = result;
+            _order.Enqueue(id);
+            while (_order.Count > 32) _finished.Remove(_order.Dequeue());
+            _active = null;
+            _state = null;
+            _opening = null;
+        }
+    }
 }

@@ -58,6 +58,24 @@ public sealed class ProtectedStateStartupTests
     }
 
     [WindowsFact]
+    public void Existing_lookup_key_can_be_read_while_another_connection_holds_the_writer_lock()
+    {
+        using var h = new Harness();
+        h.Engine.Dispose();
+        string path = Path.Combine(h.Data, "vesper.db");
+        const string url = "https://example.com/lookup-test";
+        Guid expected;
+        using (var original = JobStore.Open(path))
+            expected = original.SourceKey(url);
+        using var reopened = JobStore.Open(path);
+        using var writer = new SqliteConnection($"Data Source={path};Pooling=False");
+        writer.Open();
+        using var tx = writer.BeginTransaction(deferred: false);
+        // WAL readers must remain usable while an independent writer owns the write lock.
+        Assert.Equal(expected, reopened.SourceKey(url));
+    }
+
+    [WindowsFact]
     public void Paused_jobs_with_recovery_state_stay_eager()
     {
         using var h = new Harness();

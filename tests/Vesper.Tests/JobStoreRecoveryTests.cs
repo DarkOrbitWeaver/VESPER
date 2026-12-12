@@ -223,6 +223,35 @@ public sealed class JobStoreRecoveryTests
     }
 
     [Fact]
+    public void A_late_migration_error_rolls_back_earlier_schema_changes()
+    {
+        using var h = new Harness();
+        h.Engine.Dispose();
+        string path = Path.Combine(h.Data, "vesper.db");
+        int oldVersion = JobStore.SchemaVersion - 2;
+        using var raw = new SqliteConnection($"Data Source={path};Pooling=False");
+        raw.Open();
+        Execute(raw, """
+            DROP INDEX events_event_id;
+            DROP INDEX events_case_id;
+            DROP INDEX events_job_id;
+            ALTER TABLE events DROP COLUMN event_id;
+            ALTER TABLE events DROP COLUMN case_id;
+            ALTER TABLE events DROP COLUMN attempt_id;
+            """);
+        Execute(raw, $"PRAGMA user_version={oldVersion};");
+        // The last migration still encounters existing outcome columns.
+        Assert.Throws<SqliteException>(() => JobStore.Open(path));
+        using var command = raw.CreateCommand();
+        command.CommandText = "PRAGMA user_version;";
+        Assert.Equal((long)oldVersion, command.ExecuteScalar());
+        command.CommandText = "SELECT COUNT(*) FROM pragma_table_info('events') WHERE name IN ('event_id','case_id','attempt_id');";
+        Assert.Equal(0L, command.ExecuteScalar());
+        Assert.True(File.Exists($"{path}.bak-v{oldVersion}"));
+        Assert.Empty(Directory.GetFiles(h.Data, "*.corrupt-*"));
+    }
+
+    [Fact]
     public void Interrupted_quarantine_restores_the_wal_before_opening_the_database()
     {
         using var h = new Harness();

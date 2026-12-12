@@ -1,4 +1,3 @@
-using System.Buffers;
 using System.Diagnostics;
 using System.IO.Compression;
 using System.Net;
@@ -14,7 +13,7 @@ namespace Vesper.Engine;
 /// </summary>
 internal sealed class JobRunner(DownloadEngine engine, JobSession session, HttpTransport http)
 {
-    private const int BufferSize = 128 * 1024;
+    private const int BufferSize = HttpTransferBuffers.BaseSize;
     private readonly EngineOptions _o = engine.Options;
     private DownloadJob Job => session.Job;
     private Uri _url = null!;
@@ -23,6 +22,8 @@ internal sealed class JobRunner(DownloadEngine engine, JobSession session, HttpT
     private bool _singleConnection;
     private bool _forceLinear;
     private int _firstBodyRead;
+    private bool _boundedFirst;
+    private TimeSpan _boundedHeaderElapsed;
 
     private sealed record FirstResult(HttpResponseMessage Response, long Start, bool Ranged, bool Replay, bool Decoded, long? Total);
 
@@ -139,16 +140,20 @@ internal sealed class JobRunner(DownloadEngine engine, JobSession session, HttpT
         ReconcileWithFile(file);
         if (Job.PieceMapJson is not null) LoadPieces(file, ct);
 
-        SemaphoreSlim hostGate = engine.HostGate(session.Host);
+        using var hostLease = engine.RentHostGate(session.Host);
+        SemaphoreSlim hostGate = hostLease.Gate;
         for (int pass = 0; pass < 2; pass++)
         {
             if (Job.TotalBytes is long known && Job.Extents.Covers(0, known)) return await FinishAsync(ct).ConfigureAwait(false);
 
             long start = Job.Extents.Gaps(Job.TotalBytes ?? long.MaxValue).FirstOrDefault().Start;
-            await hostGate.WaitAsync(ct).ConfigureAwait(false);
+            using (ProcessingTiming.Measure(Job.Id, ProcessingPhase.HostSlotWait))
+                await hostGate.WaitAsync(ct).ConfigureAwait(false);
             try
             {
-                FirstResult first = await OpenFirstAsync(start, ct).ConfigureAwait(false);
+                FirstResult first;
+                using (ProcessingTiming.Measure(Job.Id, ProcessingPhase.FirstRequest))
+                    first = await OpenFirstAsync(start, hostGate, ct).ConfigureAwait(false);
                 using HttpResponseMessage response = first.Response;
                 CheckBrowserResponse(first);
                 CaptureMetadata(first);
@@ -157,7 +162,8 @@ internal sealed class JobRunner(DownloadEngine engine, JobSession session, HttpT
 
                 using (ProcessingTiming.Measure(Job.Id, ProcessingPhase.Transfer, first.Total ?? 0))
                 {
-                    if (first.Ranged) await RunRangedAsync(first, hostGate, ct).ConfigureAwait(false);
+                    if (_boundedFirst) await RunBoundedAsync(first, hostGate, ct).ConfigureAwait(false);
+                    else if (first.Ranged) await RunRangedAsync(first, hostGate, ct).ConfigureAwait(false);
                     else await RunLinearAsync(first, file, ct).ConfigureAwait(false);
                 }
             }
@@ -290,7 +296,19 @@ internal sealed class JobRunner(DownloadEngine engine, JobSession session, HttpT
             OriginHeader: credentials?.OriginHeader);
     }
 
-    private async Task<FirstResult> OpenFirstAsync(long start, CancellationToken ct)
+    private bool EligibleForBoundedFirst(bool fresh, SemaphoreSlim hostGate) =>
+        _o.EnableBoundedRangeScheduler && fresh && !_singleConnection && !_forceLinear
+        && _runResourceIdentity is null && _pieces is null && _o.MaxConnectionsPerJob > 1
+        && Job.Identity == IdentityLevel.None && Job.BrowserProof is null
+        && Job.MediaProvider is null && Job.MediaPlanJson is null && Job.OriginalPageUrl is null
+        && Job.Output == MediaOutput.Original
+        && Job.Referer is null && Job.UserAgent is null && _url.Query.Length == 0
+        && _url.UserInfo.Length == 0 && engine.CredentialsFor(Job.Id) is null
+        && session.Limiter.BytesPerSecond == 0 && engine.GlobalLimiter.BytesPerSecond == 0
+        && !_o.Cooldown.WasRecentlyThrottled(_url)
+        && hostGate.CurrentCount > 0 && !engine.HasOtherHostSession(session);
+
+    private async Task<FirstResult> OpenFirstAsync(long start, SemaphoreSlim hostGate, CancellationToken ct)
     {
         bool fresh = Job.Extents.IsEmpty;
         bool needsProof = !fresh && Job.Identity == IdentityLevel.None && !Job.UnverifiedResumeApproved;
@@ -304,7 +322,27 @@ internal sealed class JobRunner(DownloadEngine engine, JobSession session, HttpT
         // acquisitions when the probe did not advertise range support.
         long? rangeStart = Job.NonResumable || _forceLinear || verifyFullReplay
             || fresh && Job.BrowserProof is { Adopted: false, AcceptsRanges: false } ? null : start;
-        HttpResponseMessage response = await http.SendAsync(_url, BuildSpec(rangeStart, null), ct).ConfigureAwait(false);
+        _boundedFirst = false;
+        long? boundedEnd = rangeStart == 0 && EligibleForBoundedFirst(fresh, hostGate)
+            ? BoundedRangeQueue.InitialBytes - 1 : null;
+        long requestStarted = boundedEnd.HasValue ? Stopwatch.GetTimestamp() : 0;
+        HttpResponseMessage response = await http.SendAsync(_url, BuildSpec(rangeStart, boundedEnd), ct).ConfigureAwait(false);
+        _boundedHeaderElapsed = boundedEnd.HasValue ? Stopwatch.GetElapsedTime(requestStarted) : TimeSpan.Zero;
+        if (boundedEnd is long end && response.StatusCode == HttpStatusCode.PartialContent)
+        {
+            RangeCheck check = HttpFacts.CheckRangeResponse(response, 0, end);
+            // No multi-response transfer without strong representation proof.
+            if (check.IsValid && check.Total is long total && HttpFacts.StrongEtag(response) is not null
+                && HttpFacts.IsIdentityEncoded(response)
+                && response.RequestMessage?.RequestUri is { } final && UrlPolicy.IsSameOrigin(_url, final)
+                && final.Query.Length == 0 && total > 0)
+                _boundedFirst = true;
+            else
+            {
+                response.Dispose();
+                response = await http.SendAsync(_url, BuildSpec(rangeStart, null), ct).ConfigureAwait(false);
+            }
+        }
         bool rejectedRange = response.StatusCode == HttpStatusCode.RequestedRangeNotSatisfiable;
         bool unusableInitialRange = response.StatusCode is HttpStatusCode.BadRequest or HttpStatusCode.Forbidden
             || response.StatusCode == HttpStatusCode.PartialContent
@@ -413,7 +451,7 @@ internal sealed class JobRunner(DownloadEngine engine, JobSession session, HttpT
         string finalResourceIdentity = HttpTransport.ResourceIdentity(finalUri);
         _runResourceIdentity = finalResourceIdentity;
 
-        engine.UpdateJob(Job, j =>
+        engine.CaptureHttpMetadata(Job, j =>
         {
             if (fresh)
             {
@@ -475,7 +513,196 @@ internal sealed class JobRunner(DownloadEngine engine, JobSession session, HttpT
     private sealed class RangeWorker
     {
         internal volatile bool Draining;
+        internal volatile bool HasWritten;
         internal Task Task = Task.CompletedTask;
+    }
+
+    // Experimental bounded requests never steal or truncate an in-flight range.
+    // The existing resume/representation/fallback path remains authoritative.
+    private async Task RunBoundedAsync(FirstResult first, SemaphoreSlim hostGate, CancellationToken ct)
+    {
+        long total = first.Total!.Value;
+        long firstEnd = first.Response.Content.Headers.ContentRange!.To!.Value + 1;
+        // Finish a small validated sample before spending more requests.
+        // The sample bytes are retained in either path.
+        long bodyStarted = Stopwatch.GetTimestamp();
+        session.AddConnection();
+        try
+        {
+            using (first.Response)
+                await CopyBoundedResponseAsync(first.Response, 0, firstEnd, 0, ct).ConfigureAwait(false);
+        }
+        finally { session.RemoveConnection(); }
+
+        TimeSpan elapsed = Stopwatch.GetElapsedTime(bodyStarted);
+        if (firstEnd == total) return;
+        if (BoundedRangeQueue.PreferLegacyRamp(firstEnd, elapsed, _boundedHeaderElapsed, total - firstEnd)
+            && session.Limiter.BytesPerSecond == 0 && engine.GlobalLimiter.BytesPerSecond == 0
+            && !_o.Cooldown.WasRecentlyThrottled(_url))
+        {
+            // Publish the exact sampled prefix before constructing the ordinary
+            // gap board. Reuse its adaptive ramp if the remainder slows down.
+            await session.CheckpointAsync(force: true, ct).ConfigureAwait(false);
+            using HttpResponseMessage remainder = await OpenRangeAsync(firstEnd, total - 1, total, ct).ConfigureAwait(false);
+            await RunRangedAsync(new FirstResult(remainder, firstEnd, Ranged: true, Replay: false, Decoded: false, total),
+                hostGate, ct).ConfigureAwait(false);
+            return;
+        }
+
+        int target = BoundedRangeQueue.InitialWorkers(total - firstEnd,
+            Math.Min(_o.MaxConnectionsPerJob, 1 + hostGate.CurrentCount));
+        var queue = new BoundedRangeQueue(firstEnd, total);
+        int activeWorkers = 1;
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var workers = new List<Task>(target);
+        var admitted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+
+        async Task Worker(bool primary)
+        {
+            session.AddConnection();
+            try
+            {
+                await admitted.Task.ConfigureAwait(false);
+                double rate = primary ? firstEnd / Math.Max(0.001, elapsed.TotalSeconds) : 0;
+
+                while (!stop.IsCancellationRequested)
+                {
+                    // New limits and cooldowns retire surplus workers only at a
+                    // response boundary. The primary drains the remaining queue.
+                    if (!primary && (session.Limiter.BytesPerSecond > 0
+                        || engine.GlobalLimiter.BytesPerSecond > 0
+                        || _o.Cooldown.WasRecentlyThrottled(_url)
+                        || engine.HasOtherHostSession(session))) break;
+                    if (!queue.TryClaim(rate, Volatile.Read(ref activeWorkers), out ByteRange range)) break;
+                    long began = Stopwatch.GetTimestamp();
+                    long offset = range.Start;
+                    while (offset < range.End)
+                    {
+                        using HttpResponseMessage response = await OpenRangeAsync(offset, range.End - 1, total, stop.Token).ConfigureAwait(false);
+                        long end = response.Content.Headers.ContentRange!.To!.Value + 1;
+                        await CopyBoundedResponseAsync(response, offset, end, rate, stop.Token).ConfigureAwait(false);
+                        offset = end;
+                    }
+                    double observed = range.Length / Math.Max(0.001, Stopwatch.GetElapsedTime(began).TotalSeconds);
+                    rate = rate == 0 ? observed : rate * 0.55 + observed * 0.45;
+                }
+            }
+            catch (Exception ex)
+            {
+                // All other workers must finish unwinding before the caller may
+                // settle checkpoints, close the partial, or retry a representation.
+                try { await stop.CancelAsync().ConfigureAwait(false); }
+                catch (Exception cancellationError)
+                {
+                    ExceptionDispatchInfo.Capture(Prefer(ex, cancellationError)).Throw();
+                }
+                throw;
+            }
+            finally
+            {
+                Interlocked.Decrement(ref activeWorkers);
+                session.RemoveConnection();
+                if (!primary) hostGate.Release();
+            }
+        }
+
+        Task firstTask = Worker(primary: true);
+        workers.Add(firstTask);
+        Exception? error = null;
+        try
+        {
+            ct.ThrowIfCancellationRequested();
+            if (!stop.IsCancellationRequested
+                && session.Limiter.BytesPerSecond == 0 && engine.GlobalLimiter.BytesPerSecond == 0
+                && !engine.HasOtherHostSession(session))
+                for (int i = 1; i < target && !engine.HasOtherHostSession(session) && hostGate.Wait(0); i++)
+                {
+                    Interlocked.Increment(ref activeWorkers);
+                    workers.Add(Worker(primary: false));
+                }
+        }
+        catch (Exception ex)
+        {
+            error = ex;
+            try { await stop.CancelAsync().ConfigureAwait(false); }
+            catch (Exception cancellationError) { error = Prefer(error, cancellationError); }
+        }
+
+        finally { admitted.TrySetResult(); }
+
+        foreach (Task worker in workers)
+        {
+            try { await worker.ConfigureAwait(false); }
+            catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+            catch (Exception ex) { error = Prefer(error, ex); }
+        }
+        if (error is not null) ExceptionDispatchInfo.Capture(error).Throw();
+        ct.ThrowIfCancellationRequested();
+        // FinishAsync performs the final forced checkpoint; FinalizeAsync
+        // independently verifies complete committed coverage before publication.
+        if (session.RunBytes != total)
+            throw new TransientNetworkException("The bounded transfer ended before all data arrived.");
+    }
+
+    private async Task CopyBoundedResponseAsync(HttpResponseMessage response, long start, long end,
+        double rate, CancellationToken ct)
+    {
+        bool batch = _o.EnableBufferedRangeWrites;
+        int size = batch ? BoundedRangeQueue.BatchSize(rate, engine.HttpBuffers.ActiveBytes) : BufferSize;
+        using var buffers = await engine.HttpBuffers.RentAsync(size, second: batch, ct).ConfigureAwait(false);
+        byte[] current = buffers.First;
+        byte[]? spare = buffers.Second;
+        Task? pending = null;
+        int filled = 0;
+        long offset = start, batchStart = start, age = 0;
+        Exception? error = null;
+        await using Stream body = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
+        using var stall = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        try
+        {
+            while (offset < end)
+            {
+                int read = await ReadAsync(body, current.AsMemory(filled,
+                    (int)Math.Min(size - filled, end - offset)), stall, ct).ConfigureAwait(false);
+                if (read == 0) throw new TransientNetworkException("A bounded response ended early.");
+                if (offset == 0)
+                {
+                    RejectHtmlBody(current.AsSpan(filled, read), response);
+                }
+                await session.Limiter.AcquireAsync(read, ct).ConfigureAwait(false);
+                await engine.GlobalLimiter.AcquireAsync(read, ct).ConfigureAwait(false);
+                if (filled == 0) age = Stopwatch.GetTimestamp();
+                filled += read;
+                offset += read;
+                if (!batch || filled == size || offset == end
+                    || Stopwatch.GetElapsedTime(age) >= TimeSpan.FromMilliseconds(50))
+                {
+                    if (pending is not null) await pending.ConfigureAwait(false);
+                    // Only one outstanding write per worker. The alternate array
+                    // can be filled during the write; it is never reused early.
+                    ValueTask write = session.WriteAsync(current.AsMemory(0, filled), batchStart, report: true, ct);
+                    if (batch)
+                    {
+                        pending = write.AsTask();
+                        (current, spare) = (spare!, current);
+                    }
+                    else await write.ConfigureAwait(false);
+                    batchStart = offset;
+                    filled = 0;
+                }
+            }
+            if (pending is not null) await pending.ConfigureAwait(false);
+        }
+        catch (Exception ex) { error = ex; }
+        finally
+        {
+            // Cancellation/failure may discard unreported bytes, never bytes
+            // that were reported without a completed write.
+            if (pending is not null)
+                try { await pending.ConfigureAwait(false); }
+                catch (Exception ex) { error = Prefer(error, ex); }
+        }
+        if (error is not null) ExceptionDispatchInfo.Capture(error).Throw();
     }
 
     private async Task RunRangedAsync(FirstResult first, SemaphoreSlim hostGate, CancellationToken ct)
@@ -493,19 +720,23 @@ internal sealed class JobRunner(DownloadEngine engine, JobSession session, HttpT
         bool adaptiveSmall = canSplit && !segmented && !pieceMode && !recentlyThrottled
             && Job.Identity == IdentityLevel.StrongEtag && total >= ConnectionAdvisor.SmallFileMinimum
             && session.Limiter.BytesPerSecond == 0 && engine.GlobalLimiter.BytesPerSecond == 0;
-        // E01. Learn from one stream before trying bounded earlier probes on
-        // an explicitly selected, fresh, public, strongly validated origin.
-        bool earlyRangeExperiment = _o.EarlyRangeExperimentOrigin is { } experimentOrigin
-            && responseUri is not null && UrlPolicy.IsSameOrigin(responseUri, experimentOrigin)
+        // Earlier measured probes are limited to fresh anonymous, same-origin ordinary files.
+        // Signed/query-bearing, browser-owned, resumed and throttled transfers retain the ordinary ramp.
+        bool earlyRangeExperiment = responseUri is not null && (_o.EnableEarlyRangeRamp
+            || _o.EarlyRangeExperimentOrigin is { } experimentOrigin && UrlPolicy.IsSameOrigin(responseUri, experimentOrigin))
             && UrlPolicy.IsSameOrigin(_url, responseUri) && _url.Query.Length == 0 && responseUri.Query.Length == 0
             && segmented && !pieceMode && !recentlyThrottled && first.Start == 0 && Job.Extents.IsEmpty
             && Job.Identity == IdentityLevel.StrongEtag && total >= 16L * 1024 * 1024
-            && Job.BrowserProof is null && engine.CredentialsFor(Job.Id) is null;
+            && Job.BrowserProof is null && Job.MediaProvider is null && Job.MediaPlanJson is null
+            && Job.OriginalPageUrl is null && Job.Output == MediaOutput.Original
+            && Job.Referer is null && Job.UserAgent is null && _url.UserInfo.Length == 0
+            && engine.CredentialsFor(Job.Id) is null
+            && session.Limiter.BytesPerSecond == 0 && engine.GlobalLimiter.BytesPerSecond == 0;
 
         var board = new SegmentBoard(pieceMode ? long.MaxValue / 4 :
             adaptiveSmall ? Math.Min(_o.MinSplitBytes, ConnectionAdvisor.SmallSplitMinimum) : _o.MinSplitBytes,
             rateAware: segmented && !pieceMode,
-            totalBytes: total);
+            totalBytes: total, setupDelayAware: _o.EnableSetupDelayTailSplit);
         foreach (ByteRange gap in Job.Extents.Gaps(total)) AddSegments(board, gap, pieceMode);
 
         var advisor = new ConnectionAdvisor(segmented ? _o.MaxConnectionsPerJob : 1);
@@ -554,21 +785,26 @@ internal sealed class JobRunner(DownloadEngine engine, JobSession session, HttpT
             if (primary) primaryWorker = worker;
         }
 
+
         // Establish a one-stream baseline before spending requests on parallelism.
         Segment? primarySegment = board.Acquire();
-        StartWorker(primary: true, first.Response, primarySegment);
         int target = 1;
-
+        // The first response already has headers. Count its initial useful
+        // bytes even when its body stalls immediately afterwards.
         long lastChange = Stopwatch.GetTimestamp();
         long startingBytes = session.RunBytes;
         long sampleBytes = startingBytes;
         int samplePopulation = target;
+        bool initialBodySample = true;
+        bool sampleReady = true;
+        StartWorker(primary: true, first.Response, primarySegment);
         bool wasLimited = false;
         bool smallProbeStarted = false;
         bool earlySampleTaken = false;
         long? earlyProbeStarted = null;
         TimeSpan earlySampleInterval = TimeSpan.FromMilliseconds(125);
-        TimeSpan earlyFollowupWindow = TimeSpan.FromMilliseconds(500);
+        TimeSpan earlyFollowupWindow = TimeSpan.FromSeconds(2);
+        Exception? error = null;
         try
         {
             while (true)
@@ -580,9 +816,11 @@ internal sealed class JobRunner(DownloadEngine engine, JobSession session, HttpT
                     if (!board.HasWork || ct.IsCancellationRequested) break;
                     StartWorker(primary: true);
                     target = 1;
+                    initialBodySample = false;
                     lastChange = Stopwatch.GetTimestamp();
                     sampleBytes = session.RunBytes;
                     samplePopulation = 1;
+                    sampleReady = false;
                     earlyProbeStarted = null;
                     advisor.ResetMeasurement();
                 }
@@ -591,6 +829,9 @@ internal sealed class JobRunner(DownloadEngine engine, JobSession session, HttpT
                 {
                     int active = workers.Count(w => !w.Task.IsCompleted && !w.Draining);
                     int running = workers.Count(w => !w.Task.IsCompleted);
+                    // A connection still awaiting headers/its first write is not a throughput sample.
+                    // Comparing it to a warm worker penalizes RTT rather than measuring scaling.
+                    bool allReady = initialBodySample || workers.All(w => w.Task.IsCompleted || w.Draining || w.HasWritten);
                     TimeSpan interval = Job.Identity == IdentityLevel.StrongEtag && !pieceMode
                         ? TimeSpan.FromMilliseconds(Math.Min(_o.RampInterval.TotalMilliseconds, 800)) : _o.RampInterval;
                     TimeSpan elapsed = Stopwatch.GetElapsedTime(lastChange);
@@ -604,26 +845,37 @@ internal sealed class JobRunner(DownloadEngine engine, JobSession session, HttpT
                     if (limited != wasLimited)
                     {
                         advisor.ResetMeasurement();
+                        initialBodySample = false;
                         wasLimited = limited;
                     }
-                    // Discard samples spanning a worker start, drain or rate-limit transition.
-                    if (active != samplePopulation || running != active || limited)
+                    // Discard samples spanning a worker start, first useful bytes, drain or rate-limit transition.
+                    if (active != samplePopulation || running != active || limited || !allReady || !sampleReady)
                     {
                         lastChange = Stopwatch.GetTimestamp();
                         sampleBytes = session.RunBytes;
                         samplePopulation = active;
+                        sampleReady = allReady && running == active && !limited;
+                        elapsed = TimeSpan.Zero; bytes = 0; rate = 0;
                     }
+                    int hostJobs = engine.HostSessionCount(session);
+                    int resourceCeiling = ConnectionAdvisor.ResourceCeiling(_o.MaxConnectionsPerJob,
+                        _o.MaxConnectionsPerHost, hostJobs, engine.HttpBuffers.ActiveBytes);
                     if (limited) target = 1;
-                    else if (active == target && running == active && active == samplePopulation
+                    else if (target > resourceCeiling)
+                    {
+                        target = resourceCeiling;
+                        advisor.ResetMeasurement();
+                    }
+                    else if (allReady && active == target && running == active && active == samplePopulation
                         && bytes >= 64 * 1024 && rate > 0)
                     {
                         TimeSpan stableFor = Stopwatch.GetElapsedTime(lastChange);
                         bool earlySample = earlyRangeExperiment && !earlySampleTaken && active == 1
                             && elapsed >= earlySampleInterval && stableFor >= earlySampleInterval && bytes >= 128 * 1024;
                         if (earlySample) earlySampleTaken = true;
-                        bool earlyProbe = earlySample && hostGate.CurrentCount >= 2
+                        bool earlyProbe = earlySample && hostJobs == 1 && resourceCeiling >= 2 && hostGate.CurrentCount >= 2
                             && !_o.Cooldown.WasRecentlyThrottled(responseUri!)
-                            && board.RemainingBytes / rate > 1.5;
+                            && ConnectionAdvisor.WorthEarlyRangeProbe(rate, board.RemainingBytes);
                         bool earlyFollowup = earlyProbeStarted.HasValue && active == 2
                             && elapsed >= earlySampleInterval && stableFor >= earlySampleInterval && bytes >= 128 * 1024;
                         if (earlyFollowup)
@@ -631,8 +883,8 @@ internal sealed class JobRunner(DownloadEngine engine, JobSession session, HttpT
                             // The advisor compares this two-stream sample with the
                             // original baseline before adding any more workers.
                             int spareSlots = Math.Max(0, hostGate.CurrentCount - 1);
-                            int probeCeiling = board.RemainingBytes / rate > 0.75
-                                ? active + Math.Min(2, spareSlots) : active;
+                            int probeCeiling = hostJobs == 1 && board.RemainingBytes / rate > 0.75
+                                ? Math.Min(resourceCeiling, active + Math.Min(2, spareSlots)) : active;
                             target = advisor.Recommend(active, rate, elapsed, earlySampleInterval, probeCeiling);
                             earlyProbeStarted = null;
                             lastChange = Stopwatch.GetTimestamp();
@@ -643,12 +895,13 @@ internal sealed class JobRunner(DownloadEngine engine, JobSession session, HttpT
                         {
                             target = earlyProbe
                                 ? advisor.Recommend(active, rate, elapsed, earlySampleInterval, 2)
-                                : advisor.Recommend(active, rate, elapsed, interval);
+                                : advisor.Recommend(active, rate, elapsed, interval, resourceCeiling);
                             if (earlyProbe && target == 2) earlyProbeStarted = Stopwatch.GetTimestamp();
                             lastChange = Stopwatch.GetTimestamp();
                             sampleBytes = session.RunBytes;
                         }
                     }
+                    target = Math.Min(target, resourceCeiling);
                     // Drain only after a completed write (or a verified piece). Never cancel a claimed chunk.
                     foreach (var worker in workers.Where(w => !w.Task.IsCompleted && !w.Draining).Reverse().Take(Math.Max(0, active - target)))
                         worker.Draining = true;
@@ -658,9 +911,11 @@ internal sealed class JobRunner(DownloadEngine engine, JobSession session, HttpT
                         if (primaryWorker!.Task.IsCompleted) StartWorker(primary: true);
                         else if (hostGate.Wait(0)) StartWorker();
                         else break;
+                        initialBodySample = false;
                         lastChange = Stopwatch.GetTimestamp();
                         sampleBytes = session.RunBytes;
                         samplePopulation = workers.Count(w => !w.Task.IsCompleted && !w.Draining);
+                        sampleReady = false;
                     }
                 }
                 if (adaptiveSmall && (session.Limiter.BytesPerSecond > 0 || engine.GlobalLimiter.BytesPerSecond > 0))
@@ -675,17 +930,26 @@ internal sealed class JobRunner(DownloadEngine engine, JobSession session, HttpT
                     smallProbeStarted = true;
                     StartWorker();
                 }
-                int pollMs = earlyRangeExperiment && (!earlySampleTaken || earlyProbeStarted.HasValue) && board.HasWork ? 125
+                bool rampPolling = segmented && earlyRangeExperiment && !wasLimited && (!sampleReady
+                    || earlyRangeExperiment && (!earlySampleTaken || earlyProbeStarted.HasValue) && board.HasWork);
+                int pollMs = rampPolling || segmented && !sampleReady && !wasLimited ? 125
                     : adaptiveSmall && !smallProbeStarted ? 250 : 1000;
-                await Task.WhenAny(Task.WhenAny(workers.Select(w => w.Task)), Task.Delay(pollMs, CancellationToken.None)).ConfigureAwait(false);
+                // Cancel the poll timer when a worker finishes. Do not throw
+                // out of this loop before the worker drain below.
+                using var poll = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                Task delay = Task.Delay(pollMs, poll.Token);
+                await Task.WhenAny(workers.Select(w => w.Task).Append(delay)).ConfigureAwait(false);
+                poll.Cancel();
+                if (ct.IsCancellationRequested) break;
             }
         }
+        catch (Exception ex) { error = ex; }
         finally
         {
-            workersCts.Cancel();
+            try { await workersCts.CancelAsync().ConfigureAwait(false); }
+            catch (Exception ex) { error = Prefer(error, ex); }
         }
 
-        Exception? error = null;
         foreach (RangeWorker worker in workers)
         {
             try { await worker.Task.ConfigureAwait(false); }
@@ -715,8 +979,7 @@ internal sealed class JobRunner(DownloadEngine engine, JobSession session, HttpT
     private async Task RunSegmentAsync(SegmentBoard board, Segment segment, HttpResponseMessage? first, bool pieceMode, bool boundedWindows, long total, RangeWorker worker, CancellationToken ct)
     {
         HttpResponseMessage? response = first;
-        if (response?.Content.Headers.ContentRange?.To is long last && last < long.MaxValue)
-            segment.WireEnd = last + 1;
+
         int emptyReads = 0;
         int pieceFailures = 0;
         while (segment.Next < segment.End)
@@ -727,18 +990,23 @@ internal sealed class JobRunner(DownloadEngine engine, JobSession session, HttpT
             if (pieceMode) { segment.Next = segment.Start; before = segment.Start; }
             try
             {
+                long? requestStarted = null;
                 if (response is null)
                 {
+                    if (board.MeasuresSetupDelay) requestStarted = Stopwatch.GetTimestamp();
                     long preferredWindow = ConnectionAdvisor.ResponseWindowBytes(segment.Rate);
                     long wireEnd = board.PlanWireWindowEnd(segment, preferredWindow, boundedWindows);
                     response = await OpenRangeAsync(segment.Next, wireEnd - 1, total, ct).ConfigureAwait(false);
                 }
-                await StreamSegmentAsync(board, segment, response, hash, report: !pieceMode, worker, ct).ConfigureAwait(false);
+                if (response.Content.Headers.ContentRange?.To is long last && last < long.MaxValue)
+                    board.ObserveWireWindow(segment, last + 1);
+                await StreamSegmentAsync(board, segment, response, hash, report: !pieceMode, worker, requestStarted, ct).ConfigureAwait(false);
             }
             finally
             {
                 response?.Dispose();
                 response = null;
+                board.ClearWireWindow(segment);
                 if (pieceMode && segment.Next < segment.End) hash?.Dispose();
             }
             // If this segment finished cleanly, immediately extend into any contiguous unowned span to preserve locality!
@@ -807,10 +1075,10 @@ internal sealed class JobRunner(DownloadEngine engine, JobSession session, HttpT
     }
 
     private async Task StreamSegmentAsync(SegmentBoard board, Segment segment, HttpResponseMessage response,
-        IncrementalHash? hash, bool report, RangeWorker worker, CancellationToken ct)
+        IncrementalHash? hash, bool report, RangeWorker worker, long? requestStarted, CancellationToken ct)
     {
-        byte[] buffer = ArrayPool<byte>.Shared.Rent(BufferSize);
-        try
+        using var buffers = await engine.HttpBuffers.RentAsync(BufferSize, second: false, ct).ConfigureAwait(false);
+        byte[] buffer = buffers.First;
         {
             await using Stream body = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
             using var stall = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -827,9 +1095,14 @@ internal sealed class JobRunner(DownloadEngine engine, JobSession session, HttpT
                 }
                 int read = await ReadAsync(body, buffer.AsMemory(0, (int)Math.Min(buffer.Length, remaining)), stall, ct).ConfigureAwait(false);
                 if (read == 0) return;                                    // server ended early; the caller reconnects
-
                 int n = board.ClaimChunk(segment, read);                  // the span may have been split while we were reading
+                if (board.MeasuresSetupDelay) board.ObserveReadOutcome(read, n);
                 if (n <= 0) return;
+                if (requestStarted is long openedAt)
+                {
+                    board.ObserveSetupDelay(Stopwatch.GetElapsedTime(openedAt).TotalSeconds);
+                    requestStarted = null;
+                }
                 if (!checkedBody)
                 {
                     RejectHtmlBody(buffer.AsSpan(0, n), response);
@@ -840,12 +1113,9 @@ internal sealed class JobRunner(DownloadEngine engine, JobSession session, HttpT
                 await session.WriteAsync(buffer.AsMemory(0, n), segment.Next, report, ct).ConfigureAwait(false);
                 hash?.AppendData(buffer, 0, n);
                 board.Advance(segment, n);
+                if (!worker.HasWritten) worker.HasWritten = true;
                 if (n < read) return; // discarded response bytes must never be reused
             }
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(buffer);
         }
     }
 
@@ -859,9 +1129,9 @@ internal sealed class JobRunner(DownloadEngine engine, JobSession session, HttpT
         }
         long prefix = first.Replay ? Job.Extents.ContiguousFromZero() : 0;
         long offset = 0;
-        byte[] buffer = ArrayPool<byte>.Shared.Rent(BufferSize);
-        byte[] local = ArrayPool<byte>.Shared.Rent(BufferSize);
-        try
+        using var buffers = await engine.HttpBuffers.RentAsync(BufferSize, second: prefix > 0, ct).ConfigureAwait(false);
+        byte[] buffer = buffers.First;
+        byte[]? local = buffers.Second;
         {
             await using Stream raw = await first.Response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
             await using Stream body = first.Decoded ? Decode(raw, first.Response) : raw;
@@ -918,11 +1188,6 @@ internal sealed class JobRunner(DownloadEngine engine, JobSession session, HttpT
                 engine.UpdateJob(Job, j => j.TotalBytes = offset);
             }
         }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(buffer);
-            ArrayPool<byte>.Shared.Return(local);
-        }
     }
 
     // A server can stop honoring ranges after parallel workers have written sparse extents.
@@ -938,9 +1203,9 @@ internal sealed class JobRunner(DownloadEngine engine, JobSession session, HttpT
         var ranges = saved.Ranges;
         int index = 0;
         long offset = 0;
-        byte[] buffer = ArrayPool<byte>.Shared.Rent(BufferSize);
-        byte[] local = ArrayPool<byte>.Shared.Rent(BufferSize);
-        try
+        using var buffers = await engine.HttpBuffers.RentAsync(BufferSize, second: true, ct).ConfigureAwait(false);
+        byte[] buffer = buffers.First;
+        byte[] local = buffers.Second!;
         {
             await using Stream body = await first.Response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);
             using var stall = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -971,11 +1236,6 @@ internal sealed class JobRunner(DownloadEngine engine, JobSession session, HttpT
             if (await ReadAsync(body, buffer.AsMemory(0, 1), stall, ct).ConfigureAwait(false) != 0)
                 throw Changed("the full response exceeds the known length");
             foreach (ByteRange gap in saved.Gaps(total)) session.Report(gap);
-        }
-        finally
-        {
-            ArrayPool<byte>.Shared.Return(buffer);
-            ArrayPool<byte>.Shared.Return(local);
         }
     }
 

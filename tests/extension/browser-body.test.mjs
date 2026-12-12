@@ -21,6 +21,21 @@ test('an explicitly named empty generated file keeps its known zero length', asy
   assert.throws(()=>body.fileFacts(new Response(new Uint8Array(0),{headers:{'Content-Type':'video/mp4','Content-Length':'0'}}),'empty'));
 });
 
+test('automatic generated-file refusals are distinguishable without relaxing the policy', () => {
+  for (const [fileName, mime] of [['fixture.test.mjs','text/javascript'],
+    ['fixture.js','application/javascript'], ['installer.exe','application/x-msdownload']]) {
+    const proposal = {url:blobUrl,fileName,mime,size:6214};
+    assert.equal(body.generatedFileRejection(proposal,origin),'generated-script-policy');
+    assert.equal(body.automaticGeneratedFile(proposal,origin),null);
+  }
+  const svg = {url:blobUrl,fileName:'diagram.svg',mime:'image/svg+xml',size:6214};
+  assert.equal(body.generatedFileRejection(svg,origin),null);
+  assert.equal(body.automaticGeneratedFile(svg,origin).fileName,'diagram.svg');
+  assert.equal(body.generatedFileRejection({...svg,url:'blob:https://other.test/x'},origin),'generated-url');
+  assert.equal(body.generatedFileRejection({...svg,size:-1},origin),'generated-size');
+  assert.equal(body.generatedFileRejection({...svg,fileName:'../bad'},origin),'generated-name');
+});
+
 test('a renewed browser proof must describe the same selected delivery and credentials', () => {
   const proof={url:'https://media.test/video.mp4',etag:'"v1"',length:100000,mime:'video/mp4',credentials:'include',workerFetch:true};
   assert.equal(body.sameMediaProof(proof,{...proof}),true);
@@ -241,6 +256,26 @@ test('an explicit generated patch is copied without a response Content-Length', 
   assert.equal(b.messages[0].length, undefined);
   assert.equal(b.messages[0].fileName, 'fix.patch');
   assert.equal(Buffer.concat(b.chunks).toString(), 'Hello');
+});
+
+test('automatic generated-file policy also checks actual response MIME before native connection', async () => {
+  for (const mime of ['text/javascript', 'application/javascript; charset=utf-8', 'application/x-msdownload']) {
+    const b = bridge();
+    const generated = body.automaticGeneratedFile({
+      url:blobUrl,fileName:'fixture.txt',mime:'text/plain',size:source.length
+    },origin);
+    assert.ok(generated);
+    await assert.rejects(copy(b,{generated,fetcher:async()=>response(source,source.length,mime)}),
+      /must continue in Chrome/);
+    assert.equal(b.launched,false);
+    assert.equal(b.messages.length,0);
+  }
+  const b = bridge();
+  const generated = body.automaticGeneratedFile({
+    url:blobUrl,fileName:'fixture.txt',mime:'text/plain',size:source.length
+  },origin);
+  await copy(b,{generated,fetcher:async()=>response(source,source.length,'text/plain; charset=utf-8')});
+  assert.deepEqual(Buffer.concat(b.chunks),Buffer.from(source));
 });
 
 test('foreign blobs and HTTP URLs cannot be opened by the finite-Blob route', async () => {

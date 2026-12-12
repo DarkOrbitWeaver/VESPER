@@ -33,7 +33,7 @@ internal sealed class Segment(long start, long end)
     public long End { get; set; } = end;
     /// <summary>End of the chunk currently being written to disk; a split may never cut below it.</summary>
     public long Claimed { get; set; } = start;
-    /// <summary>Exclusive end of the currently in-flight HTTP Range request window, so splits prefer cutting above the active wire window.</summary>
+    /// <summary>Exclusive end of the requested or validated HTTP response; independent of the logical ownership boundary.</summary>
     public long WireEnd { get; set; } = start;
     public bool Owned { get; set; }
     public long SampleAt { get; set; }
@@ -49,18 +49,22 @@ internal sealed class Segment(long start, long end)
 /// so the current response can finish, and lowers split granularity during the
 /// final 10 % tail so idle workers close slow-tail stragglers immediately.
 /// </summary>
-internal sealed class SegmentBoard(long minSplitBytes, bool rateAware = false, long totalBytes = 0, TimeProvider? clock = null)
+internal sealed class SegmentBoard(long minSplitBytes, bool rateAware = false, long totalBytes = 0, TimeProvider? clock = null, bool setupDelayAware = false)
 {
     private const long Alignment = 64 * 1024;
     private const long TailMinSplitBytes = 256 * 1024;
     private readonly TimeProvider _clock = clock ?? TimeProvider.System;
     private readonly object _gate = new();
     private readonly LinkedList<Segment> _segments = new();
+    private readonly Queue<double>? _setupDelaySamples = setupDelayAware && rateAware ? new(8) : null;
+    public bool MeasuresSetupDelay => _setupDelaySamples is not null;
+    private double _setupDelaySeconds;
+    private double _discardedWasteRatio;
 
     private long EffectiveMinSplitLocked()
     {
         if (!rateAware || totalBytes <= 0) return minSplitBytes;
-        long rem = _segments.Sum(s => Math.Max(0, s.End - s.Next));
+        long rem = RemainingBytesLocked();
         if (rem <= totalBytes / 10)
             return Math.Min(minSplitBytes, TailMinSplitBytes);
         return minSplitBytes;
@@ -70,20 +74,61 @@ internal sealed class SegmentBoard(long minSplitBytes, bool rateAware = false, l
 
     public bool HasWork { get { lock (_gate) return _segments.Any(s => s.Next < s.End); } }
 
+    public void ObserveSetupDelay(double seconds)
+    {
+        if (_setupDelaySamples is null || !double.IsFinite(seconds) || seconds < 0) return;
+        double clamped = Math.Clamp(seconds, 0, 5.0);
+        lock (_gate)
+        {
+            _setupDelaySamples.Enqueue(clamped);
+            while (_setupDelaySamples.Count > 8) _setupDelaySamples.Dequeue();
+            if (_setupDelaySamples.Count < 2)
+            {
+                _setupDelaySeconds = 0;
+                return;
+            }
+            Span<double> ordered = stackalloc double[8];
+            int count = 0;
+            foreach (double sample in _setupDelaySamples) ordered[count++] = sample;
+            ordered[..count].Sort();
+            _setupDelaySeconds = ordered[(3 * count + 3) / 4 - 1];
+        }
+    }
+
+    public void ObserveReadOutcome(int read, int claimed)
+    {
+        if (_setupDelaySamples is null || read <= 0) return;
+        double discarded = Math.Clamp((double)(read - Math.Clamp(claimed, 0, read)) / read, 0, 1);
+        lock (_gate)
+        {
+            _discardedWasteRatio = _discardedWasteRatio * 0.75 + discarded * 0.25;
+        }
+    }
+
     public bool HasAssignableWork
     {
         get
         {
             lock (_gate)
             {
+                if (_segments.Any(s => !s.Owned && s.Next < s.End)) return true;
                 long splitFloor = EffectiveMinSplitLocked();
-                return _segments.Any(s => !s.Owned && s.Next < s.End
-                    || s.Owned && s.End - Math.Max(s.Next, s.Claimed) >= 2 * splitFloor);
+                if (_setupDelaySeconds <= 0) return _segments.Any(s => s.Owned && SplittableBytes(s) >= 2 * splitFloor);
+                long now = _clock.GetTimestamp();
+                double helperRate = AverageOwnedRateLocked(now);
+                return _segments.Any(s => TryPlanStealLocked(s, splitFloor, helperRate, now, out _));
             }
         }
     }
 
-    public long RemainingBytes { get { lock (_gate) return _segments.Sum(s => Math.Max(0, s.End - s.Next)); } }
+    private long RemainingBytesLocked()
+    {
+        long remaining = 0;
+        foreach (Segment segment in _segments) remaining += Math.Max(0, segment.End - segment.Next);
+        return remaining;
+    }
+
+    public long RemainingBytes { get { lock (_gate) return RemainingBytesLocked(); } }
 
     public long Remaining(Segment segment) { lock (_gate) return Math.Max(0, segment.End - segment.Next); }
 
@@ -103,6 +148,18 @@ internal sealed class SegmentBoard(long minSplitBytes, bool rateAware = false, l
             segment.WireEnd = wireEnd;
             return wireEnd;
         }
+    }
+
+    // The server can legitimately return a shorter response than requested.
+    // Publish the actual response boundary under the same lock as splitting.
+    public void ObserveWireWindow(Segment segment, long responseEndExclusive)
+    {
+        lock (_gate) segment.WireEnd = Math.Max(segment.Next, responseEndExclusive);
+    }
+
+    public void ClearWireWindow(Segment segment)
+    {
+        lock (_gate) segment.WireEnd = segment.Next;
     }
 
     public Segment? Acquire(double callerRateHint = 0)
@@ -125,57 +182,30 @@ internal sealed class SegmentBoard(long minSplitBytes, bool rateAware = false, l
             long splitMin = EffectiveMinSplitLocked();
             double helperRate = callerRateHint;
             if (rateAware && helperRate <= 0)
-            {
-                int samples = 0;
-                foreach (Segment segment in _segments)
-                {
-                    if (!segment.Owned || segment.Rate <= 0) continue;
-                    helperRate += EffectiveRate(segment, now);
-                    samples++;
-                }
-                if (samples > 0) helperRate /= samples;
-            }
+                helperRate = AverageOwnedRateLocked(now);
 
             // 2. Steal from the highest-ETA straggler (preferring clean splits above WireEnd so the victim's HTTP response drains cleanly!)
             Segment? victim = null;
             double highestEta = 0;
-            double selectedRate = 0;
+            long bestMid = 0;
             foreach (Segment segment in _segments)
             {
+                if (!TryPlanStealLocked(segment, splitMin, helperRate, now, out long candidateMid)) continue;
                 long bytes = SplittableBytes(segment);
-                if (!segment.Owned || bytes < 2 * splitMin) continue;
                 double measuredRate = EffectiveRate(segment, now);
                 double victimRate = measuredRate > 0 ? measuredRate : (helperRate > 0 ? helperRate : 1.0);
                 double eta = rateAware ? bytes / victimRate : bytes;
-                // Slight bonus if we can split cleanly past the victim's active HTTP wire window without truncating its in-flight stream
                 if (segment.WireEnd > segment.Next && segment.End - segment.WireEnd >= splitMin)
                     eta *= 1.15;
                 if (eta > highestEta)
                 {
                     highestEta = eta;
                     victim = segment;
-                    selectedRate = measuredRate;
+                    bestMid = candidateMid;
                 }
             }
             if (victim is null) return null;
-
-            long floor = Math.Max(victim.Next, victim.Claimed);
-            long remaining = victim.End - floor;
-            long stolen = remaining / 2;
-            if (helperRate > 0 && selectedRate > 0)
-            {
-                stolen = (long)Math.Clamp(
-                    helperRate * remaining / (helperRate + selectedRate),
-                    splitMin,
-                    remaining - splitMin);
-            }
-            long mid = (victim.End - stolen) / Alignment * Alignment;
-            // Snap split point at or above victim.WireEnd when possible so victim's in-flight HTTP response finishes cleanly for keep-alive reuse!
-            if (victim.WireEnd > floor + splitMin && victim.WireEnd <= victim.End - splitMin && Math.Abs(mid - victim.WireEnd) <= 4 * 1024 * 1024)
-            {
-                mid = victim.WireEnd;
-            }
-            mid = Math.Clamp(mid, floor + splitMin, victim.End - splitMin);
+            long mid = bestMid;
 
             var tail = new Segment(mid, victim.End)
             {
@@ -184,7 +214,7 @@ internal sealed class SegmentBoard(long minSplitBytes, bool rateAware = false, l
                 Rate = callerRateHint > 0 ? callerRateHint : 0
             };
             victim.End = mid;
-            if (victim.WireEnd > mid) victim.WireEnd = mid;
+            // A logical split cannot shorten bytes already requested on the wire.
             tail.Node = _segments.AddAfter(victim.Node!, tail);
             return tail;
         }
@@ -224,6 +254,85 @@ internal sealed class SegmentBoard(long minSplitBytes, bool rateAware = false, l
             segment.WireEnd = segment.Next;
             if (segment.Next == segment.End) Remove(segment);
         }
+    }
+
+    private double AverageOwnedRateLocked(long now)
+    {
+        if (!rateAware) return 0;
+        double total = 0;
+        int samples = 0;
+        foreach (Segment segment in _segments)
+        {
+            if (!segment.Owned || segment.Rate <= 0) continue;
+            total += EffectiveRate(segment, now);
+            samples++;
+        }
+        return samples > 0 ? total / samples : 0;
+    }
+
+    private bool TryPlanStealLocked(Segment victim, long splitMin, double helperRate, long now, out long mid)
+    {
+        mid = 0;
+        long floor = Math.Max(victim.Next, victim.Claimed);
+        long remaining = victim.End - floor;
+        if (!victim.Owned || remaining < 2 * splitMin) return false;
+
+        double victimRate = EffectiveRate(victim, now);
+        if (rateAware && _setupDelaySeconds > 0 && victimRate > 0 && helperRate > 0)
+        {
+            double delay = _setupDelaySeconds;
+            double noStealCost = remaining / victimRate;
+            double xIdeal = helperRate * (remaining - victimRate * delay) / (victimRate + helperRate);
+            double bestCost = double.PositiveInfinity;
+            long bestMid = 0;
+
+            void Evaluate(long candidateMid)
+            {
+                if (candidateMid < floor + splitMin || candidateMid > victim.End - splitMin) return;
+                long x = victim.End - candidateMid;
+                double victimCost = (remaining - x) / victimRate;
+                double helperCost = delay + x / helperRate;
+                double wasteSeconds = candidateMid < victim.WireEnd
+                    ? Math.Min(0.15, Math.Max(0.02, _discardedWasteRatio * delay + 0.02))
+                    : 0;
+                double cost = Math.Max(victimCost, helperCost) + wasteSeconds;
+                if (cost < bestCost)
+                {
+                    bestCost = cost;
+                    bestMid = candidateMid;
+                }
+            }
+
+            if (xIdeal >= splitMin && remaining - xIdeal >= splitMin)
+            {
+                long aligned = (victim.End - (long)Math.Round(xIdeal)) / Alignment * Alignment;
+                Evaluate(Math.Clamp(aligned, floor + splitMin, victim.End - splitMin));
+            }
+            if (victim.WireEnd > floor + splitMin && victim.WireEnd <= victim.End - splitMin)
+                Evaluate(victim.WireEnd);
+
+            double uncertaintyMargin = Math.Max(0.03, 0.15 * delay);
+            if (bestMid > 0 && noStealCost - bestCost > uncertaintyMargin)
+            {
+                mid = bestMid;
+                return true;
+            }
+            return false;
+        }
+
+        long stolen = remaining / 2;
+        if (helperRate > 0 && victimRate > 0)
+        {
+            stolen = (long)Math.Clamp(
+                helperRate * remaining / (helperRate + victimRate),
+                splitMin,
+                remaining - splitMin);
+        }
+        long candidate = (victim.End - stolen) / Alignment * Alignment;
+        if (victim.WireEnd > floor + splitMin && victim.WireEnd <= victim.End - splitMin && Math.Abs(candidate - victim.WireEnd) <= 4 * 1024 * 1024)
+            candidate = victim.WireEnd;
+        mid = Math.Clamp(candidate, floor + splitMin, victim.End - splitMin);
+        return true;
     }
 
     private static long SplittableBytes(Segment segment) => segment.End - Math.Max(segment.Next, segment.Claimed);

@@ -224,6 +224,45 @@ public sealed class MergeStageOwnershipTests
         Assert.Null(stopped.FinalPath);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void Verified_track_cleanup_requires_the_pinned_object(bool replace)
+    {
+        string folder = Directory.CreateTempSubdirectory("vesper-pinned-tracks-").FullName;
+        var job = new DownloadJob { PartialPath = Path.Combine(folder, "job.vpart") };
+        string tracks = MergeTransfer.TracksPath(job);
+        string moved = tracks + ".original";
+        byte[] bytes = [9, 8, 7, 6, 5];
+        try
+        {
+            File.WriteAllBytes(tracks, bytes);
+            using var read = PathSafety.OpenTemporaryStream(tracks, FileMode.Open, FileAccess.Read,
+                FileShare.Read | FileShare.Delete, 4096);
+            string identity = MergeTransfer.CaptureSidecarIdentity(read);
+            string digest = Convert.ToHexString(SHA256.HashData(read));
+            using var proof = new MergeTransfer.VerifiedOutput(read, digest, identity);
+            job.MediaState = JsonSerializer.Serialize(new MergeTransfer.Cursor(1, "test", "muxed",
+                TracksLength: bytes.Length, TracksSha256: digest, TracksIdentity: identity));
+            Assert.Throws<IOException>(() => File.Open(tracks, FileMode.Open, FileAccess.Write,
+                FileShare.ReadWrite | FileShare.Delete).Dispose());
+            if (replace)
+            {
+                File.Move(tracks, moved);
+                File.WriteAllBytes(tracks, bytes);
+                Assert.False(MergeTransfer.DeleteSidecars(job, proof));
+                Assert.Equal(bytes, File.ReadAllBytes(tracks));
+                Assert.Equal(bytes, File.ReadAllBytes(moved));
+            }
+            else
+            {
+                Assert.True(MergeTransfer.DeleteSidecars(job, proof));
+                Assert.False(File.Exists(tracks));
+            }
+        }
+        finally { Directory.Delete(folder, true); }
+    }
+
     [Fact]
     public void Delete_sidecars_preserves_a_same_content_replacement_of_saved_tracks()
     {

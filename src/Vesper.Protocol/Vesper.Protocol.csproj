@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Shared wire contract and validation: no engine, SQLite or resolver dependencies. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <RootNamespace>Vesper.Engine</RootNamespace>
+    <AssemblyName>Vesper.Protocol</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="..\Shared\NetworkAddressPolicy.cs;..\Shared\FileNameRules.cs;..\Shared\WindowsObjectNames.cs;..\Shared\SetupExitProtocol.cs" Link="%(Filename)%(Extension)" />
+    <InternalsVisibleTo Include="Vesper.Engine;VESPER;vesper-host;vesper-qa-host;Vesper.Tests;Vesper.Windows.Tests;Vesper.MediaPlanning;Vesper.LiveCheck;Vesper.MediaResolver.Benchmarks;Vesper.PerformanceProbe" />
+  </ItemGroup>
+</Project>

@@ -99,6 +99,9 @@ internal sealed partial class YouTubeAdapter : AdapterBase
                               : await ResolveVideoAsync(request, t, ct).ConfigureAwait(false);
     }
 
+    private static Uri MixWatchUrl(string videoId, string listId, bool radio) =>
+        new($"https://www.youtube.com/watch?v={videoId}&list={Uri.EscapeDataString(listId)}{(radio ? "&start_radio=1" : "")}");
+
     private MediaRequestContext PageContext(MediaDiscoveryRequest request) =>
         request.AuthContext is { HasCredentials: true } auth ? auth with { UserAgent = auth.UserAgent ?? DesktopUserAgent } : ConsentContext;
 
@@ -178,7 +181,7 @@ internal sealed partial class YouTubeAdapter : AdapterBase
             CollectionHint? related = null;
             if (t.ListId is not null)
                 related = new CollectionHint(t.IsDynamicMix ? CollectionKind.DynamicMix : CollectionKind.Playlist, t.ListId,
-                    new Uri($"https://www.youtube.com/watch?v={videoId}&list={Uri.EscapeDataString(t.ListId)}"), t.IsDynamicMix, null);
+                    MixWatchUrl(videoId, t.ListId, t.StartRadio), t.IsDynamicMix, null);
 
             var item = new MediaItem
             {
@@ -576,7 +579,7 @@ internal sealed partial class YouTubeAdapter : AdapterBase
         if (limit < 1) return Fail(MediaErrors.Invalid("The collection item limit must be positive"));
 
         var pageUrl = dynamicMix
-            ? new Uri($"https://www.youtube.com/watch?v={t.VideoId}&list={Uri.EscapeDataString(t.ListId)}")
+            ? MixWatchUrl(t.VideoId!, t.ListId, t.StartRadio)
             : new Uri($"https://www.youtube.com/playlist?list={Uri.EscapeDataString(t.ListId)}");
         var page = await GetPageAsync(pageUrl, PageContext(request), ct).ConfigureAwait(false);
         using var data = JsonBalanced.ExtractAfter(page.Content, "ytInitialData");
@@ -593,12 +596,12 @@ internal sealed partial class YouTubeAdapter : AdapterBase
         if (dynamicMix)
         {
             // Only the watch-next playlist panel holds Mix entries; related-video lockups elsewhere on the page are not part of it.
-            mixPanel = MixPanel(root);
+            mixPanel = MixPanel(root, t.ListId, t.VideoId!, initial: true);
             if (mixPanel is { ValueKind: JsonValueKind.Object } panel) AddEntries(panel, rendererName, entries, seen, scanLimit);
         }
 
         string title2 = dynamicMix
-            ? root.FindAll("playlist").Select(p => p.P("title").Str()).FirstOrDefault(s => s is not null) ?? "YouTube Mix"
+            ? mixPanel.P("title").Str() ?? "YouTube Mix"
             : root.FindAll("playlistMetadataRenderer").Select(p => p.P("title").Str()).FirstOrDefault(s => s is not null) ?? "YouTube playlist";
 
         var warnings = new List<MediaError>();
@@ -620,6 +623,13 @@ internal sealed partial class YouTubeAdapter : AdapterBase
 
                 JsonElement? watch = last.P("navigationEndpoint").P("watchEndpoint");
                 string videoId = watch.P("videoId").Str() ?? lastId;
+                if (!VideoIdRegex().IsMatch(videoId) || videoId != lastId
+                    || watch.P("playlistId").Str() is { } watchList && watchList != t.ListId)
+                {
+                    warnings.Add(MediaErrors.PartialPlaylist("The Mix continuation target did not match the selected panel."));
+                    pagingEnded = true;
+                    break;
+                }
                 long? watchIndex = NumL(watch.P("index"));
                 int index = watchIndex is > 0 and <= int.MaxValue ? (int)watchIndex.Value : entries.Count;
                 string parameters = watch.P("params").Str() ?? "OAE%3D";
@@ -632,7 +642,7 @@ internal sealed partial class YouTubeAdapter : AdapterBase
                     break;
                 }
 
-                JsonElement? nextPanel = MixPanel(next.Doc.RootElement);
+                JsonElement? nextPanel = MixPanel(next.Doc.RootElement, t.ListId, videoId, initial: false);
                 if (nextPanel is not { ValueKind: JsonValueKind.Object } nextMix)
                 {
                     warnings.Add(MediaErrors.PartialPlaylist($"The Mix continuation returned no playlist (page structure change); {entries.Count} entries are listed."));
@@ -659,10 +669,12 @@ internal sealed partial class YouTubeAdapter : AdapterBase
             int pages = 0;
             if (token is null)
             {
+                if (PlaylistRowScope(root) is not { } scope)
+                    return Fail(MediaErrors.SourceChanged("The selected playlist did not provide an unambiguous entry list."));
                 AddEntries(root, rendererName, entries, seen, scanLimit);
-                token = ContinuationToken(root);
+                token = ContinuationToken(scope);
                 pages = 1;
-                if (token is null && HasContinuation(root))
+                if (token is null && HasContinuation(scope))
                 {
                     complete = false;
                     warnings.Add(MediaErrors.PartialPlaylist("The playlist page announces more entries, but its continuation format was not recognised (page structure change)."));
@@ -687,10 +699,17 @@ internal sealed partial class YouTubeAdapter : AdapterBase
                     warnings.Add(MediaErrors.PartialPlaylist($"Further playlist pages could not be loaded ({next.Problem}); {entries.Count} entries are listed."));
                     break;
                 }
+                if (PlaylistRowScope(next.Doc.RootElement) is not { } scope)
+                {
+                    complete = false;
+                    token = null;
+                    warnings.Add(MediaErrors.PartialPlaylist("The continuation did not provide an unambiguous playlist entry list."));
+                    break;
+                }
                 AddEntries(next.Doc.RootElement, rendererName, entries, seen, scanLimit);
-                token = ContinuationToken(next.Doc.RootElement);
+                token = ContinuationToken(scope);
                 pages++;
-                if (token is null && HasContinuation(next.Doc.RootElement))
+                if (token is null && HasContinuation(scope))
                 {
                     complete = false;
                     warnings.Add(MediaErrors.PartialPlaylist("The playlist continuation announces more entries, but its token was not recognised (page structure change)."));
@@ -738,48 +757,84 @@ internal sealed partial class YouTubeAdapter : AdapterBase
         }, warnings);
     }
 
-    /// <summary>Accepts both the classic renderer and the 2025+ lockup view model (video lockups only).</summary>
+    // Visit recognized rows in document order. Do not descend into a row's
+    // own metadata, recommendations or unrelated nested lockup.
+    private static IEnumerable<(bool Lockup, JsonElement Value)> OrderedRows(JsonElement root, string rendererName, int maxResults)
+    {
+        var stack = new Stack<(JsonElement Value, string? Name)>();
+        stack.Push((root, null));
+        int visited = 0, found = 0;
+        while (stack.Count > 0 && visited++ < 400_000 && found < maxResults)
+        {
+            var (node, name) = stack.Pop();
+            if (node.ValueKind == JsonValueKind.Object)
+            {
+                if (name == rendererName || name == "lockupViewModel")
+                {
+                    found++;
+                    yield return (name == "lockupViewModel", node);
+                    continue;
+                }
+                var properties = node.EnumerateObject().ToArray();
+                for (int i = properties.Length - 1; i >= 0; i--)
+                    if (properties[i].Value.ValueKind is JsonValueKind.Object or JsonValueKind.Array)
+                        stack.Push((properties[i].Value, properties[i].Name));
+            }
+            else if (node.ValueKind == JsonValueKind.Array)
+            {
+                for (int i = node.GetArrayLength() - 1; i >= 0; i--)
+                    if (node[i].ValueKind is JsonValueKind.Object or JsonValueKind.Array)
+                        stack.Push((node[i], null));
+            }
+        }
+    }
+
     private static void AddEntries(JsonElement root, string rendererName, List<CollectionEntry> entries, HashSet<string> seen, int limit)
     {
-        int maxResults = SearchLimit(limit);
-        AddRendererEntries(root, rendererName, entries, seen, limit, maxResults);
-        foreach (var e in root.FindAll("lockupViewModel", maxResults))
+        bool dynamic = rendererName == "playlistPanelVideoRenderer";
+        JsonElement? scope = dynamic ? root.P("contents") : PlaylistRowScope(root);
+        if (scope is null) return;
+        foreach (var (lockup, e) in OrderedRows(scope.Value, rendererName, SearchLimit(limit)))
         {
             if (entries.Count >= limit) break;
-            if (e.P("contentType").Str() is { } type && type != "LOCKUP_CONTENT_TYPE_VIDEO") continue;
-            string? id = e.P("contentId").Str();
-            if (id is null || !VideoIdRegex().IsMatch(id) || !seen.Add(id)) continue;
-            string? title = e.P("metadata").P("lockupMetadataViewModel").P("title").P("content").Str();
-            TimeSpan? dur = e.FindAll("thumbnailBadgeViewModel", 4).Select(b => TextUtil.ParseDuration(b.P("text").Str())).FirstOrDefault(d => d is not null);
-            string? thumb = e.FindAll("sources", 2).SelectMany(x => x.Items()).Select(x => x.P("url").Str()).LastOrDefault(x => x is not null);
+            if (lockup && e.P("contentType").Str() is { } type && type != "LOCKUP_CONTENT_TYPE_VIDEO") continue;
+            string? id = e.P(lockup ? "contentId" : "videoId").Str();
+            if (id is null || !VideoIdRegex().IsMatch(id)) continue;
+            string? occurrence = dynamic ? null : e.P("setVideoId").Str();
+            if (occurrence is { Length: > 128 or 0 } || occurrence is not null && !occurrence.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-'))
+                occurrence = null;
+            // A Mix is a snapshot of unique videos. A fixed playlist can
+            // intentionally repeat the same video; only a repeated explicit
+            // provider occurrence is an overlapping row.
+            if (dynamic ? !seen.Add(id) : occurrence is not null && !seen.Add(occurrence)) continue;
+            string? title = lockup
+                ? e.P("metadata").P("lockupMetadataViewModel").P("title").P("content").Str()
+                : e.P("title").P("simpleText").Str() ?? e.P("title").P("runs").At(0).P("text").Str();
+            TimeSpan? duration = lockup
+                ? e.FindAll("thumbnailBadgeViewModel", 4).Select(b => TextUtil.ParseDuration(b.P("text").Str())).FirstOrDefault(d => d is not null)
+                : NumL(e.P("lengthSeconds")) is { } ls ? TimeSpan.FromSeconds(ls) : TextUtil.ParseDuration(e.P("lengthText").P("simpleText").Str());
+            string? thumbnail = lockup
+                ? e.FindAll("sources", 2).SelectMany(x => x.Items()).Select(x => x.P("url").Str()).LastOrDefault(x => x is not null)
+                : e.P("thumbnail").P("thumbnails").Items().LastOrDefault().P("url").Str();
             entries.Add(new CollectionEntry
             {
-                MediaId = id, Url = new Uri($"https://www.youtube.com/watch?v={id}"), Title = title, Duration = dur,
-                Thumbnail = U(thumb), Index = entries.Count
+                MediaId = id, Url = new Uri($"https://www.youtube.com/watch?v={id}"), Title = title,
+                Duration = duration, Thumbnail = U(thumbnail), Index = entries.Count, OccurrenceId = occurrence
             });
         }
     }
 
-    private static void AddRendererEntries(JsonElement root, string rendererName, List<CollectionEntry> entries, HashSet<string> seen, int limit, int maxResults)
+    private static JsonElement? PlaylistRowScope(JsonElement root)
     {
-        foreach (var e in root.FindAll(rendererName, maxResults))
-        {
-            if (entries.Count >= limit) break;
-            string? id = e.P("videoId").Str();
-            if (id is null || !VideoIdRegex().IsMatch(id) || !seen.Add(id)) continue;
-            string? title = e.P("title").P("simpleText").Str() ?? e.P("title").P("runs").At(0).P("text").Str();
-            TimeSpan? dur = NumL(e.P("lengthSeconds")) is { } ls ? TimeSpan.FromSeconds(ls) : TextUtil.ParseDuration(e.P("lengthText").P("simpleText").Str());
-            var thumb = e.P("thumbnail").P("thumbnails").Items().LastOrDefault();
-            entries.Add(new CollectionEntry
-            {
-                MediaId = id,
-                Url = new Uri($"https://www.youtube.com/watch?v={id}"),
-                Title = title,
-                Duration = dur,
-                Thumbnail = U(thumb.P("url").Str()),
-                Index = entries.Count
-            });
-        }
+        var panels = root.FindAll("playlistVideoListRenderer", 2)
+            .Select(p => p.P("contents")).Where(p => p?.ValueKind == JsonValueKind.Array).ToArray();
+        if (panels.Length != 0) return panels.Length == 1 ? panels[0] : null;
+        var continuation = root.FindAll("appendContinuationItemsAction", 2)
+            .Select(p => p.P("continuationItems")).Where(p => p?.ValueKind == JsonValueKind.Array).ToArray();
+        if (continuation.Length != 0) return continuation.Length == 1 ? continuation[0] : null;
+        var contents = root.P("contents");
+        if (contents?.ValueKind == JsonValueKind.Array) return contents;
+        return contents.P("list") is { ValueKind: JsonValueKind.Array } list ? list : null;
     }
 
     private static int SearchLimit(int limit) =>
@@ -794,8 +849,34 @@ internal sealed partial class YouTubeAdapter : AdapterBase
             .Select(c => c.P("token").Str())
             .FirstOrDefault(s => s is { Length: > 8 and < 4096 });
 
-    private static JsonElement? MixPanel(JsonElement root) =>
-        root.FindAll("playlist", 8).FirstOrDefault(p => p.P("contents")?.ValueKind == JsonValueKind.Array);
+    private static JsonElement? MixPanel(JsonElement root, string listId, string seed, bool initial)
+    {
+        var candidates = new List<JsonElement>(2);
+        foreach (string layout in new[] { "twoColumnWatchNextResults", "singleColumnWatchNextResults" })
+        {
+            var panel = root.P("contents").P(layout).P("playlist").P("playlist");
+            if (panel is not { ValueKind: JsonValueKind.Object } p || p.P("contents")?.ValueKind != JsonValueKind.Array) continue;
+            string? declared = p.P("playlistId").Str();
+            if (declared is not null && declared != listId) continue;
+            bool seedFound = false, conflict = false;
+            foreach (var row in p.P("contents").Items())
+            {
+                var renderer = row.P("playlistPanelVideoRenderer");
+                string? id = renderer.P("videoId").Str();
+                if (id == seed) seedFound = true;
+                var endpoint = renderer.P("navigationEndpoint").P("watchEndpoint");
+                if (endpoint.P("playlistId").Str() is { } other && other != listId
+                    || endpoint.P("videoId").Str() is { } otherVideo && id is not null && otherVideo != id)
+                {
+                    conflict = true;
+                    break;
+                }
+            }
+            if (!conflict && (!initial || declared == listId || seedFound)) candidates.Add(p);
+        }
+        // Never select a competing or unrelated playlist-shaped panel.
+        return candidates.Count == 1 ? candidates[0] : null;
+    }
 
     private sealed class BrowsePage(JsonDocument? doc, string problem) : IDisposable
     {

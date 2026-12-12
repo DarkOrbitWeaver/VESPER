@@ -110,7 +110,7 @@ public sealed class DiscoveryReliabilityTests
         Task<MediaDiscoveryResult> Resolve(int limit) => resolver.ResolveAsync(new()
         { Url = new(url), Options = new DiscoveryOptions { MaxCollectionItems = limit } }, CancellationToken.None);
         Assert.Single((await Resolve(1)).Collection!.Entries);
-        Assert.Equal(2, (await Resolve(3)).Collection!.Entries.Count);
+        Assert.Equal(3, (await Resolve(3)).Collection!.Entries.Count);
         Assert.Equal(2, handler.Requests.Count);
     }
 

@@ -188,6 +188,7 @@ public partial class Form1 : Form
     private readonly ToolTip _tooltips = new() { InitialDelay = 450, ReshowDelay = 100 };
     private readonly System.Windows.Forms.Timer _diskForecastTimer = new() { Interval = 60_000 };
     private readonly System.Windows.Forms.Timer _announcementTimer = new() { Interval = 1_000 };
+    private readonly System.Windows.Forms.Timer _searchDebounce = new() { Interval = 120 };
     private Dictionary<string, long?> _availableDiskSpace = new(StringComparer.OrdinalIgnoreCase);
     private DateTime _lastDiskProbeUtc = DateTime.MinValue;
     private bool _diskProbeRunning;
@@ -206,6 +207,7 @@ public partial class Form1 : Form
     private VesperPalette _colors = VesperPalette.Light;
 
     private readonly bool _startHidden;
+    private bool _presentationSuspended;
     private BotanicalArt? _botanicalArt;
     private bool _allowVisible;
     private bool _exiting;
@@ -220,7 +222,8 @@ public partial class Form1 : Form
 
     internal Form1(VesperPreferences preferences, DownloadEngine? engine, bool startHidden, bool botanicalPreview = false,
         Func<bool>? requestSleep = null, Func<bool>? hasActiveDownloads = null,
-        Func<DialogResult>? confirmExitWithDownloads = null, Func<bool>? requestShutdown = null)
+        Func<DialogResult>? confirmExitWithDownloads = null, Func<bool>? requestShutdown = null,
+        string? bridgeName = null, Task<DownloadEngine>? pendingEngine = null, Action<DownloadEngine>? beforeAttach = null)
     {
         _prefs = preferences;
         _requestSleep = requestSleep ?? EngineHost.SleepComputer;
@@ -238,6 +241,7 @@ public partial class Form1 : Form
             _tooltips.Dispose();
             _diskForecastTimer.Dispose();
             _announcementTimer.Dispose();
+            _searchDebounce.Dispose();
             foreach (VesperNotice notice in _notices) notice.Dispose();
             _notices.Clear();
         };
@@ -245,6 +249,8 @@ public partial class Form1 : Form
         _startHidden = startHidden;
         _allowVisible = !startHidden;
         InitializeComponent();
+        _presentationSuspended = startHidden && (engine is not null || pendingEngine is not null);
+        _grid.SetPresentationSuspended(_presentationSuspended);
         _grid.LoadEmptyIllustration = () => _botanicalArt?.EmptyHero;
         _settings.TabIndex = 1;
         _footerLabel.AutoEllipsis = true;
@@ -256,10 +262,19 @@ public partial class Form1 : Form
         Resize += (_, _) =>
         {
             RememberNoticeMonitor();
-            if (previousState != WindowState) _browserHandler?.WakeBrowserActivity();
+            if (previousState != WindowState)
+            {
+                _browserHandler?.WakeBrowserActivity();
+                if (_engine is not null) SetPresentationSuspended(!Visible || WindowState == FormWindowState.Minimized);
+            }
             previousState = WindowState;
         };
-        VisibleChanged += (_, _) => { RememberNoticeMonitor(); _browserHandler?.WakeBrowserActivity(); };
+        VisibleChanged += (_, _) =>
+        {
+            RememberNoticeMonitor();
+            _browserHandler?.WakeBrowserActivity();
+            if (_engine is not null) SetPresentationSuspended(!Visible || WindowState == FormWindowState.Minimized);
+        };
         HandleCreated += (_, _) =>
         {
             VesperWindowChrome.Apply(this, _colors);
@@ -268,7 +283,7 @@ public partial class Form1 : Form
             bool pending;
             lock (_inboxLock) pending = _inboxQueued;
             if (pending) DrainInbox();
-            if (!_torrentRestoreStarted) { _torrentRestoreStarted = true; InitSavedTorrents(); }
+            if (_engine is not null && !_torrentRestoreStarted) { _torrentRestoreStarted = true; InitSavedTorrents(); }
         };
 
         VesperWindowChrome.Brand(this);
@@ -277,27 +292,59 @@ public partial class Form1 : Form
             _settings.Text = "Settings";
             _settings.Width = 104;
         }
-        if (engine is not null) _actions = new DownloadActions(this, engine, () => _prefs);
         WireEvents();
+        if (pendingEngine is not null)
+        {
+            // Complete the engine before any tray, browser bridge, or visible form
+            // can expose a usable desktop. The worker does not own UI objects.
+            try
+            {
+                engine = pendingEngine.GetAwaiter().GetResult();
+                beforeAttach?.Invoke(engine);
+            }
+            catch { Dispose(); throw; }
+            _engine = engine;
+            if (IsHandleCreated && !_torrentRestoreStarted)
+            {
+                _torrentRestoreStarted = true;
+                InitSavedTorrents();
+            }
+        }
+        if (engine is not null) _actions = new DownloadActions(this, engine, () => _prefs);
         ApplyAppearance();
         SystemEvents.UserPreferenceChanged += OnUserPreferenceChanged;
         if (engine is null) return;
 
-        AttachEngine(engine);
+        AttachEngine(engine, bridgeName);
         RefreshList();
         if (startHidden) _ = Handle;   // the bridge and tray need a window handle even while hidden
+    }
+
+    // The form normally owns the engine once attached. If constructing the
+    // desktop fails, join the single startup task and release any opened store.
+    internal static Form1 StartWithEngine(VesperPreferences preferences, bool startHidden,
+        Func<DownloadEngine> startEngine, Action<DownloadEngine>? beforeAttach = null, string? bridgeName = null)
+    {
+        Task<DownloadEngine> pending = Task.Run(startEngine);
+        try { return new Form1(preferences, null, startHidden, bridgeName: bridgeName,
+            pendingEngine: pending, beforeAttach: beforeAttach); }
+        catch
+        {
+            try { pending.GetAwaiter().GetResult().Dispose(); }
+            catch (Exception ex) { System.Diagnostics.Trace.WriteLine(ex.Message, "Startup cleanup"); }
+            throw;
+        }
     }
 
     protected override void SetVisibleCore(bool value) => base.SetVisibleCore(_allowVisible && value);
 
     // engine wiring
 
-    private void AttachEngine(DownloadEngine engine)
+    private void AttachEngine(DownloadEngine engine, string? bridgeName)
     {
         foreach (JobSnapshot snapshot in engine.Snapshots())
             if (!snapshot.IsUnacceptedBrowserCapture) _items[snapshot.Id] = DownloadItem.From(snapshot);
 
-        CodecCapabilities.Prime();
         engine.JobChanged += Enqueue;
         engine.JobChanged += snapshot => QueueAutomaticRefresh(engine, snapshot);
         engine.Progress += batch => { foreach (JobSnapshot s in batch) Enqueue(s); };
@@ -317,7 +364,7 @@ public partial class Form1 : Form
         try
         {
             if (!IsHandleCreated) _ = Handle;
-            _bridge = new BridgeServer(BridgePipe.NameForCurrentUser(), _browserHandler.HandleAsync,
+            _bridge = new BridgeServer(bridgeName ?? BridgePipe.NameForCurrentUser(), _browserHandler.HandleAsync,
                 HandleSetupExitRequestAsync, SetupExitResponseWritten);
             _bridge.Start();
         }
@@ -373,7 +420,7 @@ public partial class Form1 : Form
                 changed.Add(row.Id);
             }
             if (structure) RefreshList();
-            else if (Visible && changed.Count > 0) _grid.RefreshRows(changed, static id => id);
+            else if (!_presentationSuspended && Visible && changed.Count > 0) _grid.RefreshRows(changed, static id => id);
             applied.TrySetResult(Visible && WindowState != FormWindowState.Minimized);
         });
         try { return await applied.Task.WaitAsync(TimeSpan.FromSeconds(3), ct); }
@@ -450,7 +497,7 @@ public partial class Form1 : Form
         bool cancelledCompletionPrompt = _completionPrompt is not null && unfinishedWorkArrived;
         if (cancelledCompletionPrompt) CancelQueueCompletionPrompt();
 
-        string searchTerm = _search.Text.Trim();
+        string searchTerm = _presentationSuspended ? "" : _search.Text.Trim();
         bool sortBySize = _sort.SelectedText == "Size";
         bool structural = false;
         bool removedRows = false;
@@ -497,7 +544,7 @@ public partial class Form1 : Form
         }
         if (removedRows) _grid.PruneChecks(_items.Keys);
         if (structural || removedRows) RefreshList();
-        else { _grid.RefreshRows(batch, static row => row.Key); UpdateFooter(); }
+        else if (!_presentationSuspended) { _grid.RefreshRows(batch, static row => row.Key); UpdateFooter(); }
         if (!cancelledCompletionPrompt && queueTerminations is not null) HandleQueueFinished(queueTerminations);
     }
 
@@ -523,13 +570,11 @@ public partial class Form1 : Form
 
     private void HandleQueueFinished(IReadOnlyList<JobSnapshot> queueTerminations)
     {
-        if (_engine is null) return;
+        if (_engine is null || (!_prefs.OpenFolderWhenQueueFinishes && !HasQueuePowerActionPreference())) return;
         JobSnapshot[] currentSnapshots = _engine.Snapshots().ToArray();
         if (!QueueFinishedAfterTransitions(queueTerminations, currentSnapshots) || HasUnprocessedUnfinishedWork() || HasUnfinishedTorrents()) return;
 
-        JobSnapshot? latest = LatestCompletedQueueJob(currentSnapshots);
-
-        if (latest is not null && _prefs.OpenFolderWhenQueueFinishes)
+        if (_prefs.OpenFolderWhenQueueFinishes && LatestCompletedQueueJob(currentSnapshots) is { } latest)
             _actions?.ShowFolder(latest);
         if (HasQueuePowerActionPreference()) StartQueueCompletionPrompt();
     }
@@ -855,12 +900,15 @@ public partial class Form1 : Form
     private void ApplyTrayAppearance()
     {
         if (_tray?.ContextMenuStrip is not { } menu) return;
-        foreach (ToolStripMenuItem item in menu.Items.OfType<ToolStripMenuItem>())
-            if (item.Tag is VesperIcon icon)
-                item.Image = VesperMenuTheme.IconImage(icon, _colors, DeviceDpi);
-        VesperMenuTheme.Apply(menu, _colors, withIcons: true);
-        VesperMenuTheme.FormatItems(menu.Items, _colors, itemWidth: 180, dpi: DeviceDpi);
+        VesperMenuTheme.ApplyFormatted(menu, _colors, itemWidth: 180, dpi: DeviceDpi, prepareItems: () =>
+        {
+            foreach (ToolStripMenuItem item in menu.Items.OfType<ToolStripMenuItem>())
+                if (item.Tag is VesperIcon icon)
+                    item.Image = VesperMenuTheme.IconImage(icon, _colors, DeviceDpi);
+        });
     }
+
+    internal bool CanRunStartupMaintenance => !IsDisposed && !Disposing && !_exiting && Enabled;
 
     internal void RequestShow() => PostToUi(ShowFromTray);
 
@@ -1170,7 +1218,9 @@ public partial class Form1 : Form
             System.Diagnostics.Debug.WriteLine($"VESPER row menu Show(): {System.Diagnostics.Stopwatch.GetElapsedTime(started).TotalMilliseconds:F1} ms");
 #endif
         };
-        BuildMenuOnce();
+        _rowMenu.SuspendLayout();
+        try { BuildMenuOnce(); }
+        finally { _rowMenu.ResumeLayout(false); }
         _rowMenu.Opening += ConfigureRowMenu;
         // Create the native menu handles right after the window exists, without a timer, so the first right-click is instant.
         HandleCreated += (_, _) => BeginInvoke((Action)(() =>
@@ -1183,9 +1233,8 @@ public partial class Form1 : Form
         _add.Click += (_, _) => AddDownload();
         _settings.Click += (_, _) => OpenSettings();
         // Typing refilters once the keystrokes pause, not on every character (VES-019).
-        var searchDebounce = new System.Windows.Forms.Timer { Interval = 120 };
-        searchDebounce.Tick += (_, _) => { searchDebounce.Stop(); RefreshList(); };
-        _search.TextChanged += (_, _) => { searchDebounce.Stop(); searchDebounce.Start(); };
+        _searchDebounce.Tick += (_, _) => { _searchDebounce.Stop(); RefreshList(); };
+        _search.TextChanged += (_, _) => { _searchDebounce.Stop(); _searchDebounce.Start(); };
         _filter.SelectedIndexChanged += (_, _) => RefreshList();
         _sort.SelectedIndexChanged += (_, _) => RefreshList();
         _pause.Click += (_, _) =>
@@ -1342,12 +1391,41 @@ public partial class Form1 : Form
         graphics.DrawLine(border, 0, _mast.Height - 1, _mast.Width, _mast.Height - 1);
     }
 
+    // Background transfers keep their model, notifications, browser bridge
+    // and safety logic. Only window presentation is suspended.
+    internal void SetPresentationSuspended(bool suspended)
+    {
+        if (IsDisposed || Disposing || _exiting || _presentationSuspended == suspended) return;
+        _presentationSuspended = suspended;
+        if (suspended)
+        {
+            _searchDebounce.Stop();
+            _historySearch?.Cancel();
+            _historySearch = null;
+            _diskForecastTimer.Stop();
+            _availableDiskSpace.Clear();
+            _lastDiskProbeUtc = DateTime.MinValue;
+            InvalidateSortedFilterItems();
+            _grid.SetPresentationSuspended(true);
+            _brandIcon.Image = null;
+            _botanicalArt?.Dispose();
+            _botanicalArt = null;
+        }
+        else
+        {
+            // Reconcile current rows before restarting gallery requests.
+            ApplyAppearance();
+            RefreshList();
+            _grid.SetPresentationSuspended(false);
+        }
+    }
+
     private void ApplyAppearance()
     {
         _colors = UiKit.Palette(_prefs);
         VesperWindowChrome.ApplyNativeColors(_colors);
         foreach (VesperNotice notice in _notices) notice.ApplyPalette(_colors);
-        if (_colors.Botanical) _botanicalArt ??= BotanicalArt.Acquire(_colors);
+        if (_colors.Botanical && !_presentationSuspended) _botanicalArt ??= BotanicalArt.Acquire(_colors);
         else
         {
             _brandIcon.Image = null;
@@ -1363,7 +1441,7 @@ public partial class Form1 : Form
         _toolbar.BackColor = _normalTools.BackColor = _colors.Botanical ? _colors.Surface : _colors.Back;
         _selectedTools.BackColor = _colors.HighContrast ? _colors.Surface : _colors.Selection;
         _footer.BackColor = _colors.Botanical ? _colors.Surface : _colors.Secondary;
-        _footer.Height = UiKit.Scale(this, _botanicalArt is null ? 30 : 48);
+        _footer.Height = UiKit.Scale(this, _colors.Botanical ? 48 : 30);
         _footerLabel.ForeColor = _colors.Muted;
         _brandText.ForeColor = _colors.Text;
         _brandCaption.ForeColor = _colors.Muted;
@@ -1380,7 +1458,6 @@ public partial class Form1 : Form
         _filter.ApplyPalette(_colors);
         _sort.ApplyPalette(_colors);
         _grid.ApplyAppearance(_colors, _prefs.Density);
-        VesperMenuTheme.Apply(_rowMenu, _colors, withIcons: true);
         RefreshMenuStyle();
         ApplyTrayAppearance();
         LayoutMast();
@@ -1406,6 +1483,7 @@ public partial class Form1 : Form
 
     private void RefreshList()
     {
+        if (_presentationSuspended) return;
         _historySearch?.Cancel();
         _historySearch = null;
         string term = _search.Text.Trim();
@@ -1452,7 +1530,7 @@ public partial class Form1 : Form
                     matches[index] = DownloadItem.MatchesSearchAddress(snapshot, term);
                 }
             }, search.Token);
-            if (!IsDisposed && ReferenceEquals(_historySearch, search) && _search.Text.Trim() == term)
+            if (!IsDisposed && !_presentationSuspended && !search.IsCancellationRequested && ReferenceEquals(_historySearch, search) && _search.Text.Trim() == term)
                 ShowRows(records.Where((_, i) => matches[i]).ToList());
         }
         catch (OperationCanceledException) when (search.IsCancellationRequested) { }
@@ -1512,6 +1590,7 @@ public partial class Form1 : Form
 
     private void UpdateFooter()
     {
+        if (_presentationSuspended) return;
         int active = 0, queued = 0, attention = 0, missing = 0;
         double speed = 0;
         List<JobSnapshot>? pending = null;
@@ -1571,7 +1650,7 @@ public partial class Form1 : Form
 
     private async Task RefreshDiskSpaceAsync(IReadOnlyList<JobSnapshot>? pending = null)
     {
-        if (_engine is null || _diskProbeRunning || IsDisposed) return;
+        if (_engine is null || _diskProbeRunning || IsDisposed || _presentationSuspended) return;
         pending ??= _items.Values.Select(item => item.Snapshot).OfType<JobSnapshot>()
             .Where(QueueDiskForecast.IsPending).ToArray();
         string[] roots = QueueDiskForecast.VolumeRoots(pending);
@@ -1585,17 +1664,18 @@ public partial class Form1 : Form
         try
         {
             IReadOnlyDictionary<string, long?> free = await Task.Run(() => QueueDiskForecast.ReadAvailable(roots));
-            if (!IsDisposed) _availableDiskSpace = new Dictionary<string, long?>(free, StringComparer.OrdinalIgnoreCase);
+            if (!IsDisposed && !_presentationSuspended) _availableDiskSpace = new Dictionary<string, long?>(free, StringComparer.OrdinalIgnoreCase);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException
             or InvalidOperationException or System.Security.SecurityException)
         {
-            _availableDiskSpace = roots.ToDictionary(root => root, _ => (long?)null, StringComparer.OrdinalIgnoreCase);
+            if (!IsDisposed && !_presentationSuspended)
+                _availableDiskSpace = roots.ToDictionary(root => root, _ => (long?)null, StringComparer.OrdinalIgnoreCase);
         }
         finally
         {
             _diskProbeRunning = false;
-            _lastDiskProbeUtc = DateTime.UtcNow;
+            _lastDiskProbeUtc = _presentationSuspended ? DateTime.MinValue : DateTime.UtcNow;
         }
 
         if (!IsDisposed) UpdateFooter();
@@ -1603,6 +1683,7 @@ public partial class Form1 : Form
 
     private void UpdateSelectedTools()
     {
+        if (_presentationSuspended) return;
         int count = _grid.CheckedCount;
         _selectedTools.Visible = count > 0;
         _normalTools.Visible = count == 0;
@@ -2125,13 +2206,16 @@ public partial class Form1 : Form
 
     private void RefreshMenuStyle()
     {
-        foreach (var (item, symbol) in _menuSymbols)
+        int dpi = _rowMenu.DeviceDpi;
+        VesperMenuTheme.ApplyFormatted(_rowMenu, _colors, itemWidth: 226, dpi: dpi, prepareItems: () =>
         {
-            if (item.IsDisposed) continue;
-            item.Image = VesperMenuTheme.IconImage(symbol, _colors, _rowMenu.DeviceDpi);
-            item.ImageScaling = ToolStripItemImageScaling.None;
-        }
-        VesperMenuTheme.FormatItems(_rowMenu.Items, _colors, itemWidth: 226, dpi: _rowMenu.DeviceDpi);
+            foreach (var (item, symbol) in _menuSymbols)
+            {
+                if (item.IsDisposed) continue;
+                item.Image = VesperMenuTheme.IconImage(symbol, _colors, dpi);
+                item.ImageScaling = ToolStripItemImageScaling.None;
+            }
+        });
     }
 
     /// <summary>Only toggles items whose availability actually changed; toggling all of them forced repeated menu layout.</summary>
@@ -2226,7 +2310,6 @@ public partial class Form1 : Form
     {
         base.OnDpiChanged(e);
         _grid.ApplyAppearance(_colors, _prefs.Density);
-        VesperMenuTheme.Apply(_rowMenu, _colors, withIcons: true);
         RefreshMenuStyle();
         ApplyTrayAppearance();
         LayoutMast();

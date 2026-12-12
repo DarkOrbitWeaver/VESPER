@@ -1,3 +1,7 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using Vesper.Engine;
 
 namespace Vesper.Tests;
@@ -90,11 +94,72 @@ public sealed class MediaProvenanceTests
             Assert.Equal("Band", recoveredMetadata.Artist);
             Assert.Equal("Record", recoveredMetadata.Album);
             Assert.Equal("https://cdn.example.com/cover.png", recovered.MediaThumbnailUrl);
-            Assert.DoesNotContain("signature=private", File.ReadAllText(RecoveryManifest.PathFor(partialPath)), StringComparison.Ordinal);
+            string sidecar = File.ReadAllText(RecoveryManifest.PathFor(partialPath));
+            Assert.DoesNotContain("signature=private", sidecar, StringComparison.Ordinal);
+            if (OperatingSystem.IsWindows())
+            {
+                Assert.Contains("vesper-dpapi:1:", sidecar);
+                Assert.DoesNotContain("Song", sidecar, StringComparison.Ordinal);
+                Assert.DoesNotContain("Band", sidecar, StringComparison.Ordinal);
+                Assert.DoesNotContain("Record", sidecar, StringComparison.Ordinal);
+            }
             Assert.Equal(partial.Length, recovered.Extents.End);
             Assert.False(recovered.Extents.Covers(0, 512));
         }
         finally { Directory.Delete(dir, recursive: true); }
+    }
+
+    [WindowsFact]
+    public void Recovery_metadata_accepts_legacy_plaintext_and_rejects_unreadable_protection_without_removing_bytes()
+    {
+        string dir = Directory.CreateTempSubdirectory("vesper-recovery-protected-").FullName;
+        try
+        {
+            string partial = Path.Combine(dir, "audio.mp3.part");
+            byte[] bytes = [1, 2, 3, 4];
+            File.WriteAllBytes(partial, bytes);
+            const string metadata = "{\"Title\":\"Sensitive title\",\"Artist\":\"Sensitive artist\"}";
+            var job = new DownloadJob
+            {
+                SourceUrl = "https://example.test/audio.mp3?signature=secret",
+                FileName = "audio.mp3", DestinationFolder = dir, PartialPath = partial,
+                TotalBytes = 32, MediaMetadataJson = metadata
+            };
+            job.Extents.Add(new ByteRange(0, bytes.Length));
+            RecoveryManifest.Write(job);
+            string manifest = RecoveryManifest.PathFor(partial);
+            var envelope = JsonNode.Parse(File.ReadAllText(manifest))!.AsObject();
+            var body = JsonNode.Parse(envelope["Body"]!.GetValue<string>())!.AsObject();
+            string protectedValue = body["MediaMetadataJson"]!.GetValue<string>();
+            Assert.StartsWith("vesper-dpapi:1:", protectedValue);
+
+            void Rewrite(string value)
+            {
+                body["MediaMetadataJson"] = value;
+                string json = body.ToJsonString();
+                envelope["Body"] = json;
+                envelope["Check"] = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(json)));
+                // Rewrite the same file, preserving its recorded file identity.
+                File.WriteAllText(manifest, envelope.ToJsonString());
+            }
+
+            Rewrite(metadata);
+            Assert.True(RecoveryManifest.TryRecover(manifest, out DownloadJob legacy, out string problem), problem);
+            Assert.True(MediaMergePlan.TryParseMetadata(legacy.MediaMetadataJson, out var tags));
+            Assert.Equal("Sensitive title", tags!.Title);
+
+            Rewrite("vesper-dpapi:1:not valid base64!");
+            Assert.False(RecoveryManifest.TryRecover(manifest, out _, out _));
+            Assert.Equal(bytes, File.ReadAllBytes(partial));
+            Assert.True(File.Exists(manifest));
+
+            Rewrite(protectedValue);
+            Assert.True(RecoveryManifest.TryRecover(manifest, out DownloadJob restored, out problem), problem);
+            Assert.Equal(bytes.LongLength, restored.Extents.TotalBytes);
+            Assert.True(MediaMergePlan.TryParseMetadata(restored.MediaMetadataJson, out tags));
+            Assert.Equal("Sensitive title", tags!.Title);
+        }
+        finally { Directory.Delete(dir, true); }
     }
 
     [Theory]

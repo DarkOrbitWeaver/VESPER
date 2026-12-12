@@ -19,6 +19,49 @@ public class ExtentSetTests
     }
 
     [Fact]
+    public void Owned_range_insertion_matches_copying_reference_and_avoids_hot_path_allocations()
+    {
+        var owned = new ExtentSet();
+        var reference = new ExtentSet();
+        var random = new Random(123);
+        for (int i = 0; i < 10_000; i++)
+        {
+            long start = random.Next(0, 100_000);
+            var range = new ByteRange(start, start + random.Next(0, 100));
+            if (i % 7 == 0) { owned.Remove(range); reference.Remove(range); }
+            else { owned.AddOwned(range); reference.Add(range); }
+            Assert.Equal(reference.TotalBytes, owned.TotalBytes);
+            Assert.Equal(reference.Ranges, owned.Ranges);
+        }
+        var sequential = new ExtentSet();
+        sequential.AddOwned(new ByteRange(0, 1));
+        long before = GC.GetAllocatedBytesForCurrentThread();
+        for (long i = 1; i < 10_000; i++) sequential.AddOwned(new ByteRange(i, i + 1));
+        Assert.Equal(0L, GC.GetAllocatedBytesForCurrentThread() - before);
+        Assert.Equal(10_000L, sequential.TotalBytes);
+        Assert.Single(sequential.Ranges);
+    }
+
+    [Theory]
+    [InlineData(0, 2000, 0, true, false)]
+    [InlineData(4, 200, 0, true, false)]
+    [InlineData(16, 200, 0, true, false)]
+    [InlineData(128, 200, 0, true, true)]
+    [InlineData(4, 500, 0, true, true)]
+    [InlineData(4, 1000, 100, true, false)]
+    [InlineData(1, 2000, 100, true, true)]
+    [InlineData(128, 1000, 100, true, true)]
+    [InlineData(4, 200, 0, false, true)]
+    public void Checkpoint_policy_has_explicit_time_and_byte_triggers(int pendingMiB, int elapsedMs,
+        int rateMiB, bool coalesce, bool expected)
+    {
+        const long MiB = 1024 * 1024;
+        Assert.Equal(expected, JobSession.IsCheckpointDue(pendingMiB * MiB,
+            TimeSpan.FromMilliseconds(elapsedMs), 4 * MiB, TimeSpan.FromSeconds(2),
+            rateMiB * MiB, coalesce));
+    }
+
+    [Fact]
     public void Gaps_are_the_uncovered_parts()
     {
         var set = new ExtentSet();
@@ -196,6 +239,34 @@ public class PathSafetyTests
 
 public class BridgePipeTests
 {
+    [WindowsFact]
+    public async Task Server_bounds_concurrent_connections_and_recovers_capacity()
+    {
+        string pipe = "vesper-cap-" + Guid.NewGuid().ToString("N");
+        using var server = new BridgeServer(pipe, (request, _) =>
+            Task.FromResult(BridgeResponse.Success(request.Id)));
+        server.Start();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+        var clients = new List<System.IO.Pipes.NamedPipeClientStream>();
+        try
+        {
+            for (int i = 0; i < BridgeServer.MaxConnections; i++)
+                clients.Add(await BridgePipe.ConnectAsync(pipe, TimeSpan.FromSeconds(2), deadline.Token));
+            await Assert.ThrowsAsync<TimeoutException>(() =>
+                BridgePipe.ConnectAsync(pipe, TimeSpan.FromMilliseconds(150), deadline.Token));
+            clients[0].Dispose();
+            string json = "{\"v\":2,\"id\":\"cap-test-1234\",\"type\":\"hello\"}";
+            string reply = await BridgePipe.RequestAsync(pipe, json, TimeSpan.FromSeconds(2),
+                TimeSpan.FromSeconds(2), deadline.Token);
+            Assert.Contains("\"ok\":true", reply);
+        }
+        finally
+        {
+            foreach (var client in clients) client.Dispose();
+            await server.StopAsync();
+        }
+    }
+
     [Fact]
     public void Named_object_scopes_differ_by_user_and_purpose()
     {
@@ -238,6 +309,9 @@ public class UrlPolicyTests
     [InlineData("::7f00:1", false)]                 // IPv4-compatible -> 127.0.0.1
     [InlineData("::", false)] [InlineData("fec0::1", false)] [InlineData("ff02::1", false)]
     [InlineData("2001:db8::1", false)] [InlineData("100::1", false)]
+    [InlineData("100:0:0:1::1", false)] [InlineData("2001:2::1", false)]
+    [InlineData("2001:10::1", false)] [InlineData("2001:1f::1", false)]
+    [InlineData("3fff:fff::1", false)] [InlineData("5f00::1", false)]
     [InlineData("0.0.0.0", false)] [InlineData("198.18.0.1", false)] [InlineData("198.19.255.255", false)]
     [InlineData("192.0.0.8", false)] [InlineData("192.0.2.1", false)] [InlineData("198.51.100.7", false)]
     [InlineData("203.0.113.9", false)] [InlineData("192.88.99.1", false)] [InlineData("224.0.0.1", false)]
@@ -259,6 +333,9 @@ public class UrlPolicyTests
 
     [Theory]
     [InlineData("http://localhost/x")]
+    [InlineData("http://localhost./x")]
+    [InlineData("http://printer.local./x")]
+    [InlineData("http://service.home.arpa./x")]
     [InlineData("http://192.168.1.1/x")]
     [InlineData("http://printer.local/x")]
     [InlineData("http://service.home.arpa/x")]
@@ -375,6 +452,33 @@ public class PacingTests
     }
 
     [Fact]
+    public async Task Unlimited_fast_path_respects_cancellation_and_rate_transitions()
+    {
+        var clock = new ManualTimeProvider();
+        var limiter = new RateLimiter(clock);
+        Assert.True(limiter.AcquireAsync(1_000, CancellationToken.None).IsCompletedSuccessfully);
+        using var canceled = new CancellationTokenSource();
+        canceled.Cancel();
+        Assert.ThrowsAny<OperationCanceledException>(() => { _ = limiter.AcquireAsync(1, canceled.Token); });
+        limiter.SetRate(4);
+        await limiter.AcquireAsync(1, CancellationToken.None);
+        Task first = limiter.AcquireAsync(1, CancellationToken.None).AsTask();
+        await clock.NextDelayAsync();
+        Task second = limiter.AcquireAsync(1, CancellationToken.None).AsTask();
+        Assert.False(first.IsCompleted);
+        Assert.False(second.IsCompleted);
+        limiter.SetRate(0);
+        await Task.WhenAll(first, second).WaitAsync(TimeSpan.FromSeconds(1));
+        Assert.True(limiter.AcquireAsync(1_000, CancellationToken.None).IsCompletedSuccessfully);
+        limiter.SetRate(4);
+        await limiter.AcquireAsync(1, CancellationToken.None);
+        Task third = limiter.AcquireAsync(1, CancellationToken.None).AsTask();
+        Assert.False(third.IsCompleted);
+        clock.Advance(await clock.NextDelayAsync());
+        await third.WaitAsync(TimeSpan.FromSeconds(1));
+    }
+
+    [Fact]
     public void Backoff_grows_is_capped_and_honours_retry_after()
     {
         var policy = new RetryPolicy(new RetryOptions { BaseDelay = TimeSpan.FromSeconds(1), MaxDelay = TimeSpan.FromSeconds(30), MaxAttempts = 5 }, new Random(1));
@@ -451,6 +555,10 @@ public class PacingTests
         Assert.True(ConnectionAdvisor.WorthParallelProbe(1, MiB, 6 * MiB));
         Assert.True(ConnectionAdvisor.WorthParallelProbe(1, 200 * MiB, 2048 * MiB));
         Assert.False(ConnectionAdvisor.WorthParallelProbe(1, double.NaN, 2048 * MiB));
+        Assert.True(ConnectionAdvisor.WorthEarlyRangeProbe(8 * MiB, 32 * MiB));
+        Assert.False(ConnectionAdvisor.WorthEarlyRangeProbe(200 * MiB, 2048 * MiB));
+        Assert.False(ConnectionAdvisor.WorthEarlyRangeProbe(8 * MiB, 8 * MiB));
+        Assert.False(ConnectionAdvisor.WorthEarlyRangeProbe(double.NaN, 32 * MiB));
         Assert.Equal(16 * MiB, ConnectionAdvisor.ResponseWindowBytes(0));
         Assert.Equal(8 * MiB, ConnectionAdvisor.ResponseWindowBytes(MiB));
         Assert.Equal(64 * MiB, ConnectionAdvisor.ResponseWindowBytes(16 * MiB));
@@ -471,7 +579,7 @@ public class PacingTests
         Assert.Equal(new DateTime(2025, 1, 2, 23, 0, 0), window.NextBoundary(new DateTime(2025, 1, 2, 12, 0, 0)));
     }
 
-    private sealed class ManualTimeProvider : TimeProvider
+    internal sealed class ManualTimeProvider : TimeProvider
     {
         private readonly object _gate = new();
         private readonly List<ManualTimer> _timers = [];
@@ -635,6 +743,27 @@ public class SegmentBoardTests
     }
 
     [Fact]
+    public void Logical_splits_do_not_change_inflight_wire_boundaries()
+    {
+        const long mib = 1024 * 1024;
+        var board = new SegmentBoard(mib, rateAware: true);
+        board.Add(new Segment(0, 32 * mib));
+        Segment first = board.Acquire()!;
+        Assert.Equal(32 * mib, board.PlanWireWindowEnd(first, 32 * mib, true));
+        var sibling = board.Acquire()!;
+        Assert.Equal(sibling.Start, first.End);
+        Assert.True(first.End < first.WireEnd);
+        Assert.Equal(32 * mib, first.WireEnd);
+        // A shorter, valid response changes the real wire boundary.
+        board.ObserveWireWindow(first, 4 * mib);
+        Assert.Equal(4 * mib, first.WireEnd);
+        board.Advance(first, 128 * 1024);
+        board.ClearWireWindow(first);
+        Assert.Equal(first.Next, first.WireEnd);
+        Assert.Equal(32 * mib - 128 * 1024, board.RemainingBytes);
+    }
+
+    [Fact]
     public void Rate_aware_stealing_prefers_the_longest_estimated_tail()
     {
         var board = new SegmentBoard(128 * 1024, rateAware: true);
@@ -714,6 +843,38 @@ public class SegmentBoardTests
         board.Add(new Segment(0, 1_500_000));
         Assert.NotNull(board.Acquire());
         Assert.Null(board.Acquire());
+    }
+
+    [Fact]
+    public void Setup_delay_declines_unprofitable_fast_tail_steal_and_agrees_with_HasAssignableWork()
+    {
+        var clock = new BoardClock();
+        var board = new SegmentBoard(minSplitBytes: 128 * 1024, rateAware: true, totalBytes: 16 * 1024 * 1024, clock: clock, setupDelayAware: true);
+        board.ObserveSetupDelay(0.25);
+        board.ObserveSetupDelay(0.25);
+        board.Add(new Segment(0, 1_000_000));
+        Segment fast = board.Acquire(5_000_000)!;
+        fast.Rate = 5_000_000; // remaining 1 MB finishes in 0.20s, shorter than 0.25s helper setup delay
+        board.PlanWireWindowEnd(fast, 1_000_000, true);
+        Assert.False(board.HasAssignableWork);
+        Assert.Null(board.Acquire());
+    }
+
+    [Fact]
+    public void Setup_delay_steals_slow_or_stalled_tail_when_net_finish_time_improves()
+    {
+        var clock = new BoardClock();
+        var board = new SegmentBoard(minSplitBytes: 128 * 1024, rateAware: true, totalBytes: 32 * 1024 * 1024, clock: clock, setupDelayAware: true);
+        board.ObserveSetupDelay(0.25);
+        board.ObserveSetupDelay(0.25);
+        board.Add(new Segment(0, 4 * 1024 * 1024));
+        Segment slow = board.Acquire(2_000_000)!;
+        slow.Rate = 500_000; // 4 MB at 0.5 MB/s = 8s remaining; helper at 2 MB/s with 0.25s setup cuts finish time dramatically
+        board.PlanWireWindowEnd(slow, 4 * 1024 * 1024, true);
+        Assert.True(board.HasAssignableWork);
+        Segment? helper = board.Acquire(2_000_000);
+        Assert.NotNull(helper);
+        Assert.True(helper!.End - helper.Start > 2 * 1024 * 1024); // helper takes proportional majority minus setup delay
     }
 }
 
@@ -800,6 +961,64 @@ public class PieceMapTests
 public class BridgeProtocolTests
 {
     private static string Msg(string body) => "{\"v\":2,\"id\":\"req-12345678\"," + body + "}";
+
+    [Theory]
+    [InlineData("AQID", 0L, true)]
+    [InlineData("AQ==", 0L, true)]
+    [InlineData("AB==", 0L, true)]
+    [InlineData(" A Q = = \n", 0L, true)]
+    [InlineData("AQ==", 17179869183L, true)]
+    [InlineData("AQID", 17179869183L, false)]
+    [InlineData("AQ==", 17179869184L, false)]
+    [InlineData("", 0L, false)]
+    [InlineData("    ", 0L, false)]
+    [InlineData("A===", 0L, false)]
+    [InlineData("AQ?=", 0L, false)]
+    [InlineData("AQ", 0L, false)]
+    public void Relay_body_validation_matches_desktop_without_materializing_bytes(string chunk, long offset, bool valid)
+    {
+        string json = System.Text.Json.JsonSerializer.Serialize(new
+        {
+            v = BridgeProtocol.Version, id = "relay-parity-1", type = "browser-body",
+            operation = "append", transferId = "transfer-parity", session = true,
+            offset, chunk, digest = new string('a', 64)
+        });
+        Assert.Equal(valid, BridgeProtocol.TryParseRelay(json, out var relay, out _));
+        Assert.Equal(valid, BridgeProtocol.TryParse(json, out var desktop, out _));
+        byte[] utf8 = System.Text.Encoding.UTF8.GetBytes(json);
+        Assert.Equal(valid, BridgeProtocol.TryParseRelay(utf8, out var rawRelay, out _));
+        Assert.Equal(valid, BridgeProtocol.TryParse(utf8, out var rawDesktop, out _));
+        if (valid)
+        {
+            Assert.Null(relay.BrowserBody!.Bytes);
+            Assert.Equal(Convert.FromBase64String(chunk), desktop.BrowserBody!.Bytes);
+            Assert.Equal(relay.BrowserBody, rawRelay.BrowserBody);
+            Assert.Equal(desktop.BrowserBody.Bytes, rawDesktop.BrowserBody!.Bytes);
+        }
+    }
+
+    [Fact]
+    public void Relay_rejects_oversize_decoded_body_and_skips_large_byte_array()
+    {
+        string Frame(int size) => System.Text.Json.JsonSerializer.Serialize(new
+        {
+            v = BridgeProtocol.Version, id = "relay-large-1", type = "browser-body",
+            operation = "append", transferId = "transfer-parity", session = true,
+            offset = 0, chunk = Convert.ToBase64String(new byte[size]), digest = new string('a', 64)
+        });
+        string valid = Frame(512 * 1024);
+        Assert.True(BridgeProtocol.TryParseRelay(valid, out var relay, out _));
+        Assert.Null(relay.BrowserBody!.Bytes);
+        Assert.True(BridgeProtocol.TryParse(valid, out var desktop, out _));
+        Assert.Equal(512 * 1024, desktop.BrowserBody!.Bytes!.Length);
+        Assert.True(BridgeProtocol.TryParseRelay(System.Text.Encoding.UTF8.GetBytes(valid), out var raw, out _));
+        Assert.Null(raw.BrowserBody!.Bytes);
+        string oversized = Frame(512 * 1024 + 1);
+        Assert.False(BridgeProtocol.TryParseRelay(oversized, out _, out _));
+        Assert.False(BridgeProtocol.TryParse(oversized, out _, out _));
+        Assert.False(BridgeProtocol.TryParseRelay(System.Text.Encoding.UTF8.GetBytes(oversized), out _, out _));
+        Assert.False(BridgeProtocol.TryParse(System.Text.Encoding.UTF8.GetBytes(oversized), out _, out _));
+    }
 
     [Fact]
     public void Host_cookie_scopes_require_consent_and_a_clean_https_path()
@@ -1022,7 +1241,77 @@ public class BridgeProtocolTests
         await Assert.ThrowsAsync<InvalidDataException>(() => BridgeProtocol.ReadFrameAsync(hostile, CancellationToken.None));
         using var empty = new MemoryStream();
         Assert.Null(await BridgeProtocol.ReadFrameAsync(empty, CancellationToken.None));
+
+        // UTF-8 byte limit, not UTF-16 character count; ensure a large rented
+        // bucket never exposes bytes beyond the encoded payload.
+        string large = new string('é', BridgeProtocol.MaxMessageBytes / 2);
+        using var exact = new MemoryStream();
+        await BridgeProtocol.WriteFrameAsync(exact, large, CancellationToken.None);
+        Assert.Equal(BridgeProtocol.MaxMessageBytes + 4L, exact.Length);
+        exact.Position = 0;
+        Assert.Equal(large, await BridgeProtocol.ReadFrameAsync(exact, CancellationToken.None));
+        Assert.Null(await BridgeProtocol.ReadFrameAsync(exact, CancellationToken.None));
+        await Assert.ThrowsAsync<InvalidDataException>(() =>
+            BridgeProtocol.WriteFrameAsync(exact, large + "x", CancellationToken.None));
+        using var shortBody = new MemoryStream([4, 0, 0, 0, 65, 66]);
+        await Assert.ThrowsAsync<InvalidDataException>(() =>
+            BridgeProtocol.ReadFrameAsync(shortBody, CancellationToken.None));
     }
+    [Fact]
+    public async Task DiscoveryCancellationJoinsCleanupWithoutCancellingSubmissionOrOtherLookup()
+    {
+        string pipe = "vesper-test-" + Guid.NewGuid().ToString("N");
+        string target = Guid.NewGuid().ToString("D"), other = Guid.NewGuid().ToString("D"), submission = Guid.NewGuid().ToString("D");
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var otherEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var submitEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finishOthers = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+        using var server = new BridgeServer(pipe, async (request, ct) =>
+        {
+            if (request.Id == target)
+            {
+                entered.TrySetResult();
+                try { await Task.Delay(Timeout.InfiniteTimeSpan, ct); }
+                catch (OperationCanceledException) { cancelled.TrySetResult(); await release.Task.WaitAsync(limit.Token); throw; }
+            }
+            if (request.Id == other || request.Id == submission)
+            {
+                (request.Id == other ? otherEntered : submitEntered).TrySetResult();
+                await finishOthers.Task.WaitAsync(ct);
+            }
+            return BridgeResponse.Success(request.Id);
+        });
+        server.Start();
+        Task<string> Send(string id, string fields) => BridgePipe.RequestAsync(pipe,
+            Msg(fields).Replace("req-12345678", id), TimeSpan.FromSeconds(3), TimeSpan.FromSeconds(8), limit.Token);
+        const string lookup = "\"type\":\"media-options\",\"url\":\"https://example.test/video\"";
+        var first = Send(target, lookup);
+        var parallel = Send(other, lookup);
+        var submit = Send(submission, "\"type\":\"media-select\",\"mode\":\"queue\",\"mediaSession\":\"" + Guid.NewGuid().ToString("N") + "\",\"formatChoice\":0");
+        await Task.WhenAll(entered.Task, otherEntered.Task, submitEntered.Task).WaitAsync(limit.Token);
+        Task<string> Cancel(string id) => Send(Guid.NewGuid().ToString("D"), "\"type\":\"media-discovery-cancel\",\"operationId\":\"" + id + "\"");
+        var ack = Cancel(target);
+        await cancelled.Task.WaitAsync(limit.Token);
+        Assert.False(ack.IsCompleted);
+        var secondAck = Cancel(target);
+        Assert.Contains("\"ok\":true", await Cancel(submission));
+        Assert.False(submit.IsCompleted);
+        Assert.False(parallel.IsCompleted);
+        release.TrySetResult();
+        Assert.Contains("\"code\":\"cancelled\"", await first);
+        Assert.Contains("\"ok\":true", await ack);
+        Assert.Contains("\"ok\":true", await secondAck);
+        finishOthers.TrySetResult();
+        Assert.Contains("\"ok\":true", await parallel);
+        Assert.Contains("\"ok\":true", await submit);
+        string overtaken = Guid.NewGuid().ToString("D");
+        Assert.Contains("\"ok\":true", await Cancel(overtaken));
+        Assert.Contains("\"code\":\"cancelled\"", await Send(overtaken, lookup));
+    }
+
 
     [Fact]
     public async Task Many_simultaneous_browser_requests_are_all_answered()
@@ -1134,6 +1423,116 @@ public class JobStoreTests
             Assert.Equal(IdentityLevel.StrongEtag, loaded.Identity);
         }
         Directory.Delete(Path.GetDirectoryName(path)!, true);
+    }
+
+    [Fact]
+    public void Phase_update_is_narrow_durable_and_rejects_stale_rows()
+    {
+        string path = TempDb();
+        try
+        {
+            using JobStore store = JobStore.Open(path);
+            var job = new DownloadJob
+            {
+                SourceUrl = "https://example.test/phase",
+                State = JobState.Resolving,
+                Reason = "retained-reason",
+                Message = "retained-message",
+                MediaState = "{\"cursor\":1}",
+                Generation = 7
+            };
+            job.Extents.Add(new ByteRange(0, 40));
+            store.Save(job);
+            using var raw = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={path};Pooling=False");
+            raw.Open();
+            using var command = raw.CreateCommand();
+            command.CommandText = """
+                CREATE TRIGGER reject_unowned BEFORE UPDATE OF source_url, extents, generation,
+                    media_state, reason, message, partial_identity ON jobs
+                BEGIN SELECT RAISE(ABORT, 'unexpected column update'); END;
+                """;
+            command.ExecuteNonQuery();
+            store.SavePhase(job, JobState.Downloading);
+            DownloadJob loaded = Assert.Single(store.LoadAll());
+            Assert.Equal(JobState.Downloading, loaded.State);
+            Assert.Equal(job.SourceUrl, loaded.SourceUrl);
+            Assert.Equal(job.Extents.Serialize(), loaded.Extents.Serialize());
+            Assert.Equal(job.MediaState, loaded.MediaState);
+            Assert.Equal(job.Reason, loaded.Reason);
+            Assert.Equal(job.Message, loaded.Message);
+            Assert.Equal(job.Generation, loaded.Generation);
+            Assert.Equal(JobState.Resolving, job.State);
+            Assert.Throws<Microsoft.Data.Sqlite.SqliteException>(() => store.SavePhase(job, JobState.Verifying));
+            loaded.Generation--;
+            Assert.Throws<Microsoft.Data.Sqlite.SqliteException>(() => store.SavePhase(loaded, JobState.Verifying));
+            Assert.Equal(JobState.Downloading, Assert.Single(store.LoadAll()).State);
+            Assert.Throws<Microsoft.Data.Sqlite.SqliteException>(() =>
+                store.SavePhase(new DownloadJob { State = JobState.Resolving }, JobState.Downloading));
+            Assert.Single(store.LoadAll());
+        }
+        finally { Directory.Delete(Path.GetDirectoryName(path)!, true); }
+    }
+
+    [WindowsFact]
+    public void Checkpoint_updates_only_its_owned_columns_and_rejects_stale_generations()
+    {
+        string path = TempDb();
+        try
+        {
+            using JobStore store = JobStore.Open(path);
+            var job = new DownloadJob
+            {
+                SourceUrl = "https://example.com/file?signature=secret",
+                PreviousUrls = "https://example.com/previous",
+                Referer = "https://example.com/page",
+                MediaState = "{\"cursor\":1}",
+                MediaPlanJson = "{\"plan\":1}",
+                State = JobState.Downloading,
+                TotalBytes = 100
+            };
+            store.Save(job);
+            using var raw = new Microsoft.Data.Sqlite.SqliteConnection($"Data Source={path};Pooling=False");
+            raw.Open();
+            string[] ReadProtectedColumns()
+            {
+                using var command = raw.CreateCommand();
+                command.CommandText = "SELECT source_url, previous_urls, referer, media_plan_json, media_state FROM jobs";
+                using var reader = command.ExecuteReader();
+                Assert.True(reader.Read());
+                return Enumerable.Range(0, 5).Select(reader.GetString).ToArray();
+            }
+
+            string[] before = ReadProtectedColumns();
+            var extents = new ExtentSet();
+            extents.Add(new ByteRange(0, 40));
+            var first = job.CloneForCommit(extents, job.MediaState);
+            store.SaveCheckpoint(first, 0, mediaChanged: false);
+            Assert.Equal(before, ReadProtectedColumns());
+            DownloadJob loaded = Assert.Single(store.LoadAll());
+            Assert.Equal(1L, loaded.Generation);
+            Assert.Equal("0-40", loaded.Extents.Serialize());
+            Assert.Equal(job.SourceUrl, loaded.SourceUrl);
+            Assert.Equal(job.State, loaded.State);
+
+            var second = first.CloneForCommit(extents, "{\"cursor\":2}");
+            second.TotalBytes = 120;
+            second.PartialIdentity = new string('A', 64);
+            store.SaveCheckpoint(second, 1, mediaChanged: true);
+            string[] after = ReadProtectedColumns();
+            Assert.Equal(before[..4], after[..4]);
+            Assert.NotEqual(before[4], after[4]);
+            loaded = Assert.Single(store.LoadAll());
+            Assert.Equal(second.MediaState, loaded.MediaState);
+            Assert.Equal(120L, loaded.TotalBytes);
+            Assert.Equal(second.PartialIdentity, loaded.PartialIdentity);
+            Assert.Equal(2L, loaded.Generation);
+            Assert.Throws<Microsoft.Data.Sqlite.SqliteException>(() => store.SaveCheckpoint(first, 0, mediaChanged: false));
+            Assert.Equal(2L, Assert.Single(store.LoadAll()).Generation);
+            var missing = new DownloadJob().CloneForCommit(extents, null);
+            Assert.Throws<Microsoft.Data.Sqlite.SqliteException>(() => store.SaveCheckpoint(missing, 0, mediaChanged: false));
+            Assert.Single(store.LoadAll());
+        }
+        finally { Directory.Delete(Path.GetDirectoryName(path)!, true); }
     }
 
     [Fact]

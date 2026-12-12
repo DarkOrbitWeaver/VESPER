@@ -60,13 +60,24 @@ globalThis.VesperBrowserBody = (() => {
     return names.size === 1 ? { url, fileName: [...names][0] } : null;
   }
 
-  function automaticGeneratedFile(proposal, origin) {
+  function restrictedGeneratedMime(mime) {
+    return /(?:javascript|executable|x-msdownload|x-msi|x-sh|x-bat)/i.test(mime);
+  }
+
+  function generatedFileRejection(proposal, origin) {
     const { url, fileName, size, mime } = proposal || {};
-    const validUrl = localBlob(url, origin) || dataUrl(url);
-    if (!validUrl || (size !== undefined && (!Number.isSafeInteger(size) || size < 0 || size > MAX_BYTES))
-        || typeof fileName !== 'string' || !fileName || safeName(fileName) !== fileName || fileName.length > 180
-        || typeof mime !== 'string' || /(?:javascript|executable|x-msdownload|x-msi|x-sh|x-bat)/i.test(mime))
-      return null;
+    if (!localBlob(url, origin) && !dataUrl(url)) return 'generated-url';
+    if (size !== undefined && (!Number.isSafeInteger(size) || size < 0 || size > MAX_BYTES)) return 'generated-size';
+    if (typeof fileName !== 'string' || !fileName || safeName(fileName) !== fileName || fileName.length > 180)
+      return 'generated-name';
+    if (typeof mime !== 'string') return 'generated-mime';
+    if (restrictedGeneratedMime(mime)) return 'generated-script-policy';
+    return null;
+  }
+
+  function automaticGeneratedFile(proposal, origin) {
+    if (generatedFileRejection(proposal, origin)) return null;
+    const { url, fileName, size } = proposal;
     return { url, fileName, expectedLength: Number.isSafeInteger(size) && size >= 0 ? size : null, automatic: true };
   }
 
@@ -119,6 +130,10 @@ globalThis.VesperBrowserBody = (() => {
         || length !== null && (!Number.isSafeInteger(length) || length < 0 || length === 0 && !generated || length > MAX_BYTES))
       throw new Error('This browser object is not a complete, finite file.');
     if (generated) {
+      // A MAIN-world proposal is advisory; enforce the automatic policy
+      // again on the actual finite response before any native connection.
+      if (generated.automatic && restrictedGeneratedMime(mime))
+        throw new Error('This generated file must continue in Chrome.');
       const name = safeName(generated.fileName);
       const extension = Object.hasOwn(EXTENSIONS, mime) ? EXTENSIONS[mime]
         : Object.hasOwn(GENERATED_EXTENSIONS, mime) ? GENERATED_EXTENSIONS[mime] : 'bin';
@@ -1006,7 +1021,7 @@ globalThis.VesperBrowserBody = (() => {
   return Object.freeze({
     PORT, CHUNK, WINDOW, MAX_BYTES, noteOutcome,
     localBlob, dataUrl, eligibleHttpMedia, sameOriginMedia, validMediaProof, sameMediaProof,
-    generatedLink, automaticGeneratedFile, fileFacts, inspectLocalMedia,
+    generatedLink, generatedFileRejection, automaticGeneratedFile, fileFacts, inspectLocalMedia,
     copyBlob, copyWorkerMedia, exportMseBuffer, streamFromWorker, relay
   });
 })();

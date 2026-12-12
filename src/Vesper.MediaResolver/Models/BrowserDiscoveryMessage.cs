@@ -15,9 +15,9 @@ public sealed class BrowserDiscoveryMessage
     public string? VideoId { get; init; }
     public string? Referrer { get; init; }
     public string? UserAgent { get; init; }
-    public List<BrowserMediaCandidate> Candidates { get; init; } = new();
-    public List<BrowserSubtitle> Subtitles { get; init; } = new();
-    public List<BrowserAudioTrack> AudioTracks { get; init; } = new();
+    public List<BrowserMediaCandidate> Candidates { get; set; } = new();
+    public List<BrowserSubtitle> Subtitles { get; set; } = new();
+    public List<BrowserAudioTrack> AudioTracks { get; set; } = new();
     public BrowserAuthorization? Authorization { get; init; }
 }
 

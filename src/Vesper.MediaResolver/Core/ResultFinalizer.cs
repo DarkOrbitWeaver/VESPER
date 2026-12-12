@@ -41,7 +41,8 @@ internal static class ResultFinalizer
                     blockedCount++;
                     continue;
                 }
-                if (!seen.Add(e.MediaId)) continue;
+                bool preserveOccurrences = c.Provider == "youtube" && c.Kind == CollectionKind.Playlist && !c.IsDynamic;
+                if (preserveOccurrences ? e.OccurrenceId is { } occurrence && !seen.Add(occurrence) : !seen.Add(e.MediaId)) continue;
                 if (entries.Count >= o.MaxCollectionItems) { truncated = true; break; }
 
                 var entry = e with { Title = e.Title is null ? null : TextUtil.Clip(e.Title.Trim(), 300) };

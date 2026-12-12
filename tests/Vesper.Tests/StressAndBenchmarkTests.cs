@@ -70,6 +70,39 @@ public class StressTests
         finally { Directory.Delete(root, recursive: true); }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Fresh_paced_range_with_delayed_headers_scales_only_when_unlimited(bool capped)
+    {
+        const int mib = 1024 * 1024;
+        await using var server = new FaultServer(32 * mib);
+        server.BeforeResponse = (_, ct) => Task.Delay(150, ct);
+        await server.StartAsync();
+        string root = Directory.CreateTempSubdirectory("vesper-ready-ramp-").FullName;
+        try
+        {
+            using var engine = DownloadEngine.Start(new EngineOptions
+            {
+                DataDirectory = Path.Combine(root, "data"), DefaultFolder = Path.Combine(root, "files"),
+                AllowPrivateNetworks = true, MaxConnectionsPerJob = 4,
+                EnableEarlyRangeRamp = true, GlobalLimitBytesPerSecond = capped ? 8 * mib : 0
+            });
+            var complete = new TaskCompletionSource<JobSnapshot>(TaskCreationOptions.RunContinuationsAsynchronously);
+            engine.JobChanged += s => { if (s.State == JobState.Completed || JobStates.NeedsUser(s.State)) complete.TrySetResult(s); };
+            string expected = Payloads.Sha256(server.V1);
+            var added = engine.Add(new AddRequest(server.Url("/paced"), FileName: "fixture.bin", ExpectedSha256: expected));
+            Assert.True(added.Ok, added.Message);
+            var done = await complete.Task.WaitAsync(TimeSpan.FromSeconds(45));
+            Assert.Equal(JobState.Completed, done.State);
+            Assert.True(done.Sha256Verified);
+            Assert.Equal(expected, Payloads.Sha256(await File.ReadAllBytesAsync(done.FinalPath!)));
+            if (capped) Assert.Equal(1, server.Hits("/paced"));
+            else Assert.Contains(server.RangeHeaders, h => !h.Contains("bytes=0-"));
+        }
+        finally { Directory.Delete(root, recursive: true); }
+    }
+
     [Fact]
     public async Task Active_range_workers_drain_when_the_user_applies_a_speed_limit()
     {
@@ -339,6 +372,7 @@ public class BenchmarkTests(ITestOutputHelper output)
                 using var harness = new Harness(tweak: options =>
                 {
                     options.MaxConnectionsPerJob = 4;
+                    options.EnableEarlyRangeRamp = false;
                     if (experiment) options.EarlyRangeExperimentOrigin = new Uri(server.BaseUrl);
                 });
                 int previousHits = server.Hits(path);

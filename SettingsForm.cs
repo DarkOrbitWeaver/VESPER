@@ -676,13 +676,14 @@ internal sealed class SettingsForm : VesperPopupForm
         var page = Page("Network", "Connections, schedule and privacy.");
         var connLabel = Label("Connections per download", 9, bold: true);
         connLabel.SetBounds(25, 108, 300, 22);
-        var connNote = Label("Downloads use parts when supported; eight is a good default.", 8, muted: true);
+        var connNote = Label("Automatic balances speed and shared resources.", 8, muted: true);
         connNote.SetBounds(25, 133, 360, 20);
-        int[] counts = [1, 2, 3, 4, 6, 8];
-        var connections = Choice(["1", "2", "3", "4", "6", "8"],
+        int[] counts = [0, 1, 2, 3, 4, 6, 8, 12, 16, 24];
+        var connections = Choice(["Automatic", "1", "2", "3", "4", "6", "8", "12", "16", "24"],
             Math.Max(0, Array.IndexOf(counts, _draft.MaxConnectionsPerJob)), 126, "Connections per download");
         connections.SetBounds(404, 109, 126, 33);
-        connections.SelectedIndexChanged += (_, _) => _draft.MaxConnectionsPerJob = int.Parse(connections.SelectedText);
+        connections.SelectedIndexChanged += (_, _) => _draft.MaxConnectionsPerJob =
+            connections.SelectedText == "Automatic" ? 0 : int.Parse(connections.SelectedText);
         var separator1 = Divider(169);
 
         var schedule = Check("Only download between set hours", 25, 185, _draft.ScheduleEnabled, v => { _draft.ScheduleEnabled = v; UpdateSchedule(); });
@@ -716,7 +717,7 @@ internal sealed class SettingsForm : VesperPopupForm
         _proxyFrame.Visible = proxyIndex == 2;
         var separator3 = Divider(404);
 
-        var privateNetworks = Check("Allow direct file downloads from local devices", 25, 418, _draft.AllowPrivateNetworks, v => _draft.AllowPrivateNetworks = v);
+        var privateNetworks = Check("Allow connections to local devices (HTTP and torrents)", 25, 418, _draft.AllowPrivateNetworks, v => _draft.AllowPrivateNetworks = v);
         var privateNote = Label("For files on your home network, such as a NAS. Restart required.", 8, muted: true);
         privateNote.SetBounds(45, 446, 480, 34);
         privateNote.AutoEllipsis = false;

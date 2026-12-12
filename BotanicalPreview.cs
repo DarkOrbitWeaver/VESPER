@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Drawing.Imaging;
 using System.Runtime.InteropServices;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using Vesper.Engine;
 using Vesper.MediaResolver.Models;
 
@@ -71,7 +72,7 @@ internal static class BotanicalPreview
         }
 
         File.WriteAllText(Path.Combine(folder, "preview-metrics.json"),
-            JsonSerializer.Serialize(Measure(botanical: false), new JsonSerializerOptions { WriteIndented = true }));
+            JsonSerializer.Serialize(Measure(botanical: false), BotanicalPreviewJson.Default.BotanicalPreviewMetrics));
     }
 
     private static void ShowOffscreen(Form form)
@@ -98,7 +99,7 @@ internal static class BotanicalPreview
         bitmap.Save(Path.Combine(folder, name + ".png"), ImageFormat.Png);
     }
 
-    private static object Measure(bool botanical)
+    private static BotanicalPreviewMetrics Measure(bool botanical)
     {
         var prefs = new VesperPreferences();
         DownloadItem[] rows = Samples(10_000);
@@ -190,20 +191,18 @@ internal static class BotanicalPreview
         paint.Sort();
         (double ScrollP50Ms, double ScrollP95Ms) = Percentiles(scroll);
         (double ProgressP50Ms, double ProgressP95Ms) = Percentiles(progress);
-        return new
-        {
-            Rows = rows.Length,
-            WarmFormMedianMs = Math.Round((start[9] + start[10]) / 2, 2),
-            GridDrawP95Ms = Math.Round(paint[113], 2),
-            ScrollSamples = scroll.Count,
-            GridScrollP50Ms = ScrollP50Ms,
-            GridScrollP95Ms = ScrollP95Ms,
-            ProgressBatchSize = activeItems.Length,
-            ProgressSamples = progress.Count,
-            ProgressBatchP50Ms = ProgressP50Ms,
-            ProgressBatchP95Ms = ProgressP95Ms,
-            GdiChangeAfter20MainWindows = (int)gdiEnd - (int)gdiStart
-        };
+        return new BotanicalPreviewMetrics(
+            Rows: rows.Length,
+            WarmFormMedianMs: Math.Round((start[9] + start[10]) / 2, 2),
+            GridDrawP95Ms: Math.Round(paint[113], 2),
+            ScrollSamples: scroll.Count,
+            GridScrollP50Ms: ScrollP50Ms,
+            GridScrollP95Ms: ScrollP95Ms,
+            ProgressBatchSize: activeItems.Length,
+            ProgressSamples: progress.Count,
+            ProgressBatchP50Ms: ProgressP50Ms,
+            ProgressBatchP95Ms: ProgressP95Ms,
+            GdiChangeAfter20MainWindows: (int)gdiEnd - (int)gdiStart);
     }
 
     private static (double P50, double P95) Percentiles(List<double> samples)
@@ -279,3 +278,12 @@ internal static class BotanicalPreview
             Duration = TimeSpan.FromMinutes(26), Representations = tracks };
     }
 }
+
+// Keep the preview benchmark's JSON field names stable in both JIT and AOT builds.
+internal sealed record BotanicalPreviewMetrics(int Rows, double WarmFormMedianMs, double GridDrawP95Ms,
+    int ScrollSamples, double GridScrollP50Ms, double GridScrollP95Ms, int ProgressBatchSize,
+    int ProgressSamples, double ProgressBatchP50Ms, double ProgressBatchP95Ms, int GdiChangeAfter20MainWindows);
+
+[JsonSourceGenerationOptions(WriteIndented = true)]
+[JsonSerializable(typeof(BotanicalPreviewMetrics))]
+internal partial class BotanicalPreviewJson : JsonSerializerContext { }

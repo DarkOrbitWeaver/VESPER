@@ -8,6 +8,45 @@ namespace Vesper.Tests;
 public class SequentialAndResumeTests
 {
     [Fact]
+    public async Task Disposal_completion_waits_for_resource_release_before_reopen()
+    {
+        using var h = new Harness();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task completion = h.Engine.DisposeAndGetCompletion(TimeSpan.FromMilliseconds(10), async () =>
+        {
+            entered.SetResult();
+            await release.Task;
+        });
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(0, h.Engine.HttpBuffers.ActiveBytes);
+            Assert.False(completion.IsCompleted);
+            Assert.Same(completion, h.Engine.DisposeAndGetCompletion(TimeSpan.Zero));
+        }
+        finally
+        {
+            release.TrySetResult();
+            await completion.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+        h.Restart();
+        Assert.Empty(h.Engine.Snapshots());
+    }
+
+    [Fact]
+    public async Task Disposal_completion_exposes_release_failure_to_qualification_caller()
+    {
+        using var h = new Harness();
+        Task completion = h.Engine.DisposeAndGetCompletion(TimeSpan.Zero,
+            () => Task.FromException(new IOException("Injected release failure.")));
+        var error = await Assert.ThrowsAsync<IOException>(() => completion.WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal("Injected release failure.", error.Message);
+        // The injected barrier failed, but the finally block still released resources.
+        h.Restart();
+        Assert.Empty(h.Engine.Snapshots());
+    }
+    [Fact]
     public async Task Closing_the_schedule_does_not_cancel_finalization()
     {
         using var entered = new ManualResetEventSlim();
@@ -656,6 +695,78 @@ public class RescueTests
 
 public class CrashRecoveryTests
 {
+    [WindowsFact]
+    public async Task Final_empty_checkpoint_refreshes_manifest_before_publication()
+    {
+        await using var server = new FaultServer(512 * 1024);
+        await server.StartAsync();
+        string root = Directory.CreateTempSubdirectory("vesper-final-manifest-").FullName;
+        try
+        {
+            var reached = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            int commits = 0;
+            var options = new EngineOptions
+            {
+                DataDirectory = Path.Combine(root, "data"),
+                DefaultFolder = Path.Combine(root, "files"),
+                AllowPrivateNetworks = true,
+                MaxConnectionsPerJob = 1,
+                CheckpointBytes = 1,
+                CheckpointInterval = TimeSpan.Zero,
+                Failpoint = point =>
+                {
+                    if (point == "checkpoint.afterCommit") Interlocked.Increment(ref commits);
+                    if (point != "finalize.beforeMove") return;
+                    reached.TrySetResult();
+                    throw new FailpointCrash(point);
+                }
+            };
+            Guid id;
+            using (var engine = DownloadEngine.Start(options))
+            {
+                var added = engine.Add(new AddRequest(server.Url("/file"), FileName: "manifest.bin"));
+                Assert.True(added.Ok, added.Message);
+                id = added.JobId;
+                await reached.Task.WaitAsync(TimeSpan.FromSeconds(15));
+            }
+            Assert.True(commits > 1, "The fixture must exercise multiple checkpoints before the empty final one.");
+            using var store = JobStore.Open(Path.Combine(options.DataDirectory, "vesper.db"));
+            DownloadJob durable = store.LoadAll().Single(j => j.Id == id);
+            Assert.True(RecoveryManifest.TryRecover(RecoveryManifest.PathFor(durable.PartialPath),
+                out DownloadJob recovered, out string error, PartialFile.PrivateFolder(options.DataDirectory)), error);
+            Assert.Equal(durable.Generation, recovered.Generation);
+            Assert.Equal(server.V1.LongLength, recovered.Extents.TotalBytes);
+            Assert.Equal(server.V1, await File.ReadAllBytesAsync(durable.PartialPath));
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
+    public async Task Session_disposal_does_not_dispose_cancellation_source_under_running_callback()
+    {
+        using var h = new Harness();
+        var session = new JobSession(h.Engine, new DownloadJob { SourceUrl = "https://example.test/a" });
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var release = new ManualResetEventSlim(false);
+        var token = session.Cts.Token;
+        using var registration = token.Register(() =>
+        {
+            entered.TrySetResult();
+            if (!release.Wait(TimeSpan.FromSeconds(10))) throw new TimeoutException("Test callback was not released.");
+            Assert.True(session.Cts.Token.IsCancellationRequested);
+        });
+        Task cancellation = session.BeginDisposalCancellation();
+        Assert.True(token.IsCancellationRequested);
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.False(cancellation.IsCompleted);
+            session.Dispose();
+        }
+        finally { release.Set(); }
+        await cancellation.WaitAsync(TimeSpan.FromSeconds(5));
+    }
+
     private sealed class CrashAt(string point, int occurrence = 1)
     {
         private int _seen;
@@ -686,8 +797,11 @@ public class CrashRecoveryTests
         Assert.Equal(server.V1, await File.ReadAllBytesAsync(done.FinalPath!));
     }
 
-    [Fact]
-    public async Task Fast_http_checkpoint_never_claims_flushed_but_uncommitted_bytes()
+    [Theory]
+    [InlineData(0, false)]
+    [InlineData(2, false)]
+    [InlineData(0, true)]
+    public async Task Fast_http_checkpoint_never_claims_flushed_but_uncommitted_bytes(int flushParallelism, bool coalescing)
     {
         await using var server = new FaultServer(12 * 1024 * 1024);
         await server.StartAsync();
@@ -702,6 +816,8 @@ public class CrashRecoveryTests
                 DefaultFolder = Path.Combine(root, "files"),
                 AllowPrivateNetworks = true,
                 MaxConnectionsPerJob = 1,
+                CheckpointFlushParallelism = flushParallelism,
+                EnableBoundedCheckpointCoalescing = coalescing,
                 Failpoint = name =>
                 {
                     if (name != point) return;
@@ -830,6 +946,18 @@ public class CrashRecoveryTests
         Assert.Equal(server.V1, await File.ReadAllBytesAsync(moved));
         Assert.Equal(unrelated, await File.ReadAllBytesAsync(partial));
         Assert.False(File.Exists(Path.Combine(h.Downloads, "kept.bin")));
+    }
+
+    [Theory]
+    [InlineData("https://user:password@example.test:8443/path%20name?token=secret#fragment", "https://example.test:8443/path%20name")]
+    [InlineData("http://example.test/", "http://example.test/")]
+    [InlineData("https://user@example.test/a%0d%0ab", "https://example.test/a%0d%0ab")]
+    [InlineData("file:///C:/secret.txt", "")]
+    [InlineData("not a URL", "")]
+    [InlineData(null, "")]
+    public void Internet_origin_marker_never_contains_credentials_or_signed_queries(string? value, string expected)
+    {
+        Assert.Equal(expected, DownloadEngine.MarkOfTheWebUrl(value), ignoreCase: true);
     }
 
     [WindowsFact]

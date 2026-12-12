@@ -29,7 +29,7 @@ internal sealed class InstallPayload(Stream archive, PayloadManifest manifest)
     internal static PayloadManifest ReadManifest(Stream stream)
     {
         using var reader = new StreamReader(stream, new UTF8Encoding(false, true), detectEncodingFromByteOrderMarks: true, leaveOpen: true);
-        return JsonSerializer.Deserialize<PayloadManifest>(reader.ReadToEnd())
+        return JsonSerializer.Deserialize(reader.ReadToEnd(), SetupJsonContext.Default.PayloadManifest)
             ?? throw new InvalidDataException("The package manifest is missing.");
     }
 

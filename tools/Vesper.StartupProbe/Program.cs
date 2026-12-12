@@ -1,0 +1,188 @@
+using System.Diagnostics;
+using System.IO.Pipes;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using VESPER;
+using Vesper.Engine;
+
+namespace Vesper.StartupProbe;
+
+// Deliberately separate executable: real settings, engine, form and first paint,
+// but no single-instance activation, native registration or daily user profile.
+internal static class Program
+{
+    [STAThread]
+    private static int Main(string[] args)
+    {
+        long entered = Stopwatch.GetTimestamp();
+        try
+        {
+            if (args is ["--torrent-qa"])
+                return NativeDesktopChecks.TorrentsAsync().GetAwaiter().GetResult();
+            if (args is ["--public-torrent-qa", string metadataPath])
+                return NativeDesktopChecks.PublicTorrentAsync(metadataPath).GetAwaiter().GetResult();
+            if (args is [string browserMode, string node, string script, string helper, string chrome]
+                && browserMode is ("--browser-qa" or "--browser-media-qa" or "--browser-variants-qa" or "--browser-archive-qa"))
+                return NativeDesktopChecks.Browser(node, script, helper, chrome, browserMode == "--browser-media-qa", browserMode == "--browser-variants-qa", browserMode == "--browser-archive-qa");
+            if (args is not [string command, string directory])
+                throw new ArgumentException("Expected --seed or --measure and an isolated fixture directory.");
+            string root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory));
+            string temp = Path.TrimEndingDirectorySeparator(Path.GetFullPath(Path.GetTempPath()));
+            if (!string.Equals(Path.GetDirectoryName(root), temp, StringComparison.OrdinalIgnoreCase)
+                || !Path.GetFileName(root).StartsWith("vesper-startup-qa-", StringComparison.Ordinal)
+                || !Directory.Exists(root) || (File.GetAttributes(root) & FileAttributes.ReparsePoint) != 0)
+                throw new InvalidOperationException("Fixture must be a dedicated temporary directory.");
+            Environment.SetEnvironmentVariable("VESPER_TEST_DATA_DIRECTORY", root);
+            string marker = Path.Combine(root, "startup-fixture");
+            string downloads = Path.Combine(root, "downloads");
+            if (command is "--seed" or "--seed-populated")
+            {
+                if (Directory.EnumerateFileSystemEntries(root).Any())
+                    throw new InvalidOperationException("Seed directory must be empty.");
+                Directory.CreateDirectory(downloads);
+                var prefs = new VesperPreferences { DefaultFolder = downloads, CloseToTray = false, WatchClipboard = false };
+                if (SettingsStore.Save(prefs) is { } error) throw new IOException(error);
+                int count = command == "--seed-populated" ? 250 : 0;
+                using (var engine = EngineHost.Start(prefs))
+                {
+                    if (engine.Snapshots().Count != 0) throw new InvalidOperationException("Fixture must be empty.");
+                    for (int i = 0; i < count; i++)
+                    {
+                        var added = engine.Add(new AddRequest($"https://example.com/fixture-{i:D4}.bin",
+                            FileName: $"fixture-{i:D4}.bin", StartNow: false, InitiallyPaused: true));
+                        if (!added.Ok) throw new InvalidOperationException(added.Message);
+                    }
+                    if (engine.Snapshots().Count != count || engine.Snapshots().Any(j => j.State != JobState.Paused))
+                        throw new InvalidOperationException("Unexpected startup fixture state.");
+                }
+                File.WriteAllText(marker, count == 0 ? "VESPER startup fixture v1" : "VESPER startup fixture v1 populated");
+                return 0;
+            }
+            if (command is not ("--measure" or "--measure-parallel" or "--soak" or "--manual") || !File.Exists(marker))
+                throw new InvalidOperationException("Expected a seeded fixture.");
+            int expectedCount = File.ReadAllText(marker) switch
+            {
+                "VESPER startup fixture v1" => 0,
+                "VESPER startup fixture v1 populated" => 250,
+                _ => throw new InvalidOperationException("Unrecognized fixture.")
+            };
+            Directory.CreateDirectory(downloads);
+            using var process = Process.GetCurrentProcess();
+            double elapsedAtEntry = (DateTime.UtcNow - process.StartTime.ToUniversalTime()).TotalMilliseconds
+                - Stopwatch.GetElapsedTime(entered).TotalMilliseconds;
+            double Ms() => Stopwatch.GetElapsedTime(entered).TotalMilliseconds;
+            ApplicationConfiguration.Initialize();
+            var preferences = SettingsStore.Load();
+            if (SettingsStore.LoadWarning is not null) throw new InvalidOperationException(SettingsStore.LoadWarning);
+            preferences.DefaultFolder = downloads;
+            preferences.CloseToTray = false;
+            preferences.WatchClipboard = false;
+            VesperMessageBox.StartupPalette = UiKit.Palette(preferences);
+            VesperWindowChrome.ApplyNativeColors(VesperMessageBox.StartupPalette);
+            double settingsMs = Ms();
+            double engineMs = 0;
+            DownloadEngine StartEngine()
+            {
+                var value = EngineHost.Start(preferences);
+                engineMs = Ms();
+                if (value.Snapshots().Count != expectedCount || value.RecoveredFromCorruptDatabase)
+                {
+                    value.Dispose();
+                    throw new InvalidOperationException("Expected a healthy fixture with the seeded number of downloads.");
+                }
+                return value;
+            }
+            string pipe = "vesper-startup-qa-" + Guid.NewGuid().ToString("N");
+            bool soak = command == "--soak";
+            bool parallel = command != "--measure";
+            using var downloadEngine = parallel ? null : StartEngine();
+            using var form = parallel
+                ? Form1.StartWithEngine(preferences, false, StartEngine, bridgeName: pipe)
+                : new Form1(preferences, downloadEngine, false, bridgeName: pipe);
+            if (soak)
+            {
+                form.StartPosition = FormStartPosition.Manual;
+                form.Location = new Point(-10000, -10000);
+                form.ShowInTaskbar = false;
+            }
+            if (command == "--manual")
+            {
+                form.Text += " — Native AOT test";
+                // Real Form1 and engine, isolated data and bridge; no production registration.
+                Application.Run(form);
+                return 0;
+            }
+            double constructionMs = Ms();
+            double shownMs = -1;
+            form.Shown += (_, _) => shownMs = Ms();
+            bool measured = false;
+            int result = 1;
+            EventHandler? idle = null;
+            idle = async (_, _) =>
+            {
+                if (shownMs < 0 || !form.Visible || measured) return;
+                measured = true;
+                Application.Idle -= idle;
+                try
+                {
+                    form.Update();
+                    double paintMs = Ms();
+                    // A real pipe response, not simply the existence of a window handle.
+                    await CheckBridgeAsync(pipe);
+                    double readyMs = Ms();
+                    process.Refresh();
+                    Console.WriteLine(JsonSerializer.Serialize(new StartupMetrics(elapsedAtEntry, settingsMs, engineMs, constructionMs, shownMs, paintMs,
+                        readyMs, elapsedAtEntry + readyMs, process.PrivateMemorySize64, process.WorkingSet64), StartupProbeJson.Default.StartupMetrics));
+                    if (soak)
+                    {
+                        // Exercise the real message loop and bridge during two minutes of retention,
+                        // with no forced collection or access to the daily profile.
+                        var started = Stopwatch.StartNew();
+                        TimeSpan cpu = process.TotalProcessorTime;
+                        for (int i = 0; i <= 24; i++)
+                        {
+                            if (i != 0) await Task.Delay(TimeSpan.FromSeconds(5));
+                            await CheckBridgeAsync(pipe);
+                            form.Update();
+                            process.Refresh();
+                            Console.WriteLine($"DESKTOP_SOAK sample={i} elapsedMs={started.Elapsed.TotalMilliseconds:F0} private={process.PrivateMemorySize64} workingSet={process.WorkingSet64} handles={process.HandleCount} gdi={GetGuiResources(process.Handle, 0)} user={GetGuiResources(process.Handle, 1)} cpuMs={(process.TotalProcessorTime - cpu).TotalMilliseconds:F0}");
+                        }
+                        Console.WriteLine("DESKTOP_SOAK verified=true");
+                    }
+                    result = 0;
+                }
+                catch (Exception ex) { Console.Error.WriteLine(ex); }
+                finally { form.Close(); }
+            };
+            Application.Idle += idle;
+            try { Application.Run(form); }
+            finally { Application.Idle -= idle; }
+            return result;
+        }
+        catch (Exception ex) { Console.Error.WriteLine(ex); return 1; }
+    }
+
+    private static async Task CheckBridgeAsync(string pipe)
+    {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(5));
+        using var client = new NamedPipeClientStream(".", pipe, PipeDirection.InOut, PipeOptions.Asynchronous);
+        await client.ConnectAsync(timeout.Token);
+        await BridgeProtocol.WriteFrameAsync(client, JsonSerializer.Serialize(new StartupHello(BridgeProtocol.Version, "startup-qa-hello", "hello"), StartupProbeJson.Default.StartupHello), timeout.Token);
+        string? reply = await BridgeProtocol.ReadFrameAsync(client, timeout.Token);
+        using var json = JsonDocument.Parse(reply ?? throw new IOException("Missing bridge response."));
+        if (!json.RootElement.GetProperty("ok").GetBoolean())
+            throw new IOException("Bridge did not accept hello.");
+    }
+
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern uint GetGuiResources(nint process, uint flags);
+}
+
+internal sealed record StartupHello(int V, string Id, string Type);
+internal sealed record StartupMetrics(double EntryMs, double SettingsMs, double EngineMs, double ConstructionMs,
+    double ShownMs, double PaintMs, double ReadyMs, double WallReadyMs, long PrivateBytes, long WorkingSetBytes);
+
+[JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase)]
+[JsonSerializable(typeof(StartupHello))]
+[JsonSerializable(typeof(StartupMetrics))]
+internal partial class StartupProbeJson : JsonSerializerContext { }

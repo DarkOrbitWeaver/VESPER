@@ -875,6 +875,220 @@ public sealed class BrowserBridgeTests
     }
 
     [Fact]
+    public void OpenedDesktopReviewSurvivesDisconnectedCallerUntilUserClosesIt()
+    {
+        OnSta(() =>
+        {
+            using var fixture = new PickerEngineFixture();
+            using var owner = new Form1(new VesperPreferences(), null, startHidden: true);
+            _ = owner.Handle;
+            var bridge = new BrowserBridgeHandler(owner, fixture.Engine, () => new VesperPreferences());
+            using var connection = new CancellationTokenSource();
+            var page = new Uri("https://example.test/fixture");
+            MediaDiscoveryForm? shown = null;
+            bridge.ReviewFactory = (url, _, _) =>
+            {
+                var sample = new MediaItem { SourceUrl = url, Provider = "fixture", Title = "Offline review",
+                    Representations = [] };
+                shown = new MediaDiscoveryForm(new VesperPreferences(), url, sample);
+                return shown;
+            };
+            var request = new BridgeRequest("real-review", "media-review-open", "ask", page.AbsoluteUri, []);
+            var status = request with { Type = "media-review-status", Url = null };
+            var opened = bridge.HandleAsync(request, connection.Token);
+            ExceptionDispatchInfo? error = null;
+            bool cancelledConnection = false;
+            using var timer = new System.Windows.Forms.Timer { Interval = 20 };
+            var deadline = Stopwatch.StartNew();
+            timer.Tick += (_, _) =>
+            {
+                try
+                {
+                    if (deadline.Elapsed > TimeSpan.FromSeconds(4)) throw new TimeoutException("Review did not complete.");
+                    if (!cancelledConnection && opened.IsCompleted)
+                    {
+                        Assert.Equal("review-opened", opened.GetAwaiter().GetResult().Code);
+                        Assert.True(shown?.Visible);
+                        connection.Cancel();
+                        cancelledConnection = true;
+                        return;
+                    }
+                    if (cancelledConnection)
+                    {
+                        Assert.True(shown?.Visible);
+                        Assert.Equal("review-opened", bridge.HandleAsync(status, CancellationToken.None).GetAwaiter().GetResult().Code);
+                        Assert.Empty(fixture.Engine.Snapshots());
+                        timer.Stop();
+                        shown!.Close();
+                    }
+                }
+                catch (Exception ex)
+                {
+                    error = ExceptionDispatchInfo.Capture(ex);
+                    timer.Stop();
+                    shown?.Close();
+                }
+            };
+            timer.Start();
+            while (timer.Enabled && deadline.Elapsed < TimeSpan.FromSeconds(5))
+            {
+                Application.DoEvents();
+                Thread.Sleep(5);
+            }
+            error?.Throw();
+            Assert.True(cancelledConnection);
+            Assert.Equal("cancelled", bridge.HandleAsync(status, CancellationToken.None).GetAwaiter().GetResult().Code);
+            Assert.Empty(fixture.Engine.Snapshots());
+        });
+    }
+
+    [Fact]
+    public async Task ReviewOpeningReceiptSurvivesCallerCancellationAndDoesNotAuthorizeSubmission()
+    {
+        var reviews = new MediaReviewReceipts();
+        Assert.True(reviews.TryBegin("review-one", out _));
+        using var cts = new CancellationTokenSource();
+        Task<BridgeResponse> opening = reviews.WaitForOpeningAsync("review-one", cts.Token);
+        Assert.False(opening.IsCompleted);
+        reviews.Opened("review-one");
+        var receipt = await opening;
+        Assert.Equal("review-opened", receipt.Code);
+        Assert.Null(receipt.Results);
+        cts.Cancel();
+        Assert.Equal("review-opened", reviews.Status("review-one").Code);
+        Assert.False(reviews.TryBegin("review-one", out var same));
+        Assert.Equal(receipt, same);
+        Assert.False(reviews.TryBegin("review-two", out var busy));
+        Assert.Equal("review-busy", busy.Code);
+        reviews.Preparing("review-one");
+        Assert.Equal("review-submitting", reviews.Status("review-one").Code);
+        var done = BridgeResponse.Fail("review-one", "cancelled", "No media was added.");
+        reviews.Finish("review-one", done);
+        Assert.Equal(done, reviews.Status("review-one"));
+        Assert.False(reviews.TryBegin("review-one", out var terminal));
+        Assert.Equal(done, terminal);
+        Assert.True(reviews.TryBegin("review-two", out _));
+    }
+
+    [Fact]
+    public async Task CancelledOpeningWaitDoesNotErasePendingReviewIdentity()
+    {
+        var reviews = new MediaReviewReceipts();
+        Assert.True(reviews.TryBegin("pending", out _));
+        using var cts = new CancellationTokenSource();
+        var wait = reviews.WaitForOpeningAsync("pending", cts.Token);
+        cts.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => wait);
+        Assert.False(reviews.TryBegin("pending", out var prior));
+        Assert.Equal("review-pending", prior.Code);
+        reviews.Opened("pending");
+        Assert.Equal("review-opened", reviews.Status("pending").Code);
+        reviews.Finish("pending", BridgeResponse.Success("pending"));
+        for (int i = 0; i < 32; i++)
+        {
+            string id = "review-" + i;
+            Assert.True(reviews.TryBegin(id, out _));
+            reviews.Finish(id, BridgeResponse.Success(id));
+        }
+        Assert.Equal("review-unknown", reviews.Status("pending").Code);
+    }
+
+    [Fact]
+    public async Task SpeculativeSessionPressureNeverEvictsExplicitOrPromotedPicker()
+    {
+        using var fixture = new PickerEngineFixture();
+        var bridge = new BrowserBridgeHandler(null!, fixture.Engine, () => new VesperPreferences());
+        var item = new MediaItem
+        {
+            SourceUrl = new Uri("https://example.test/video"), Provider = "test", Title = "Session fixture",
+            Representations = [new MediaRepresentation
+            {
+                Id = "checked", Url = new Uri("https://cdn.example.test/video.mp4"), Protocol = StreamProtocol.Http,
+                Content = StreamContent.VideoAndAudio, Container = "mp4", VideoCodec = "h264", AudioCodec = "aac",
+                Height = 720, FileSize = 4096
+            }]
+        };
+        BridgeResponse Create(bool speculative) =>
+            bridge.CreateBrowserOptions(Guid.NewGuid().ToString("N"), item, item.SourceUrl.AbsoluteUri,
+                CancellationToken.None, speculative: speculative);
+        static Guid Token(BridgeResponse response)
+        {
+            Assert.True(response.Ok, response.Message);
+            return Guid.Parse(response.Data!.Value.GetProperty("mediaSession").GetString()!);
+        }
+        Task<BridgeResponse> Promote(Guid token) => bridge.HandleAsync(
+            new BridgeRequest("promote", "media-session-promote", "ask", null, [], MediaSession: token), CancellationToken.None);
+        var original = Token(Create(false));
+        var promoted = Token(Create(true));
+        Assert.True((await Promote(promoted)).Ok);
+        Assert.Empty(fixture.Engine.Snapshots());
+        Guid firstSpeculative = Guid.Empty;
+        for (int i = 0; i < 13; i++)
+        {
+            var response = Create(true);
+            Assert.True(response.Data!.Value.GetProperty("speculativeMedia").GetBoolean());
+            Guid token = Token(response);
+            if (i == 0) firstSpeculative = token;
+        }
+        Assert.Equal("expired-selection", (await Promote(firstSpeculative)).Code);
+        Assert.True((await Promote(original)).Ok);
+        Assert.True((await Promote(promoted)).Ok);
+        var select = new BridgeRequest("session-pressure-selection", "media-select", "queue", null, [],
+            MediaSession: original, FormatChoice: 0);
+        Assert.True((await bridge.HandleAsync(select, CancellationToken.None)).Ok);
+        Assert.Single(fixture.Engine.Snapshots());
+        for (int i = 0; i < 10; i++) Token(Create(false));
+        Assert.Equal("session-pressure", Create(true).Code);
+        Assert.True((await Promote(original)).Ok);
+        Assert.True((await Promote(promoted)).Ok);
+        // Even after the oldest explicit session is displaced by explicit demand,
+        // accepted jobs remain independently reconcilable.
+        Token(Create(false));
+        Assert.True((await bridge.HandleAsync(select with { Type = "media-selection-status" }, CancellationToken.None)).Ok);
+        Assert.Single(fixture.Engine.Snapshots());
+    }
+
+    [Fact]
+    public async Task FirstVerifiedChoiceHasNoRelativePresetAndRetainsItsExactReceiptAfterExpansion()
+    {
+        using var fixture = new PickerEngineFixture();
+        var bridge = new BrowserBridgeHandler(null!, fixture.Engine, () => new VesperPreferences());
+        var first = new MediaRepresentation
+        {
+            Id = "checked", Url = new Uri("https://cdn.example.test/checked.mp4"), Protocol = StreamProtocol.Http,
+            Content = StreamContent.VideoAndAudio, Container = "mp4", VideoCodec = "h264", AudioCodec = "aac",
+            Width = 720, Height = 1280, FileSize = 4096
+        };
+        var item = new MediaItem
+        {
+            SourceUrl = new Uri("https://www.tiktok.com/@fixture/video/7234567890123456789"), Provider = "tiktok", Title = "Fixture",
+            HasMoreUnverifiedFormats = true, Representations = [first]
+        };
+        var response = bridge.CreateBrowserOptions("first-format", item, item.SourceUrl.AbsoluteUri, CancellationToken.None);
+        Assert.True(response.Ok, response.Message);
+        var data = response.Data!.Value;
+        Assert.True(data.GetProperty("hasMoreUnverifiedFormats").GetBoolean());
+        var options = data.GetProperty("choices");
+        Assert.Equal(1, options.GetArrayLength());
+        Assert.Contains("1280p", options[0].GetProperty("label").GetString());
+        Assert.DoesNotContain("Best", options[0].GetProperty("label").GetString());
+        Assert.Empty(data.GetProperty("audioOutputs").EnumerateArray());
+        var session = Guid.Parse(data.GetProperty("mediaSession").GetString()!);
+        var full = item with { HasMoreUnverifiedFormats = false, Representations = [first,
+            first with { Id = "other", Url = new Uri("https://cdn.example.test/other.mp4"), Height = 1920 }] };
+        var expanded = bridge.CreateBrowserOptions("full-formats", full, full.SourceUrl.AbsoluteUri, CancellationToken.None);
+        Assert.True(expanded.Ok, expanded.Message);
+        Assert.Equal("Best quality", expanded.Data!.Value.GetProperty("choices")[0].GetProperty("label").GetString());
+        Assert.NotEqual(session, Guid.Parse(expanded.Data!.Value.GetProperty("mediaSession").GetString()!));
+        var request = new BridgeRequest("first-format-selection", "media-select", "queue", null, [],
+            MediaSession: session, FormatChoice: options[0].GetProperty("index").GetInt32());
+        var accepted = await bridge.HandleAsync(request, CancellationToken.None);
+        Assert.True(accepted.Ok, accepted.Message);
+        Assert.Single(fixture.Engine.Snapshots());
+        Assert.Equal(first.Url.AbsoluteUri, accepted.Results![0].Url);
+    }
+
+    [Fact]
     public async Task MediaReceiptLookupAndRevokedPolicyCannotCreateNewJobs()
     {
         using var fixture = new PickerEngineFixture();
@@ -977,7 +1191,7 @@ public sealed class BrowserBridgeTests
 
                 BridgeResult result = bridge.QueueMedia(choice, queue: true, requestId: "media-choice-1");
 
-                Assert.Equal("queued", result.Status);
+                Assert.True(result.Status == "queued", result.Message);
                 Assert.NotNull(result.JobId);
             }
 
@@ -1151,6 +1365,89 @@ public sealed class BrowserBridgeTests
         Assert.Equal("129 kbps", richChoices[1].GetProperty("detail").GetString());
         var moreFirst = richJson.RootElement.GetProperty("more")[0].GetProperty("detail").GetString();
         Assert.Contains("file layout not confirmed", moreFirst, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task ExpiredMediaSessionsSweepAutomaticallyWhileDurableReceiptRemains()
+    {
+        using var fixture = new PickerEngineFixture();
+        var clock = new ManualSessionClock(new DateTimeOffset(2026, 12, 12, 12, 0, 0, TimeSpan.Zero));
+        var bridge = new BrowserBridgeHandler(null!, fixture.Engine, () => new VesperPreferences())
+        {
+            SessionClock = clock
+        };
+        var item = new MediaItem
+        {
+            SourceUrl = new Uri("https://video.example.test/watch/sweep"),
+            Provider = "generic",
+            Title = "Sweep Test",
+            Duration = TimeSpan.FromSeconds(30),
+            Representations = [new MediaRepresentation
+            {
+                Id = "720p", Url = new Uri("https://cdn.example.test/sweep-720p.mp4"),
+                Content = StreamContent.VideoAndAudio, Container = "mp4", VideoCodec = "h264", AudioCodec = "aac",
+                Height = 720, FileSize = 8192
+            }]
+        };
+        var explicitReply = bridge.CreateBrowserOptions("sweep-explicit", item, item.SourceUrl.AbsoluteUri, CancellationToken.None);
+        var speculativeReply = bridge.CreateBrowserOptions("sweep-spec", item, item.SourceUrl.AbsoluteUri, CancellationToken.None, speculative: true);
+        Assert.True(explicitReply.Ok);
+        Assert.True(speculativeReply.Ok);
+        Assert.Equal(2, bridge.ActiveMediaSessionCount);
+
+        Guid token = Guid.Parse(explicitReply.Data!.Value.GetProperty("mediaSession").GetString()!);
+        var selectReply = await bridge.HandleAsync(new BridgeRequest("sweep-select-1", "media-select", "queue", null, [],
+            MediaSession: token, FormatChoice: 0), CancellationToken.None);
+        Assert.True(selectReply.Ok, selectReply.Message);
+
+        clock.Advance(TimeSpan.FromMinutes(5) + TimeSpan.FromSeconds(1));
+        Assert.Equal(0, bridge.ActiveMediaSessionCount);
+
+        var statusReply = await bridge.HandleAsync(new BridgeRequest("sweep-select-1", "media-selection-status", "ask", null, []),
+            CancellationToken.None);
+        Assert.True(statusReply.Ok);
+        var results = Assert.Single(statusReply.Results!);
+        Assert.Equal("already-submitted", results.Status);
+
+        var expiredSelect = await bridge.HandleAsync(new BridgeRequest("sweep-select-2", "media-select", "queue", null, [],
+            MediaSession: token, FormatChoice: 0), CancellationToken.None);
+        Assert.False(expiredSelect.Ok);
+        Assert.Equal("expired-selection", expiredSelect.Code);
+        bridge.CloseResolver();
+    }
+
+    private sealed class ManualSessionClock(DateTimeOffset start) : TimeProvider
+    {
+        private DateTimeOffset _now = start;
+        private readonly List<ManualTimer> _timers = [];
+        public override DateTimeOffset GetUtcNow() => _now;
+        public override ITimer CreateTimer(TimerCallback callback, object? state, TimeSpan dueTime, TimeSpan period)
+        {
+            var timer = new ManualTimer(this, callback, state, dueTime);
+            lock (_timers) _timers.Add(timer);
+            return timer;
+        }
+        internal void Advance(TimeSpan delta)
+        {
+            _now += delta;
+            List<ManualTimer> due;
+            lock (_timers) due = _timers.Where(t => t.DueAt is { } d && d <= _now && !t.Disposed).ToList();
+            foreach (var timer in due) timer.Fire();
+        }
+        private sealed class ManualTimer(ManualSessionClock clock, TimerCallback callback, object? state, TimeSpan dueTime) : ITimer
+        {
+            internal DateTimeOffset? DueAt = dueTime == Timeout.InfiniteTimeSpan ? null : clock._now + dueTime;
+            internal bool Disposed;
+            public bool Change(TimeSpan dueTime, TimeSpan period)
+            {
+                if (Disposed) return false;
+                DueAt = dueTime == Timeout.InfiniteTimeSpan ? null : clock._now + dueTime;
+                return true;
+            }
+            internal void Fire() { DueAt = null; callback(state); }
+            public void Dispose() { Disposed = true; DueAt = null; }
+            public ValueTask DisposeAsync() { Dispose(); return ValueTask.CompletedTask; }
+        }
     }
 
     private static void OnSta(Action action)

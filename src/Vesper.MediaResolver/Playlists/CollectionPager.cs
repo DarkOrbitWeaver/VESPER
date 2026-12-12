@@ -112,7 +112,8 @@ public sealed class CollectionPager
 
             foreach (var entry in c.Entries)
             {
-                if (!seenIds.Add(entry.MediaId)) continue;
+                bool preserveOccurrences = c.Provider == "youtube" && c.Kind == CollectionKind.Playlist && !c.IsDynamic;
+                if (preserveOccurrences ? entry.OccurrenceId is { } occurrence && !seenIds.Add(occurrence) : !seenIds.Add(entry.MediaId)) continue;
                 if (emitted >= _maxItems)
                 {
                     Truncated = true;

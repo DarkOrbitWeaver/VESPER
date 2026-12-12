@@ -56,8 +56,13 @@ internal sealed class InstallTransaction(InstallPaths paths, IInstallRegistratio
                 CheckPath(stage);
                 Directory.CreateDirectory(stage);
                 payload.Extract(stage, progress, ct);
-                progress?.Report(new("Preparing repair and uninstall…"));
-                CopySetup(setupExe, Path.Combine(stage, InstallPayload.SetupName), ct);
+                // New packages contain a verified, small standalone uninstaller.
+                // Old packages retain the previous offline-repair behavior.
+                if (!File.Exists(Path.Combine(stage, "VESPER-Maintenance.exe")))
+                {
+                    progress?.Report(new("Preparing repair and uninstall…"));
+                    CopySetup(setupExe, Path.Combine(stage, InstallPayload.SetupName), ct);
+                }
                 WriteAtomic(Path.Combine(stage, InstallPayload.Marker), journal.Id.ToByteArray());
             }
 
@@ -117,7 +122,7 @@ internal sealed class InstallTransaction(InstallPaths paths, IInstallRegistratio
         if (!File.Exists(paths.Journal)) return;
         using var stream = File.OpenRead(paths.Journal);
         if (stream.Length > MaxJournalBytes) throw new InvalidDataException("The setup recovery record is invalid.");
-        var journal = JsonSerializer.Deserialize<InstallJournal>(stream);
+        var journal = JsonSerializer.Deserialize(stream, SetupJsonContext.Default.InstallJournal);
         stream.Dispose();
         if (journal is null || journal.Id == Guid.Empty || !Enum.IsDefined(journal.Phase) || !Enum.IsDefined(journal.Mode))
             throw new InvalidDataException("The setup recovery record is invalid.");
@@ -149,13 +154,13 @@ internal sealed class InstallTransaction(InstallPaths paths, IInstallRegistratio
     {
         int expectedCount = NativeHostRegistration.BrowserKeys.Length + AppRegistrationValueCount;
         if (snapshot?.Values is null || snapshot.Values.Length != expectedCount
+            || snapshot.Associations is { Length: not TorrentAssociations.ValueCount }
             || snapshot.Manifest?.Length > MaxRegistrationFileBytes || snapshot.Shortcut?.Length > MaxRegistrationFileBytes)
             throw new InvalidDataException("The setup recovery record is incomplete.");
 
-        foreach (SavedValue? saved in snapshot.Values)
+        foreach (SavedValue? saved in snapshot.Values.Concat(snapshot.Associations ?? []))
             if (!IsValidSavedValue(saved)) throw new InvalidDataException("The setup recovery record is incomplete.");
     }
-
     private static bool IsValidSavedValue(SavedValue? saved)
     {
         if (saved is null) return false;
@@ -446,7 +451,7 @@ internal sealed class InstallTransaction(InstallPaths paths, IInstallRegistratio
     private string Backup(InstallJournal journal) => paths.App + $".rollback-{journal.Id:N}";
     private void Save(InstallJournal journal)
     {
-        byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(journal);
+        byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(journal, SetupJsonContext.Default.InstallJournal);
         if (bytes.Length > MaxJournalBytes)
             throw new InvalidDataException("The setup recovery record is too large to save safely.");
         WriteAtomic(paths.Journal, bytes);

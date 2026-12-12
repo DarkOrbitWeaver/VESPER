@@ -23,7 +23,7 @@ internal sealed class HlsTransfer(DownloadEngine engine, JobSession session, Htt
     private const int StreamingChunkBytes = 64 * 1024;
     private const string LiveMode = "live-hls";
     private sealed class OversizedSegmentException : Exception;
-    private sealed record Cursor(string Playlist, int Next, string? PlanHash = null, long Offset = 0,
+    internal sealed record Cursor(string Playlist, int Next, string? PlanHash = null, long Offset = 0,
         string? PrefixHash = null, int InitLength = 0, Mp4Progress? Progress = null,
         string? Mode = null, long? NextSequence = null, long? LastDiscontinuitySequence = null,
         string? Container = null, string? MapIdentity = null, string? SourceIdentity = null, int TargetDuration = 0,
@@ -42,7 +42,7 @@ internal sealed class HlsTransfer(DownloadEngine engine, JobSession session, Htt
     {
         Cursor? cursor = ParseCursor(json);
         if (cursor is not { Mode: LiveMode, Offset: > 0 }) { updated = ""; return false; }
-        updated = JsonSerializer.Serialize(cursor with { StopRequested = true });
+        updated = JsonSerializer.Serialize(cursor with { StopRequested = true }, EngineStateJson.Default.HlsCursor);
         return true;
     }
 
@@ -90,8 +90,7 @@ internal sealed class HlsTransfer(DownloadEngine engine, JobSession session, Htt
             var best = usable.OrderByDescending(entry => entry.Variant.Bandwidth).First();
             if (engine.Options.EnableDevelopmentTrace)
                 engine.RecordDevelopmentStep("hls-master", "variant-selected", "observation",
-                    new { variants = listed.Count, usable = usable.Count, bandwidth = best.Variant.Bandwidth,
-                        best.ValidAddress, separateAudio = best.Variant.NeedsSeparateAudio }, jobId: Job.Id);
+                    new HlsVariantTrace(listed.Count, usable.Count, best.Variant.Bandwidth, best.ValidAddress, best.Variant.NeedsSeparateAudio), DiagnosticJson.Default.HlsVariantTrace, jobId: Job.Id);
             if (!best.ValidAddress)
                 return RunOutcome.NeedsAttention("unsupported", "The selected HLS quality has an invalid playlist address.");
             (text, baseUri) = await FetchTextAsync(best.Variant.Uri, ct).ConfigureAwait(false);
@@ -100,10 +99,9 @@ internal sealed class HlsTransfer(DownloadEngine engine, JobSession session, Htt
         HlsMedia media = HlsParser.ParseMedia(text, baseUri, allowTimelineChanges: true);
         if (engine.Options.EnableDevelopmentTrace)
             engine.RecordDevelopmentStep("hls-playlist", "playlist-parsed", "observation",
-                new { segments = media.Segments.Count, media.IsVod, media.MediaSequence, media.TargetDuration,
-                    fragmented = media.Segments.FirstOrDefault()?.Map is not null,
-                    encrypted = media.Segments.Any(s => s.Key is not null), unsupported = media.UnsupportedReasonCode,
-                    plan.RequireAudio, plan.RequireVideo }, jobId: Job.Id);
+                new HlsPlaylistTrace(media.Segments.Count, media.IsVod, media.MediaSequence, media.TargetDuration,
+                    media.Segments.FirstOrDefault()?.Map is not null, media.Segments.Any(s => s.Key is not null), media.UnsupportedReasonCode,
+                    plan.RequireAudio, plan.RequireVideo), DiagnosticJson.Default.HlsPlaylistTrace, jobId: Job.Id);
         if (media.Unsupported is { } reason) return RunOutcome.NeedsAttention(media.UnsupportedReasonCode, reason);
         if (clipRange is not null && !media.IsVod)
             return RunOutcome.NeedsAttention("clip-live", "Time-range extraction is available for completed HLS playlists, not live recordings.");
@@ -265,8 +263,7 @@ internal sealed class HlsTransfer(DownloadEngine engine, JobSession session, Htt
                         }
                         if (engine.Options.EnableDevelopmentTrace)
                             engine.RecordDevelopmentStep("hls-segment", "segment-fetched", "observation",
-                                new { index = i, sequence = segment.Sequence, bytes = data.Length, offset = mediaOffset,
-                                    fragmented, encrypted = segment.Key is not null }, jobId: Job.Id);
+                                new HlsSegmentTrace(i, segment.Sequence, data.Length, mediaOffset, fragmented, segment.Key is not null), DiagnosticJson.Default.HlsSegmentTrace, jobId: Job.Id);
                         if (fragmented) mp4!.ValidateFragment(data.Span);
                         else
                         {
@@ -287,7 +284,7 @@ internal sealed class HlsTransfer(DownloadEngine engine, JobSession session, Htt
                     EpochOffsetTicks: hasSelectedDiscontinuity ? epochOffset : null,
                     TimelineOriginPts: hasSelectedDiscontinuity ? timelineOriginPts : null,
                     TimelineCounters: hasSelectedDiscontinuity ? timeline.SnapshotCounters() : null,
-                    CodecProfile: hasSelectedDiscontinuity ? codecProfile : null, VodShape: vodShape)));
+                    CodecProfile: hasSelectedDiscontinuity ? codecProfile : null, VodShape: vodShape), EngineStateJson.Default.HlsCursor));
                 offset = end;
                 lastDiscontinuitySequence = segment.DiscontinuitySequence;
                 await session.MaybeCheckpointAsync(ct).ConfigureAwait(false);
@@ -315,15 +312,14 @@ internal sealed class HlsTransfer(DownloadEngine engine, JobSession session, Htt
             }
             if (engine.Options.EnableDevelopmentTrace)
                 engine.RecordDevelopmentStep("hls-validation", "finish-validation", "observation",
-                    new { plan.RequireAudio, plan.RequireVideo,
-                        audio = mp4?.HasAudio, video = mp4?.HasVideo, bytes = offset, segments = segments.Count }, jobId: Job.Id);
+                    new HlsValidationTrace(plan.RequireAudio, plan.RequireVideo, mp4?.HasAudio, mp4?.HasVideo, offset, segments.Count), DiagnosticJson.Default.HlsValidationTrace, jobId: Job.Id);
             plan.Finish(mp4, transport);
         }
         catch (MediaContainerException ex)
         {
             if (engine.Options.EnableDevelopmentTrace)
                 engine.RecordDevelopmentStep("hls-validation", "invalid-container", "failure",
-                    new { message = ex.Message, bytes = offset, plan.RequireAudio, plan.RequireVideo }, jobId: Job.Id);
+                    new HlsInvalidTrace(ex.Message, offset, plan.RequireAudio, plan.RequireVideo), DiagnosticJson.Default.HlsInvalidTrace, jobId: Job.Id);
             return RunOutcome.NeedsAttention("invalid-container", ex.Message + " No output was published; saved data was kept.");
         }
         finally { foreach (byte[] key in keys.Values) CryptographicOperations.ZeroMemory(key); }
@@ -377,7 +373,7 @@ internal sealed class HlsTransfer(DownloadEngine engine, JobSession session, Htt
                 TargetDuration: media.TargetDuration, KeyFingerprints: []);
             engine.UpdateJob(Job, job =>
             {
-                job.MediaState = JsonSerializer.Serialize(cursor);
+                job.MediaState = JsonSerializer.Serialize(cursor, EngineStateJson.Default.HlsCursor);
                 job.TotalBytes = null;
                 job.Message = "Recording live";
             });
@@ -527,7 +523,7 @@ internal sealed class HlsTransfer(DownloadEngine engine, JobSession session, Htt
                         SourceIdentity: cursor.SourceIdentity,
                         TargetDuration: media.TargetDuration, CapturedSeconds: capturedSeconds,
                         KeyFingerprints: FormatKeyFingerprints(keyFingerprints));
-                    session.Report(new ByteRange(start, offset), JsonSerializer.Serialize(cursor));
+                    session.Report(new ByteRange(start, offset), JsonSerializer.Serialize(cursor, EngineStateJson.Default.HlsCursor));
                     await session.CheckpointAsync(force: true, ct).ConfigureAwait(false);
                     engine.UpdateJob(Job, job => { job.TotalBytes = null; job.Message = RecordingMessage(capturedSeconds); });
                 }
@@ -614,7 +610,7 @@ internal sealed class HlsTransfer(DownloadEngine engine, JobSession session, Htt
         Cursor updated = cursor with { HadGaps = true, GapMessage = message };
         engine.UpdateJob(Job, job =>
         {
-            job.MediaState = PreserveLiveStop(job.MediaState, JsonSerializer.Serialize(updated));
+            job.MediaState = PreserveLiveStop(job.MediaState, JsonSerializer.Serialize(updated, EngineStateJson.Default.HlsCursor));
             job.Message = message;
         });
         return updated;
@@ -627,25 +623,23 @@ internal sealed class HlsTransfer(DownloadEngine engine, JobSession session, Htt
         byte[] planBytes;
         if (hasDiscontinuityMetadata)
         {
-            var plannedSegments = media.Segments.Select(segment => new
-            {
+            var plannedSegments = media.Segments.Select(segment => new HlsDiscontinuousSegment(
                 segment.Uri, segment.Duration, segment.RangeLength, segment.RangeOffset, segment.Key, segment.Map,
-                segment.Sequence, segment.DiscontinuityBefore, segment.DiscontinuitySequence, segment.IsGap
-            }).ToArray();
-            planBytes = clipRange is null ? JsonSerializer.SerializeToUtf8Bytes(plannedSegments)
-                : JsonSerializer.SerializeToUtf8Bytes(new { Segments = plannedSegments, Clip = clipRange });
+                segment.Sequence, segment.DiscontinuityBefore, segment.DiscontinuitySequence, segment.IsGap)).ToArray();
+            planBytes = clipRange is null ? JsonSerializer.SerializeToUtf8Bytes(plannedSegments, EngineStateJson.Default.HlsDiscontinuousSegmentArray)
+                : JsonSerializer.SerializeToUtf8Bytes(new HlsDiscontinuousClip(plannedSegments, clipRange), EngineStateJson.Default.HlsDiscontinuousClip);
         }
         else
         {
             // Keep the existing plan identity for continuous playlists so saved progress remains resumable.
-            planBytes = clipRange is null ? JsonSerializer.SerializeToUtf8Bytes(media.Segments)
-                : JsonSerializer.SerializeToUtf8Bytes(new { media.Segments, Clip = clipRange });
+            planBytes = clipRange is null ? JsonSerializer.SerializeToUtf8Bytes(media.Segments, EngineStateJson.Default.HlsSegments)
+                : JsonSerializer.SerializeToUtf8Bytes(new HlsContinuousClip(media.Segments, clipRange), EngineStateJson.Default.HlsContinuousClip);
         }
         return Convert.ToHexString(SHA256.HashData(planBytes));
     }
 
     private static string VodShapeHash(HlsMedia media, MediaTimeRange? clipRange) =>
-        HashText(SegmentedMergeTransfer.HlsShapeFingerprint(media) + "|" + JsonSerializer.Serialize(clipRange));
+        HashText(SegmentedMergeTransfer.HlsShapeFingerprint(media) + "|" + JsonSerializer.Serialize(clipRange, MediaTimeRangeJsonContext.Default.MediaTimeRange));
 
     // Download and recovery must use exactly the same transport timeline transformation.
     private static ReadOnlyMemory<byte> ProcessVodTransportSegment(ReadOnlyMemory<byte> data,
@@ -859,7 +853,7 @@ internal sealed class HlsTransfer(DownloadEngine engine, JobSession session, Htt
                 TimelineCounters: discontinuous ? timeline.SnapshotCounters() : null,
                 CodecProfile: discontinuous ? codecProfile : null,
                 VodShape: VodShapeHash(media, clipRange));
-            return (true, JsonSerializer.Serialize(cursor), null);
+            return (true, JsonSerializer.Serialize(cursor, EngineStateJson.Default.HlsCursor), null);
         }
         finally { foreach (byte[] key in keys.Values) CryptographicOperations.ZeroMemory(key); }
     }
@@ -922,7 +916,7 @@ internal sealed class HlsTransfer(DownloadEngine engine, JobSession session, Htt
             PlanHash = LivePlanHash(playlistUrl, "ts", "", media.TargetDuration),
             StopRequested = false
         };
-        return (JsonSerializer.Serialize(updated), null);
+        return (JsonSerializer.Serialize(updated, EngineStateJson.Default.HlsCursor), null);
     }
 
     private async Task<ReadOnlyMemory<byte>> DecryptLiveAsync(ReadOnlyMemory<byte> data, HlsKey key, long sequence,
@@ -955,7 +949,7 @@ internal sealed class HlsTransfer(DownloadEngine engine, JobSession session, Htt
     private static string MapIdentity(HlsMap? map)
     {
         if (map is null) return "";
-        byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(new { map.Uri, map.Length, map.Offset, KeyUri = map.Key?.Uri, Iv = map.Key?.Iv });
+        byte[] bytes = JsonSerializer.SerializeToUtf8Bytes(new HlsMapIdentity(map.Uri, map.Length, map.Offset, map.Key?.Uri, map.Key?.Iv), EngineStateJson.Default.HlsMapIdentity);
         return Convert.ToHexString(SHA256.HashData(bytes));
     }
 
@@ -1030,7 +1024,7 @@ internal sealed class HlsTransfer(DownloadEngine engine, JobSession session, Htt
     private static Cursor? ParseCursor(string? json)
     {
         if (string.IsNullOrEmpty(json)) return null;
-        try { return JsonSerializer.Deserialize<Cursor>(json, new JsonSerializerOptions { MaxDepth = 16 }); }
+        try { return JsonSerializer.Deserialize(json, EngineStateJson.Read16.HlsCursor); }
         catch (JsonException) { return null; }
     }
 
@@ -1400,38 +1394,23 @@ internal sealed class HlsTransfer(DownloadEngine engine, JobSession session, Htt
         stall.CancelAfter(engine.Options.StallTimeout);
         try
         {
-            long? knownLength = response.Content.Headers.ContentLength;
+            long? knownLength = response.Content.Headers.ContentLength ?? expectedLength;
             if (lease is not null && knownLength is long declaredCapacity)
                 lease.Resize(SegmentBufferLimiter.ContentLengthReservation(limit, declaredCapacity, copies));
             await using Stream body = await response.Content.ReadAsStreamAsync(stall.Token).ConfigureAwait(false);
             if (knownLength is long fixedLength)
                 return await MediaBodyReader.ReadKnownAsync(body, checked((int)fixedLength), stall,
-                    engine.Options.StallTimeout, ct, "A segment ended early.", session.Limiter, engine.GlobalLimiter).ConfigureAwait(false);
-            int initialCapacity = (int)Math.Min(64 * 1024, limit);
-            using var buffer = new MemoryStream(initialCapacity);
-            byte[] chunk = ArrayPool<byte>.Shared.Rent(64 * 1024);
-            try
-            {
-                int read;
-                while ((read = await body.ReadAsync(chunk.AsMemory(), stall.Token).ConfigureAwait(false)) > 0)
-                {
-                    stall.CancelAfter(Timeout.InfiniteTimeSpan);
-                    await session.Limiter.AcquireAsync(read, ct).ConfigureAwait(false);
-                    await engine.GlobalLimiter.AcquireAsync(read, ct).ConfigureAwait(false);
-                    stall.CancelAfter(engine.Options.StallTimeout);
-                    if (buffer.Length + read > limit)
-                    {
-                        if (allowStreamingFallback) throw new OversizedSegmentException();
-                        throw new RunnerStop(RunOutcome.NeedsAttention("too-large", "A playlist or segment is unreasonably large."));
-                    }
-                    buffer.Write(chunk, 0, read);
-                }
-            }
-            finally { ArrayPool<byte>.Shared.Return(chunk); }
-            if (response.Content.Headers.ContentLength is long declared && buffer.Length != declared)
-                throw new TransientNetworkException("A segment ended early.");
-            if (lease is not null) lease.Resize(SegmentBufferLimiter.CapacityReservation(buffer.Capacity, copies));
-            return new ReadOnlyMemory<byte>(buffer.GetBuffer(), 0, checked((int)buffer.Length));
+                    engine.Options.StallTimeout, ct, "A segment ended early.", session.Limiter, engine.GlobalLimiter,
+                    oversizedError: () => allowStreamingFallback ? new OversizedSegmentException()
+                        : new RunnerStop(RunOutcome.NeedsAttention("too-large", "A playlist or segment is unreasonably large."))).ConfigureAwait(false);
+            byte[] data = await MediaBodyReader.ReadUnknownAsync(body, checked((int)limit), stall,
+                engine.Options.StallTimeout, ct,
+                () => allowStreamingFallback ? new OversizedSegmentException()
+                    : new RunnerStop(RunOutcome.NeedsAttention("too-large", "A playlist or segment is unreasonably large.")),
+                session.Limiter, engine.GlobalLimiter,
+                spoolDirectory: lease is null ? null : engine.Options.DataDirectory).ConfigureAwait(false);
+            if (lease is not null) lease.Resize(SegmentBufferLimiter.CapacityReservation(data.Length, copies));
+            return data;
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         { throw new TransientNetworkException("The HLS response stalled."); }

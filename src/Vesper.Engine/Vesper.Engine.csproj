@@ -8,25 +8,30 @@
     <RootNamespace>Vesper.Engine</RootNamespace>
     <AssemblyName>Vesper.Engine</AssemblyName>
     <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
 
   <ItemGroup>
+    <Compile Include="..\Shared\CurrentUserDataProtection.cs" Link="Storage\CurrentUserDataProtection.cs" />
     <Compile Include="..\Shared\NetworkConnector.cs" Link="Http\NetworkConnector.cs" />
     <Compile Include="..\Shared\OriginAwareProxy.cs" Link="Http\OriginAwareProxy.cs" />
-    <Compile Include="..\Shared\NetworkAddressPolicy.cs" Link="Http\NetworkAddressPolicy.cs" />
-    <Compile Include="..\Shared\FileNameRules.cs" Link="Files\FileNameRules.cs" />
     <Compile Include="..\Shared\Mp4TopLevelExtent.cs" Link="Media\Mp4TopLevelExtent.cs" />
-    <Compile Include="..\Shared\WindowsObjectNames.cs" Link="WindowsObjectNames.cs" />
-    <Compile Include="..\Shared\SetupExitProtocol.cs" Link="SetupExitProtocol.cs" />
+    <ProjectReference Include="..\Vesper.Protocol\Vesper.Protocol.csproj" />
     <!-- The only third-party dependency: SQLite (MIT) for transactional job state. -->
     <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.15" />
   </ItemGroup>
 
   <ItemGroup>
     <InternalsVisibleTo Include="Vesper.Tests" />
+    <InternalsVisibleTo Include="vesper-engine-native-qa" />
+    <InternalsVisibleTo Include="Vesper.StartupProbe" />
+    <InternalsVisibleTo Include="Vesper.NativeUiProbe" />
+    <InternalsVisibleTo Include="Vesper.MediaPlanning" />
+    <InternalsVisibleTo Include="VESPER" />
     <InternalsVisibleTo Include="Vesper.Windows.Tests" />
     <InternalsVisibleTo Include="Vesper.MediaResolver.Benchmarks" />
     <InternalsVisibleTo Include="Vesper.LiveCheck" />
+    <InternalsVisibleTo Include="Vesper.PerformanceProbe" />
   </ItemGroup>
 
 </Project>

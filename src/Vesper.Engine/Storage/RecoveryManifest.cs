@@ -16,15 +16,15 @@ internal static class RecoveryManifest
     internal const int MaxManifestBytes = 4 * 1024 * 1024;
     private const string PreviousSuffix = ".previous";
 
-    private sealed record Body(int V, Guid JobId, long Generation, string Url, string FileName, long? Total,
+    internal sealed record Body(int V, Guid JobId, long Generation, string Url, string FileName, long? Total,
         string Extents, string? ETag, string? LastModified, int Identity, string Destination, int Kind = 0,
         string? MediaMetadataJson = null, string? MediaThumbnailUrl = null, string? PartialIdentity = null,
         string? FinalResourceIdentity = null, string? ManifestIdentity = null,
         string? ExpectedSha256 = null, string? PieceMapJson = null, bool RescueCandidate = false,
         bool UnverifiedResumeApproved = false, int RescueMode = 0, bool IntegrityUnavailable = false);
 
-    private sealed record Envelope(string? Check, string? Body);
-    private sealed record MergeSwapProof(int Version, string Fingerprint, string Phase, long MuxLength,
+    internal sealed record Envelope(string? Check, string? Body);
+    internal sealed record MergeSwapProof(int Version, string Fingerprint, string Phase, long MuxLength,
         string? MuxSha256, long TracksLength, string? TracksSha256, string? MuxIdentity, string? TracksIdentity);
 
     public static string PathFor(string partialPath) => partialPath + Extension;
@@ -49,17 +49,19 @@ internal static class RecoveryManifest
                     tempIdentity = PathSafety.TemporaryFileIdentity(file.SafeFileHandle);
                     var body = new Body(2, job.Id, job.Generation, UrlPolicy.Redact(job.SourceUrl), job.FileName, job.TotalBytes,
                         job.Extents.Serialize(), job.ETag, job.LastModified?.ToString("O"), (int)job.Identity, job.DestinationFolder,
-                        (int)job.Kind, job.MediaMetadataJson, ResourcePath(job.MediaThumbnailUrl), job.PartialIdentity,
+                        // Keep sensitive media tags independent of the database key: this sidecar
+                        // must still be readable after total database loss. Retain the v2 integrity format.
+                        (int)job.Kind, ProtectedMediaState.Protect(job.MediaMetadataJson), ResourcePath(job.MediaThumbnailUrl), job.PartialIdentity,
                         job.FinalResourceIdentity, tempIdentity, job.ExpectedSha256, job.PieceMapJson,
                         job.RescueCandidate, job.UnverifiedResumeApproved, (int)job.RescueMode);
-                    string bodyJson = JsonSerializer.Serialize(body);
-                    string json = JsonSerializer.Serialize(new Envelope(Hash(bodyJson), bodyJson));
+                    string bodyJson = JsonSerializer.Serialize(body, EngineStateJson.Default.RecoveryBody);
+                    string json = JsonSerializer.Serialize(new Envelope(Hash(bodyJson), bodyJson), EngineStateJson.Default.RecoveryEnvelope);
                     if (Encoding.UTF8.GetByteCount(json) + 3 > MaxManifestBytes)
                     {
                         // Keep the sidecar readable but never import an incomplete integrity obligation.
                         body = body with { PieceMapJson = null, IntegrityUnavailable = true };
-                        bodyJson = JsonSerializer.Serialize(body);
-                        json = JsonSerializer.Serialize(new Envelope(Hash(bodyJson), bodyJson));
+                        bodyJson = JsonSerializer.Serialize(body, EngineStateJson.Default.RecoveryBody);
+                        json = JsonSerializer.Serialize(new Envelope(Hash(bodyJson), bodyJson), EngineStateJson.Default.RecoveryEnvelope);
                         if (Encoding.UTF8.GetByteCount(json) + 3 > MaxManifestBytes)
                             throw new IOException("The recovery record exceeds its size limit.");
                     }
@@ -416,12 +418,12 @@ internal static class RecoveryManifest
 
             string json = Encoding.UTF8.GetString(bytes);
             if (json.StartsWith('\uFEFF')) json = json[1..];
-            Envelope? envelope = JsonSerializer.Deserialize<Envelope>(json);
+            Envelope? envelope = JsonSerializer.Deserialize(json, EngineStateJson.Default.RecoveryEnvelope);
             if (envelope?.Body is not { Length: > 0 } bodyJson || envelope.Check is not { Length: > 0 } check
                 || !Hash(bodyJson).Equals(check, StringComparison.Ordinal))
                 return false;
 
-            body = JsonSerializer.Deserialize<Body>(bodyJson)!;
+            body = JsonSerializer.Deserialize(bodyJson, EngineStateJson.Default.RecoveryBody)!;
             return body is not null && ManifestIdentityMatches(body, handle);
         }
         catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException
@@ -471,7 +473,7 @@ internal static class RecoveryManifest
             return false;
 
         MergeSwapProof? proof;
-        try { proof = JsonSerializer.Deserialize<MergeSwapProof>(state, new JsonSerializerOptions { MaxDepth = 8 }); }
+        try { proof = JsonSerializer.Deserialize(state, EngineStateJson.Read8.RecoverySwapProof); }
         catch (JsonException) { return false; }
 
         return proof is { Phase: "muxed", MuxLength: > 0, TracksLength: > 0 }
@@ -519,11 +521,11 @@ internal static class RecoveryManifest
             }
             string manifestJson = Encoding.UTF8.GetString(manifestBytes);
             if (manifestJson.StartsWith('\uFEFF')) manifestJson = manifestJson[1..];
-            Envelope? envelope = JsonSerializer.Deserialize<Envelope>(manifestJson);
+            Envelope? envelope = JsonSerializer.Deserialize(manifestJson, EngineStateJson.Default.RecoveryEnvelope);
             if (envelope?.Body is not { Length: > 0 } bodyJson || envelope.Check is not { Length: > 0 } check)
             { problem = "malformed recovery file"; return false; }
             if (Hash(bodyJson) != check) { problem = "checksum mismatch"; return false; }
-            Body? body = JsonSerializer.Deserialize<Body>(bodyJson);
+            Body? body = JsonSerializer.Deserialize(bodyJson, EngineStateJson.Default.RecoveryBody);
             if (body is null || body.V is not (1 or 2)) { problem = "unsupported version"; return false; }
             if (!ManifestIdentityMatches(body, manifestSource))
             { problem = "recovery file identity mismatch"; return false; }
@@ -602,10 +604,11 @@ internal static class RecoveryManifest
                 extents.ClampTo(length);   // never claim bytes the file cannot contain
                 string? thumbnailUrl = UrlPolicy.TryParse(body.MediaThumbnailUrl, out Uri thumbnail, out _)
                     ? thumbnail.GetLeftPart(UriPartial.Path) : null;
+                string? storedMetadata = ProtectedMediaState.Unprotect(body.MediaMetadataJson);
                 string? mediaMetadataJson = MediaMergePlan.SupportsAudioMetadataFile(body.FileName)
-                    && MediaMergePlan.TryParseMetadata(body.MediaMetadataJson, out MediaMergeMetadata? metadata)
+                    && MediaMergePlan.TryParseMetadata(storedMetadata, out MediaMergeMetadata? metadata)
                     && (MediaMergePlan.HasAudioTagValues(metadata!) || thumbnailUrl is not null)
-                    ? JsonSerializer.Serialize(metadata) : null;
+                    ? JsonSerializer.Serialize(metadata, MediaPlanJson.Default.MediaMergeMetadata) : null;
 
                 job = new DownloadJob
                 {
@@ -631,7 +634,7 @@ internal static class RecoveryManifest
                 return true;
             }
         }
-        catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException)
+        catch (Exception ex) when (ex is IOException or JsonException or UnauthorizedAccessException or CryptographicException)
         {
             problem = ex.Message;
             return false;

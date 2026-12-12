@@ -1,7 +1,9 @@
+using System.Buffers;
 using System.Buffers.Binary;
 using System.IO.Pipes;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace Vesper.Shared;
 
@@ -72,9 +74,9 @@ public static class SetupExitProtocol
     public static string CreateRequest(string id) => CreateRequest(id, Version);
 
     private static string CreateRequest(string id, int version) =>
-        JsonSerializer.Serialize(new { v = version, id, type = RequestType });
+        JsonSerializer.Serialize(new SetupExitRequest(version, id, RequestType), SetupExitJsonContext.Default.SetupExitRequest);
 
-    public static string CreateResponse(string id, bool accepted) => JsonSerializer.Serialize(new { v = Version, id, accepted });
+    public static string CreateResponse(string id, bool accepted) => JsonSerializer.Serialize(new SetupExitResponse(Version, id, accepted), SetupExitJsonContext.Default.SetupExitResponse);
 
     public static bool TryReadResponse(string json, string expectedId, out bool accepted)
     {
@@ -103,13 +105,17 @@ public static class SetupExitProtocol
 
     internal static async Task WriteFrameAsync(Stream stream, string json, CancellationToken ct)
     {
-        byte[] body = Encoding.UTF8.GetBytes(json);
-        if (body.Length is <= 0 or > MaxMessageBytes) throw new InvalidDataException("Message size is not allowed.");
-        byte[] header = new byte[sizeof(int)];
-        BinaryPrimitives.WriteInt32LittleEndian(header, body.Length);
-        await stream.WriteAsync(header, ct).ConfigureAwait(false);
-        await stream.WriteAsync(body, ct).ConfigureAwait(false);
-        await stream.FlushAsync(ct).ConfigureAwait(false);
+        int length = Encoding.UTF8.GetByteCount(json);
+        if (length is <= 0 or > MaxMessageBytes) throw new InvalidDataException("Message size is not allowed.");
+        byte[] frame = ArrayPool<byte>.Shared.Rent(length + sizeof(int));
+        try
+        {
+            BinaryPrimitives.WriteInt32LittleEndian(frame, length);
+            Encoding.UTF8.GetBytes(json.AsSpan(), frame.AsSpan(sizeof(int), length));
+            await stream.WriteAsync(frame.AsMemory(0, length + sizeof(int)), ct).ConfigureAwait(false);
+            await stream.FlushAsync(ct).ConfigureAwait(false);
+        }
+        finally { ArrayPool<byte>.Shared.Return(frame, clearArray: true); }
     }
 
     private static async Task<string?> ReadFrameCoreAsync(Stream stream, CancellationToken ct)
@@ -121,10 +127,14 @@ public static class SetupExitProtocol
 
         int length = BinaryPrimitives.ReadInt32LittleEndian(header);
         if (length is <= 0 or > MaxMessageBytes) throw new InvalidDataException("Message size is not allowed.");
-        byte[] body = new byte[length];
-        if (await ReadExactAsync(stream, body, allowCleanEnd: false, ct).ConfigureAwait(false) != body.Length)
-            throw new InvalidDataException("Truncated message body.");
-        return Encoding.UTF8.GetString(body);
+        byte[] body = ArrayPool<byte>.Shared.Rent(length);
+        try
+        {
+            if (await ReadExactAsync(stream, body.AsMemory(0, length), allowCleanEnd: false, ct).ConfigureAwait(false) != length)
+                throw new InvalidDataException("Truncated message body.");
+            return Encoding.UTF8.GetString(body, 0, length);
+        }
+        finally { ArrayPool<byte>.Shared.Return(body, clearArray: true); }
     }
 
     private static async Task<int> ReadExactAsync(Stream stream, Memory<byte> buffer, bool allowCleanEnd, CancellationToken ct)
@@ -146,3 +156,10 @@ public static class SetupExitProtocol
     private static bool IsRequestId(string? id) =>
         id is { Length: >= 8 and <= 64 } && id.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_');
 }
+
+// Keep the existing wire property names and ordering in all linked projects.
+internal sealed record SetupExitRequest(int v, string id, string type);
+internal sealed record SetupExitResponse(int v, string id, bool accepted);
+[JsonSerializable(typeof(SetupExitRequest))]
+[JsonSerializable(typeof(SetupExitResponse))]
+internal partial class SetupExitJsonContext : JsonSerializerContext { }

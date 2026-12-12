@@ -83,6 +83,10 @@
     const heading = document.createElement('h2'); heading.textContent = 'Smart Select';
     const filter = document.createElement('input'); filter.type = 'search'; filter.placeholder = 'Filter by name, address or file type'; filter.setAttribute('aria-label', 'Filter files');
     const list = document.createElement('ul');
+    const mediaHeading = document.createElement('h3'); mediaHeading.textContent = 'Media on this page';
+    mediaHeading.style.cssText = 'font-size:13px;margin:0';
+    const mediaList = document.createElement('ul');
+    mediaList.style.cssText = 'min-height:0;max-height:23vh';
     const status = document.createElement('p'); status.setAttribute('role', 'status');
     status.style.cssText = 'max-height:8em;overflow:auto;overflow-wrap:anywhere';
     const footer = document.createElement('footer');
@@ -95,7 +99,7 @@
     const selected = new Map(), settled = new Set(), uncertain = new Set();
     const checks = new Map();
     let observer, hiddenReview = '';
-    let candidates = [], scheduled = false, copying = false, reviewing = false, copyController = null;
+    let candidates = [], mediaCandidates = [], scheduled = false, copying = false, reviewing = false, copyController = null;
     let copyStatus = '', selectionChanged = false;
     const previousFocus = document.activeElement;
     function scheduleCollect() {
@@ -138,6 +142,7 @@
         found.set(url, { url, label, ...details, generated: Boolean(blob), originalName, sha256, identity });
       }
       candidates = [...found.values()];
+      mediaCandidates = globalThis.VesperMediaPicker?.candidates() || [];
       for (const [url, identity] of selected) {
         if (found.get(url)?.identity === identity) continue;
         selected.delete(url);
@@ -150,6 +155,27 @@
       const query = filter.value.toLowerCase().trim();
       const visible = candidates.filter(candidate => matchesFilter(candidate, query));
       const focused = shadow.activeElement;
+      if (rebuild) {
+        const media = mediaCandidates.filter(item => `${item.label} ${item.kind}`.toLowerCase().includes(query));
+        mediaList.replaceChildren();
+        mediaHeading.hidden = mediaList.hidden = media.length === 0;
+        for (const candidate of media) {
+          const row = document.createElement('li');
+          const action = document.createElement('button');
+          action.type = 'button';
+          action.textContent = `${candidate.kind} · ${candidate.label}${candidate.duration ? ' · ' + durationText(candidate.duration) : ''} · Choose formats`;
+          action.style.cssText = 'width:100%;text-align:left;overflow-wrap:anywhere';
+          action.disabled = copying || reviewing;
+          action.addEventListener('click', () => {
+            if (copying || reviewing) return;
+            // Do not export source URLs or submit a raw streaming fragment.
+            // Close the overlay before opening the same verified player picker.
+            finish();
+            if (!globalThis.VesperMediaPicker?.open(candidate)) open();
+          });
+          row.append(action); mediaList.append(row);
+        }
+      }
       let restoreFocus;
       if (rebuild) {
         restoreFocus = [...checks].find(([, check]) => check === focused)?.[0];
@@ -197,7 +223,7 @@
       status.textContent = copying || copyStatus ? copyStatus : mixed ? 'Select generated browser files separately from ordinary links.'
         : selectionChanged ? 'Some selected files changed. Review your selection.'
         : candidates.length ? `${selected.size} selected${hidden ? ` · ${hidden} hidden by filter` : ''} · ${visible.length} matches${selected.size >= 45 ? ' · Up to 50 files' : ''}`
-        : 'No direct file links found on this page.';
+        : mediaCandidates.length ? 'Choose a media player above to see available formats.' : 'No direct files or visible media players found on this page.';
       all.disabled = copying || reviewing || visible.length === 0 || selected.size >= 50;
       close.textContent = reviewing ? 'Close' : 'Cancel';
       clear.disabled = copying || reviewing || selected.size === 0;
@@ -316,12 +342,13 @@
       if (event.shiftKey && index <= 0) { event.preventDefault(); focusable.at(-1)?.focus(); }
       else if (!event.shiftKey && index === focusable.length - 1) { event.preventDefault(); focusable[0]?.focus(); }
     });
-    footer.append(close, all, clear, guided, review); section.append(heading, filter, list, status, footer); shadow.append(style, section); document.documentElement.append(host);
+    footer.append(close, all, clear, guided, review); section.append(heading, filter, mediaHeading, mediaList, list, status, footer); shadow.append(style, section); document.documentElement.append(host);
     document.addEventListener('loadedmetadata', scheduleCollect, true);
     observer = new MutationObserver(scheduleCollect);
     observer.observe(document.body || document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['href', 'download', 'src', 'data-url', 'data-href', 'data-download-url'] });
     collect(); filter.focus();
   }
+  globalThis.VesperSmartSelect = Object.freeze({ open });
   chrome.runtime.onMessage.addListener((message, sender) => {
     if (sender.id === chrome.runtime.id && message?.type === 'vesper-smart-select') open();
   });

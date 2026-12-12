@@ -28,10 +28,10 @@ public static class DirectMediaPlan
     public const string AudioIfPresent = """{"audio":"if-present"}""";
 
     public static string WebmClip(MediaTimeRange range) =>
-        System.Text.Json.JsonSerializer.Serialize(new { webmClip = range });
+        System.Text.Json.JsonSerializer.Serialize(new WebmClipData(range), EngineStateJson.Default.WebmClipData);
 
     public static string Mp4Clip(MediaTimeRange range, bool requireAudio) =>
-        System.Text.Json.JsonSerializer.Serialize(new { mp4Clip = range, requireAudio });
+        System.Text.Json.JsonSerializer.Serialize(new Mp4ClipData(range, requireAudio), EngineStateJson.Default.Mp4ClipData);
 
     internal static bool TryMp4Clip(string? json, out MediaTimeRange range, out bool requireAudio)
     {
@@ -115,6 +115,7 @@ public sealed class DownloadJob
     internal ProtectedSource? DeferredSource { get; private set; }
     internal byte[]? SourceLookup { get; set; }
     internal void DeferSource(byte[] ciphertext) => DeferredSource = new(ciphertext);
+    internal void DeferSource(string stored, ProtectedEnvelope envelope) => DeferredSource = new(stored, envelope, Id);
     /// <summary>Hash of the final HTTP origin and path that supplied the saved bytes.</summary>
     public string? FinalResourceIdentity { get; set; }
     /// <summary>Links this job used before a Replace Link. Newline separated, newest last.</summary>

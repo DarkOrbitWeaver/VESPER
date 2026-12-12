@@ -12,7 +12,7 @@ internal sealed class DashTransfer(DownloadEngine engine, JobSession session, Ht
     internal const long MaxObjectBytes = 64L * 1024 * 1024;
     private const int MaxInitBytes = 8 * 1024 * 1024;
     private DownloadJob Job => session.Job;
-    private sealed record Cursor(int Version, string PlanFingerprint, int Next, long Offset, int InitLength,
+    internal sealed record Cursor(int Version, string PlanFingerprint, int Next, long Offset, int InitLength,
         string PrefixHash, Mp4Progress Progress);
 
     internal async Task<RunOutcome> RunAsync(CancellationToken ct)
@@ -42,7 +42,7 @@ internal sealed class DashTransfer(DownloadEngine engine, JobSession session, Ht
         Cursor? cursor = null;
         if (Job.MediaState is not null)
         {
-            try { cursor = JsonSerializer.Deserialize<Cursor>(Job.MediaState, new JsonSerializerOptions { MaxDepth = 12 }); }
+            try { cursor = JsonSerializer.Deserialize(Job.MediaState, EngineStateJson.Read12.DashCursor); }
             catch (JsonException) { return Stop("The saved fragment cursor is invalid."); }
         }
         PartialFile file = session.OpenFile();
@@ -119,7 +119,7 @@ internal sealed class DashTransfer(DownloadEngine engine, JobSession session, Ht
                 offset = checked(offset + fragment.Length);
                 var saved = new Cursor(1, fingerprint, i + 1, offset, initLength,
                     Convert.ToHexString(hash.GetCurrentHash()), mp4.Snapshot());
-                session.Report(new ByteRange(start, offset), JsonSerializer.Serialize(saved));
+                session.Report(new ByteRange(start, offset), JsonSerializer.Serialize(saved, EngineStateJson.Default.DashCursor));
                 await session.MaybeCheckpointAsync(ct).ConfigureAwait(false);
                 if (DateTime.UtcNow - lastMessage >= TimeSpan.FromSeconds(1))
                 {
@@ -163,7 +163,7 @@ internal sealed class DashTransfer(DownloadEngine engine, JobSession session, Ht
         if (Job.MediaState is null)
             return offset == 0 ? (true, null, "") : (false, null, "The saved DASH data has no verified cursor.");
         Cursor? cursor;
-        try { cursor = JsonSerializer.Deserialize<Cursor>(Job.MediaState, new JsonSerializerOptions { MaxDepth = 12 }); }
+        try { cursor = JsonSerializer.Deserialize(Job.MediaState, EngineStateJson.Read12.DashCursor); }
         catch (JsonException) { return (false, null, "The saved DASH cursor is invalid."); }
         IReadOnlyList<DashFragment> fragments = replacement.Fragments;
         if (replacement.ClipRange is { } range)
@@ -209,7 +209,7 @@ internal sealed class DashTransfer(DownloadEngine engine, JobSession session, Ht
                 return (false, null, "The refreshed DASH fragments differ from the saved prefix.");
         if (fetchedBytes != offset || Convert.ToHexString(fresh.GetCurrentHash()) != cursor.PrefixHash)
             return (false, null, "The refreshed DASH prefix differs from the saved bytes.");
-        return (true, JsonSerializer.Serialize(cursor with { PlanFingerprint = replacement.Fingerprint }), "");
+        return (true, JsonSerializer.Serialize(cursor with { PlanFingerprint = replacement.Fingerprint }, EngineStateJson.Default.DashCursor), "");
     }
 
     // Import a contiguous prefix from another acquisition route without rewriting any saved byte.
@@ -273,7 +273,7 @@ internal sealed class DashTransfer(DownloadEngine engine, JobSession session, Ht
             return (false, null, "The existing bytes do not end on a complete DASH fragment.");
         var cursor = new Cursor(1, plan.Fingerprint, next, retained, initLength,
             Convert.ToHexString(hash.GetCurrentHash()), mp4.Snapshot());
-        return (true, JsonSerializer.Serialize(cursor), "");
+        return (true, JsonSerializer.Serialize(cursor, EngineStateJson.Default.DashCursor), "");
     }
 
     private async Task LimitedWriteAsync(ReadOnlyMemory<byte> data, long offset, CancellationToken ct)
@@ -319,7 +319,7 @@ internal sealed class DashTransfer(DownloadEngine engine, JobSession session, Ht
                     throw new RunnerStop(Stop("The server returned a different byte range than requested."));
             }
             else if (status != 200) throw new RunnerStop(Stop("The server returned an unsolicited partial fragment."));
-            long? declared = response.Content.Headers.ContentLength;
+            long? declared = response.Content.Headers.ContentLength ?? part.Length;
             if (declared > bodyLimit) throw new RunnerStop(Stop("The fragment exceeds the supported object-size limit."));
             if (!HttpFacts.HasTrustworthyBodyBoundary(response, part.Length))
                 throw new RunnerStop(Stop("The DASH response did not provide complete body framing or a trusted size."));
@@ -336,30 +336,15 @@ internal sealed class DashTransfer(DownloadEngine engine, JobSession session, Ht
                     if (fixedLength == 0) throw new RunnerStop(Stop("The fragment was empty."));
                     return await MediaBodyReader.ReadKnownAsync(stream, checked((int)fixedLength), stall,
                         engine.Options.StallTimeout, ct, "The DASH object ended before its declared size.",
-                        session.Limiter, engine.GlobalLimiter).ConfigureAwait(false);
+                        session.Limiter, engine.GlobalLimiter,
+                        oversizedError: () => new RunnerStop(Stop("The fragment exceeds the supported object-size limit."))).ConfigureAwait(false);
                 }
-                using var body = new MemoryStream(64 * 1024);
-                byte[] buffer = ArrayPool<byte>.Shared.Rent(64 * 1024);
-                try
-                {
-                    while (true)
-                    {
-                        int n = await stream.ReadAsync(buffer.AsMemory(), stall.Token).ConfigureAwait(false);
-                        if (n == 0) break;
-                        stall.CancelAfter(Timeout.InfiniteTimeSpan);
-                        await session.Limiter.AcquireAsync(n, ct).ConfigureAwait(false);
-                        await engine.GlobalLimiter.AcquireAsync(n, ct).ConfigureAwait(false);
-                        if (body.Length + n > bodyLimit) throw new RunnerStop(Stop("The fragment exceeds the supported object-size limit."));
-                        body.Write(buffer, 0, n);
-                        stall.CancelAfter(engine.Options.StallTimeout);
-                    }
-                }
-                finally { ArrayPool<byte>.Shared.Return(buffer); }
-                if ((declared is long expected && body.Length != expected) || (part.Length is long rangeLength && body.Length != rangeLength))
-                    throw new TransientNetworkException("The DASH object ended before its declared size.");
-                if (body.Length == 0) throw new RunnerStop(Stop("The fragment was empty."));
-                ReadOnlyMemory<byte> data = body.GetBuffer().AsMemory(0, checked((int)body.Length));
-                lease.Resize(SegmentBufferLimiter.CapacityReservation(body.Capacity));
+                byte[] data = await MediaBodyReader.ReadUnknownAsync(stream, checked((int)bodyLimit), stall,
+                    engine.Options.StallTimeout, ct,
+                    () => new RunnerStop(Stop("The fragment exceeds the supported object-size limit.")),
+                    session.Limiter, engine.GlobalLimiter, spoolDirectory: engine.Options.DataDirectory).ConfigureAwait(false);
+                if (data.Length == 0) throw new RunnerStop(Stop("The fragment was empty."));
+                lease.Resize(SegmentBufferLimiter.CapacityReservation(data.Length));
                 return data;
             }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested)

@@ -557,10 +557,13 @@ public sealed class DashTransferTests
         Assert.Equal(2, server.Hits("/av-2.m4s"));
     }
 
-    [Fact]
-    public async Task ExactByteRanges_AreAssembledInOrder()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ExactByteRanges_AreAssembledInOrder(bool chunked)
     {
         await using var server = await FixtureServer.StartAsync();
+        server.ChunkedRangeBody = chunked;
         using var h = new Harness();
         var job = await h.WaitForStateAsync(Add(h, server, ranges: true), JobState.Completed);
         Assert.Equal(Expected, await File.ReadAllBytesAsync(job.FinalPath!));
@@ -1028,7 +1031,7 @@ public sealed class DashTransferTests
         private int _activeFragmentRequests;
         private int _maxActiveFragmentRequests;
         private string _base = "";
-        internal bool IgnoreRanges, InvalidFragment, ExpireSecond, SlowFirst, OversizedRangeBody, ChangeMirrorValidator;
+        internal bool IgnoreRanges, InvalidFragment, ExpireSecond, SlowFirst, OversizedRangeBody, ChangeMirrorValidator, ChunkedRangeBody;
         internal int FragmentDelayMs;
         internal string? RequiredCookie;
         internal bool RejectCredentials;
@@ -1126,11 +1129,14 @@ public sealed class DashTransferTests
             {
                 var parts = range[6..].Split('-'); start = int.Parse(parts[0]); end = parts[1].Length == 0 ? data.Length - 1 : int.Parse(parts[1]);
                 context.Response.StatusCode = 206; context.Response.Headers.ContentRange = $"bytes {start}-{end}/{data.Length}";
-                if (OversizedRangeBody)
+                if (OversizedRangeBody || ChunkedRangeBody)
                 {
                     context.Response.ContentType = "video/mp4";
+                    context.Response.Headers.ETag = "\"fixture-full-file\"";
                     await context.Response.Body.WriteAsync(data.AsMemory(start, end - start + 1), context.RequestAborted);
-                    await context.Response.Body.WriteAsync(new byte[] { 0xA5 }, context.RequestAborted);
+                    await context.Response.Body.FlushAsync(context.RequestAborted);
+                    if (OversizedRangeBody)
+                        await context.Response.Body.WriteAsync(new byte[] { 0xA5 }, context.RequestAborted);
                     return;
                 }
             }

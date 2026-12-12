@@ -130,6 +130,37 @@ public sealed class DownloadGridTests
     }
 
     [Fact]
+    public void SuspendedPresentationRetainsSelectionAndReconcilesCurrentModelOnWake()
+    {
+        RunOnSta(() =>
+        {
+            using var form = new Form1(new VesperPreferences(), null, startHidden: false);
+            var grid = (DownloadGrid)typeof(Form1).GetField("_grid", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(form)!;
+            var old = new DownloadItem { Id = Guid.NewGuid(), Name = "old.zip", Status = JobStatus.Queued };
+            var next = new DownloadItem { Id = Guid.NewGuid(), Name = "new.zip", Status = JobStatus.Completed };
+            form.LoadPreviewRows([old]);
+            grid.CheckAllVisible();
+            var posters = (Dictionary<string, Bitmap?>)typeof(DownloadGrid).GetField("_posters", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(grid)!;
+            using var bitmap = new Bitmap(220, 124);
+            posters.Add("fixture", bitmap);
+
+            form.SetPresentationSuspended(true);
+            Assert.Empty(posters);
+            Assert.Throws<ArgumentException>(() => bitmap.GetPixel(0, 0));
+            Assert.Null(typeof(Form1).GetField("_sortedFilterItems", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(form));
+            form.LoadPreviewRows([old, next]);
+            Assert.Same(old, Assert.Single(grid.VisibleItems));
+            Assert.True(grid.IsChecked(old));
+
+            form.SetPresentationSuspended(false);
+            Assert.Equal(2, grid.VisibleItems.Count);
+            Assert.Contains(grid.VisibleItems, row => row.Id == next.Id);
+            Assert.True(grid.IsChecked(old));
+            Assert.Equal(1, grid.CheckedCount);
+        });
+    }
+
+    [Fact]
     public void EverythingShowsTheEmptyStateWhenOnlyHiddenMissingFilesRemain()
     {
         RunOnSta(() =>

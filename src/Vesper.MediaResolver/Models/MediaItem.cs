@@ -37,6 +37,8 @@ public sealed record MediaItem
     public MediaKind Kind { get; init; } = MediaKind.Video;
     public bool IsLive { get; init; }
 
+    /// <summary>Discovery intentionally stopped at one verified format. No relative quality claim is possible.</summary>
+    public bool HasMoreUnverifiedFormats { get; init; }
     public IReadOnlyList<MediaRepresentation> Representations { get; init; } = [];
     public IReadOnlyList<AudioTrack> AudioTracks { get; init; } = [];
     public IReadOnlyList<SubtitleTrack> Subtitles { get; init; } = [];

@@ -3,16 +3,17 @@ using System.Net;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace Vesper.Engine;
 
 internal sealed record HlsWebVttPlan
 {
-    public int Version { get; init; } = 1;
-    public string Type { get; init; } = "hls-webvtt";
-    public string OutputFormat { get; init; } = "vtt";
+    public int Version { get; set; } = 1;
+    public string Type { get; set; } = "hls-webvtt";
+    public string OutputFormat { get; set; } = "vtt";
 
-    public string ToJson() => JsonSerializer.Serialize(this);
+    public string ToJson() => JsonSerializer.Serialize(this, MediaPlanJson.Default.HlsWebVttPlan);
 
     internal static bool TryParse(string? json, out HlsWebVttPlan plan)
     {
@@ -28,7 +29,7 @@ internal sealed record HlsWebVttPlan
                 || !TryProperty(root, "Type", out JsonElement type)
                 || type.ValueKind != JsonValueKind.String
                 || type.GetString() != "hls-webvtt") return false;
-            HlsWebVttPlan? parsed = JsonSerializer.Deserialize<HlsWebVttPlan>(json, new JsonSerializerOptions { MaxDepth = 8 });
+            HlsWebVttPlan? parsed = JsonSerializer.Deserialize(json, MediaPlanJson.Read8.HlsWebVttPlan);
             if (parsed is not { Version: 1, Type: "hls-webvtt" }
                 || parsed.OutputFormat is not ("vtt" or "srt")) return false;
             plan = parsed;
@@ -52,7 +53,7 @@ internal sealed class HlsWebVttTransfer(DownloadEngine engine, JobSession sessio
     private const int MaxCues = 100_000;
     private const int ChunkSize = 128 * 1024;
 
-    private sealed record Cursor(int Version, string Fingerprint, string Phase, long Length, string Sha256);
+    internal sealed record Cursor(int Version, string Fingerprint, string Phase, long Length, string Sha256);
     private DownloadJob Job => session.Job;
 
     internal async Task<RunOutcome> RunAsync(CancellationToken ct)
@@ -109,7 +110,7 @@ internal sealed class HlsWebVttTransfer(DownloadEngine engine, JobSession sessio
                 int count = Math.Min(ChunkSize, output.Length - offset);
                 await session.WriteAsync(output.AsMemory(offset, count), offset, report: false, ct).ConfigureAwait(false);
             }
-            session.Report(new ByteRange(0, output.LongLength), JsonSerializer.Serialize(ready));
+            session.Report(new ByteRange(0, output.LongLength), JsonSerializer.Serialize(ready, EngineStateJson.Default.WebVttCursor));
             await session.CheckpointAsync(force: true, ct).ConfigureAwait(false);
             if (!HashOutput(file, ready.Length, ct).Equals(ready.Sha256, StringComparison.Ordinal))
                 return NeedsAttention("subtitle-integrity", "The saved subtitle output failed SHA-256 validation. Saved data was kept.");
@@ -284,27 +285,20 @@ internal sealed class HlsWebVttTransfer(DownloadEngine engine, JobSession sessio
         stall.CancelAfter(engine.Options.StallTimeout);
         try
         {
-            long? declaredLength = response.Content.Headers.ContentLength;
+            long? declaredLength = response.Content.Headers.ContentLength ?? expectedLength;
             if (lease is not null && declaredLength is long known)
                 lease.Resize(SegmentBufferLimiter.ContentLengthReservation(limit, known, copies));
             await using Stream body = await response.Content.ReadAsStreamAsync(stall.Token).ConfigureAwait(false);
             if (declaredLength is long fixedLength)
                 return await MediaBodyReader.ReadKnownAsync(body, checked((int)fixedLength), stall,
-                    engine.Options.StallTimeout, ct, "An HLS subtitle response ended early.").ConfigureAwait(false);
-            using var buffer = new MemoryStream(16 * 1024);
-            byte[] chunk = new byte[16 * 1024];
-            int read;
-            while ((read = await body.ReadAsync(chunk, stall.Token).ConfigureAwait(false)) > 0)
-            {
-                stall.CancelAfter(engine.Options.StallTimeout);
-                if (buffer.Length + read > limit)
-                    throw new RunnerStop(NeedsAttention("subtitle-size", "An HLS subtitle playlist or segment is unreasonably large."));
-                buffer.Write(chunk, 0, read);
-            }
-            if (response.Content.Headers.ContentLength is long declared && buffer.Length != declared)
-                throw new TransientNetworkException("An HLS subtitle response ended early.");
-            if (lease is not null) lease.Resize(SegmentBufferLimiter.CapacityReservation(buffer.Capacity, copies));
-            return buffer.ToArray();
+                    engine.Options.StallTimeout, ct, "An HLS subtitle response ended early.",
+                    oversizedError: () => new RunnerStop(NeedsAttention("subtitle-size", "An HLS subtitle playlist or segment is unreasonably large."))).ConfigureAwait(false);
+            byte[] data = await MediaBodyReader.ReadUnknownAsync(body, checked((int)limit), stall,
+                engine.Options.StallTimeout, ct,
+                () => new RunnerStop(NeedsAttention("subtitle-size", "An HLS subtitle playlist or segment is unreasonably large.")),
+                spoolDirectory: lease is null ? null : engine.Options.DataDirectory).ConfigureAwait(false);
+            if (lease is not null) lease.Resize(SegmentBufferLimiter.CapacityReservation(data.Length, copies));
+            return data;
         }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         { throw new TransientNetworkException("An HLS subtitle response stalled."); }
@@ -340,7 +334,7 @@ internal sealed class HlsWebVttTransfer(DownloadEngine engine, JobSession sessio
     private Cursor? ReadCursor()
     {
         if (string.IsNullOrEmpty(Job.MediaState)) return null;
-        try { return JsonSerializer.Deserialize<Cursor>(Job.MediaState, new JsonSerializerOptions { MaxDepth = 8 }); }
+        try { return JsonSerializer.Deserialize(Job.MediaState, EngineStateJson.Read8.WebVttCursor); }
         catch (JsonException) { return null; }
     }
 

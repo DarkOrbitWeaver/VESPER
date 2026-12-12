@@ -11,7 +11,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { createServer } from 'node:http';
-import { access, mkdtemp, mkdir, readFile, readdir, rm } from 'node:fs/promises';
+import { access, cp, mkdtemp, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -658,6 +658,20 @@ async function main() {
   let browser;
   let chrome;
   try {
+    let extensionForTest = extension;
+    if (!nativeHostTest) {
+      // The worker can wake before CDP attaches. Remove actual native messaging
+      // authority from the disposable copy before Chrome loads any script.
+      // Keep the manifest key and all production source files unchanged.
+      extensionForTest = join(profile, 'extension-fixture');
+      await cp(extension, extensionForTest, {recursive:true});
+      const manifestFile = join(extensionForTest, 'manifest.json');
+      const manifest = JSON.parse(await readFile(manifestFile, 'utf8'));
+      manifest.permissions = manifest.permissions.filter(p => p !== 'nativeMessaging');
+      if (manifest.optional_permissions)
+        manifest.optional_permissions = manifest.optional_permissions.filter(p => p !== 'nativeMessaging');
+      await writeFile(manifestFile, JSON.stringify(manifest, null, 2));
+    }
     await new Promise((resolve, reject) => {
       server.once('error', reject);
       server.listen(0, '127.0.0.1', resolve);
@@ -745,7 +759,7 @@ async function main() {
       }
     }
     if (feedPerformanceTest) await profileFeed('disabled');
-    const loadedExtension = await browser.send('Extensions.loadUnpacked', { path: extension });
+    const loadedExtension = await browser.send('Extensions.loadUnpacked', { path: extensionForTest });
     assert.equal(loadedExtension.id, extensionId, 'Chrome loaded a different extension than the registered VESPER origin.');
 
     if (process.env.VESPER_CFT_LOAD_ONLY === '1') {
@@ -846,6 +860,78 @@ async function main() {
     const tab = (await browser.send('Target.attachToTarget',
       { targetId: page, flatten: true })).sessionId;
     await browser.send('Page.enable', {}, tab);
+    if (process.env.VESPER_CFT_GENERATED_ONLY === '1') {
+      assert.ok(!nativeHostTest && !captureRaceTest && !playerRaceTest, 'Generated-file fallback uses permission-isolated Chrome.');
+      await evaluate('Resume automatic capture', "chrome.storage.local.set({vesperPaused:false})");
+      const diagnostics = () => evaluate('Read local policy diagnostics',
+        "chrome.storage.local.get('vesperFailureLog').then(r=>r.vesperFailureLog||[])");
+      const results = [];
+      for (const [fileName, mime, policyFallback] of [
+        ['fixture.test.mjs','text/javascript',true], ['fixture.js','application/javascript',true],
+        ['fixture.txt','text/plain',false], ['fixture.svg','image/svg+xml',false]
+      ]) {
+        await browser.send('Page.navigate', {url:'http://127.0.0.1:'+port+'/page'}, tab);
+        await waitFor(async () => (await browser.send('Runtime.evaluate', {
+          expression:"location.pathname === '/page' && document.readyState === 'complete'",returnByValue:true
+        },tab)).result.value,5000,'Generated-file fixture did not load.');
+        // Allow document_idle listeners and their asynchronous preferences to settle.
+        await delay(700);
+        const previous = new Set((await diagnostics()).map(e=>e.id));
+        const text = mime === 'image/svg+xml'
+          ? '<svg xmlns="http://www.w3.org/2000/svg" width="1" height="1"><rect width="1" height="1"/></svg>'
+          : '// isolated inert generated-file fixture: ' + fileName + '\n';
+        const {result} = await browser.send('Runtime.evaluate', {returnByValue:true,expression:
+          `(() => {
+            window.__fixtureGeneratedResults=[];
+            document.addEventListener('vesper-generated-download-result', event => {
+              try { window.__fixtureGeneratedResults.push(JSON.parse(event.detail).outcome); } catch {}
+            });
+            const button=document.createElement('button');
+            button.textContent='Export fixture';
+            button.style='position:fixed;top:10px;left:10px;z-index:9999';
+            button.onclick=()=>{
+              const anchor=document.createElement('a');
+              const url=URL.createObjectURL(new Blob([${JSON.stringify(text)}],{type:${JSON.stringify(mime)}}));
+              anchor.href=url;anchor.download=${JSON.stringify(fileName)};
+              anchor.click();URL.revokeObjectURL(url);
+            };
+            document.body.append(button);
+            const rect=button.getBoundingClientRect();
+            return {x:rect.left+rect.width/2,y:rect.top+rect.height/2};
+          })()`
+        },tab);
+        for (const type of ['mousePressed','mouseReleased'])
+          await browser.send('Input.dispatchMouseEvent',{type,...result.value,button:'left',clickCount:1},tab);
+        const saved = await waitFor(async()=> {
+          const items=await evaluate('Inspect fixture downloads','chrome.downloads.search({})');
+          return items.find(item=>item.filename?.endsWith(fileName)&&item.state==='complete');
+        },15000,'Chrome did not complete '+fileName);
+        assert.equal(await readFile(join(downloadFolder,fileName),'utf8'),text);
+        let policy;
+        if (policyFallback) {
+          policy = (await waitFor(async()=> (await diagnostics()).find(e=>
+            !previous.has(e.id)&&e.kind==='handoff'&&e.code==='generated-script-policy'),
+            5000,'Expected generated-script-policy diagnostic was not recorded for '+fileName)).code;
+        } else {
+          // The disposable manifest has no nativeMessaging permission. The
+          // automatic path must fail safely and hand its retained alias back
+          // to Chrome, even though the page already revoked the original URL.
+          const outcomes = await waitFor(async()=> {
+            const {result}=await browser.send('Runtime.evaluate',{
+              expression:'window.__fixtureGeneratedResults',returnByValue:true
+            },tab);
+            return result.value?.length ? result.value : null;
+          },5000,'Expected native-unavailable generated fallback for '+fileName);
+          assert.deepEqual(outcomes,['failed']);
+          policy='native-unavailable-fallback';
+        }
+        const items=await evaluate('Check unique Chrome ownership','chrome.downloads.search({})');
+        assert.equal(items.filter(item=>item.filename?.endsWith(fileName)).length,1);
+        results.push({fileName,mime,bytes:Buffer.byteLength(text),browserId:saved.id,policy,verified:true});
+      }
+      process.stdout.write(JSON.stringify({ok:true,nativePermission:false,generated:results})+'\n');
+      return;
+    }
     async function clickDownloadLink(path, name) {
       await browser.send('Page.navigate', { url: 'http://127.0.0.1:' + port + '/page' }, tab);
       await waitFor(async () => (await browser.send('Runtime.evaluate', {
@@ -1562,29 +1648,18 @@ async function main() {
         }, 1500, 'Butterfly did not follow the visible post after scrolling to ' + post);
         scrollHandoffs.push({ post, elapsedMs: Date.now() - started });
       }
-      // A virtualized feed can remove both its player and the extension's host.
-      // The same companion must survive the gap, have no stale selection, and
-      // reconnect to the next player without navigation or another injection.
-      await browser.send('Runtime.evaluate', { expression: `(() => {
-        const host=document.querySelector('[data-vesper-player]');
-        host.dataset.qaResting='same';
-        document.querySelectorAll('video').forEach(v=>v.remove());
-        host.remove();
-      })()` }, tab);
-      await waitFor(async()=>{const fly=await findButterfly();return fly?.shown&&fly.resting;},3000,'Butterfly did not rest after player removal.');
-      await clickButton('fly');
-      assert.equal((await findButterfly())?.resting,true,'Resting click must not reopen a stale picker.');
+      // The no-media gap must retire the companion, not leave a floating control.
+      await browser.send('Runtime.evaluate', { expression: `document.querySelectorAll('video').forEach(v=>v.remove())` }, tab);
+      await waitFor(async()=>!(await findButterfly()),3000,'Butterfly persisted after player removal.');
       await browser.send('Runtime.evaluate', { expression: `(() => {
         const post=document.createElement('video');post.id='replacement';post.width=480;post.height=360;
         post.src='/player.webm?replacement';post.muted=true;post.autoplay=true;post.controls=true;
         const feed=document.getElementById('feed');feed.replaceChildren(post);feed.scrollTop=0;
       })()` }, tab);
       await waitFor(async()=>{const fly=await findButterfly();return fly?.shown&&!fly.resting;},3000,'Butterfly did not recover on a replacement player.');
-      const reused=await browser.send('Runtime.evaluate',{expression:`document.querySelector('[data-vesper-player]')?.dataset.qaResting`,returnByValue:true},tab);
-      assert.equal(reused.result.value,'same','A player replacement must reuse the companion.');
       await clickButton('fly');
       await findButton('primary');
-      scrollHandoffs.push({restingRecovery:true,hostReused:true});
+      scrollHandoffs.push({noMediaHostRemoved:true,replacementRecovered:true});
 
 
       for (const kind of ['declarative-open', 'declarative-closed', 'dynamic-open', 'dynamic-closed']) {

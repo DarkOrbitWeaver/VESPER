@@ -478,6 +478,48 @@ public sealed class Mp4HeaderFactsTests
         }
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task TikTokFirstFormatRequiresVerifiedCompleteAvAndNeverPoisonsFullLookup(bool hasAudio)
+    {
+        const string page = "https://www.tiktok.com/@fixtureuser/video/7234567890123456789";
+        const string play = "https://v16.tiktokcdn.com/first.mp4";
+        const string alternate = "https://v16.tiktokcdn.com/other.mp4";
+        string html = """
+            <script id="__UNIVERSAL_DATA_FOR_REHYDRATION__">{"__DEFAULT_SCOPE__":{"webapp.video-detail":{"statusCode":0,"itemInfo":{"itemStruct":{"id":"7234567890123456789","desc":"Fixture","video":{"duration":9,"playAddr":"PLAY","bitrateInfo":[{"GearName":"hd","CodecType":"h264","PlayAddr":{"UrlList":["ALTERNATE"]}}]}}}}}}</script>
+            """.Replace("PLAY", play).Replace("ALTERNATE", alternate);
+        byte[] Bytes(uint height, bool audio) => Join(Box("ftyp", Ascii("isom")),
+            audio ? Box("moov", Mvhd(1000, 9000), Track("vide", "avc1", 720, height), Track("soun", "mp4a", 0, 0))
+                : Box("moov", Mvhd(1000, 9000), Track("vide", "avc1", 720, height)), Box("mdat", new byte[4096]));
+        var h = new FakeHttpHandler().Add(page, html)
+            .AddBinary(play, Bytes(1280, hasAudio), "video/mp4")
+            .AddBinary(alternate, Bytes(1920, true), "video/mp4");
+        using var resolver = T.Resolver(h);
+        async Task<MediaDiscoveryResult> Resolve(bool first) => await resolver.ResolveAsync(new MediaDiscoveryRequest
+        {
+            Url = new Uri(page), Options = new DiscoveryOptions { CollectionIntent = CollectionIntent.ItemOnly, FirstVerifiedFormat = first }
+        }, CancellationToken.None);
+        var preview = await Resolve(true);
+        Assert.True(preview.IsSuccess, preview.Error?.Diagnostic);
+        Assert.Equal(hasAudio, preview.Item!.HasMoreUnverifiedFormats);
+        Assert.Equal(hasAudio ? DiscoveryStatus.Partial : DiscoveryStatus.Success, preview.Status);
+        Assert.Equal(hasAudio ? 0 : 1, h.Count(alternate));
+        if (hasAudio)
+        {
+            var rep = Assert.Single(preview.Item.Representations);
+            Assert.Equal(1280, rep.Height);
+            Assert.Equal("h264", rep.VideoCodec);
+            Assert.Equal("aac", rep.AudioCodec);
+            Assert.False(rep.AudioUnverified);
+        }
+        var full = await Resolve(false);
+        Assert.True(full.IsSuccess, full.Error?.Diagnostic);
+        Assert.False(full.Item!.HasMoreUnverifiedFormats);
+        Assert.Equal(2, full.Item.Representations.Count);
+        Assert.Equal(hasAudio ? 1 : 2, h.Count(alternate));
+    }
+
     private static byte[] Ascii(string text) => Encoding.ASCII.GetBytes(text);
 
     private static byte[] Join(params byte[][] parts) => parts.SelectMany(part => part).ToArray();

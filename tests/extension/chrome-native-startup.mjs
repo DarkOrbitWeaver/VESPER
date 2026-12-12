@@ -90,6 +90,7 @@ async function evaluate(sessionId, expression) {
   return response.result?.value;
 }
 const allowed = new Set(['session-open','hello','capture-preflight','browser-capture','browser-submit','browser-transfer','browser-diagnostics']);
+if (downloadVariants) allowed.add('browser-body');
 if (publicMedia || retainedMedia) for (const type of ['media-options','media-source-options','media-select','media-selection-status','browser-diagnostics','browser-body']) allowed.add(type);
 try {
   await mkdir(chromeFolder,{recursive:true});
@@ -133,10 +134,22 @@ try {
         res.writeHead(200,{'Content-Type':'text/html','Cache-Control':'no-store'});
         return res.end('<a id="download" href="'+address+'">Download ZIP</a>');
       }
+      if (url.pathname === '/generated-parser-block') {
+        await delay(4000);
+        res.writeHead(200, {'Content-Type':'text/javascript','Cache-Control':'no-store'});
+        return res.end('window.parserReleased=true;');
+      }
       if (url.pathname === '/fixture' && /^fixture-\d+\.bin$/.test(name || '')) {
         res.writeHead(200,{'Content-Type':'text/html'});
-        if(active?.scenario==='labelled')
-          return res.end('<a id="download" href="/download?id='+name+'">Download file</a>');
+        if(active?.scenario==='generated-early'){
+          return res.end('<button id="download">Export fixture</button><script>document.querySelector("#download").onclick=()=>{const bytes=Uint8Array.from(atob("'+payload.toString('base64')+'"),c=>c.charCodeAt(0));const a=document.createElement("a");const blob=URL.createObjectURL(new Blob([bytes],{type:"application/octet-stream"}));a.href=blob;a.download="'+name+'";a.click();URL.revokeObjectURL(blob)};</script><script src="/generated-parser-block"></script>');
+        }
+        if(active?.scenario==='stopped-bubble')
+          return res.end('<a id="download" href="/'+name+'" download="'+name+'">Download fixture</a><script>document.querySelector("#download").addEventListener("click",e=>e.stopPropagation())</script>');
+        if(active?.scenario==='labelled'){
+          const label=active.trial===1?'Download now':'Download installer';
+          return res.end('<a id="download" href="/download?id='+name+'">'+label+'</a>');
+        }
         if(active?.scenario==='delayed')
           return res.end('<button id="download">Export file</button><script>document.querySelector("#download").addEventListener("click",()=>setTimeout(()=>{const a=document.createElement("a");a.href="/export?file='+name+'";a.download="'+name+'";a.click()},500));</script>');
         return res.end('<a id="download" href="/'+name+'">Download fixture</a>');
@@ -236,15 +249,29 @@ try {
     return saved.vesperFailureLog?.findLast(entry => entry.kind === 'startup-timing')
       || saved.vesperStartupTimings?.at(-1) || null;
   })()`);
-  const variants = ['direct', 'labelled', 'delayed', 'head-forbidden', 'streamed'];
+  const variants = ['direct', 'labelled', 'delayed', 'head-forbidden', 'streamed', 'stopped-bubble'];
   for(let trial=0;trial<(publicMedia||retainedMedia||publicArchive?0:12);trial++){
     const mode=trial%2?'warm':'cold', delayMs=trial<6?0:80, name='fixture-'+trial+'.bin';
-    const scenario = downloadVariants ? variants[trial % variants.length] : 'direct';
+    const scenario = downloadVariants ? ([4,11].includes(trial)?'generated-early':variants[trial % variants.length]) : 'direct';
     active={trial,delayMs,scenario};
     await send('Page.navigate',{url:base+'/fixture?name='+name},page);
     await until(()=>evaluate(page,'!!document.querySelector("#download")'));
     await delay(250);
     const previous = await latestTiming();
+    if(scenario==='generated-early'){
+      assert.equal(await evaluate(page,'document.readyState'),'loading','fixture must exercise document_start rather than document_idle');
+      assert.equal(await evaluate(page,'window.parserReleased===true'),false);
+      const rect=await evaluate(page,'(()=>{const r=document.querySelector("#download").getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2}})()');
+      const started=Date.now();
+      await send('Input.dispatchMouseEvent',{type:'mouseMoved',...rect},page);
+      await send('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,...rect},page);
+      await send('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,...rect},page);
+      const done=await until(()=>calls.find(c=>c.trial===trial&&c.type==='browser-body'&&c.operation==='finish'&&c.ok&&c.jobId),15000);
+      await until(async()=>{try{return (await readFile(join(downloads,name))).equals(payload)}catch{return false}},15000);
+      assert.equal(calls.filter(c=>c.trial===trial&&c.type==='browser-body'&&c.operation==='begin').length,1);
+      rows.push({trial,mode:'document-start',scenario,jobId:done.jobId,elapsedMs:Date.now()-started,requests:0});
+      continue;
+    }
     if(mode==='cold'){
       await evaluate(worker,'VesperNativeSession.close()');
       await delay(100);
@@ -289,6 +316,39 @@ try {
       await until(async()=> (await readdir(downloads)).length>prior,20000);
       archiveRows.push({trial,address,jobId:staged.jobId});
     }
+    // Actual public GitHub page, not a local anchor simulation.
+    const trial=2;
+    active={trial,delayMs:0};
+    const prior=(await readdir(downloads)).length;
+    await send('Page.navigate',{url:'https://github.com/octocat/Spoon-Knife'},page);
+    const rectFor = (selector, exactText) => evaluate(page, `(() => {
+      const element=[...document.querySelectorAll(${JSON.stringify(selector)})].find(e=>{
+        const r=e.getBoundingClientRect();return r.width>0 && r.height>0 && (!${JSON.stringify(exactText)} || e.textContent.trim()===${JSON.stringify(exactText)});
+      });
+      if(!element)return null;const r=element.getBoundingClientRect();return {x:r.x+r.width/2,y:r.y+r.height/2};
+    })()`);
+    const clickAt = async rect => {
+      await send('Input.dispatchMouseEvent',{type:'mouseMoved',...rect},page);
+      await send('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,...rect},page);
+      await send('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,...rect},page);
+    };
+    await until(()=>evaluate(page,'document.readyState === "complete"'),20000);
+    await delay(2000); // Wait for the live repository controls to hydrate.
+    const codeSelector='button[aria-haspopup][aria-expanded]';
+    await clickAt(await until(()=>rectFor(codeSelector,'Code'),20000));
+    await delay(500);
+    if (!await evaluate(page, `Array.from(document.querySelectorAll('${codeSelector}')).some(e=>e.textContent.trim()==='Code'&&e.getAttribute('aria-expanded')==='true')`)) {
+      await clickAt(await until(()=>rectFor(codeSelector,'Code'),5000));
+    }
+    try { await clickAt(await until(()=>rectFor('a[href*="/archive/"][href$=".zip"]',null),12000)); }
+    catch (error) {
+      const menu=await evaluate(page, `JSON.stringify([...document.querySelectorAll('a,button,[role=menuitem]')].filter(e=>{const r=e.getBoundingClientRect();return r.width>0&&r.height>0&&/zip|download|code|clone/i.test(e.textContent||'')}).slice(0,40).map(e=>({tag:e.tagName,role:e.getAttribute('role'),text:e.textContent.trim().slice(0,180),href:e.getAttribute('href'),html:e.outerHTML.slice(0,500)})))`);
+      throw Error('GitHub menu: '+menu,{cause:error});
+    }
+    const staged=await until(()=>calls.find(c=>c.trial===trial&&c.type==='browser-capture'&&c.ok&&c.jobId),25000);
+    await until(()=>calls.some(c=>c.trial===trial&&c.type==='browser-transfer'&&c.operation==='accept'&&c.ok),20000);
+    await until(async()=> (await readdir(downloads)).length>prior,20000);
+    archiveRows.push({trial,address:'github-code-menu',jobId:staged.jobId});
   }
   if(publicMedia||retainedMedia){
     // These exact public sample URLs are independently referenced by the
@@ -398,12 +458,52 @@ try {
       assert(!playback.error,JSON.stringify(playback));
       assert(playback.witness?.tracks?.length===1&&playback.witness.tracks[0].bufferedComplete,JSON.stringify(playback));
       assert.deepEqual(playback.witness.paths,[]);
-      await click('fly');await click('primary');
+      // The visible butterfly must remain clickable despite hostile broad CSS
+      // and an ordinary transparent sibling at the maximum stacking level.
+      await button('fly'); await delay(1200);
+      await evaluate(page,`(()=>{const style=document.createElement('style');style.textContent='[data-vesper-player]{z-index:1!important;overflow:hidden!important}';document.head.append(style);const cover=document.createElement('div');cover.id='qa-cover';cover.style='position:fixed;inset:0;z-index:2147483647;background:transparent';document.documentElement.append(cover);return true})()`);
+      let hit=await button('fly');
+      assert.equal(await evaluate(page,`document.elementFromPoint(${hit.x},${hit.y})?.id`),'qa-cover');
+      await send('Input.dispatchMouseEvent',{type:'mouseMoved',...hit},page);
+      await until(async()=>{hit=await button('fly');return evaluate(page,`document.elementFromPoint(${hit.x},${hit.y})?.hasAttribute('data-vesper-player')===true`)},3000);
+      await click('fly');
+      await button('primary');
+      await click('x');
+      await evaluate(page,'document.querySelector("#qa-cover").remove();true');
+      const tabId=await evaluate(worker,'(async()=> (await chrome.tabs.query({})).find(t=>t.url==='+JSON.stringify(base+'/retained-mse')+').id)()');
+      // Smart Select must list the actual MSE player without a file anchor.
+      await evaluate(worker,'chrome.tabs.sendMessage('+tabId+', {type:"vesper-smart-select"}, {frameId:0})');
+      const action=await until(async()=>{
+        const {root:dom}=await send('DOM.getDocument',{depth:-1,pierce:true},page);
+        const nodes=[dom];
+        for(const node of nodes){
+          nodes.push(...(node.children||[]),...(node.shadowRoots||[]));
+          if(node.nodeName!=='BUTTON'||!node.children?.some(n=>n.nodeName==='#text'&&n.nodeValue.includes('Choose formats')))continue;
+          try{
+            const {model}=await send('DOM.getBoxModel',{nodeId:node.nodeId},page);
+            return {x:(model.border[0]+model.border[4])/2,y:(model.border[1]+model.border[5])/2};
+          }catch{}
+        }
+        return null;
+      },10000);
+      await send('Input.dispatchMouseEvent',{type:'mouseMoved',...action},page);
+      await send('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,...action},page);
+      await send('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,...action},page);
+      await click('primary');
       const accepted=await until(()=>calls.find(c=>c.type==='browser-body'&&c.operation==='finish'&&c.ok&&c.jobId),20000);
       assert.equal(calls.filter(c=>c.type==='browser-body'&&c.operation==='begin').length,1);
       assert.equal(calls.filter(c=>c.type==='media-select').length,0);
       retainedRows.push({jobId:accepted.jobId,duration:playback.duration,width:playback.width,height:playback.height,
         bytes:retainedBytes.length});
+      // Removal must retire the actual host, not just hide or relocate its button.
+      await evaluate(page,'window.qaDetachedPlayer=document.querySelector("video");document.querySelectorAll("video,audio").forEach(v=>v.remove());true');
+      await until(async()=>await evaluate(page,'!document.querySelector("[data-vesper-player]")'),5000);
+      await evaluate(page,'history.pushState(null,"","?qa-no-media");true');
+      await delay(350);
+      assert.equal(await evaluate(page,'!document.querySelector("[data-vesper-player]")'),true);
+      await evaluate(page,'document.body.append(window.qaDetachedPlayer);true');
+      await until(async()=>await evaluate(page,'!!document.querySelector("[data-vesper-player]")'),5000);
+      await button('fly');
     }
   }
   if(!publicCampaign){

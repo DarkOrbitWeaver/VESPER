@@ -18,6 +18,9 @@ public sealed partial class DownloadEngine : IDisposable
     internal string PartialsFolder { get; }
     internal RateLimiter GlobalLimiter { get; } = new();
     private readonly SegmentBufferLimiter _segmentBuffers = new();
+    internal HttpTransferBuffers HttpBuffers { get; } = new();
+    internal SemaphoreSlim? CheckpointFlushGate { get; }
+    internal CheckpointCoordinator? Checkpoints { get; }
 
     private readonly JobStore _store;
     private readonly HttpTransport _http;
@@ -30,7 +33,7 @@ public sealed partial class DownloadEngine : IDisposable
     private readonly Dictionary<Guid, DownloadJob> _jobs = [];
     private readonly MediaDeliveryHistory _mediaDeliveryHistory = new();
     private readonly Dictionary<Guid, JobSession> _sessions = [];
-    private readonly Dictionary<string, SemaphoreSlim> _hostGates = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, HostGateEntry> _hostGates = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<Guid, RequestCredentials> _credentials = [];
     private readonly HashSet<Guid> _forced = [];
     private readonly HashSet<Guid> _missing = [];
@@ -61,16 +64,18 @@ public sealed partial class DownloadEngine : IDisposable
         Options = options;
         Directory.CreateDirectory(options.DataDirectory);
         PartialsFolder = PartialFile.PrivateFolder(options.DataDirectory);
-        JobStore store = JobStore.Open(Path.Combine(options.DataDirectory, "vesper.db"));
+        JobStore store = JobStore.Open(Path.Combine(options.DataDirectory, "vesper.db"), options.EnableEnvelopeStorage);
         HttpTransport? http = null;
         try
         {
             http = new HttpTransport(options, options.EnableDevelopmentTrace
-                ? (jobId, code, outcome, facts) => RecordDevelopmentStep("http", code, outcome, facts, jobId: jobId) : null);
+                ? (jobId, code, outcome, facts) => RecordDevelopmentStep("http", code, outcome, facts, DiagnosticJson.Default.JsonElement, jobId: jobId) : null);
             _store = store;
             if (options.EnableDevelopmentTrace) store.EnableDevelopmentTrace(options.DiagnosticBuild);
             _http = http;
             _retry = new RetryPolicy(options.Retry);
+            if (options.CheckpointFlushParallelism > 0)
+                CheckpointFlushGate = new SemaphoreSlim(options.CheckpointFlushParallelism);
             GlobalLimiter.SetRate(options.GlobalLimitBytesPerSecond);
             foreach (DownloadJob job in store.LoadAll(deferHistory: true))
             {
@@ -84,9 +89,15 @@ public sealed partial class DownloadEngine : IDisposable
                 _jobs[job.Id] = job;
                 AddDuplicateCandidateLocked(job);
             }
+            // Explicit opt-in must exercise the real grouped lane even during
+            // crash injection; otherwise qualification silently tests legacy I/O.
+            if (options.EnableGroupedCheckpoints && !options.EnableDevelopmentTrace)
+                Checkpoints = new CheckpointCoordinator(CommitGroupedHttpCheckpoints);
         }
         catch
         {
+            Checkpoints?.Dispose();
+            CheckpointFlushGate?.Dispose();
             http?.Dispose();
             store.Dispose();
             throw;
@@ -125,6 +136,7 @@ public sealed partial class DownloadEngine : IDisposable
         _segmentBuffers.AcquireAsync(bytes, ct);
 
     internal (int Slots, long Bytes) MediaBufferUsage => _segmentBuffers.Usage;
+    internal long MediaBufferPeakBytes => _segmentBuffers.PeakBytes;
 
     public int ActiveTransferCount
     {
@@ -302,15 +314,61 @@ public sealed partial class DownloadEngine : IDisposable
         Options.Failpoint?.Invoke(name);
     }
 
-    internal SemaphoreSlim HostGate(string host)
+    internal sealed class HostGateEntry(int capacity)
+    {
+        internal readonly SemaphoreSlim Gate = new(capacity);
+        internal int Owners;
+    }
+
+    internal sealed class HostGateLease(DownloadEngine owner, string host, HostGateEntry entry) : IDisposable
+    {
+        private DownloadEngine? _owner = owner;
+        internal SemaphoreSlim Gate => entry.Gate;
+        public void Dispose() => Interlocked.Exchange(ref _owner, null)?.ReleaseHostGate(host, entry);
+    }
+
+    // One lease per runner (including its child workers). The runner drains
+    // all worker tasks before returning the lease. A gate is never reclaimed
+    // merely because its semaphore currently has no waiters.
+    internal HostGateLease RentHostGate(string host)
     {
         lock (_lock)
         {
-            if (!_hostGates.TryGetValue(host, out SemaphoreSlim? gate))
-                _hostGates[host] = gate = new SemaphoreSlim(Math.Max(1, Options.MaxConnectionsPerHost));
-            return gate;
+            if (!_hostGates.TryGetValue(host, out HostGateEntry? entry))
+                _hostGates[host] = entry = new HostGateEntry(Math.Max(1, Options.MaxConnectionsPerHost));
+            entry.Owners++;
+            return new HostGateLease(this, host, entry);
         }
     }
+
+    private void ReleaseHostGate(string host, HostGateEntry entry)
+    {
+        lock (_lock)
+        {
+            if (--entry.Owners != 0) return;
+            _hostGates.Remove(host);
+            entry.Gate.Dispose();
+        }
+    }
+
+    // Admission hint for fair range scheduling. Keep the existing host
+    // semaphore as the actual concurrency authority.
+    internal int HostSessionCount(JobSession owner)
+    {
+        lock (_lock)
+        {
+            int count = 1;
+            foreach (JobSession active in _sessions.Values)
+                if (!ReferenceEquals(active, owner) && active.Host == owner.Host
+                    && active.Job.State is not (JobState.Verifying or JobState.Converting or JobState.Finalizing))
+                    count++;
+            return count;
+        }
+    }
+
+    internal bool HasOtherHostSession(JobSession owner) => HostSessionCount(owner) > 1;
+
+    internal int ActiveHostGateCount { get { lock (_lock) return _hostGates.Count; } }
 
     internal RequestCredentials? CredentialsFor(Guid id)
     {
@@ -324,12 +382,12 @@ public sealed partial class DownloadEngine : IDisposable
     }
 
     // This path never inserts verbose development steps into the operational database.
-    public void RecordDevelopmentStep<T>(string stage, string code, string outcome, T facts,
+    public void RecordDevelopmentStep<T>(string stage, string code, string outcome, T facts, System.Text.Json.Serialization.Metadata.JsonTypeInfo<T> typeInfo,
         Guid? caseId = null, Guid? attemptId = null, Guid? jobId = null)
     {
         if (!Options.EnableDevelopmentTrace) return;
         try { _store.TraceDevelopmentStep(caseId, attemptId, jobId, stage, code, outcome,
-            JsonSerializer.Serialize(facts, BridgeProtocol.Json)); }
+            JsonSerializer.Serialize(facts, typeInfo)); }
         catch (Exception) { /* optional instrumentation cannot affect acquisition */ }
     }
 
@@ -344,10 +402,7 @@ public sealed partial class DownloadEngine : IDisposable
             {
                 // A mismatched development extension must not activate verbose logging in a stable desktop.
                 if (entry.Kind == "development-step" && !Options.EnableDevelopmentTrace) continue;
-                string detail = JsonSerializer.Serialize(new
-                {
-                    entry.Id, extension = entry.Build, entry.Code, entry.Page, entry.Resource, entry.Facts
-                }, BridgeProtocol.Json);
+                string detail = JsonSerializer.Serialize(new BrowserDiagnosticDetail(entry.Id, entry.Build, entry.Code, entry.Page, entry.Resource, entry.Facts), DiagnosticJson.Default.BrowserDiagnosticDetail);
                 Guid? FactId(string key) => entry.Facts.TryGetProperty(key, out JsonElement value)
                     && value.ValueKind == JsonValueKind.String && Guid.TryParseExact(value.GetString(), "D", out Guid id) ? id : null;
                 string? FactText(string key) => entry.Facts.TryGetProperty(key, out JsonElement value)
@@ -396,7 +451,7 @@ public sealed partial class DownloadEngine : IDisposable
             }
             else if (reply.Ok && request.Type is "browser-body" or "browser-transfer" && reply.Data is not null)
             {
-                JsonElement data = JsonSerializer.SerializeToElement(reply.Data, BridgeProtocol.Json);
+                JsonElement data = reply.Data.Value;
                 Guid? job = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("jobId", out var value)
                     && value.ValueKind == JsonValueKind.String && Guid.TryParseExact(value.GetString(), "D", out Guid id) ? id : null;
                 bool accepted = data.ValueKind == JsonValueKind.Object && data.TryGetProperty("accepted", out var flag) && flag.ValueKind == JsonValueKind.True;
@@ -441,7 +496,84 @@ public sealed partial class DownloadEngine : IDisposable
         FlushOutbox();
     }
 
-    internal void SetPhase(DownloadJob job, JobState state) => UpdateJob(job, j => j.State = state);
+    // Persist the exclusively held new partial before any network request.
+    internal void SavePartialIdentity(DownloadJob job, string identity)
+    {
+        lock (_lock)
+        {
+            if (_crashed) throw new FailpointCrash("(after crash) partial identity");
+            if (!_jobs.TryGetValue(job.Id, out DownloadJob? current) || !ReferenceEquals(current, job)
+                || job.PartialIdentity is not null || !job.Extents.IsEmpty || !JobStates.IsActive(job.State))
+                throw new InvalidOperationException("The new partial no longer belongs to this active job.");
+            using (ProcessingTiming.Measure(job.Id, ProcessingPhase.StoreWrite))
+            {
+                try { _store.SavePartialIdentity(job, identity); }
+                catch (SqliteException ex) { throw new LocalStorageException("The download database could not be written: " + ex.Message, ex); }
+            }
+            job.PartialIdentity = identity;
+            Changed(job);
+        }
+        FlushOutbox();
+    }
+
+    // The mutator is specific to CaptureMetadata and operates only on the
+    // detached response candidate. No unrelated state is published.
+    internal void CaptureHttpMetadata(DownloadJob job, Action<DownloadJob> mutate)
+    {
+        lock (_lock)
+        {
+            if (_crashed) throw new FailpointCrash("(after crash) response metadata");
+            if (!_jobs.TryGetValue(job.Id, out DownloadJob? current) || !ReferenceEquals(current, job)
+                || job.Kind != JobKind.Http || !JobStates.IsActive(job.State))
+                throw new InvalidOperationException("The HTTP response no longer belongs to this active job.");
+            DownloadJob staged = job.CopyForUiMutation();
+            mutate(staged);
+            using (ProcessingTiming.Measure(job.Id, ProcessingPhase.StoreWrite))
+            {
+                try { _store.SaveHttpResponseMetadata(job, staged); }
+                catch (SqliteException ex) { throw new LocalStorageException("The download database could not be written: " + ex.Message, ex); }
+            }
+            job.FinalResourceIdentity = staged.FinalResourceIdentity;
+            job.ETag = staged.ETag;
+            job.LastModified = staged.LastModified;
+            job.Identity = staged.Identity;
+            job.TotalBytes = staged.TotalBytes;
+            job.NonResumable = staged.NonResumable;
+            job.AcceptsRanges = staged.AcceptsRanges;
+            job.ContentType = staged.ContentType;
+            job.FileName = staged.FileName;
+            job.Category = staged.Category;
+            job.State = staged.State;
+            job.Reason = staged.Reason;
+            job.Message = staged.Message;
+            Changed(job);
+        }
+        FlushOutbox();
+    }
+
+    internal void SetPhase(DownloadJob job, JobState state)
+    {
+        // This API is for active phases, not terminal state changes. A terminal
+        // change must still pass through the full duplicate/history machinery.
+        if (state is not (JobState.Resolving or JobState.Downloading or JobState.Verifying or JobState.Converting))
+            throw new ArgumentOutOfRangeException(nameof(state));
+        lock (_lock)
+        {
+            if (_crashed) throw new FailpointCrash("(after crash) phase");
+            if (job.State == state) return;
+            if (!_jobs.TryGetValue(job.Id, out DownloadJob? current) || !ReferenceEquals(current, job)
+                || job.State is JobState.Completed or JobState.Cancelled)
+                throw new InvalidOperationException("The active download no longer owns this phase transition.");
+            using (ProcessingTiming.Measure(job.Id, ProcessingPhase.StoreWrite))
+            {
+                try { _store.SavePhase(job, state); }
+                catch (SqliteException ex) { throw new LocalStorageException("The download database could not be written: " + ex.Message, ex); }
+            }
+            job.State = state;
+            Changed(job);
+        }
+        FlushOutbox();
+    }
 
     /// <summary>
     /// Saves flushed bytes before making them visible. Retire the batch under the same lock
@@ -450,6 +582,7 @@ public sealed partial class DownloadEngine : IDisposable
     internal DownloadJob CommitCheckpoint(DownloadJob job, ExtentSet next, string? mediaState, Action? retirePending = null,
         long? totalBytes = null, string? partialIdentity = null)
     {
+        using var timing = ProcessingTiming.Measure(job.Id, ProcessingPhase.CheckpointCommit);
         lock (_lock)
         {
             if (job.Kind == JobKind.Hls && mediaState is not null)
@@ -457,7 +590,8 @@ public sealed partial class DownloadEngine : IDisposable
             DownloadJob copy = job.CloneForCommit(next, mediaState ?? job.MediaState);
             if (totalBytes is not null) copy.TotalBytes = totalBytes;
             if (partialIdentity is not null) copy.PartialIdentity = partialIdentity;
-            SaveLocked(copy);
+            SaveCheckpointLocked(copy, job.Generation,
+                !string.Equals(copy.MediaState, job.MediaState, StringComparison.Ordinal));
             job.Extents = copy.Extents;
             job.Generation = copy.Generation;
             job.MediaState = copy.MediaState;
@@ -468,12 +602,87 @@ public sealed partial class DownloadEngine : IDisposable
         }
     }
 
-    internal void WriteManifest(DownloadJob committed, SafeFileHandle? livePartial = null)
+    // Experimental ordinary HTTP lane. The ownership lock remains the
+    // serialization boundary for UI mutations and checkpoint publication.
+    // Grouping reduces commit count; it does not yet remove I/O from this lock.
+    private void CommitGroupedHttpCheckpoints(IReadOnlyList<CheckpointCoordinator.CommitRequest> requests)
     {
-        try { RecoveryManifest.Write(committed, livePartial); }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        lock (_lock)
+        {
+            if (_crashed) throw new FailpointCrash("(after crash) grouped checkpoint");
+            var valid = new List<(CheckpointCoordinator.CommitRequest Request, DownloadJob Copy, long Previous)>(requests.Count);
+            foreach (var request in requests)
+            {
+                DownloadJob job = request.Job;
+                if (job.Kind != JobKind.Http || !_jobs.TryGetValue(job.Id, out DownloadJob? current)
+                    || !ReferenceEquals(current, job) || !_sessions.ContainsKey(job.Id))
+                {
+                    request.Completion.TrySetException(new InvalidOperationException("Checkpoint ownership changed."));
+                    continue;
+                }
+                valid.Add((request, job.CloneForCommit(request.Next, job.MediaState), job.Generation));
+            }
+            if (valid.Count == 0) return;
+
+            void Publish((CheckpointCoordinator.CommitRequest Request, DownloadJob Copy, long Previous) item)
+            {
+                item.Request.Job.Extents = item.Copy.Extents;
+                item.Request.Job.Generation = item.Copy.Generation;
+                item.Request.Retire();
+                item.Request.Completion.TrySetResult(item.Copy);
+            }
+
+            void CommitOne((CheckpointCoordinator.CommitRequest Request, DownloadJob Copy, long Previous) item)
+            {
+                try { SaveCheckpointLocked(item.Copy, item.Previous, mediaChanged: false); Publish(item); }
+                catch (Exception ex) { item.Request.Completion.TrySetException(ex); }
+            }
+
+            if (valid.Count == 1) { CommitOne(valid[0]); return; }
+            try
+            {
+                using (ProcessingTiming.Measure(Guid.Empty, ProcessingPhase.CheckpointGroup, valid.Count))
+                    _store.SaveCheckpointBatch(valid.Select(x => (x.Copy, x.Previous)).ToArray());
+            }
+            catch (SqliteException ex) when (ex.SqliteErrorCode == 19)
+            {
+                // Constraint/stale-row rejection rolls the transaction back.
+                // Retry separately so one rejected row cannot stop unrelated jobs.
+                foreach (var item in valid) CommitOne(item);
+                return;
+            }
+            catch (SqliteException ex)
+            {
+                throw new LocalStorageException("The download database could not be written: " + ex.Message, ex);
+            }
+            Checkpoints!.RecordGroup(valid.Count);
+            foreach (var item in valid) Publish(item);
+        }
+    }
+
+    internal DownloadJob? CaptureHttpManifestSnapshot(DownloadJob job, long manifestGeneration)
+    {
+        lock (_lock)
+        {
+            if (_crashed) throw new FailpointCrash("(after crash) recovery snapshot");
+            if (job.Kind != JobKind.Http || job.Generation <= manifestGeneration || job.Extents.IsEmpty
+                || job.PartialIdentity is null || job.PendingFinalPath is not null || job.FinalPath is not null
+                || !_jobs.TryGetValue(job.Id, out DownloadJob? current) || !ReferenceEquals(current, job))
+                return null;
+            // Published extents are immutable. Capture the latest persisted metadata,
+            // not an older checkpoint copy that could omit a new checksum obligation.
+            return job.CopyForUiMutation();
+        }
+    }
+
+    internal bool WriteManifest(DownloadJob committed, SafeFileHandle? livePartial = null)
+    {
+        using var timing = ProcessingTiming.Measure(committed.Id, ProcessingPhase.RecoveryManifest);
+        try { RecoveryManifest.Write(committed, livePartial); return true; }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.Cryptography.CryptographicException)
         {
             Log(committed.Id, "manifest", "Recovery file could not be written: " + ex.Message);   // auxiliary: never fatal
+            return false;
         }
     }
 
@@ -481,7 +690,16 @@ public sealed partial class DownloadEngine : IDisposable
         string? addedDetail = null)
     {
         if (_crashed) throw new FailpointCrash("(after crash) save");
+        using var timing = ProcessingTiming.Measure(job.Id, ProcessingPhase.StoreWrite);
         try { _store.Save(job, submissionId, caseId, attemptId, addedDetail); }
+        catch (SqliteException ex) { throw new LocalStorageException("The download database could not be written: " + ex.Message, ex); }
+    }
+
+    private void SaveCheckpointLocked(DownloadJob job, long previousGeneration, bool mediaChanged)
+    {
+        if (_crashed) throw new FailpointCrash("(after crash) checkpoint");
+        using var timing = ProcessingTiming.Measure(job.Id, ProcessingPhase.StoreWrite);
+        try { _store.SaveCheckpoint(job, previousGeneration, mediaChanged); }
         catch (SqliteException ex) { throw new LocalStorageException("The download database could not be written: " + ex.Message, ex); }
     }
 
@@ -649,17 +867,30 @@ public sealed partial class DownloadEngine : IDisposable
                 if (session.Intent == StopIntent.Cancel && outcome.State != JobState.Completed
                     && job.State != JobState.Completed && job.PendingFinalPath is null)
                     outcome = new RunOutcome(JobState.Cancelled, "cancelled", "Cancelling download.");
-                bool wasCandidate = IsDuplicateCandidate(job);
-                string previousSourceUrl = job.SourceUrl;
-                DownloadJob updated = job.CopyForUpdate();
-                ApplyOutcome(updated, outcome, progressed);
-                updated.DeliveryElapsedMilliseconds = outcome.State == JobState.Completed
-                    ? MediaDeliveryHistory.EligibleElapsed(updated, elapsed) : null;
                 try
                 {
-                    SaveLocked(updated);
-                    job.ApplyPersistedState(updated);
-                    ReconcileDuplicateCandidateLocked(job, wasCandidate, previousSourceUrl);
+                    // Publication has already committed the completed record while the verified
+                    // handle was pinned. Do not write the identical row again just to release
+                    // the session. Preserve the final event and any genuinely new media timing.
+                    bool unchangedCompletion = !_crashed && Options.SkipRedundantCompletionSave
+                        && outcome.State == JobState.Completed && job.State == JobState.Completed
+                        && job.FinalPath is not null && job.PendingFinalPath is null && job.CompletedUtc is not null
+                        && job.PublishedSha256 is { Length: 64 }
+                        && job.Reason == outcome.Reason && job.Message == outcome.Message
+                        && job.RetryCount == 0
+                        && job.DeliveryElapsedMilliseconds == MediaDeliveryHistory.EligibleElapsed(job, elapsed);
+                    if (!unchangedCompletion)
+                    {
+                        bool wasCandidate = IsDuplicateCandidate(job);
+                        string previousSourceUrl = job.SourceUrl;
+                        DownloadJob updated = job.CopyForUpdate();
+                        ApplyOutcome(updated, outcome, progressed);
+                        updated.DeliveryElapsedMilliseconds = outcome.State == JobState.Completed
+                            ? MediaDeliveryHistory.EligibleElapsed(updated, elapsed) : null;
+                        SaveLocked(updated);
+                        job.ApplyPersistedState(updated);
+                        ReconcileDuplicateCandidateLocked(job, wasCandidate, previousSourceUrl);
+                    }
                     Changed(job);
                     LogRunEnd(job, outcome.Message);
                 }
@@ -939,50 +1170,87 @@ public sealed partial class DownloadEngine : IDisposable
     }
 
     /// <summary>Stop transfers before releasing their network and storage resources.</summary>
-    public void Dispose()
+    private Task? _disposalCompletion;
+
+    public void Dispose() => _ = DisposeAndGetCompletion(TimeSpan.FromSeconds(20));
+
+    // The production wait is bounded. An owner that must reopen the same
+    // storage needs the actual completion, including release faults.
+    internal Task DisposeAndGetCompletion(TimeSpan synchronousWait, Func<Task>? beforeRelease = null,
+        Action<Func<string>>? observeDrain = null)
     {
-        Task[] running;
-        Task operations;
-        Task wake;
-        Task pump;
-        lock (_lock)
-        {
-            if (_disposed) return;
-            _disposed = true;
-            foreach (JobSession session in _sessions.Values)
-            {
-                session.Intent = StopIntent.Shutdown;
-                session.Cts.Cancel();
-            }
-            running = [.. _runningTasks];
-            operations = _activeOperations == 0 ? Task.CompletedTask
-                : (_operationsDrained = new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
-            wake = _wakeTimer?.DisposeAsync().AsTask() ?? Task.CompletedTask;
-            pump = _pumpTimer?.DisposeAsync().AsTask() ?? Task.CompletedTask;
-            _wakeTimer = null;
-            _pumpTimer = null;
-        }
-        _shutdown.Cancel();
-        NetworkChange.NetworkAvailabilityChanged -= OnNetworkAvailabilityChanged;
-        DisposeMeteredNetworkWatcher();
-        Task drain = Task.WhenAll([.. running, operations, wake, pump]);
-        // Do not close SQLite or the transport underneath an operation that is still unwinding.
-        Task release = drain.ContinueWith(completed =>
-        {
-            _ = completed.Exception;
-            _browserBodies?.Dispose();
-            _conversionSlot.Dispose();
-            _remuxSlots.Dispose();
-            foreach (SemaphoreSlim gate in _hostGates.Values) gate.Dispose();
-            _http.Dispose();
-            _store.Dispose();
-            _shutdown.Dispose();
-        }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+        TaskCompletionSource<Task>? releaseStarted = null;
         try
         {
-            if (!release.Wait(TimeSpan.FromSeconds(20)))
-                System.Diagnostics.Trace.WriteLine("Download shutdown is still draining.", "VESPER");
+            Task[] running;
+            Task[] cancellations;
+            Task operations;
+            Task wake;
+            Task pump;
+            lock (_lock)
+            {
+                if (_disposed) return _disposalCompletion!;
+                _disposed = true;
+                releaseStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                _disposalCompletion = releaseStarted.Task.Unwrap();
+                cancellations = new Task[_sessions.Count];
+                int cancellationIndex = 0;
+                foreach (JobSession session in _sessions.Values)
+                {
+                    session.Intent = StopIntent.Shutdown;
+                    cancellations[cancellationIndex++] = session.BeginDisposalCancellation();
+                }
+                running = [.. _runningTasks];
+                operations = _activeOperations == 0 ? Task.CompletedTask
+                    : (_operationsDrained = new(TaskCreationOptions.RunContinuationsAsynchronously)).Task;
+                wake = _wakeTimer?.DisposeAsync().AsTask() ?? Task.CompletedTask;
+                pump = _pumpTimer?.DisposeAsync().AsTask() ?? Task.CompletedTask;
+                _wakeTimer = null;
+                _pumpTimer = null;
+            }
+            Task engineCancellation = _shutdown.CancelAsync();
+            NetworkChange.NetworkAvailabilityChanged -= OnNetworkAvailabilityChanged;
+            DisposeMeteredNetworkWatcher();
+            Task drain = Task.WhenAll([.. running, .. cancellations, engineCancellation, operations, wake, pump]);
+            // Optional QA snapshot of outstanding tasks; does not delay release.
+            if (observeDrain is not null)
+                observeDrain(() => $"running={string.Join(",", running.Select(t => t.Status))} cancels={string.Join(",", cancellations.Select(t => t.Status))} " +
+                    $"shutdown={engineCancellation.Status} operations={operations.Status} wake={wake.Status} pump={pump.Status} drain={drain.Status}");
+            // Do not close SQLite or the transport underneath an operation that is still unwinding.
+            Task release = drain.ContinueWith(async completed =>
+            {
+                _ = completed.Exception;
+                try
+                {
+                    if (beforeRelease is not null) await beforeRelease().ConfigureAwait(false);
+                }
+                finally
+                {
+                    _browserBodies?.Dispose();
+                    _conversionSlot.Dispose();
+                    _remuxSlots.Dispose();
+                    // Runner leases have drained above; any remaining gates belong to
+                    // an external owner and are released by that owner's lease.
+                    Checkpoints?.Dispose();
+                    CheckpointFlushGate?.Dispose();
+                    _http.Dispose();
+                    _store.Dispose();
+                    _shutdown.Dispose();
+                }
+            }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default).Unwrap();
+            releaseStarted.SetResult(release);
+            try
+            {
+                if (!release.Wait(synchronousWait))
+                    System.Diagnostics.Trace.WriteLine("Download shutdown is still draining.", "VESPER");
+            }
+            catch (AggregateException ex) { System.Diagnostics.Trace.WriteLine(ex.Message, "VESPER shutdown"); }
+            return _disposalCompletion;
         }
-        catch (AggregateException ex) { System.Diagnostics.Trace.WriteLine(ex.Message, "VESPER shutdown"); }
+        catch (Exception ex)
+        {
+            releaseStarted?.TrySetException(ex);
+            throw;
+        }
     }
 }

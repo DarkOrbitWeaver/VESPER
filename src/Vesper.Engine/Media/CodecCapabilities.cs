@@ -14,6 +14,7 @@ public sealed record CodecCapabilities(bool Known, bool Opus, bool Vorbis, bool 
 {
     public static readonly CodecCapabilities Unknown = new(false, false, false, false, false, false, false, false, false);
     private static readonly Lazy<CodecCapabilities> Probed = new(Probe, LazyThreadSafetyMode.ExecutionAndPublication);
+    private static int _primeStarted;
 
     /// <summary>Tests and the planner can pin a value; null means "probe the machine".</summary>
     public static CodecCapabilities? Override { get; set; }
@@ -23,7 +24,8 @@ public sealed record CodecCapabilities(bool Known, bool Opus, bool Vorbis, bool 
     /// <summary>Starts the probe on a worker thread so the first picker does not pay for it.</summary>
     public static void Prime()
     {
-        if (!OperatingSystem.IsWindows() || Probed.IsValueCreated) return;
+        if (!OperatingSystem.IsWindows() || Override is not null || Probed.IsValueCreated
+            || Interlocked.Exchange(ref _primeStarted, 1) != 0) return;
         _ = Task.Run(() => Probed.Value);
     }
 

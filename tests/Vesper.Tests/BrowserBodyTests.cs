@@ -448,6 +448,27 @@ public sealed class BrowserBodyTests
     }
 
     [Fact]
+    public async Task Renewing_one_browser_copy_does_not_extend_another_copys_expiry()
+    {
+        using var h = new Harness();
+        var clock = new PacingTests.ManualTimeProvider();
+        using var receiver = new BrowserBodyReceiver(h.Data, (_, _) => h.Data, clock: clock);
+        const string first = "expiry-copy-001", second = "expiry-copy-002";
+        CancellationToken ct = CancellationToken.None;
+        Assert.True((await receiver.BeginAsync(first, Origin, "a.bin", 3, ct)).Ok);
+        clock.Advance(TimeSpan.FromMinutes(2));
+        Assert.True((await receiver.BeginAsync(second, Origin, "b.bin", 3, ct)).Ok);
+        Assert.Equal(2, receiver.ActiveCount);
+        clock.Advance(TimeSpan.FromMinutes(1));
+        Assert.Equal(1, receiver.ActiveCount);
+        byte[] bytes = [1, 2, 3];
+        Assert.Equal("expired", (await receiver.AppendAsync(first, 0, bytes, Hash(bytes), ct)).Code);
+        Assert.True((await receiver.AppendAsync(second, 0, bytes, Hash(bytes), ct)).Ok);
+        clock.Advance(TimeSpan.FromMinutes(3));
+        Assert.Equal(0, receiver.ActiveCount);
+    }
+
+    [Fact]
     public async Task SlowFinishDoesNotBlockAnIndependentBrowserCopy()
     {
         using var h = new Harness();

@@ -66,13 +66,13 @@ internal sealed class BotanicalArt : IDisposable
 
     private sealed class Artwork : IDisposable
     {
-        internal Lazy<Bitmap> Grain { get; } = new(CreateGrain);
+        internal Lazy<Bitmap> Grain { get; } = new(() => LoadBaked("grain-baked.png", 128, 96) ?? CreateGrain());
         internal Lazy<Bitmap?> Butterfly { get; } = new(() => Load("butterfly.png"));
         internal Lazy<Bitmap?> Hero { get; } = new(() => Load("empty-hero.png", side: 44, vertical: 34));
         internal Lazy<Bitmap?> Branch { get; } = new(() => Load("header.png", side: 12, vertical: 22));
         internal Lazy<Bitmap?> Sprig { get; } = new(() => Load("sprig.png", side: 12, vertical: 20));
-        internal Lazy<Bitmap> LightHills { get; } = new(() => CreateLandscape(dark: false));
-        internal Lazy<Bitmap> DarkHills { get; } = new(() => CreateLandscape(dark: true));
+        internal Lazy<Bitmap> LightHills { get; } = new(() => LoadBaked("footer-light-baked.png", 1440, 96) ?? CreateLandscape(dark: false));
+        internal Lazy<Bitmap> DarkHills { get; } = new(() => LoadBaked("footer-dark-baked.png", 1440, 96) ?? CreateLandscape(dark: true));
 
         public void Dispose()
         {
@@ -84,6 +84,20 @@ internal sealed class BotanicalArt : IDisposable
             if (LightHills.IsValueCreated) LightHills.Value.Dispose();
             if (DarkHills.IsValueCreated) DarkHills.Value.Dispose();
         }
+    }
+
+    private static Bitmap? LoadBaked(string name, int width, int height)
+    {
+        try
+        {
+            string path = UiKit.Asset(Path.Combine("Botanical", name));
+            if (!File.Exists(path)) return null;
+            using Image source = Image.FromFile(path);
+            if (source.Width != width || source.Height != height) return null;
+            return new Bitmap(source);
+        }
+        catch (ArgumentException) { return null; }
+        catch (IOException) { return null; }
     }
 
     private static Bitmap CreateGrain()

@@ -482,7 +482,8 @@ public sealed class SecureHttpClient : IDisposable
         HttpMethod method, Uri url, MediaRequestContext? ctx, CancellationToken ct, Action<HttpRequestMessage>? configure)
     {
         ctx ??= MediaRequestContext.Empty;
-        var visited = new HashSet<string>(StringComparer.Ordinal);
+        HashSet<string>? visited = null;
+        Uri initialUrl = url;
         bool crossedOrigin = false;
 
         await _gate.WaitAsync(ct).ConfigureAwait(false);
@@ -495,8 +496,12 @@ public sealed class SecureHttpClient : IDisposable
             for (int hop = 0; ; hop++)
             {
                 UrlValidator.EnsureAllowed(url, _o);
-                if (!visited.Add(url.AbsoluteUri))
-                    throw new MediaResolverException(MediaErrors.Network("Redirect loop detected", retry: false));
+                if (hop != 0)
+                {
+                    visited ??= new HashSet<string>(StringComparer.Ordinal) { initialUrl.AbsoluteUri };
+                    if (!visited.Add(url.AbsoluteUri))
+                        throw new MediaResolverException(MediaErrors.Network("Redirect loop detected", retry: false));
+                }
                 if (_o.OriginRetryAt?.Invoke(url) is { } deferred && deferred > _o.TimeProvider.GetUtcNow())
                     throw new MediaResolverException(MediaErrors.RateLimited("This origin is cooling down") with { RetryAt = deferred });
                 IPAddress? proxyAddress = null;

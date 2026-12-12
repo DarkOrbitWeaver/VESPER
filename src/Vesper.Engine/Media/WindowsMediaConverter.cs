@@ -6,7 +6,7 @@ namespace Vesper.Engine;
 
 /// <summary>Streams through the Windows Media Foundation reader and MP4 writer. No codecs are shipped by VESPER.</summary>
 [SupportedOSPlatform("windows")]
-internal static class WindowsMediaConverter
+internal static partial class WindowsMediaConverter
 {
     private const uint AllStreams = 0xfffffffe, AnyStream = 0xfffffffe;
     private const uint EndOfStream = 2, StreamChanged = 0x30, StreamTick = 0x100;
@@ -139,8 +139,8 @@ internal static class WindowsMediaConverter
         try
         {
             Check(MFCreateFile(1, 0, 0, source, out input), "opening the source");
-            if (input is not IAttributes attributes) throw new NotSupportedException("Windows could not identify the source container.");
-            Check(attributes.SetString(OriginName, source + extension), "identifying the source container");
+            using (IAttributes attributes = input.QueryAttributes() ?? throw new NotSupportedException("Windows could not identify the source container."))
+                Check(attributes.SetString(OriginName, source + extension), "identifying the source container");
             Check(MFCreateAttributes(out settings, 2), "creating decoder settings");
             Check(settings.SetUINT32(EnableHardwareTransforms, 1), "enabling available hardware decoders");
             if (output == MediaOutput.Mp4)
@@ -365,85 +365,5 @@ internal static class WindowsMediaConverter
         if (hresult < 0) throw new COMException($"Windows Media Foundation failed while {operation} (0x{hresult:X8}).", hresult);
     }
 
-    private static void Release(object? value)
-    {
-        if (value is not null) Marshal.ReleaseComObject(value);
-    }
-
-    [DllImport("ole32.dll", ExactSpelling = true)] private static extern int CoInitializeEx(IntPtr reserved, uint mode);
-    [DllImport("ole32.dll", ExactSpelling = true)] private static extern void CoUninitialize();
-    [DllImport("mfplat.dll", ExactSpelling = true)] private static extern int MFStartup(uint version, uint flags);
-    [DllImport("mfplat.dll", ExactSpelling = true)] private static extern int MFShutdown();
-    [DllImport("mfplat.dll", ExactSpelling = true)] private static extern int MFCreateMediaType(out IMediaType type);
-    [DllImport("mfplat.dll", ExactSpelling = true)] private static extern int MFCreateAttributes(out IAttributes attributes, uint capacity);
-    [DllImport("mfplat.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
-    private static extern int MFCreateFile(int accessMode, int openMode, int flags, string path, out IByteStream stream);
-    [DllImport("mfreadwrite.dll", ExactSpelling = true)]
-    private static extern int MFCreateSourceReaderFromByteStream(IByteStream stream, IAttributes? attributes, out ISourceReader reader);
-    [DllImport("mfreadwrite.dll", ExactSpelling = true, CharSet = CharSet.Unicode)]
-    private static extern int MFCreateSinkWriterFromURL(string url, IByteStream stream, IAttributes? attributes, out ISinkWriter writer);
-
-    [ComImport, Guid("ad4c1b00-4bf7-422f-9175-756693d9130d"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface IByteStream { }
-
-    [ComImport, Guid("44ae0fa8-ea31-4109-8d2e-4cae4997c555"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface IMediaType : IAttributes { }
-
-    [ComImport, Guid("c40a00f2-b93a-4d80-ae8c-5a1c634f58e4"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface ISample : IAttributes { }
-
-    // Unused methods only reserve their slots in the native COM vtables.
-    [ComImport, Guid("2cd2d921-c447-44a7-a13c-4adabfc247e3"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface IAttributes
-    {
-        void GetItem();
-        void GetItemType();
-        void CompareItem();
-        void Compare();
-        [PreserveSig] int GetUINT32(in Guid key, out uint value);
-        [PreserveSig] int GetUINT64(in Guid key, out ulong value);
-        void GetDouble();
-        [PreserveSig] int GetGUID(in Guid key, out Guid value);
-        void GetStringLength();
-        void GetString();
-        void GetAllocatedString();
-        void GetBlobSize();
-        void GetBlob();
-        void GetAllocatedBlob();
-        void GetUnknown();
-        void SetItem();
-        void DeleteItem();
-        void DeleteAllItems();
-        [PreserveSig] int SetUINT32(in Guid key, uint value);
-        [PreserveSig] int SetUINT64(in Guid key, ulong value);
-        void SetDouble();
-        [PreserveSig] int SetGUID(in Guid key, in Guid value);
-        [PreserveSig] int SetString(in Guid key, [MarshalAs(UnmanagedType.LPWStr)] string value);
-    }
-
-    [ComImport, Guid("70ae66f2-c809-4e4f-8915-bdcb406b7993"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface ISourceReader
-    {
-        void GetStreamSelection();
-        [PreserveSig] int SetStreamSelection(uint index, [MarshalAs(UnmanagedType.Bool)] bool selected);
-        [PreserveSig] int GetNativeMediaType(uint index, uint typeIndex, out IMediaType type);
-        [PreserveSig] int GetCurrentMediaType(uint index, out IMediaType type);
-        [PreserveSig] int SetCurrentMediaType(uint index, IntPtr reserved, IMediaType type);
-        void SetCurrentPosition();
-        [PreserveSig] int ReadSample(uint index, uint flags, out uint actual, out uint resultFlags, out long timestamp, out ISample? sample);
-    }
-
-    [ComImport, Guid("3137f1cd-fe5e-4805-a5d8-fb477448cb3d"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    private interface ISinkWriter
-    {
-        [PreserveSig] int AddStream(IMediaType type, out uint index);
-        [PreserveSig] int SetInputMediaType(uint index, IMediaType type, IntPtr attributes);
-        [PreserveSig] int BeginWriting();
-        [PreserveSig] int WriteSample(uint index, ISample sample);
-        [PreserveSig] int SendStreamTick(uint index, long timestamp);
-        void PlaceMarker();
-        void NotifyEndOfSegment();
-        void Flush();
-        [PreserveSig] int Finish();
-    }
+    private static void Release(ComHandle? value) => value?.Dispose();
 }

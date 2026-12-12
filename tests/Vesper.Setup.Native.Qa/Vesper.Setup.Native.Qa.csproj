@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>vesper-setup-native-qa</AssemblyName>
+    <PublishAot>true</PublishAot>
+    <ILLinkTreatWarningsAsErrors>true</ILLinkTreatWarningsAsErrors>
+  </PropertyGroup>
+  <ItemGroup>
+    <!-- Compile the real transaction core, not a second installer implementation.
+         No WinForms, live registry adapter or production app paths in this QA tool. -->
+    <Compile Include="..\..\src\Vesper.Setup\InstallPayload.cs;..\..\src\Vesper.Setup\InstallTransaction.cs;..\..\src\Vesper.Setup\InstallRegistrationContract.cs;..\..\src\Vesper.Setup\SetupJsonContext.cs;..\..\NativeHostRegistration.cs" Link="%(Filename)%(Extension)" />
+  </ItemGroup>
+</Project>

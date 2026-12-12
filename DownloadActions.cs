@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using Microsoft.Data.Sqlite;
 using Vesper.Engine;
 
@@ -15,7 +16,7 @@ internal sealed class DownloadActions(IWin32Window owner, DownloadEngine engine,
     // Anything Windows can execute, open with a handler that runs code, or mount as a disk image.
     private static readonly HashSet<string> RunnableExtensions = new(StringComparer.OrdinalIgnoreCase)
     {
-        ".exe", ".msi", ".msp", ".mst", ".bat", ".cmd", ".ps1", ".psm1", ".psd1", ".vbs", ".vbe", ".js", ".jse",
+        ".exe", ".msi", ".msp", ".mst", ".bat", ".cmd", ".ps1", ".psm1", ".psd1", ".vbs", ".vbe", ".js", ".mjs", ".cjs", ".jse",
         ".wsf", ".wsh", ".scr", ".com", ".lnk", ".hta", ".jar", ".reg", ".msix", ".appx", ".appinstaller",
         ".application", ".appref-ms", ".url", ".scf", ".cpl", ".chm", ".pif", ".xll", ".one", ".library-ms",
         ".search-ms", ".settingcontent-ms", ".iso", ".img", ".vhd", ".vhdx"
@@ -69,12 +70,16 @@ internal sealed class DownloadActions(IWin32Window owner, DownloadEngine engine,
         using (result.Lease)
         {
             if (owner is Control { IsDisposed: true }) return;
+            if (owner is Form1 form && Path.GetExtension(path).Equals(".torrent", StringComparison.OrdinalIgnoreCase))
+            {
+                await form.OpenTorrentFromHistoryAsync(path);
+                return;
+            }
             try { Process.Start(new ProcessStartInfo(path) { UseShellExecute = true }); }
             catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException or FileNotFoundException)
             { Info("The file could not be opened: " + ex.Message, "Open file", MessageBoxIcon.Warning); }
         }
     }
-
     internal static bool RequiresOpenConfirmation(string finalPath) =>
         RunnableExtensions.Contains(Path.GetExtension(finalPath));
 
@@ -87,13 +92,42 @@ internal sealed class DownloadActions(IWin32Window owner, DownloadEngine engine,
         FileCheck check = PathSafety.Inspect(path);
         try
         {
-            if (check.Exists) Process.Start(new ProcessStartInfo("explorer.exe", $"/select,\"{path}\"") { UseShellExecute = false });
-            else if (Directory.Exists(s.Destination)) Process.Start(new ProcessStartInfo("explorer.exe", $"\"{s.Destination}\"") { UseShellExecute = false });
+            if (check.Exists) SelectShellItem(path);
+            else if (Directory.Exists(s.Destination))
+            {
+                var start = new ProcessStartInfo("explorer.exe") { UseShellExecute = false };
+                start.ArgumentList.Add(Path.GetFullPath(s.Destination));
+                Process.Start(start);
+            }
             else Info("The folder is not available right now.", "Show folder", MessageBoxIcon.Warning);
         }
-        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException
+            or COMException or ArgumentException or IOException)
         { Info("Explorer could not be started: " + ex.Message, "Show folder", MessageBoxIcon.Warning); }
     }
+
+    // A fully qualified item PIDL with cidl=0 selects that item in its parent.
+    // Called on the WinForms STA; do not interpolate a path into Explorer switches.
+    private static void SelectShellItem(string path)
+    {
+        if (!Path.IsPathFullyQualified(path))
+            throw new ArgumentException("The saved file path is not absolute.", nameof(path));
+        int result = SHParseDisplayName(path, IntPtr.Zero, out IntPtr item, 0, out _);
+        try
+        {
+            Marshal.ThrowExceptionForHR(result);
+            if (item == IntPtr.Zero) throw new InvalidOperationException("Explorer could not identify the saved file.");
+            Marshal.ThrowExceptionForHR(SHOpenFolderAndSelectItems(item, 0, IntPtr.Zero, 0));
+        }
+        finally { if (item != IntPtr.Zero) Marshal.FreeCoTaskMem(item); }
+    }
+
+    [DllImport("shell32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern int SHParseDisplayName(string name, IntPtr bindContext, out IntPtr pidl,
+        uint attributesIn, out uint attributesOut);
+
+    [DllImport("shell32.dll", ExactSpelling = true)]
+    private static extern int SHOpenFolderAndSelectItems(IntPtr folder, uint count, IntPtr children, uint flags);
 
     private bool TryGetFile(JobSnapshot s, out string path)
     {

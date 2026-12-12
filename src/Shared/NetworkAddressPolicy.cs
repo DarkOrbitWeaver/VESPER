@@ -46,8 +46,13 @@ internal static class NetworkAddressPolicy
         if (b[0] == 0xFE && (b[1] & 0x80) != 0) return false;                        // fe80::/10 link-local, fec0::/10 site-local
         if ((b[0] & 0xFE) == 0xFC) return false;                                     // fc00::/7 unique local
         if (b[0] == 0x01 && AllZero(b[1..8])) return false;                          // 100::/64 discard-only
+        if (b[0] == 0x01 && AllZero(b[1..7]) && b[7] == 1) return false;            // 100:0:0:1::/64 dummy prefix
         if (b[0] == 0x20 && b[1] == 0x01 && b[2] == 0x0D && b[3] == 0xB8) return false; // 2001:db8::/32 documentation
         if (b[0] == 0x20 && b[1] == 0x01 && b[2] == 0 && b[3] == 0) return false;    // 2001::/32 Teredo tunnels an IPv4 host
+        if (b[0] == 0x20 && b[1] == 0x01 && b[2] == 0 && b[3] == 2 && b[4] == 0 && b[5] == 0) return false; // 2001:2::/48 benchmarking
+        if (b[0] == 0x20 && b[1] == 0x01 && b[2] == 0 && (b[3] & 0xF0) == 0x10) return false; // 2001:10::/28 deprecated ORCHID
+        if (b[0] == 0x3F && b[1] == 0xFF && (b[2] & 0xF0) == 0) return false;        // 3fff::/20 documentation
+        if (b[0] == 0x5F && b[1] == 0) return false;                                 // 5f00::/16 local SRv6 SIDs
 
         // These forms carry an IPv4 address inside. A gateway delivers the packet to that IPv4 host,
         // so 64:ff9b::7f00:1 is really 127.0.0.1 and has to be judged as such.
@@ -67,6 +72,7 @@ internal static class NetworkAddressPolicy
 
     public static bool IsBlockedLocalHostName(string host)
     {
+        host = host.TrimEnd('.');
         if (host.Equals("localhost", StringComparison.OrdinalIgnoreCase)) return true;
         foreach (string suffix in BlockedLocalSuffixes)
             if (host.EndsWith(suffix, StringComparison.OrdinalIgnoreCase)) return true;

@@ -49,8 +49,8 @@ globalThis.VesperPlayerSource = (() => {
       const post = instagramPost(parts);
       if (post) {
         const index = url.searchParams.get('img_index');
-        if (index !== null && !/^[1-9]\d{0,3}$/.test(index)) return url.href;
-        return `instagram:${post.id}${index && index !== '1' ? ':' + index : ''}`;
+        if (index !== null && (!/^[1-9]\d{0,3}$/.test(index) || url.searchParams.getAll('img_index').length !== 1)) return url.href;
+        return `instagram:${post.id}${index ? ':' + index : ''}`;
       }
       if (parts[0] === 'stories' && /^[\w.-]+$/.test(parts[1] || '') && /^\d+$/.test(parts[2] || ''))
         return `instagram:story:${parts[1]}:${parts[2]}`;

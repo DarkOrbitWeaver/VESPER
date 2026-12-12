@@ -1,15 +1,29 @@
-using System.ComponentModel;
 using System.Runtime.CompilerServices;
-using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
+using Vesper.Security;
 
 namespace Vesper.Engine;
 
-internal sealed class ProtectedSource(byte[] ciphertext) : Lazy<string>(() => ProtectedMediaState.UnprotectCiphertext((byte[])ciphertext.Clone()))
+internal sealed class ProtectedSource : Lazy<string>
 {
+    private readonly byte[]? _ciphertext;
     private string? _stored;
-    internal string Stored => _stored ??= ProtectedMediaState.FormatCiphertext(ciphertext);
+    internal ProtectedEnvelope? Envelope { get; }
+    internal Guid JobId { get; }
+
+    internal ProtectedSource(byte[] ciphertext) : base(() => ProtectedMediaState.UnprotectCiphertext((byte[])ciphertext.Clone()))
+        => _ciphertext = ciphertext;
+
+    internal ProtectedSource(string stored, ProtectedEnvelope envelope, Guid jobId)
+        : base(() => envelope.Unprotect(stored, jobId, ProtectedField.Source)!)
+    {
+        _stored = stored;
+        Envelope = envelope;
+        JobId = jobId;
+    }
+
+    internal string Stored => _stored ??= ProtectedMediaState.FormatCiphertext(_ciphertext!);
 }
 
 /// <summary>
@@ -35,6 +49,8 @@ internal static class ProtectedMediaState
 
     internal static string? Unprotect(string? value)
     {
+        if (value is not null && ProtectedEnvelope.IsEnvelope(value))
+            throw new CryptographicException("An authenticated envelope requires its versioned database key.");
         return value is not null && IsProtected(value) ? UnprotectCiphertext(ParseCiphertext(value)) : value;
     }
 
@@ -46,6 +62,8 @@ internal static class ProtectedMediaState
             throw new CryptographicException("This media state is protected by Windows DPAPI. Open it using the original Windows account; the database was left untouched.");
 
         ReadOnlySpan<char> encoded = value.AsSpan(Prefix.Length);
+        if (encoded.Length > ((MaximumBytes + 2) / 3) * 4)
+            throw new CryptographicException("Media state exceeds the protected-storage limit.");
         if (encoded.Length >= 4 && encoded.Length % 4 == 0)
         {
             int padding = encoded[^1] == '=' ? encoded[^2] == '=' ? 2 : 1 : 0;
@@ -65,50 +83,28 @@ internal static class ProtectedMediaState
         finally { CryptographicOperations.ZeroMemory(plaintext); }
     }
 
-    private static byte[] Transform(byte[] input, bool protect)
+    private const string KeyPrefix = "vesper-key:1:";
+    internal static string WrapEnvelopeKey(byte[] key)
     {
-        if (input.Length > MaximumBytes) throw new CryptographicException("Media state exceeds the protected-storage limit.");
-        byte[] entropy = Encoding.UTF8.GetBytes("VESPER/media-state/v1");
-        var inputPin = GCHandle.Alloc(input, GCHandleType.Pinned);
-        var entropyPin = GCHandle.Alloc(entropy, GCHandleType.Pinned);
-        var source = new Blob { Length = input.Length, Data = inputPin.AddrOfPinnedObject() };
-        var salt = new Blob { Length = entropy.Length, Data = entropyPin.AddrOfPinnedObject() };
-        Blob output = default;
-        try
-        {
-            bool ok = protect
-                ? CryptProtectData(ref source, "VESPER source state", ref salt, IntPtr.Zero, IntPtr.Zero, 1, out output)
-                : CryptUnprotectData(ref source, IntPtr.Zero, ref salt, IntPtr.Zero, IntPtr.Zero, 1, out output);
-            if (!ok) throw new CryptographicException("Windows could not protect/unprotect media state for the current account. No database replacement was attempted.",
-                new Win32Exception(Marshal.GetLastPInvokeError()));
-            if (output.Length < 0 || output.Length > MaximumBytes || (output.Length > 0 && output.Data == IntPtr.Zero))
-                throw new CryptographicException("Invalid protected media-state length.");
-            var result = new byte[output.Length];
-            if (result.Length > 0) Marshal.Copy(output.Data, result, 0, result.Length);
-            return result;
-        }
-        finally
-        {
-            if (output.Data != IntPtr.Zero) LocalFree(output.Data);
-            inputPin.Free(); entropyPin.Free();
-            CryptographicOperations.ZeroMemory(input);
-            CryptographicOperations.ZeroMemory(entropy);
-        }
+        if (!OperatingSystem.IsWindows() || key.Length != 32)
+            throw new CryptographicException("Envelope key requires Windows current-user DPAPI.");
+        return KeyPrefix + Convert.ToBase64String(Transform((byte[])key.Clone(), true, "VESPER/database-key/v1"));
     }
 
-    [StructLayout(LayoutKind.Sequential)]
-    private struct Blob { internal int Length; internal IntPtr Data; }
+    internal static byte[] UnwrapEnvelopeKey(string stored)
+    {
+        if (!OperatingSystem.IsWindows() || !stored.StartsWith(KeyPrefix, StringComparison.Ordinal) || stored.Length > 8192)
+            throw new CryptographicException("The database encryption key is unavailable or malformed.");
+        byte[] wrapped;
+        try { wrapped = Convert.FromBase64String(stored[KeyPrefix.Length..]); }
+        catch (FormatException ex) { throw new CryptographicException("The database encryption key is malformed.", ex); }
+        return Transform(wrapped, false, "VESPER/database-key/v1");
+    }
 
-    [DllImport("crypt32.dll", CharSet = CharSet.Unicode, SetLastError = true, ExactSpelling = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool CryptProtectData(ref Blob data, string description, ref Blob entropy,
-        IntPtr reserved, IntPtr prompt, uint flags, out Blob result);
-
-    [DllImport("crypt32.dll", SetLastError = true, ExactSpelling = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool CryptUnprotectData(ref Blob data, IntPtr description, ref Blob entropy,
-        IntPtr reserved, IntPtr prompt, uint flags, out Blob result);
-
-    [DllImport("kernel32.dll", ExactSpelling = true)]
-    private static extern IntPtr LocalFree(IntPtr memory);
+    private static byte[] Transform(byte[] input, bool protect, string purpose = "VESPER/media-state/v1")
+    {
+        using var timing = ProcessingTiming.Measure(Guid.Empty,
+            protect ? ProcessingPhase.ProtectState : ProcessingPhase.UnprotectState);
+        return CurrentUserDataProtection.Transform(input, protect, purpose, MaximumBytes);
+    }
 }

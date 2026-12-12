@@ -34,7 +34,7 @@
   const chosenSources = new WeakMap();
   let activeBrowserCopy = null;
   let generatedCopy = null;
-  let generatedIntentAt = 0;
+  let unbindGeneratedCapture = null;
   let placementTimer = 0, lastPlacementFailure = 0, navigationSettleTimer = 0;
   const placementRecoveryAt = new WeakMap();
   const still = () => motionMode === 'still';
@@ -83,7 +83,12 @@
   }
   const prefetchedPlayers = new WeakMap();
   const prefetchRetried = new WeakMap();
+  let activePrefetchCount = 0;
   let generation = 0;
+  function detachDiscovery(criteria) {
+    if (!alive()) return;
+    void send({ type: 'media-discovery-detach', ...criteria });
+  }
   const observed = new Set();
   const nearby = new Set();
   const discoveryNodes = new Set();
@@ -130,6 +135,8 @@
     clearTimeout(navigationSettleTimer);
     activeBrowserCopy?.controller.abort();
     generatedCopy?.controller.abort();
+    globalThis.VesperGeneratedCapture?.abort();
+    unbindGeneratedCapture?.();
     visibility.disconnect();
     layout?.disconnect();
     discoveryObserver?.disconnect();
@@ -601,7 +608,11 @@
         const context = new URL(value);
         if (context.origin !== page.origin || context.pathname !== '/watch' || context.searchParams.get('v') !== id) continue;
         const list = context.searchParams.get('list');
-        if (/^[\w-]{2,128}$/.test(list || '')) page.searchParams.set('list', list);
+        if (list === null) continue;
+        // Match native list validation. Retain invalid explicit intent so
+        // collection review can refuse it instead of silently choosing another list.
+        page.searchParams.set('list', /^[\w-]{2,64}$/.test(list) && context.searchParams.getAll('list').length === 1 ? list : '');
+        if (context.searchParams.get('start_radio') === '1') page.searchParams.set('start_radio', '1');
         break;
       }
     } catch { /* The player ID still identifies the video without a playlist context. */ }
@@ -619,12 +630,17 @@
   function instagramSlide(contextPage) {
     if (!/(?:^|\.)instagram\.com$/i.test(location.hostname || '')) return contextPage;
     const page = new URL(pageAddress());
-    if (!/^[1-9]\d{0,3}$/.test(page.searchParams.get('img_index') || '')) return contextPage;
-    const selected = VesperPlayerSource.identity(page.href);
+    if (!page.searchParams.has('img_index')) return contextPage;
+    const context = VesperPlayerSource.http(contextPage);
+    if (!context) return contextPage;
+    const contextIndex = context.searchParams.get('img_index');
+    context.searchParams.delete('img_index');
     page.searchParams.delete('img_index');
     const post = VesperPlayerSource.identity(page.href);
-    if (!post?.startsWith('instagram:') || post !== VesperPlayerSource.identity(contextPage)) return contextPage;
-    return selected === post ? contextPage : pageAddress();
+    if (!post?.startsWith('instagram:') || post !== VesperPlayerSource.identity(context.href)) return contextPage;
+    // The exact card can itself name a slide; do not overwrite a different
+    // explicit target with the document's selection.
+    return contextIndex !== null ? contextPage : pageAddress();
   }
 
   function titleForPlayer(player, targetPage, useDocumentTitle) {
@@ -776,7 +792,7 @@
     }
     else if (video && !video.isConnected && !(scrollSettleTimer && perch)) losePlayer();
     else if (video) place(continuous);
-    else if (host) restButterfly();
+    else if (host) detach();
   }
 
   // Lets the background briefly watch this tab for manifests named only by Content-Type.
@@ -903,6 +919,10 @@
     if (lookup.recovery) return false;
     // Invalidate the old lookup before metadata arrives. No selected
     // format or submission survives this generation change.
+    if (lookup.phase === 'discover' && !lookup.discoverySettled && lookup.attempt) {
+      lookup.discoverySettled = true;
+      detachDiscovery({ attempt: lookup.attempt, playerKey: lookup.playerKey, generation: lookup.generation });
+    }
     const request = ++panelRequest;
     lookup.awaitingBinding = true;
     lookup.recovery = 1;
@@ -969,6 +989,10 @@
       if (el === video && panelMedia?.player === el && !panelMedia.preview) {
         retainedPickerDraft = null;
         if (adoptInitial || recoverDiscovery) {
+          if (panelMedia.phase === 'discover' && !panelMedia.discoverySettled && panelMedia.attempt) {
+            panelMedia.discoverySettled = true;
+            detachDiscovery({ attempt: panelMedia.attempt, playerKey: panelMedia.playerKey, generation: panelMedia.generation });
+          }
           // Reverify against the newly established generation.
           const request = ++panelRequest;
           clearTimeout(retryTimer);
@@ -1156,10 +1180,11 @@
     schedule();
   }
 
-  function cancelPrefetch() {
+  function cancelPrefetch(detachRemote = true) {
     if (prefetchTimer) clearTimeout(prefetchTimer);
     prefetchTimer = 0;
     prefetchTarget = null;
+    if (detachRemote && activePrefetchCount > 0) detachDiscovery({ prefetchOnly: true });
   }
 
   function schedulePrefetch(el, delay = 250) {
@@ -1191,6 +1216,7 @@
     prefetchedPlayers.set(el, key);
     const witness = playerFragmentWitness(el, binding);
     const title = titleForPlayer(el, targetPage, current && activePreview?.player !== el);
+    activePrefetchCount++;
     void send({ type: 'media-options', prefetch: true, pageUrl: targetPage, multiplePlayers: hasOtherPlayer(el),
       mediaChangedAt: current ? binding.changedAt : mediaChangedAt, title,
       playerPlaying: !el.paused && !el.ended, playerHasMedia: current && (el.readyState >= 1 || el.ended || ended), playerPageUrl: targetPage,
@@ -1207,7 +1233,7 @@
         prefetchedPlayers.delete(el);
         schedulePrefetch(el, retry + 100);
       }
-    });
+    }).finally(() => { activePrefetchCount = Math.max(0, activePrefetchCount - 1); });
   }
 
   // Most media events stay inside their shadow tree.
@@ -1417,7 +1443,8 @@
   function build(atlasUrl) {
     host = document.createElement('div');
     host.dataset.vesperPlayer = '';
-    host.style.cssText = 'all:initial;position:fixed;z-index:2147483647;inset:0 auto auto 0;width:0;height:0;margin:0;padding:0;border:0;overflow:visible;background:none;pointer-events:none;';
+    // Protect our host from broad page CSS without changing any website element.
+    host.style.cssText = 'all:initial!important;display:block!important;position:fixed!important;z-index:2147483647!important;inset:0 auto auto 0!important;width:0!important;height:0!important;margin:0!important;padding:0!important;border:0!important;overflow:visible!important;background:none!important;pointer-events:none!important;';
     root = host.attachShadow({ mode: 'closed' });
     const style = element('style');
     style.textContent = VesperTheme.css + `
@@ -1534,10 +1561,7 @@
         suppressDragClickTimer = 0;
         return;
       }
-      if (!video) {
-        rediscoverMedia();
-        return;
-      }
+      if (!video) return;
       if (e.shiftKey) void quickDownload();
       else void togglePanel();
     }, { signal });
@@ -1588,25 +1612,36 @@
     else if (fullscreenPlayer) wakeFullscreen();
     updateFlyVisibility();
   }, { signal });
+  function editableShortcutTarget(event) {
+    const target = event.composedPath?.()[0] || event.target;
+    return target instanceof Element && (target.matches('input,textarea,select') || target.isContentEditable);
+  }
+
   document.addEventListener('keydown', e => {
-    if (!alive() || !e.altKey || !e.shiftKey || e.key.toLowerCase() !== 'v' || e.repeat || butterflyHidden()) return;
+    if (!alive() || !e.altKey || !e.shiftKey || e.key.toLowerCase() !== 'v' || e.repeat || extensionPaused || editableShortcutTarget(e)) return;
     const fullscreen = fullscreenTarget();
     if (fullscreen instanceof HTMLVideoElement && fullscreen === video) {
       // Chrome sends pointer input to the native fullscreen video. Open the
       // picker on the same player after an explicit shortcut leaves fullscreen.
       e.preventDefault();
-      const media = { player: video, playerState: pickerPlayerState(video) };
+      const media = { player: video, playerState: pickerPlayerState(video),
+        playerKey: evidenceKey(video), generation: playback.get(video)?.generation || 0 };
       void document.exitFullscreen().then(() => {
         if (!alive() || video !== media.player || !matchesPickerPlayer(media)) return;
         mount();
         place();
-        if (!button.hidden) void loadFormats();
+        openMediaIntent({ player: video, playerKey: media.playerKey, generation: media.generation,
+          expectedState: media.playerState, reason: 'shortcut' });
       }).catch(() => {});
       return;
     }
-    if (!perch || button?.hidden) return;
-    e.preventDefault();
-    button?.focus({ preventScroll: true });
+    const perched = perch && !button?.hidden && !button?.disabled && video ? video : null;
+    if (openMediaIntent({
+      player: perched,
+      playerKey: perched ? evidenceKey(perched) : '',
+      generation: perched ? (playback.get(perched)?.generation || 0) : 0,
+      reason: 'shortcut'
+    })) e.preventDefault();
   }, { signal });
 
   function attach(el, continuous = false) {
@@ -1645,46 +1680,9 @@
     schedulePrefetch(el);
   }
 
-  function losePlayer() {
-    detach(false, Boolean(host && companion && !butterflyHidden() && !fullscreenTarget()));
-  }
+  function losePlayer() { detach(); }
 
-  // A resting companion has no player or executable selection. The page can
-  // replace its entire media subtree without destroying the recovery control.
-  function restButterfly() {
-    if (!host || !companion || video) return;
-    if (fullscreenTarget()) { button.hidden = true; updateFlyVisibility(); return; }
-    mount();
-    perch = { x: Math.max(8, innerWidth - FLY_SIZE - 12), y: Math.max(8, innerHeight - FLY_SIZE - 12), faceLeft: true };
-    button.title = 'Find media again with VESPER';
-    button.setAttribute('aria-label', button.title);
-    button.hidden = false;
-    button.disabled = false;
-    companion.setPerch(perch.x, perch.y, perch.faceLeft, false, { immediate: true });
-    updateFlyVisibility();
-  }
-
-  function rediscoverMedia() {
-    if (!alive() || butterflyHidden()) return;
-    refreshPlayers();
-    recoverFeedPlayer();
-    // A user explicitly asking to rediscover should not have to wait for an
-    // old tree walker or intersection notification to find the current video.
-    const visible = document.querySelectorAll('video');
-    for (let i = 0; i < Math.min(visible.length, 128); i++) {
-      const player = visible[i];
-      if (visiblePlayer(player)) consider(player);
-    }
-    selectPlayer();
-    if (video) { if (!button?.hidden) void loadFormats(); return; }
-    // Explicit user action can restart the bounded document walk, including
-    // media that was missed while the site's DOM was being recycled.
-    if (document.documentElement) discoveryNodes.add(document.documentElement);
-    scheduleDiscovery();
-    showContextNotice({ message: 'Looking for media. The butterfly will return to the next visible player.' });
-  }
-
-  function detach(preservePickerDraft = false, keepCompanion = false) {
+  function detach(preservePickerDraft = false) {
     cancelPrefetch();
     if (!preservePickerDraft) retainedPickerDraft = null;
     manualPlayer = null;
@@ -1699,7 +1697,7 @@
     previewExitTimer = previewRemovedAt = 0;
     closePanel();
     resize.disconnect();
-    if (!keepCompanion) { unwatchTheme?.(); unwatchTheme = null; }
+    unwatchTheme?.(); unwatchTheme = null;
     document.removeEventListener('pointermove', onPointer, true);
     document.removeEventListener('pointerleave', clearPointer);
 
@@ -1708,7 +1706,7 @@
     perch = null;
     video = null;
     movedPerch = null;
-    if (keepCompanion) { restButterfly(); return; }
+
     companion?.dispose();
     companion = null;
     host?.remove(); host = root = button = panel = receipt = null;
@@ -1733,7 +1731,7 @@
 
   function place(continuous = false, switching = false) {
     if (!alive()) return;
-    if (!video) return restButterfly();
+    if (!video) { if (host) detach(); return; }
     if (host?.isConnected === false) mount();
     const fullscreen = fullscreenTarget();
     const held = holdMissingPreview();
@@ -2095,6 +2093,26 @@
     pointerIdle: ms => Date.now() - pointerMovedAt >= ms
   };
 
+  let lastHitRepair = -Infinity;
+  function recoverButterflyHit(e) {
+    // An equal-z-index sibling inserted later can cover the visible butterfly.
+    // Repair only our own host, on an actual pointer approach, and never
+    // displace a modal, popover, fullscreen surface or interactive control.
+    if (!host || !button || button.hidden || button.disabled || drag || panelMedia
+        || !button.classList.contains('show') || fullscreenTarget()
+        || host.parentElement !== document.documentElement
+        || e.target === host || e.composedPath?.().includes(host)) return false;
+    const rect = button.getBoundingClientRect();
+    if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom
+        || Date.now() - lastHitRepair < 750) return false;
+    if (document.querySelector?.('dialog:modal')
+        || e.target?.closest?.('dialog,[popover]:popover-open,button,a[href],input,select,textarea,[role="button"],[role="dialog"]')) return false;
+    lastHitRepair = Date.now();
+    // Same stacking order, later paint order; no top-layer promotion.
+    host.parentElement.appendChild(host);
+    return document.elementFromPoint?.(e.clientX, e.clientY) === host;
+  }
+
   function onPointer(e) {
     if (!alive()) return;
     const moved = !lastPointerPosition || lastPointerPosition.x !== e.clientX || lastPointerPosition.y !== e.clientY;
@@ -2106,6 +2124,11 @@
       if (!drag && !panel?.classList.contains('show') && button?.matches(':focus-visible')) button.blur();
     }
     pointer = { x: e.clientX, y: e.clientY };
+    if (recoverButterflyHit(e)) {
+      pointerTarget = host;
+      updateFlyVisibility();
+      return;
+    }
     if (drag || panelMedia || host && (e.target === host || e.composedPath?.().includes(host))) {
       pointerTarget = e.target;
       updateFlyVisibility();
@@ -2265,6 +2288,10 @@
     const wasContextPicker = contextPicker;
     contextPicker = false;
     const invisibleTransition = video?.isConnected && pickerTransitionRect(video);
+    if (panelMedia?.phase === 'discover' && !panelMedia.discoverySettled && panelMedia.attempt) {
+      panelMedia.discoverySettled = true;
+      detachDiscovery({ attempt: panelMedia.attempt, playerKey: panelMedia.playerKey, generation: panelMedia.generation });
+    }
     panelRequest++;
     panelMedia = null;
     panelMotion?.cancel();
@@ -2292,17 +2319,22 @@
   }
 
   async function quickDownload() {
-    if (!alive() || butterflyHidden()) return;
-    syncPage();
-    if (panel?.classList.contains('show')) closePanel();
-    await loadFormats(false, true, true);
+    openMediaIntent({
+      player: video,
+      playerKey: video ? evidenceKey(video) : '',
+      generation: video ? (playback.get(video)?.generation || 0) : 0,
+      reason: 'quick',
+      quick: true
+    });
   }
 
   async function togglePanel() {
-    if (!alive() || butterflyHidden()) return;
-    syncPage();
-    if (panel?.classList.contains('show')) return closePanel();
-    await loadFormats();
+    openMediaIntent({
+      player: video,
+      playerKey: video ? evidenceKey(video) : '',
+      generation: video ? (playback.get(video)?.generation || 0) : 0,
+      reason: 'butterfly'
+    });
   }
 
   // One bounded refresh for discovery; never replay access refusals or
@@ -2367,7 +2399,7 @@
     receipt.textContent = '';
     const player = video;
     const watchPreview = activePreview?.player === player && watchPreviewCurrent(activePreview) ? activePreview : null;
-    cancelPrefetch();
+    cancelPrefetch(false);
     // The first click can arrive before the observer has bound a loaded player.
     // Establish the current generation synchronously before opening the picker.
     if (player?.isConnected && player.readyState >= 1 && !activeBrowserCopy && !watchPreview) consider(player);
@@ -2438,20 +2470,39 @@
     const attachedManifest = VesperPlayerSource.http(player?.getAttribute?.('data-vesper-player-manifest'));
     const playerWitness = current ? playerFragmentWitness(player, binding) : null;
     let copyRequested = false;
+    let resolveCopyShortcut = null;
+    const copyShortcut = new Promise(resolve => { resolveCopyShortcut = resolve; });
     if (!quick && !activeBrowserCopy && playerWitness &&
         assessRetainedPlayback(player, binding, playerWitness.tracks, playerFacts)?.verdict === 'reconstructable-playback') {
       const copy = element('button', 'link', 'Copy this playback');
-      copy.onclick = () => {
+      copy.onclick = async () => {
         if (!copy.isConnected || !isCurrentRequest(request) || copyRequested) return;
         copyRequested = true;
         loading.textContent = 'Playback copy selected. Checking the source…';
+        const gate = await send({ type: 'playback-copy-gate', pageUrl: targetPage, playerPageUrl: targetPage });
+        if (!isCurrentRequest(request) || lookup.discoverySettled) return;
+        if (!gate?.ok) {
+          lookup.discoverySettled = true;
+          if (lookup.attempt) detachDiscovery({ attempt: lookup.attempt, playerKey: lookup.playerKey, generation: lookup.generation });
+          resolveCopyShortcut?.({ __vesperCopyGate: gate });
+          return;
+        }
+        const rechecked = playerFragmentWitness(player, binding);
+        if (matchesPickerPlayer(lookup) && !player.mediaKeys && !protectedVideos.has(player) && playerFacts?.live !== true
+            && assessRetainedPlayback(player, binding, rechecked.tracks, playerFacts)?.verdict === 'reconstructable-playback') {
+          lookup.discoverySettled = true;
+          if (lookup.attempt) detachDiscovery({ attempt: lookup.attempt, playerKey: lookup.playerKey, generation: lookup.generation });
+          resolveCopyShortcut?.({ __vesperCopyReady: true, tracks: rechecked.tracks });
+        }
       };
       loading.append(' ', copy);
     }
     const bestManifest = current && !VesperPlayerSource.http(src)
       ? (attachedManifest?.href || declaredManifest(identity))
       : undefined;
-    const result = await send({ type: 'media-options', caseId, attempt, refresh, pageUrl: targetPage, multiplePlayers: hasOtherPlayer(player),
+    const result = await Promise.race([
+      send({ type: 'media-options', caseId, attempt, refresh, pageUrl: targetPage, multiplePlayers: hasOtherPlayer(player),
+      firstVerifiedFormat: !refresh && !quick,
       mediaChangedAt: current ? binding.changedAt : mediaChangedAt,
       title, playerPlaying: current && !player.paused && !player.ended,
       playerHasMedia: current && (player.readyState >= 1 || player.ended || ended), playerPageUrl: targetPage,
@@ -2468,7 +2519,20 @@
       playerPartialFingerprints: playerWitness?.partial, recentAppendFingerprints: playerWitness?.recent,
       ...(current && !isPreview ? freshPostEvidence(player, targetPage) : {}),
       manifestUrl: bestManifest, manifestOnPlayer: Boolean(bestManifest && attachedManifest),
-      workerMediaSource: current && workerMediaSource(player), serviceWorkerPlayback: current && serviceWorkerPlayback(player) });
+      workerMediaSource: current && workerMediaSource(player), serviceWorkerPlayback: current && serviceWorkerPlayback(player) }),
+      copyShortcut
+    ]);
+    lookup.discoverySettled = true;
+    if (result?.__vesperCopyGate) {
+      const gate = result.__vesperCopyGate;
+      const msg = element('div', 'msg bad', gate?.message || 'VESPER could not confirm that this site permits native acquisition.');
+      appendMediaFailureDetails(msg, reportMediaFailure('policy', gate?.code || 'blocked', lookup, { refresh, quick }));
+      return renderShell(title, poster, duration, msg);
+    }
+    if (result?.__vesperCopyReady && isCurrentRequest(request) && !activeBrowserCopy
+        && !player.mediaKeys && !protectedVideos.has(player) && playerFacts?.live !== true) {
+      return startBrowserCopy({ player, src, title, poster, duration, formats: { mseExportTracks: result.tracks } });
+    }
     if (!isCurrentRequest(request)) {
       const stale = lookup.preview ? !watchPreviewCurrent(lookup.preview) : !matchesPickerPlayer(lookup);
       if (stale || !result?.ok)
@@ -2634,7 +2698,7 @@
     VesperBrowserBody.noteOutcome(caseId, attempt, stage, receipt, error, cancelled, send);
 
   async function startBrowserCopy({ player, src, title, poster, duration, formats }) {
-    if (activeBrowserCopy || generatedCopy || !panelMedia || !isCurrentRequest(panelRequest)
+    if (activeBrowserCopy || generatedCopy || globalThis.VesperGeneratedCapture?.active() || !panelMedia || !isCurrentRequest(panelRequest)
         || player.mediaKeys || protectedVideos.has(player) || playerSource(player) !== src) return;
     const controller = new AbortController();
     const copy = { player, src, title, poster, duration, controller,
@@ -2800,11 +2864,13 @@
       status.classList.remove('bad');
       place(true);
       try {
-        const reply = await send({ type: 'native-picker', pageUrl, title });
+        const reply = await send({ type: 'native-picker', pageUrl, title, ...(formats ? {reviewCollection: true} : {}) });
         if (!browse.isConnected || !isCurrentRequest(request)) return;
         browse.disabled = false;
         browse.title = actionLabel;
-        if (reply?.ok) {
+        if (reply?.ok && ['review-opened','review-submitting'].includes(reply.code)) {
+          status.textContent = 'Continue in the desktop media review. Downloads are added only after you confirm.';
+        } else if (reply?.ok) {
           const results = reply.results || [];
           const accepted = results.filter(result => !result.subtitle && acceptedMediaResult(result)).length;
           const refused = results.filter(result => !acceptedMediaResult(result)).length;
@@ -3167,7 +3233,16 @@
       }
       body.push(advanced);
     }
-    if (moreFormats.length) {
+    if (formats.hasMoreUnverifiedFormats) {
+      body.push(element('div', 'msg', 'This format is verified. Other qualities have not been compared yet.'));
+      const more = element('button', 'vesper-button more', 'Check more formats');
+      more.onclick = () => {
+        if (!isCurrentRequest(request) || more.disabled) return;
+        more.disabled = true;
+        void loadFormats(true, false);
+      };
+      body.push(more);
+    } else if (moreFormats.length) {
       const more = element('button', 'vesper-button more', expanded ? 'Fewer formats ▴' : 'More formats ▾');
       more.setAttribute('aria-expanded', String(expanded));
       more.onclick = () => {
@@ -3579,84 +3654,10 @@
     if (!persistent) contextNoticeTimer = setTimeout(() => { contextNotice?.remove(); contextNotice = null; }, 5000);
   }
 
-  // The MAIN-world hook owns the short-lived object URL; only this isolated
-  // script can start an automatic native copy. Never block the browser before
-  // preferences are loaded or on a page with no current user activation.
-  // Independently witness a real same-document gesture for delayed exports.
-  // A page-authored event cannot mint or extend this one-shot intent.
-  window.addEventListener('click', event => {
-    if (!extensionPaused && event.isTrusted && navigator.userActivation?.isActive
-        && event.composedPath().some(node => node instanceof Element && node.matches('button,a,input[type=button],input[type=submit],[role=button]')))
-      generatedIntentAt = Date.now();
-  }, { capture: true, signal });
-  function onGeneratedDownload(event) {
-    if (!alive() || extensionPaused
-        || generatedCopy || activeBrowserCopy || chrome.extension?.inIncognitoContext
-        || (!globalThis.navigator?.userActivation?.isActive
-          && !(generatedIntentAt > 0 && Date.now() - generatedIntentAt <= 15_000)) || !event.cancelable
-        || typeof event.detail !== 'string' || event.detail.length > 6000) return;
-    let proposal;
-    try { proposal = JSON.parse(event.detail); } catch { return; }
-    const link = VesperBrowserBody.automaticGeneratedFile(proposal, location.origin);
-    if (!link) return;
-    const controller = new AbortController();
-    const copy = { controller, caseId: globalThis.crypto?.randomUUID?.(), attempt: globalThis.crypto?.randomUUID?.() };
-    generatedCopy = copy;
-    generatedIntentAt = 0;
-    event.preventDefault();
-    const notify = (message, persistent = false) => {
-      try { if (!signal.aborted) showContextNotice({ message }, persistent); } catch { /* UI is not transfer authority. */ }
-    };
-    let last = 0;
-    notify('Opening browser file…', true);
-    void (async () => {
-      let outcome = 'failed';
-      try {
-        const receipt = await VesperBrowserBody.copyBlob({ url: link.url, origin: location.origin,
-          generated: link, signal: controller.signal, correlation: copy,
-          onProgress(received, total) {
-            const now = Date.now();
-            if (received !== 0 && received !== total && now - last < 1000) return;
-            last = now;
-            notify(received === total ? 'Checking and accepting browser file…'
-              : 'Copying browser file · ' + Math.floor(received * 100 / total) + '%', true);
-          } });
-        noteBrowserCopy(copy.caseId, copy.attempt, 'generated-copy', receipt);
-        outcome = 'accepted';
-        notify('Browser file accepted by VESPER.');
-      } catch (error) {
-        noteBrowserCopy(copy.caseId, copy.attempt, 'generated-copy', null, error);
-        if (!controller.signal.aborted)
-          void send({ type: 'diagnostic-failure', category: 'download', code: error?.code || 'generated-copy-failed',
-            resource: link.url, facts: { stage: 'generated-copy', caseId: copy.caseId, attempt: copy.attempt, native: error?.name, status: error?.status, total: link.expectedLength } });
-        if (error?.code === 'uncertain-finish') {
-          outcome = 'uncertain';
-          notify('Browser file outcome is uncertain. Check VESPER before retrying.');
-        } else if (!signal.aborted) {
-          // No native publication was attempted. Retry the retained immutable
-          // object URL once through Chrome; do not recapture this alias.
-          try {
-            notify('Continuing in Chrome…');
-            const anchor = document.createElement('a');
-            anchor.href = link.url;
-            anchor.download = link.fileName;
-            anchor.click();
-          } catch { notify('Browser file could not be saved. Try the original download again.'); }
-        }
-      } finally {
-        if (generatedCopy === copy) generatedCopy = null;
-        document.dispatchEvent(new CustomEvent('vesper-generated-download-result', {
-          detail: JSON.stringify({ url: link.url, outcome })
-        }));
-      }
-    })();
-  }
-  document.addEventListener('vesper-generated-download-request', onGeneratedDownload, { signal });
-
   // Explicit browser context-menu action; no interception of the site's own click.
   // The same finite-body route is used for files generated locally in the page.
   function copyGeneratedLink(url) {
-    if (generatedCopy || activeBrowserCopy)
+    if (generatedCopy || activeBrowserCopy || globalThis.VesperGeneratedCapture?.active())
       return { ok: false, message: 'Another browser copy is active.' };
     const link = VesperBrowserBody.generatedLink(document.querySelectorAll('a[download],area[download]'), url, location.origin);
     if (!link) return { ok: false, message: 'The original download link is no longer available or has an ambiguous filename.' };
@@ -3725,22 +3726,112 @@
   document.addEventListener('click', e => {
     if (e.detail === 0 && alive()) notePlayerGesture(e);
   }, { capture: true, passive: true, signal });
-  function openContextPicker(url) {
-    syncPage();
-    const current = video && (playerSource(video) || activePreview?.binding?.src);
-    if (!panel || button?.hidden || current !== url) {
-      if (!url) return false;
-      const players = [...new Set([...nearby, ...document.querySelectorAll('video,audio')])]
-        .filter(player => playerSource(player) === url && visiblePlayer(player));
-      if (players.length !== 1) return false;
-      attach(players[0]);
+  // Only an explicit extension UI action may open these player candidates.
+  // Keep the live element and its source identity in the isolated world.
+  function explicitMediaCandidates() {
+    if (!alive() || document.hidden) return [];
+    const result = [];
+    for (const player of new Set([...nearby, ...document.querySelectorAll('video,audio')])) {
+      if (result.length >= 50) break;
+      if (!player.isConnected || player.readyState < 1 || player.mediaKeys
+          || protectedVideos.has(player) || advertisementContext(player) || !visiblePlayer(player, 110, 70)) continue;
+      const playerState = pickerPlayerState(player);
+      const page = pageForPlayer(player);
+      result.push({ player, playerState,
+        label: titleForPlayer(player, page, true) || (player.tagName === 'AUDIO' ? 'Audio player' : 'Video player'),
+        kind: player.tagName === 'AUDIO' ? 'Audio' : 'Video',
+        duration: Number.isFinite(player.duration) && player.duration > 0 ? player.duration : undefined });
     }
-    if (!panel || button?.hidden || (!video?.isConnected && activePreview?.player !== video)) return false;
-    contextPicker = true;
-    watchLayoutAgain = true;
-    void loadFormats();
+    return result;
+  }
+
+  function openMediaIntent({ frame: intentFrame = 0, doc = (typeof pageAddress === 'function' ? pageAddress() : ''), player = null, playerKey = '',
+    generation: expectedGen = 0, expectedState = null, url = '', reason = 'butterfly', quick = false } = {}) {
+    syncPage();
+    const paused = typeof extensionPaused === 'boolean' && extensionPaused;
+    if (!alive() || document.hidden || paused) return false;
+    if ((reason === 'butterfly' || reason === 'quick') && butterflyHidden()) return false;
+    const preview = typeof activePreview !== 'undefined' ? activePreview : null;
+    const hasPerch = typeof perch !== 'undefined' ? perch : null;
+    const playerPlayback = typeof playback !== 'undefined' ? playback : null;
+    const keyOf = typeof evidenceKey === 'function' ? evidenceKey : null;
+    let target = player;
+    if (!target && url) {
+      const current = video && (playerSource(video) || preview?.binding?.src);
+      if (current === url && (video.isConnected || preview?.player === video)) target = video;
+      else {
+        const players = [...new Set([...nearby, ...document.querySelectorAll('video,audio')])]
+          .filter(el => playerSource(el) === url && !el.mediaKeys && !protectedVideos.has(el)
+            && !advertisementContext(el) && visiblePlayer(el));
+        if (players.length !== 1) return false;
+        target = players[0];
+      }
+    }
+    if (!target && !url) {
+      const candidates = explicitMediaCandidates();
+      if (candidates.length === 1) target = candidates[0].player;
+      else if (candidates.length > 1 && reason === 'shortcut' && globalThis.VesperSmartSelect?.open) {
+        globalThis.VesperSmartSelect.open();
+        return true;
+      } else return false;
+    }
+    if (!target || (!target.isConnected && preview?.player !== target)
+        || target.mediaKeys || protectedVideos.has(target) || advertisementContext(target)) return false;
+    if (expectedState && !matchesPickerPlayer({ player: target, playerState: expectedState })) return false;
+    if (playerKey && keyOf && keyOf(target) !== playerKey) return false;
+    if (expectedGen && playerPlayback && (playerPlayback.get(target)?.generation || 0) !== expectedGen) return false;
+    if (reason !== 'butterfly' && reason !== 'quick' && preview?.player !== target
+        && !(hasPerch && !button?.hidden && video === target) && !visiblePlayer(target, 110, 70)) return false;
+
+    const explicit = reason !== 'butterfly' && reason !== 'quick';
+    if (explicit) manualPlayer = target;
+    attach(target);
+    if (!panel || video !== target) return false;
+    if (!explicit && (button?.hidden || button?.disabled)) return false;
+    if (explicit) {
+      contextPicker = true;
+      watchLayoutAgain = true;
+    }
+    if (quick) {
+      if (panel.classList.contains('show')) closePanel();
+      void loadFormats(false, true, true);
+    } else if (reason === 'butterfly' && panel.classList.contains('show')) {
+      closePanel();
+    } else {
+      void loadFormats();
+    }
     schedule();
     return true;
+  }
+
+  function openExplicitMedia(candidate) {
+    if (!candidate?.player) return false;
+    return openMediaIntent({
+      player: candidate.player,
+      playerKey: typeof evidenceKey === 'function' ? evidenceKey(candidate.player) : '',
+      expectedState: candidate.playerState,
+      reason: 'smart-select'
+    });
+  }
+
+  let contextMedia = null;
+  document.addEventListener('contextmenu', event => {
+    contextMedia = null;
+    if (!event.isTrusted || event.composedPath().includes(host)) return;
+    const matches = explicitMediaCandidates().filter(({player}) => {
+      if (event.composedPath().includes(player)) return true;
+      const rect = visiblePlayer(player, 110, 70);
+      return rect && event.clientX >= rect.left && event.clientX <= rect.right
+        && event.clientY >= rect.top && event.clientY <= rect.bottom;
+    });
+    if (matches.length === 1) contextMedia = { candidate: matches[0], at: Date.now() };
+  }, { capture: true, passive: true, signal });
+
+  globalThis.VesperMediaPicker = Object.freeze({ candidates: explicitMediaCandidates, open: openExplicitMedia, openIntent: openMediaIntent });
+
+  function openContextPicker(url) {
+    if (!url) return false;
+    return openMediaIntent({ url, reason: 'context-picker' });
   }
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (sender?.id !== chrome.runtime.id) return false;
@@ -3761,6 +3852,21 @@
     }
     if (message?.type === 'vesper-copy-generated' && alive()) {
       sendResponse(copyGeneratedLink(message.url));
+      return false;
+    }
+    if (message?.type === 'vesper-open-page-media' && alive()) {
+      // A custom player may expose only Chrome's page context. Use the exact
+      // recent right-click target; otherwise require a unique visible player.
+      const candidates = explicitMediaCandidates();
+      const recent = contextMedia && Date.now() - contextMedia.at <= 30_000 ? contextMedia.candidate : null;
+      const candidate = recent || (candidates.length === 1 ? candidates[0] : null);
+      contextMedia = null;
+      sendResponse(openMediaIntent({
+        player: candidate?.player || null,
+        playerKey: candidate?.player ? evidenceKey(candidate.player) : '',
+        expectedState: candidate?.playerState || null,
+        reason: 'context-page'
+      }) ? { ok: true } : { ok: false, code: 'choose-player' });
       return false;
     }
     if (message?.type === 'vesper-open-picker' && alive())
@@ -3816,12 +3922,15 @@
   void chrome.storage.local.get(hiddenHostsKey).catch(() => ({})).then(prefs => {
     if (!hiddenButterflyHosts && alive()) setHiddenButterflyHosts(prefs[hiddenHostsKey]);
   });
+  unbindGeneratedCapture = globalThis.VesperGeneratedCapture?.bind({
+    busy: () => Boolean(generatedCopy || activeBrowserCopy),
+    notice: (message, persistent) => { if (alive()) showContextNotice({ message }, persistent); }
+  });
   unwatchPause = VesperBrowserPreferences.watchPause(({ paused }) => {
     if (!alive() || extensionPaused === paused) return;
     extensionPaused = paused;
     watchLayoutAgain = true;
     if (paused) {
-      generatedIntentAt = 0;
       cancelPrefetch();
     }
     refreshPlayers();

@@ -5,39 +5,7 @@ using VESPER;
 
 namespace Vesper.Setup;
 
-internal sealed record InstallPaths(string Programs, string Data, string StartMenu)
-{
-    internal string App => Path.Combine(Programs, "VESPER");
-    internal string Executable => Path.Combine(App, "VESPER.exe");
-    internal string Host => Path.Combine(App, "vesper-host.exe");
-    internal string Setup => Path.Combine(App, InstallPayload.SetupName);
-    internal string Journal => App + ".setup.json";
-    internal string Lock => App + ".setup.lock";
-    internal string Manifest => NativeHostRegistration.ManifestPath(Data);
-    internal string Shortcut => Path.Combine(StartMenu, "VESPER.lnk");
-
-    internal static InstallPaths ForUser()
-    {
-        string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-        string menu = Environment.GetFolderPath(Environment.SpecialFolder.Programs);
-        if (!Path.IsPathFullyQualified(local) || !Path.IsPathFullyQualified(menu))
-            throw new IOException("Windows could not locate this account's installation folders.");
-        return new(Path.Combine(local, "Programs"), Path.Combine(local, "VESPER"), menu);
-    }
-}
-
-internal sealed record SavedValue(RegistryValueKind Kind, JsonElement? Value);
-internal sealed record RegistrationSnapshot(byte[]? Manifest, byte[]? Shortcut, SavedValue[] Values);
-
-internal interface IInstallRegistration
-{
-    RegistrationSnapshot Capture();
-    void Install(string version);
-    void Uninstall();
-    void Restore(RegistrationSnapshot snapshot);
-}
-
-internal sealed class WindowsInstallRegistration(InstallPaths paths) : IInstallRegistration
+internal sealed class WindowsInstallRegistration(InstallPaths paths, string? registryPrefix = null) : IInstallRegistration
 {
     private const string AppsKey = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\VESPER";
     private static readonly string[] AppValues = ["DisplayName", "DisplayVersion", "Publisher", "InstallLocation",
@@ -46,20 +14,23 @@ internal sealed class WindowsInstallRegistration(InstallPaths paths) : IInstallR
         .. AppValues.Select(n => (AppsKey, n))];
 
     public RegistrationSnapshot Capture() => new(ReadFile(paths.Manifest), ReadFile(paths.Shortcut),
-        Values.Select(value => ReadValue(value.Key, value.Name)).ToArray());
+        Values.Select(value => ReadValue(value.Key, value.Name)).ToArray(),
+        TorrentAssociations.Entries(paths).Select(value => ReadValue(value.Key, value.Name)).ToArray());
 
     public void Install(string version)
     {
         InstallTransaction.WriteAtomic(paths.Manifest, Encoding.UTF8.GetBytes(NativeHostRegistration.Manifest(paths.Host)));
-        CreateShortcut();
+        CreateShortcut(paths);
         foreach (string key in NativeHostRegistration.BrowserKeys) SetValue(key, "", paths.Manifest);
 
-        string command = $"\"{paths.Setup}\"";
+        bool compact = File.Exists(paths.Maintenance);
+        string command = $"\"{(compact ? paths.Maintenance : paths.Setup)}\"";
         object[] app = ["VESPER", version, "DarkOrbitWeaver", paths.App, paths.Executable, command + " --uninstall",
-            command + " --repair", 0, 0];
+            compact ? "" : command + " --repair", compact ? 1 : 0, compact ? 1 : 0];
         for (int i = 0; i < AppValues.Length; i++) SetValue(AppsKey, AppValues[i], app[i]);
+        foreach (var (key, name, value) in TorrentAssociations.Entries(paths)) SetValue(key, name, value);
+        NotifyAssociations();
     }
-
     public void Uninstall()
     {
         byte[]? manifest = ReadFile(paths.Manifest);
@@ -74,6 +45,11 @@ internal sealed class WindowsInstallRegistration(InstallPaths paths) : IInstallR
         if (ReadValue(AppsKey, "InstallLocation").Value is { ValueKind: JsonValueKind.String } location
             && string.Equals(location.GetString(), paths.App, StringComparison.OrdinalIgnoreCase))
             foreach (string name in AppValues) DeleteValue(AppsKey, name);
+        foreach (var (key, name, value) in TorrentAssociations.Entries(paths))
+            if (ReadValue(key, name).Value is { ValueKind: JsonValueKind.String } saved
+                && string.Equals(saved.GetString(), value, StringComparison.OrdinalIgnoreCase))
+                DeleteValue(key, name);
+        NotifyAssociations();
         InstallTransaction.CheckPath(paths.Shortcut);
         File.Delete(paths.Shortcut);
     }
@@ -82,13 +58,25 @@ internal sealed class WindowsInstallRegistration(InstallPaths paths) : IInstallR
     {
         if (snapshot.Values.Length != Values.Length) throw new InvalidDataException("The setup recovery record is incomplete.");
         for (int i = 0; i < Values.Length; i++)
+            RestoreValue(Values[i].Key, Values[i].Name, snapshot.Values[i]);
+        if (snapshot.Associations is { } associations)
         {
-            var (key, name) = Values[i];
-            var saved = snapshot.Values[i];
+            var entries = TorrentAssociations.Entries(paths);
+            if (associations.Length != entries.Length) throw new InvalidDataException("Invalid association recovery record.");
+            for (int i = 0; i < entries.Length; i++)
+                RestoreValue(entries[i].Key, entries[i].Name, associations[i]);
+        }
+        RestoreFile(paths.Manifest, snapshot.Manifest);
+        RestoreFile(paths.Shortcut, snapshot.Shortcut);
+        NotifyAssociations();
+    }
+
+    private void RestoreValue(string key, string name, SavedValue saved)
+    {
             if (saved.Value is not JsonElement value)
             {
                 DeleteValue(key, name);
-                continue;
+                return;
             }
             object? decoded = saved.Kind switch
             {
@@ -96,15 +84,21 @@ internal sealed class WindowsInstallRegistration(InstallPaths paths) : IInstallR
                 RegistryValueKind.DWord => value.GetInt32(),
                 RegistryValueKind.QWord => value.GetInt64(),
                 RegistryValueKind.Binary or RegistryValueKind.None => value.GetBytesFromBase64(),
-                RegistryValueKind.MultiString => value.Deserialize<string[]>(),
+                RegistryValueKind.MultiString => value.Deserialize(SetupJsonContext.Default.StringArray),
                 _ => null
             };
             if (decoded is null) throw new InvalidDataException("Setup could not restore a saved registry value.");
             SetValue(key, name, decoded, saved.Kind);
-        }
-        RestoreFile(paths.Manifest, snapshot.Manifest);
-        RestoreFile(paths.Shortcut, snapshot.Shortcut);
     }
+
+    private void NotifyAssociations()
+    {
+        if (registryPrefix is null) SHChangeNotify(0x08000000, 0, 0, 0);
+    }
+    [System.Runtime.InteropServices.DllImport("shell32.dll")]
+    private static extern void SHChangeNotify(uint eventId, uint flags, nint item1, nint item2);
+
+    private string RegistryPath(string path) => registryPrefix is null ? path : registryPrefix + @"\" + path;
 
     private bool IsOurHost(byte[] bytes)
     {
@@ -117,20 +111,14 @@ internal sealed class WindowsInstallRegistration(InstallPaths paths) : IInstallR
         catch (JsonException) { return false; }
     }
 
-    private void CreateShortcut()
+    internal static void CreateShortcut(InstallPaths paths)
     {
         InstallTransaction.CheckPath(paths.Shortcut);
         Directory.CreateDirectory(paths.StartMenu);
         string temp = Path.Combine(paths.StartMenu, $"VESPER-{Guid.NewGuid():N}.lnk");
         try
         {
-            var type = Type.GetTypeFromProgID("WScript.Shell", throwOnError: true)!;
-            dynamic shell = Activator.CreateInstance(type)!;
-            dynamic shortcut = shell.CreateShortcut(temp);
-            shortcut.TargetPath = paths.Executable;
-            shortcut.WorkingDirectory = paths.App;
-            shortcut.IconLocation = paths.Executable + ",0";
-            shortcut.Save();
+            ShellShortcut.Create(temp, paths.Executable, paths.App);
             File.Move(temp, paths.Shortcut, overwrite: true);
         }
         finally { File.Delete(temp); }
@@ -154,23 +142,33 @@ internal sealed class WindowsInstallRegistration(InstallPaths paths) : IInstallR
         }
     }
 
-    private static SavedValue ReadValue(string path, string name)
+    private SavedValue ReadValue(string path, string name)
     {
-        using var key = Registry.CurrentUser.OpenSubKey(path);
+        using var key = Registry.CurrentUser.OpenSubKey(RegistryPath(path));
         object? value = key?.GetValue(name, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
-        return value is null ? new(RegistryValueKind.Unknown, null)
-            : new(key!.GetValueKind(name), JsonSerializer.SerializeToElement(value, value.GetType()));
+        if (value is null) return new(RegistryValueKind.Unknown, null);
+        return new(key!.GetValueKind(name), SerializeRegistryValue(value));
     }
 
-    private static void SetValue(string path, string name, object value, RegistryValueKind kind = RegistryValueKind.Unknown)
+    internal static JsonElement SerializeRegistryValue(object value) => value switch
     {
-        using var key = Registry.CurrentUser.CreateSubKey(path);
+        string text => JsonSerializer.SerializeToElement(text, SetupJsonContext.Default.String),
+        string[] strings => JsonSerializer.SerializeToElement(strings, SetupJsonContext.Default.StringArray),
+        int number => JsonSerializer.SerializeToElement(number, SetupJsonContext.Default.Int32),
+        long number => JsonSerializer.SerializeToElement(number, SetupJsonContext.Default.Int64),
+        byte[] bytes => JsonSerializer.SerializeToElement(bytes, SetupJsonContext.Default.ByteArray),
+        _ => throw new InvalidDataException("Setup cannot safely back up this registry value type.")
+    };
+
+    private void SetValue(string path, string name, object value, RegistryValueKind kind = RegistryValueKind.Unknown)
+    {
+        using var key = Registry.CurrentUser.CreateSubKey(RegistryPath(path));
         key.SetValue(name, value, kind);
     }
 
-    private static void DeleteValue(string path, string name)
+    private void DeleteValue(string path, string name)
     {
-        using var key = Registry.CurrentUser.OpenSubKey(path, writable: true);
+        using var key = Registry.CurrentUser.OpenSubKey(RegistryPath(path), writable: true);
         key?.DeleteValue(name, throwOnMissingValue: false);
     }
 }

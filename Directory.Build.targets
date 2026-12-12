@@ -1,0 +1,7 @@
+<Project>
+  <!-- Avoid the independently reproduced .NET 10.0.15 Windows overlapped allocator race (dotnet/runtime#137737).
+       Native AOT remains enabled; select the supported portable .NET pool. Explicit CLI property overrides are retained for QA. -->
+  <PropertyGroup Condition="'$(PublishAot)' == 'true' and $([System.String]::Copy('$(RuntimeIdentifier)').StartsWith('win-'))">
+    <UseWindowsThreadPool>false</UseWindowsThreadPool>
+  </PropertyGroup>
+</Project>

@@ -65,16 +65,37 @@
       return;
     }
 
-    if (!hasDownload || !name || name.length > 180) return;
+    const emitExit = (code, mime, size) => {
+      try {
+        apply(dispatch, document, [new CustomEvent('vesper-generated-download-exit', {
+          detail: JSON.stringify({ code, ...(mime ? { mime } : {}), ...(Number.isSafeInteger(size) && size >= 0 ? { size } : {}) })
+        })]);
+      } catch {}
+    };
+
+    if (!hasDownload) return;
+    if (!name || name.length > 180) {
+      const candidateBlob = known.get(anchor.href)?.deref();
+      if (candidateBlob || anchor.href.startsWith('data:'))
+        emitExit('generated-name', candidateBlob?.type || undefined, candidateBlob?.size);
+      return;
+    }
 
     // Support data: URLs with explicit download filenames
-    if (anchor.href.startsWith('data:') && anchor.href.length <= 5200) {
+    if (anchor.href.startsWith('data:')) {
+      const mimeMatch = /^data:([a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+)/i.exec(anchor.href);
+      const mime = mimeMatch ? mimeMatch[1].toLowerCase() : 'application/octet-stream';
+      if (anchor.href.length > 5200) {
+        emitExit('generated-size', mime, anchor.href.length);
+        return;
+      }
       try {
-        const mimeMatch = /^data:([a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+)/i.exec(anchor.href);
-        const mime = mimeMatch ? mimeMatch[1].toLowerCase() : 'application/octet-stream';
         const proposal = { url: anchor.href, fileName: name, mime };
         const detail = JSON.stringify(proposal);
-        if (detail.length > 6000) return;
+        if (detail.length > 6000) {
+          emitExit('generated-size', mime, anchor.href.length);
+          return;
+        }
         const request = new CustomEvent(requestEvent, { detail, cancelable: true });
         pending = proposal;
         if (apply(dispatch, document, [request])) {
@@ -87,8 +108,15 @@
       return;
     }
 
+    if (!anchor.href.startsWith('blob:' + location.origin + '/')) {
+      if (anchor.href.startsWith('blob:')) emitExit('generated-url');
+      return;
+    }
     const blob = known.get(anchor.href)?.deref();
-    if (!blob || !anchor.href.startsWith('blob:' + location.origin + '/')) return;
+    if (!blob) {
+      emitExit('generated-url');
+      return;
+    }
     let alias;
     try {
       alias = apply(create, URL, [blob]);

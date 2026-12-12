@@ -18,37 +18,45 @@
       intentAt = Date.now();
   }, true);
 
-  window.addEventListener('click', event => {
+  function claimTorrent(event) {
     if (canIntercept() && event.isTrusted && !event.defaultPrevented && event.cancelable && event.button === 0
         && !event.ctrlKey && !event.altKey && !event.shiftKey && !event.metaKey) {
       const anchor = event.composedPath().find(node=>node?.tagName==='A');
       const url = anchor?.href || '';
-      let torrent = false;
+      let torrent = false, explicitMetadata = false;
       try {
         const parsed=new URL(url);
         torrent = parsed.protocol === 'magnet:' && parsed.searchParams.getAll('xt').some(value=>/^urn:(?:btih|btmh):/i.test(value))
           || /^https?:$/.test(parsed.protocol) && parsed.pathname.toLowerCase().endsWith('.torrent');
+        if (!torrent && /^https?:$/.test(parsed.protocol) && canReplayHttp()
+            && VesperEarlyDownload.probeEligible(url)) {
+          const label=(anchor?.getAttribute('aria-label') || anchor?.textContent || '').trim().replace(/\s+/g,' ');
+          explicitMetadata=/^(?:download\s+)?(?:\.torrent|torrent file)(?:\s+only)?$/i.test(label)
+            || /\.torrent$/i.test(anchor?.getAttribute('download') || '');
+          torrent=explicitMetadata;
+        }
       } catch {}
-      if (torrent && url.length <= 16384 && !anchor?.hasAttribute('onclick')
+      if (torrent && url.length <= 16384 && !anchor?.hasAttribute('onclick') && !anchor?.hasAttribute('ping') && !anchor?.hasAttribute('attributionsrc')
           && (!pendingUrl || pendingUrl === url)) {
         event.preventDefault();
-        if (pendingUrl) return;
+        if (pendingUrl) return true;
         const original = document.createElement('a');
         original.href = url;
         for (const name of ['download','referrerpolicy','rel','target'])
           if (anchor.hasAttribute(name)) original.setAttribute(name,anchor.getAttribute(name));
         pendingUrl=url;
         const update=announce('Opening torrent in VESPER…');
-        void chrome.runtime.sendMessage({type:'torrent-add',url}).then(reply=>{
+        void chrome.runtime.sendMessage({type:'torrent-add',url,...(explicitMetadata ? {explicitMetadata:true} : {})}).then(reply=>{
           if (reply?.fallback === true) { update('Continuing in Chrome…',true); original.click(); }
           else update(reply?.ok ? 'Choose torrent files in VESPER' : 'VESPER could not open the torrent',true);
         }).catch(()=>update('VESPER could not open the torrent',true)).finally(()=>{pendingUrl=null;});
-        return;
+        return true;
       }
     }
-    if (!canReplayHttp() || document.querySelector('base[target]')) return;
-    const chosen = VesperEarlyDownload.clickCandidate(event, location.href);
-    if (!chosen || !VesperEarlyDownload.probeEligible(chosen.url)) return;
+    return false;
+  }
+
+  function claimHttp(event, chosen) {
     const {anchor, url, explicitIntent} = chosen;
     if (pendingUrl) {
       if (pendingUrl === url) event.preventDefault();
@@ -60,7 +68,21 @@
       if (anchor.hasAttribute(name)) original.setAttribute(name, anchor.getAttribute(name));
     event.preventDefault();
     start(url, original, explicitIntent);
-  // Let target/document click handlers cancel their own default action first.
+  }
+
+  window.addEventListener('click', event => {
+    if (claimTorrent(event)) return;
+    if (!canReplayHttp() || document.querySelector('base[target]')) return;
+    const chosen = VesperEarlyDownload.clickCandidate(event, location.href);
+    if (chosen && VesperEarlyDownload.probeEligible(chosen.url) && VesperEarlyDownload.strongDefaultClick(chosen, location.href))
+      claimHttp(event, chosen);
+  }, true);
+
+  window.addEventListener('click', event => {
+    if (claimTorrent(event)) return;
+    if (!canReplayHttp() || document.querySelector('base[target]')) return;
+    const chosen = VesperEarlyDownload.clickCandidate(event, location.href);
+    if (chosen && VesperEarlyDownload.probeEligible(chosen.url)) claimHttp(event, chosen);
   });
 
   document.addEventListener('vesper-early-download-request', event => {

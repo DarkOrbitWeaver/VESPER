@@ -14,6 +14,8 @@ public static class BrowserMessageParser
         AllowTrailingCommas = false
     };
 
+    private static readonly DiscoveryJson Context = new(Options);
+
     public static BrowserDiscoveryMessage Parse(string json)
     {
         if (!TryParse(json, out var message, out var error)) throw new MediaResolverException(error!);
@@ -28,7 +30,7 @@ public static class BrowserMessageParser
         if (json.Length > MaxMessageChars) { error = MediaErrors.TooLarge("Browser message exceeds the size limit"); return false; }
         try
         {
-            message = JsonSerializer.Deserialize<BrowserDiscoveryMessage>(json, Options);
+            message = JsonSerializer.Deserialize(json, Context.BrowserDiscoveryMessage);
             if (message is null) error = MediaErrors.Invalid("Browser message is null");
         }
         catch (JsonException ex)
@@ -38,3 +40,5 @@ public static class BrowserMessageParser
         return message is not null;
     }
 }
+
+[System.Text.Json.Serialization.JsonSerializable(typeof(BrowserDiscoveryMessage))] internal partial class DiscoveryJson : System.Text.Json.Serialization.JsonSerializerContext { }

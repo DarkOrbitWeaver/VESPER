@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Vesper.Intelligence;
@@ -26,6 +28,86 @@ public class RankingModelTests
     {
         Assert.StartsWith("1.", RankingModel.LoadEmbedded("source-association").Version);
         Assert.StartsWith("2.", RankingModel.LoadEmbedded("player-intent").Version);
+    }
+
+    [Fact]
+    public void Legacy_route_salt_migrates_without_changing_learned_keys_or_receipts()
+    {
+        if (!OperatingSystem.IsWindows()) return;
+        string root = Directory.CreateTempSubdirectory("vesper-route-salt-").FullName;
+        try
+        {
+            string path = Path.Combine(root, "health.json");
+            string salt = Guid.NewGuid().ToString("N");
+            string Key(string scope, string arm) => Convert.ToHexString(
+                SHA256.HashData(Encoding.UTF8.GetBytes($"{salt}\n{scope.ToLowerInvariant().Trim()}\n{arm}")).AsSpan(0, 12)).ToLowerInvariant();
+            var now = DateTimeOffset.UtcNow;
+            long ts = now.ToUnixTimeMilliseconds();
+            string armKey = Key("private.example", "candidate");
+            string receipt = Key(armKey, "receipt:positive:one");
+            File.WriteAllText(path, JsonSerializer.Serialize(new
+            {
+                Salt = salt,
+                Arms = new Dictionary<string, object> { [armKey] = new { Alpha = 8d, Beta = 1d, AvgThroughputBps = 0d, UpdatedUnixMs = ts } },
+                Receipts = new Dictionary<string, long> { [receipt] = ts }
+            }));
+            var learner = new OnlineLearner(path);
+            Assert.Equal("candidate", learner.SelectBestRoute("private.example", ["other", "candidate"], now));
+            learner.RecordRouteOutcome("private.example", "candidate", true, now: now, receiptKey: "two");
+            string saved = File.ReadAllText(path);
+            var persisted = JsonNode.Parse(saved)!.AsObject();
+            string wrapped = persisted["Salt"]!.GetValue<string>();
+            Assert.StartsWith("vesper-route-dpapi:1:", wrapped);
+            Assert.DoesNotContain(salt, saved);
+            Assert.NotNull(persisted["Arms"]![armKey]);
+            Assert.NotNull(persisted["Receipts"]![receipt]);
+
+            var reopened = new OnlineLearner(path);
+            Assert.Equal("candidate", reopened.SelectBestRoute("private.example", ["other", "candidate"], now));
+            reopened.RecordRouteOutcome("private.example", "candidate", true, now: now, receiptKey: "one");
+            Assert.Equal(saved, File.ReadAllText(path));
+            reopened.RecordRouteOutcome("private.example", "candidate", true, now: now, receiptKey: "three");
+            Assert.Equal(wrapped, JsonNode.Parse(File.ReadAllText(path))!["Salt"]!.GetValue<string>());
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Theory]
+    [InlineData("{\"Salt\":\"vesper-route-dpapi:1:invalid!\",\"Arms\":{}}")]
+    [InlineData("{\"Arms\":{}}")]
+    [InlineData("{invalid")]
+    public void Unreadable_existing_route_history_is_not_overwritten(string saved)
+    {
+        string root = Directory.CreateTempSubdirectory("vesper-route-unreadable-").FullName;
+        try
+        {
+            string path = Path.Combine(root, "health.json");
+            File.WriteAllText(path, saved);
+            var learner = new OnlineLearner(path);
+            learner.RecordRouteOutcome("private.example", "candidate", true);
+            Assert.Equal(saved, File.ReadAllText(path));
+            Assert.Equal("candidate", learner.SelectBestRoute("private.example", ["other", "candidate"]));
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
+    public void Route_snapshot_never_truncates_an_existing_temporary_file()
+    {
+        string root = Directory.CreateTempSubdirectory("vesper-route-temp-").FullName;
+        try
+        {
+            string path = Path.Combine(root, "health.json");
+            string oldTemp = path + ".tmp";
+            File.WriteAllText(oldTemp, "unrelated existing file");
+            var learner = new OnlineLearner(path);
+            learner.RecordRouteOutcome("example.test", "candidate", true);
+            Assert.Equal("unrelated existing file", File.ReadAllText(oldTemp));
+            Assert.True(File.Exists(path));
+            Assert.Empty(Directory.GetFiles(root, "*.tmp-*"));
+            Assert.Equal("candidate", new OnlineLearner(path).SelectBestRoute("example.test", ["other", "candidate"]));
+        }
+        finally { Directory.Delete(root, true); }
     }
 
     [Fact]

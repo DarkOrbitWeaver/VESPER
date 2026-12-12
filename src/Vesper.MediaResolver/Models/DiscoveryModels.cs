@@ -10,6 +10,10 @@ public sealed class DiscoveryOptions
     public int MaxCollectionItems { get; init; } = 200;
     public bool ResolveEmbeds { get; init; } = true;
     public bool IncludeSubtitles { get; init; } = true;
+    /// <summary>Interactive discovery may check a known playback CDN first, within the same request budget.</summary>
+    public bool PreferPlaybackFirst { get; init; }
+    /// <summary>Explicit interactive request for one verified rendition before a full comparison.</summary>
+    public bool FirstVerifiedFormat { get; init; }
     public bool ExactBrowserSource { get; init; }
     public bool ExactBrowserAssetGroup { get; init; }
     /// <summary>Optional rejection-only hint for expensive independent range probes; never establishes identity.</summary>
@@ -68,8 +72,7 @@ public sealed class MediaDiscoveryResult
     public bool NeedsBrowserContext => Error?.BrowserMayHelp == true;
 
     public static MediaDiscoveryResult FromItem(MediaItem item, IEnumerable<MediaError>? warnings = null, IEnumerable<string>? notes = null) =>
-        new() { Status = DiscoveryStatus.Success, Item = item, Warnings = warnings?.ToList() ?? [], Notes = notes?.ToList() ?? [] };
-
+        new() { Status = item.HasMoreUnverifiedFormats ? DiscoveryStatus.Partial : DiscoveryStatus.Success, Item = item, Warnings = warnings?.ToList() ?? [], Notes = notes?.ToList() ?? [] };
     public static MediaDiscoveryResult FromCollection(MediaCollection c, IEnumerable<MediaError>? warnings = null, IEnumerable<string>? notes = null)
     {
         var w = warnings?.ToList() ?? [];

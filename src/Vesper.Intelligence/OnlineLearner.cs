@@ -1,6 +1,7 @@
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using Vesper.Security;
 
 namespace Vesper.Intelligence;
 
@@ -10,6 +11,9 @@ namespace Vesper.Intelligence;
 public sealed class OnlineLearner
 {
     private const int MaxArms = 512;
+    private const string SaltPrefix = "vesper-route-dpapi:1:";
+    private const string SaltPurpose = "VESPER/route-history-salt/v1";
+    private const int MaxWrappedSaltBytes = 8192;
     private const double HalfLifeHours = 168.0; // 7-day exponential half-life so site changes heal automatically
     private const double MaxEffectiveObservations = 32.0;
 
@@ -20,16 +24,18 @@ public sealed class OnlineLearner
         public double UcbScore(double exploration = 1.25) => Mean + exploration * Math.Sqrt(Variance);
     }
 
-    private sealed class PersistedState
+    internal sealed class PersistedState
     {
-        public string Salt { get; set; } = Guid.NewGuid().ToString("N");
+        public string Salt { get; set; } = "";
         public Dictionary<string, ArmPosterior> Arms { get; set; } = new(StringComparer.Ordinal);
         public Dictionary<string, long> Receipts { get; set; } = new(StringComparer.Ordinal);
     }
 
     private readonly object _gate = new();
     private readonly string? _persistencePath;
-    private PersistedState _state = new();
+    private PersistedState _state = new() { Salt = Guid.NewGuid().ToString("N") };
+    private string? _protectedSalt;
+    private bool _persistenceBlocked;
 
     public OnlineLearner(string? persistencePath = null)
     {
@@ -50,7 +56,9 @@ public sealed class OnlineLearner
                 if (_state.Receipts.TryGetValue(receipt, out long previous) && previous >= ts - day) return;
                 _state.Receipts[receipt] = ts;
                 foreach (string stale in _state.Receipts.Where(pair => pair.Value < ts - day).Select(pair => pair.Key).ToArray()) _state.Receipts.Remove(stale);
-                foreach (string oldest in _state.Receipts.OrderBy(pair => pair.Value).Take(Math.Max(0, _state.Receipts.Count - 1024)).Select(pair => pair.Key).ToArray()) _state.Receipts.Remove(oldest);
+                if (_state.Receipts.Count > 1024)
+                    foreach (string oldest in _state.Receipts.OrderBy(pair => pair.Value).Take(_state.Receipts.Count - 1024).Select(pair => pair.Key).ToArray())
+                        _state.Receipts.Remove(oldest);
             }
             ArmPosterior decayed = GetDecayedLocked(key, ts);
             double alpha = decayed.Alpha + (succeeded ? 1.0 : 0.0);
@@ -126,13 +134,29 @@ public sealed class OnlineLearner
     private void LoadFromDisk()
     {
         if (string.IsNullOrWhiteSpace(_persistencePath) || !File.Exists(_persistencePath)) return;
+        // Existing unreadable state is not disposable. Only a successful load
+        // permits us to replace it with a new snapshot.
+        _persistenceBlocked = true;
         try
         {
             FileInfo info = new(_persistencePath);
             if (info.Length is <= 0 or > 1024 * 1024) return;
-            var loaded = JsonSerializer.Deserialize<PersistedState>(File.ReadAllText(_persistencePath, Encoding.UTF8));
-            if (loaded is not { Salt.Length: >= 8 and <= 64 } || loaded.Arms is null)
-                return;
+            var loaded = JsonSerializer.Deserialize(File.ReadAllText(_persistencePath, Encoding.UTF8), LearnerJson.Default.PersistedState);
+            if (loaded?.Salt is not { } salt || loaded.Arms is null) return;
+            if (salt.StartsWith(SaltPrefix, StringComparison.Ordinal))
+            {
+                // A failed decrypt is not a request to discard learned history.
+                // Keep the file untouched and learn in memory for this session.
+                if (!OperatingSystem.IsWindows() || salt.Length > SaltPrefix.Length + ((MaxWrappedSaltBytes + 2) / 3) * 4)
+                    return;
+                byte[] plain = CurrentUserDataProtection.Transform(
+                    Convert.FromBase64String(salt[SaltPrefix.Length..]), false, SaltPurpose, MaxWrappedSaltBytes);
+                try { loaded.Salt = Encoding.UTF8.GetString(plain); }
+                finally { CryptographicOperations.ZeroMemory(plain); }
+                if (loaded.Salt.Length is < 8 or > 64) return;
+                _protectedSalt = salt;
+            }
+            else if (salt.Length is < 8 or > 64) return;
             // A corrupt or edited local file must not inject arbitrary keys,
             // non-finite weights, or an unbounded number of outcomes.
             loaded.Arms = loaded.Arms.Where(pair => pair.Key.Length == 24 && pair.Key.All(Uri.IsHexDigit)
@@ -147,21 +171,49 @@ public sealed class OnlineLearner
                 && pair.Value >= 0 && pair.Value <= DateTimeOffset.MaxValue.ToUnixTimeMilliseconds())
                 .OrderByDescending(pair => pair.Value).Take(1024).ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal);
             _state = loaded;
+            _persistenceBlocked = false;
         }
         catch { }
     }
 
     private void SaveToDiskLocked()
     {
-        if (string.IsNullOrWhiteSpace(_persistencePath)) return;
+        if (_persistenceBlocked || string.IsNullOrWhiteSpace(_persistencePath)) return;
         try
         {
+            string salt = _state.Salt;
+            if (OperatingSystem.IsWindows())
+            {
+                // Reuse the protected salt for subsequent snapshots; no DPAPI
+                // round trip per receipt. Existing legacy hashes remain valid.
+                salt = _protectedSalt ??= SaltPrefix + Convert.ToBase64String(
+                    CurrentUserDataProtection.Transform(Encoding.UTF8.GetBytes(salt), true, SaltPurpose, MaxWrappedSaltBytes));
+            }
+            var snapshot = new PersistedState { Salt = salt, Arms = _state.Arms, Receipts = _state.Receipts };
             string? dir = Path.GetDirectoryName(_persistencePath);
             if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-            string tmp = _persistencePath + ".tmp";
-            File.WriteAllText(tmp, JsonSerializer.Serialize(_state), Encoding.UTF8);
-            File.Move(tmp, _persistencePath, overwrite: true);
+            // A unique, exclusively created sibling avoids truncating a stale
+            // temporary file (or another instance's in-flight snapshot).
+            string tmp = _persistencePath + ".tmp-" + Guid.NewGuid().ToString("N");
+            bool created = false;
+            try
+            {
+                using (var stream = new FileStream(tmp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                {
+                    created = true;
+                    JsonSerializer.Serialize(stream, snapshot, LearnerJson.Default.PersistedState);
+                }
+                File.Move(tmp, _persistencePath, overwrite: true);
+                created = false;
+            }
+            finally
+            {
+                if (created)
+                    try { File.Delete(tmp); } catch (IOException) { } catch (UnauthorizedAccessException) { }
+            }
         }
         catch { }
     }
 }
+
+[System.Text.Json.Serialization.JsonSerializable(typeof(OnlineLearner.PersistedState))] internal partial class LearnerJson : System.Text.Json.Serialization.JsonSerializerContext { }

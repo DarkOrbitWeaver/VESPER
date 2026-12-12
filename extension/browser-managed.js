@@ -3,7 +3,7 @@
 // Only transfers explicitly added by the user are watched. Old automatic entries are not reused.
 const MANAGED_DOWNLOADS_KEY = 'vesperExplicitManagedDownloads';
 const MAX_MANAGED_DOWNLOADS = 128;
-const manualManagedDownloads = new Set();
+
 let managedWrites = Promise.resolve();
 let managedRefresh;
 let managedRefreshAgain = false;
@@ -85,9 +85,12 @@ async function rememberManaged(item, correlation) {
   await updateManagedItems(items => {
     const prior = items.find(row => row.id === item.id && sameDownload(row, item));
     if (prior) return items;
+    const retained = items.filter(row => row.id !== item.id);
+    // Never evict a live consent fence just to fit a new enrollment.
+    if (retained.length >= MAX_MANAGED_DOWNLOADS) return items;
     added = true;
-    return [...items.filter(row => row.id !== item.id), { id: item.id, startTime: item.startTime,
-      ...acquisitionCorrelation(correlation) }].slice(-MAX_MANAGED_DOWNLOADS);
+    return [...retained, { id: item.id, startTime: item.startTime,
+      ...acquisitionCorrelation(correlation) }];
   });
   return added;
 }
@@ -105,7 +108,7 @@ async function listManagedCandidates() {
   ]);
   return items.filter(item => managedCandidate(item) && item.state === 'in_progress'
       && !enrolled.some(entry => entry.id === item.id && sameDownload(item, entry)) && !nativeOwnsManagedItem(item, records)
-      && !manualManagedDownloads.has(item.id) && !matchesNeverCaptureHost(item))
+      && !matchesNeverCaptureHost(item))
     .map(item => ({ id: item.id, startTime: item.startTime, name: chromeFileName(item) || 'Chrome download' }));
 }
 
@@ -116,28 +119,46 @@ function nativeOwnsManagedItem(item, records) {
 }
 
 async function continueManagedDownload(id, startTime) {
-  if (!(await listManagedCandidates()).some(item => item.id === id && item.startTime === startTime)
-      || manualManagedDownloads.has(id) || browserOperations.has(id))
-    return { ok: false, message: 'This download is no longer available to add. Check Chrome’s Downloads page.' };
-  manualManagedDownloads.add(id);
+  const unavailable = () => ({ ok: false, message: 'This download is no longer available to add. Check Chrome’s Downloads page.' });
+  if (!managesChromeDownloads() || !Number.isSafeInteger(id) || browserOperations.has(id)) return unavailable();
+  // Reserve synchronously before looking at storage or Chrome. The automatic
+  // handoff and recovery use the same item reservation.
+  const reservation = {};
+  browserOperations.set(id, reservation);
+  let enrolled = false;
   try {
-    const item = await getChromeDownload(id);
-    if (!managedCandidate(item) || item.state !== 'in_progress' || item.startTime !== startTime)
-      return { ok: false, message: 'Chrome has already finished or stopped this download.' };
+    await siteRulesLoaded;
+    const [item, entries, records] = await Promise.all([getChromeDownload(id), managedItems(), readBrowserRecords()]);
+    if (!managedCandidate(item) || item.state !== 'in_progress' || item.startTime !== startTime
+        || matchesNeverCaptureHost(item) || sameDownload(item, records[id] || {})
+        || entries.some(entry => entry.id === id && sameDownload(item, entry))) return unavailable();
     const profile = await managedProfileId();
     const prior = await logChromeMiss(item, captureGeneration, false).catch(() => null);
     const correlation = { caseId: diagnosticCaseId(prior?.caseId) || crypto.randomUUID(), attemptId: crypto.randomUUID() };
+    const live = await getChromeDownload(id);
+    if (!sameDownload(live, item) || !managedCandidate(live) || live.state !== 'in_progress'
+        || matchesNeverCaptureHost(live)) return unavailable();
+    // Durable explicit consent is the ownership fence even if connect's reply
+    // is lost or the service worker restarts. A watch can reconcile the same
+    // stable managed identity; it never creates a native file transfer.
+    enrolled = await rememberManaged(live, correlation);
+    if (!enrolled) return unavailable();
     const reply = await nativeRequest(envelope('browser-managed', {
-      operation: 'connect', explicit: true, profile, files: [managedProgress(item, profile)], ...acquisitionCorrelation(correlation)
+      operation: 'connect', explicit: true, profile, files: [managedProgress(live, profile)], ...acquisitionCorrelation(correlation)
     }), 15000);
-    if (!reply?.ok) return reply;
-    if (reply.data?.blocked?.includes(managedId(item, profile)))
+    if (reply?.code === 'site-capture-disabled' || reply?.data?.blocked?.includes(managedId(live, profile))) {
+      await forgetManaged([live]);
+      enrolled = false;
       return { ok: false, message: 'This site is set to keep downloads in Chrome.' };
-    await rememberManaged(item, correlation);
-    void refreshManagedDownloads();
+    }
+    if (!reply?.ok) return { ok: false, message: 'Chrome is still downloading this file. VESPER will reconcile the requested tracking when connected.' };
     return { ok: true, message: 'Chrome is still downloading this file. You can follow it in VESPER.' };
   } finally {
-    manualManagedDownloads.delete(id);
+    if (browserOperations.get(id) === reservation) {
+      browserOperations.delete(id);
+      drainLateWake();
+    }
+    if (enrolled) void refreshManagedDownloads();
   }
 }
 

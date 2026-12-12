@@ -33,8 +33,23 @@ internal static class VesperMenuTheme
         StyleChildren(menu.Items, palette);
     }
 
-    public static void FormatItems(ToolStripItemCollection items, VesperPalette palette,
-        int itemWidth = 224, int dpi = 96)
+    // Menus with fixed item geometry need only one recursive styling pass.
+    // Suspend each popup while assigning renderer, fonts, icons and bounds.
+    public static void ApplyFormatted(ContextMenuStrip menu, VesperPalette palette,
+        int itemWidth = 224, int dpi = 96, Action? prepareItems = null)
+    {
+        menu.SuspendLayout();
+        try
+        {
+            Style(menu, palette, withIcons: true);
+            prepareItems?.Invoke();
+            FormatItems(menu.Items, palette, itemWidth, dpi);
+        }
+        finally { menu.ResumeLayout(true); }
+    }
+
+    private static void FormatItems(ToolStripItemCollection items, VesperPalette palette,
+        int itemWidth, int dpi)
     {
         int width = Math.Max(100, (int)Math.Round(itemWidth * dpi / 96d));
         int height = Math.Max(28, (int)Math.Round(33d * dpi / 96d));
@@ -47,10 +62,16 @@ internal static class VesperMenuTheme
             WireHandCursor(item);
 
             if (item is not ToolStripMenuItem { HasDropDownItems: true } submenu) continue;
-            Style(submenu.DropDown, palette, withIcons: true);
-            submenu.DropDownOpened -= AlignSubmenu;
-            submenu.DropDownOpened += AlignSubmenu;
-            FormatItems(submenu.DropDownItems, palette, itemWidth: 194, dpi: dpi);
+            ToolStripDropDown popup = submenu.DropDown;
+            popup.SuspendLayout();
+            try
+            {
+                Style(popup, palette, withIcons: true);
+                submenu.DropDownOpened -= AlignSubmenu;
+                submenu.DropDownOpened += AlignSubmenu;
+                FormatItems(submenu.DropDownItems, palette, itemWidth: 194, dpi: dpi);
+            }
+            finally { popup.ResumeLayout(true); }
         }
     }
 

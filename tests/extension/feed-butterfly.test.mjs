@@ -550,6 +550,9 @@ test('Instagram permalinks with a username prefix keep their post identity', () 
   assert.equal(id('https://www.instagram.com/creator.name/reel/CxYz123AbC/'), 'instagram:CxYz123AbC');
   assert.equal(id('https://www.instagram.com/creator.name/p/DpQr987XyZ/'), 'instagram:DpQr987XyZ');
   assert.equal(id('https://www.instagram.com/reel/CxYz123AbC/?img_index=2'), 'instagram:CxYz123AbC:2');
+  assert.equal(id('https://www.instagram.com/reel/CxYz123AbC/?img_index=1'), 'instagram:CxYz123AbC:1');
+  assert.equal(id('https://www.instagram.com/reel/CxYz123AbC/?img_index=1&img_index=2'),
+    'https://www.instagram.com/reel/CxYz123AbC/?img_index=1&img_index=2');
   assert.equal(id('https://www.instagram.com/stories/user/123/'), 'instagram:story:user:123');
   assert.equal(id('https://www.instagram.com/reel/CxYz123AbC/?img_index=abc'),
     'https://www.instagram.com/reel/CxYz123AbC/?img_index=abc');
@@ -763,7 +766,7 @@ test('a long feed session still reaches the newest card when CSS alone reveals i
 test('an elevated desktop is explained instead of reported as a failed connection', async () => {
   // The helper and the page script each hold this sentence. Read the helper's copy from its source
   // so the two cannot drift apart unnoticed.
-  const helper = readFileSync(new URL('../../src/Vesper.Engine/Bridge/BridgeFailure.cs', import.meta.url), 'utf8');
+  const helper = readFileSync(new URL('../../src/Vesper.Protocol/BridgeFailure.cs', import.meta.url), 'utf8');
   const declared = /PrivilegeMismatch =\s*"([^"]+)"/.exec(helper)?.[1];
   assert.ok(declared, 'the helper declares its privilege explanation');
   const h = makeContentHarness();

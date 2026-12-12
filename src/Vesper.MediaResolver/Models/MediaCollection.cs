@@ -8,6 +8,8 @@ public sealed record CollectionEntry
     public TimeSpan? Duration { get; init; }
     public Uri? Thumbnail { get; init; }
     public int Index { get; init; }
+    /// <summary>Optional provider identity of a particular occurrence in a fixed collection.</summary>
+    public string? OccurrenceId { get; init; }
 
     /// <summary>Present when the source already delivered full metadata (e.g. Internet Archive, Bandcamp).</summary>
     public MediaItem? Resolved { get; init; }

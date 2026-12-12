@@ -2,28 +2,6 @@ using System.Text.Json;
 
 namespace Vesper.Engine;
 
-public sealed record BrowserBodyTrackSpec(string Role, string Container, long? Length = null, string? Codec = null, string? Language = null);
-
-/// <summary>Commands for the browser-byte receiver, supporting single-stream, unknown-length streaming, and dual-track native remuxing.</summary>
-public sealed record BrowserBodyRequest(
-    string Operation,
-    string TransferId,
-    string? Origin = null,
-    string? FileName = null,
-    long? Length = null,
-    long? Offset = null,
-    byte[]? Bytes = null,
-    string? Digest = null,
-    bool Session = false,
-    bool VerifyMp4 = false,
-    bool Automatic = true,
-    int TrackIndex = 0,
-    IReadOnlyList<BrowserBodyTrackSpec>? Tracks = null,
-    string? PageUrl = null,
-    string? OutputContainer = null,
-    bool VerifyWebm = false,
-    long? ExpectedPlaybackMs = null);
-
 public sealed partial class DownloadEngine
 {
     private BrowserBodyReceiver? _browserBodies;
@@ -54,8 +32,7 @@ public sealed partial class DownloadEngine
                         && plan.Provider == "browser" && plan.MediaId == request.TransferId
                         ? plan.Tracks.Sum(track => track.Size) : null;
                 }
-                return BridgeResponse.Success(requestId, data: new { accepted = true, jobId = id, offset = received,
-                    state = accepted.State.ToString() });
+                return BridgeResponse.Success(requestId, data: JsonSerializer.SerializeToElement(new BrowserBodyReceipt(true, id, received, accepted.State.ToString()), BrowserBodyReplyJson.Default.BrowserBodyReceipt));
             }
             if (request.Operation == "status")
                 return BridgeResponse.Fail(requestId, "missing", "No durable browser receipt was found.");
@@ -105,9 +82,9 @@ public sealed partial class DownloadEngine
             return BridgeResponse.Fail(requestId, reply.Code, "The browser returned an invalid or incomplete media container. No file was accepted.");
         if (!reply.Ok)
             return BridgeResponse.Fail(requestId, reply.Code, "The browser stream could not be accepted. No completed file was claimed.");
-        return BridgeResponse.Success(requestId, data: new { offset = reply.Offset, accepted = reply.JobId is not null, jobId = reply.JobId,
-            mediaCheck = request.Operation == "begin" ? request.VerifyMp4 ? "mp4" : request.VerifyWebm ? "webm" : null : null,
-            expectedPlaybackMs = request.Operation == "begin" ? request.ExpectedPlaybackMs : null, chunkBytes = request.Operation == "begin" ? (int?)(GlobalLimiter.BytesPerSecond > 0 ? Math.Clamp(GlobalLimiter.BytesPerSecond, 256L, BrowserBodyReceiver.ChunkBytes) : BrowserBodyReceiver.ChunkBytes) : null });
+        return BridgeResponse.Success(requestId, data: JsonSerializer.SerializeToElement(new BrowserBodyReply(reply.Offset, reply.JobId is not null, reply.JobId,
+            request.Operation == "begin" ? request.VerifyMp4 ? "mp4" : request.VerifyWebm ? "webm" : null : null,
+            request.Operation == "begin" ? request.ExpectedPlaybackMs : null, request.Operation == "begin" ? (int?)(GlobalLimiter.BytesPerSecond > 0 ? Math.Clamp(GlobalLimiter.BytesPerSecond, 256L, BrowserBodyReceiver.ChunkBytes) : BrowserBodyReceiver.ChunkBytes) : null), BrowserBodyReplyJson.Default.BrowserBodyReply));
     }
 
     private void BrowserBodySlotReleased()
@@ -192,7 +169,7 @@ public sealed partial class DownloadEngine
                 ExpectedPlaybackMs = body.ExpectedPlaybackMs,
                 Tracks = mergeTracks
             };
-            string cursorState = JsonSerializer.Serialize(new MergeTransfer.Cursor(1, mergePlan.Fingerprint, "download"));
+            string cursorState = JsonSerializer.Serialize(new MergeTransfer.Cursor(1, mergePlan.Fingerprint, "download"), EngineStateJson.Default.MergeCursor);
             job = new DownloadJob
             {
                 Id = id,

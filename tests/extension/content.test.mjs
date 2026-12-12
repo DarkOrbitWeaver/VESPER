@@ -326,12 +326,12 @@ test('browser playlist browsing only opens the native picker from resolver colle
   assert.match(content, /type: 'native-picker', pageUrl, title/);
   assert.match(content, /formats\.hasRelatedCollection && !formats\.browserChoice/);
   assert.match(background, /requestedPage\?\.origin === framePage\.origin/);
-  assert.match(options, /collectionUrl = collection\.SourceUrl\.AbsoluteUri/);
-  assert.match(options, /collectionUrl = HasRelatedCollection\(item\) \? item\.Related!\.Url\.AbsoluteUri : null/);
+  assert.match(options, /new BrowserCollection\(collection\.Title, collection\.Provider, true,\s*collection\.Kind\.ToString\(\)\.ToLowerInvariant\(\), collection\.SourceUrl\.AbsoluteUri/);
+  assert.match(options, /HasRelatedCollection\(item\), item\.Related\?\.Kind\.ToString\(\)\.ToLowerInvariant\(\),\s*HasRelatedCollection\(item\) \? item\.Related!\.Url\.AbsoluteUri : null/);
   assert.match(content, /\.more\{[^}]*margin:8px 8px 0/);
   assert.match(options, /resolved\.Collection is \{ \} collection/);
-  assert.match(options, /hasRelatedCollection = HasRelatedCollection\(item\)/);
-  assert.match(options, /isLive = item\.IsLive/);
+  assert.match(options, /BrowserReplyJson\.Default\.BrowserMediaOptionsData/);
+  assert.match(options, /item\.Duration\?\.TotalSeconds, item\.IsLive/);
   assert.match(content, /formats\.playerLive = playerFacts\?\.live === true \|\| formats\.isLive === true/);
 });
 
@@ -665,6 +665,55 @@ test('Smart Select filters navigation links and reports direct file details', ()
   assert.equal(movie.type, 'MP4 video');
   assert.equal(movie.duration, 95);
   assert.equal(context.__details(link, 'https://example.test/movie.mp4').duration, undefined);
+});
+
+test('butterfly hit repair is bounded and does not displace modal or interactive controls', () => {
+  const script=source('content');
+  const start=script.indexOf('  let lastHitRepair =');
+  const end=script.indexOf('  function onPointer(',start);
+  let now=1000, repairs=0, modal=false, control=false;
+  const parent={appendChild(){repairs++}};
+  const host={parentElement:parent};
+  const ctx=vm.createContext({host,button:{hidden:false,disabled:false,classList:{contains:()=>true},
+    getBoundingClientRect:()=>({left:10,top:10,right:54,bottom:54})},drag:null,panelMedia:null,
+    fullscreenTarget:()=>null,document:{documentElement:parent,querySelector:()=>modal?{}:null,
+    elementFromPoint:()=>host},Date:{now:()=>now}});
+  const repair=vm.runInContext(script.slice(start,end)+';recoverButterflyHit;',ctx);
+  const event={clientX:32,clientY:32,target:{closest:()=>control?{}:null},composedPath:()=>[]};
+  modal=true; assert.equal(repair(event),false);
+  modal=false;control=true;assert.equal(repair(event),false);
+  control=false;assert.equal(repair(event),true);assert.equal(repairs,1);
+  assert.equal(repair(event),false);now+=751;
+  assert.equal(repair({...event,clientX:100}),false);
+  assert.equal(repair(event),true);assert.equal(repairs,2);
+});
+
+test('explicit media discovery is independent of file anchors and revalidates the live player', () => {
+  const script = source('content');
+  const start = script.indexOf('  function explicitMediaCandidates()');
+  const end = script.indexOf('  let contextMedia = null;', start);
+  const a = {isConnected:true, readyState:4, tagName:'VIDEO', duration:10, src:'blob:https://example.test/clip'};
+  const b = {isConnected:true, readyState:4, tagName:'AUDIO', duration:20, src:'https://example.test/audio'};
+  const protectedPlayer = {...a, mediaKeys:{}};
+  const calls = [];
+  const ctx = vm.createContext({
+    alive:()=>true, butterflyHidden:()=>false, document:{hidden:false,querySelectorAll:()=>[a,b,protectedPlayer]},
+    nearby:new Set([a]), protectedVideos:new WeakSet(), advertisementContext:()=>false, visiblePlayer:()=>({}),
+    pickerPlayerState:p=>({current:p.src}), matchesPickerPlayer:c=>c.player.isConnected && c.playerState.current===c.player.src,
+    pageForPlayer:()=> 'https://example.test/watch', titleForPlayer:p=>p.tagName,
+    syncPage(){}, manualPlayer:null, video:null, panel:{}, button:{hidden:false,disabled:false},
+    attach(p){ctx.video=p;}, contextPicker:false, watchLayoutAgain:false, loadFormats(){calls.push(ctx.video);}, schedule(){}
+  });
+  vm.runInContext(script.slice(start,end)+';globalThis.test={explicitMediaCandidates,openExplicitMedia};',ctx);
+  const found = ctx.test.explicitMediaCandidates();
+  assert.equal(found.length,2);
+  assert.equal(found[0].player,a);
+  assert.equal(found[1].player,b);
+  a.src='blob:https://example.test/changed';
+  assert.equal(ctx.test.openExplicitMedia(found[0]),false);
+  assert.equal(ctx.test.openExplicitMedia(found[1]),true);
+  assert.equal(calls.length,1);
+  assert.equal(calls[0],b);
 });
 
 test('normal Smart Select opens the guided batch panel on request', () => {
@@ -1401,4 +1450,104 @@ test('changes within a recycled card refresh its binding without scanning the do
   mediaTreeChanged([{ type: 'childList', target: article, addedNodes: [anchor], removedNodes: [anchor] }]);
   assert.equal(context.refreshAfterDiscovery, true);
   assert.deepEqual([...context.discoveryNodes], [anchor]);
+});
+
+test('closing picker while media-options is in flight detaches scoped discovery', () => {
+  const content = source('content');
+  const start = content.indexOf('  function closePanel(');
+  const end = content.indexOf('  async function quickDownload(', start);
+  const sent = [];
+  const context = vm.createContext({
+    contextPicker: false,
+    video: null,
+    panelRequest: 4,
+    panelMedia: {
+      phase: 'discover',
+      discoverySettled: false,
+      attempt: '22222222-2222-4222-8222-222222222222',
+      playerKey: 'player-7',
+      generation: 5
+    },
+    panelMotion: null,
+    retryTimer: 0,
+    panel: null,
+    receipt: null,
+    button: null,
+    companion: null,
+    activeBrowserCopy: null,
+    receiptTimer: 0,
+    alive: () => true,
+    send: msg => { sent.push(msg); return Promise.resolve({ ok: true }); },
+    pickerTransitionRect: () => null,
+    clearTimeout() {},
+    dismissReceipt() {},
+    updateFlyVisibility() {},
+    holdMissingPreview() {},
+    butterflyHidden: () => false,
+    queueMicrotask() {},
+    detach() {}
+  });
+  vm.runInContext(
+    'function detachDiscovery(c){ if (alive()) send({ type: "media-discovery-detach", ...c }); }\n' +
+    content.slice(start, end) + '\nclosePanel();',
+    context
+  );
+  assert.deepEqual(structuredClone(sent), [{
+    type: 'media-discovery-detach',
+    attempt: '22222222-2222-4222-8222-222222222222',
+    playerKey: 'player-7',
+    generation: 5
+  }]);
+  assert.equal(context.panelMedia, null);
+});
+test('openMediaIntent unifies shortcut, Smart Select, and context entry without requiring overlay visibility', () => {
+  const content = source('content');
+  const start = content.indexOf('  function openMediaIntent(');
+  const end = content.indexOf('  let contextMedia = null;', start);
+  const ctxStart = content.indexOf('  function openContextPicker(', end);
+  const ctxEnd = content.indexOf('  chrome.runtime.onMessage.addListener(', ctxStart);
+  const calls = [];
+  let smartSelectOpens = 0;
+  const player1 = { isConnected: true, mediaKeys: null, src: 'https://cdn.example/one.mp4' };
+  const player2 = { isConnected: true, mediaKeys: null, src: 'https://cdn.example/two.mp4' };
+  let activeCandidates = [{ player: player1, playerState: { src: player1.src } }];
+  const playback = new WeakMap([[player1, { generation: 4 }], [player2, { generation: 7 }]]);
+  const keys = new WeakMap([[player1, 'player-1'], [player2, 'player-2']]);
+  const context = vm.createContext({
+    video: null, perch: null, button: { hidden: true, disabled: false }, panel: { classList: { contains: () => false } },
+    host: null, manualPlayer: null, contextPicker: false, watchLayoutAgain: false, activePreview: null,
+    extensionPaused: false, hiddenButterflyHosts: new Set(['example.com']),
+    nearby: new Set(), document: { hidden: false, querySelectorAll: () => [player1, player2] },
+    playback, protectedVideos: new WeakSet(),
+    VesperSmartSelect: { open() { smartSelectOpens++; } },
+    alive: () => true, syncPage() {}, pageAddress: () => 'https://example.com/watch',
+    butterflyHidden: () => true, playerSource: el => el.src,
+    explicitMediaCandidates: () => activeCandidates,
+    advertisementContext: () => false, matchesPickerPlayer: ({ player }) => player === player1 || player === player2,
+    evidenceKey: el => keys.get(el), visiblePlayer: () => ({ left: 0, top: 0, width: 320, height: 180 }),
+    attach(el) { context.video = el; }, loadFormats: (...args) => calls.push(['loadFormats', ...args]),
+    closePanel: () => calls.push(['closePanel']), schedule() {}
+  });
+  vm.runInContext(content.slice(start, end) + "\n" + content.slice(ctxStart, ctxEnd), context);
+
+  // Hidden butterfly overlay still allows explicit shortcut on single verified player
+  assert.equal(context.openMediaIntent({ reason: 'shortcut' }), true);
+  assert.equal(context.video, player1);
+  assert.equal(context.contextPicker, true);
+  assert.equal(calls.length, 1);
+
+  // Stale generation is rejected
+  assert.equal(context.openMediaIntent({ player: player1, playerKey: 'player-1', generation: 99, reason: 'smart-select' }), false);
+
+  // Multiple visible players on shortcut delegate to Smart Select chooser
+  activeCandidates = [
+    { player: player1, playerState: { src: player1.src } },
+    { player: player2, playerState: { src: player2.src } }
+  ];
+  assert.equal(context.openMediaIntent({ reason: 'shortcut' }), true);
+  assert.equal(smartSelectOpens, 1);
+
+  // Context picker binds exact HTTP player by URL
+  assert.equal(context.openContextPicker('https://cdn.example/two.mp4'), true);
+  assert.equal(context.video, player2);
 });

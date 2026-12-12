@@ -206,6 +206,9 @@ public sealed class DefaultMediaResolver : IMediaResolver, IDisposable
                     message.Candidates.Count, request.ValidatedBrowser?.Candidates.Count ?? 0);
         }
 
+        if (InstagramAdapter.HasInvalidSlide(request.Url))
+            return MediaDiscoveryResult.Failure(MediaErrors.Invalid("The Instagram slide index is invalid."));
+
         if (request.Options.ExactBrowserAssetGroup)
         {
             if (request.Browser is not { Candidates.Count: >= 2 and <= 5 } raw
@@ -239,12 +242,18 @@ public sealed class DefaultMediaResolver : IMediaResolver, IDisposable
             return await ResolveRouteAsync(GenericAdapter.Descriptor, svc, request, ct, "exact-source").ConfigureAwait(false);
         }
 
+        // A selected carousel slide cannot be recovered from page-wide media,
+        // a generic tag or a sibling. Explicit exact-source checks above retain
+        // their independently verified browser asset contract.
+        if (InstagramAdapter.HasExplicitSlide(request.Url))
+            return await ResolveRouteAsync(InstagramAdapter.Descriptor, svc, request, ct, "instagram-selected-slide").ConfigureAwait(false);
+
         int packVersion = _rulePacks.Current.Version;
         DiscoveryOptions options = request.Options;
         // A proof or duration-constrained lookup must run with its own request options.
         string? cacheKey = _cache is not null && request.Browser is null
-            && options.ExpectedPlaybackDuration is null && !options.CollectPlaybackSamples
-            ? $"{packVersion}|{request.Url.AbsoluteUri}|{options.CollectionIntent}|{options.PageToken}|{options.IncludeSubtitles}|{options.MaxCollectionItems}|{options.ResolveEmbeds}|{options.EmbedDepth}"
+            && options.ExpectedPlaybackDuration is null && !options.CollectPlaybackSamples && !options.FirstVerifiedFormat
+            ? $"{packVersion}|{request.Url.AbsoluteUri}|{options.CollectionIntent}|{options.PageToken}|{options.IncludeSubtitles}|{options.MaxCollectionItems}|{options.ResolveEmbeds}|{options.EmbedDepth}|{options.PreferPlaybackFirst}"
             : null;
         if (cacheKey is not null && _cache!.TryGet(cacheKey, svc.Now, out var hit))
         {
@@ -326,7 +335,7 @@ public sealed class DefaultMediaResolver : IMediaResolver, IDisposable
 
         // Health measures usable discovery, not player identity. Count structural misses only when another route works.
         if (learnRoutes && winner is not null && (winner == matches[0].Id || winner == matches[1].Id)
-            && result.IsSuccess && result.Item?.Representations.Count > 0)
+            && result.IsSuccess && result.Item is { HasMoreUnverifiedFormats: false, Representations.Count: > 0 })
         {
             _routeLearner.Value.RecordRouteOutcome(healthScope, winner, true, now: svc.Now, receiptKey: receiptKey);
             foreach (string missed in structuralMisses.Where(route => route != winner && (route == matches[0].Id || route == matches[1].Id)))

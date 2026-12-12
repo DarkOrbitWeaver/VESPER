@@ -191,7 +191,7 @@ public sealed class YouTubeStrategyTests
     }
 
     [Fact]
-    public async Task PlaylistContinuation_IsFollowedAndDeduplicated()
+    public async Task PlaylistContinuation_IsFollowedAndOccurrencesPreserved()
     {
         const string url = "https://www.youtube.com/playlist?list=PLpaged123";
         string page = "<html><script>ytcfg.set({\"VISITOR_DATA\":\"Cgt2aXNpdG9y\",\"INNERTUBE_CLIENT_VERSION\":\"2.20261101.01.00\"});var ytInitialData = {\"metadata\":{\"playlistMetadataRenderer\":{\"title\":\"Paged\"}},\"contents\":["
@@ -201,7 +201,7 @@ public sealed class YouTubeStrategyTests
         var res = await Resolve(h, url);
         Assert.Equal(DiscoveryStatus.Success, res.Status);
         Assert.True(res.Collection!.IsComplete);
-        Assert.Equal(["AAAAAAAAAAA", "BBBBBBBBBBB", "CCCCCCCCCCC"], res.Collection.Entries.Select(e => e.MediaId));
+        Assert.Equal(["AAAAAAAAAAA", "BBBBBBBBBBB", "CCCCCCCCCCC", "AAAAAAAAAAA"], res.Collection.Entries.Select(e => e.MediaId));
         Assert.Equal("1", h.Requests.Single(r => r.Url.AbsolutePath.EndsWith("/browse", StringComparison.Ordinal)).Headers["X-YouTube-Client-Name"]);
     }
 
@@ -260,9 +260,9 @@ public sealed class YouTubeStrategyTests
         const string firstToken = "TOKEN_PAGE_2_abcdef";
         const string repeatedToken = "TOKEN_PAGE_3_abcdef";
         var h = new FakeHttpHandler()
-            .Add(url, PlaylistPage(["AAAAAAAAAAA"], firstToken))
+            .Add(url, PlaylistPage(["AAAAAAAAAAA"], firstToken).Replace("\"videoId\":", "\"setVideoId\":\"same-occurrence\",\"videoId\":"))
             .Add("https://www.youtube.com/youtubei/v1/browse?prettyPrint=false",
-                ContinuationPage(["AAAAAAAAAAA"], repeatedToken), "application/json");
+                ContinuationPage(["AAAAAAAAAAA"], repeatedToken).Replace("\"videoId\":", "\"setVideoId\":\"same-occurrence\",\"videoId\":"), "application/json");
         var result = await ResolvePlaylist(h, url, maxItems: 3);
 
         Assert.Equal(DiscoveryStatus.Partial, result.Status);

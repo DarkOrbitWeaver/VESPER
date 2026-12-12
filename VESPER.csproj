@@ -26,11 +26,12 @@
 
   <ItemGroup>
     <InternalsVisibleTo Include="Vesper.Windows.Tests" />
+    <InternalsVisibleTo Include="Vesper.StartupProbe" />
   </ItemGroup>
 
   <ItemGroup>
     <None Update="LICENSE" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
-    <Content Include="Assets\VESPER-Illustrated.ico;Assets\Botanical\butterfly.png;Assets\Botanical\empty-hero.png;Assets\Botanical\header.png;Assets\Botanical\sprig.png;Assets\Botanical\hills-left.png;Assets\Botanical\hills.png" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="Assets\VESPER-Illustrated.ico;Assets\Botanical\butterfly.png;Assets\Botanical\empty-hero.png;Assets\Botanical\header.png;Assets\Botanical\sprig.png;Assets\Botanical\hills-left.png;Assets\Botanical\hills.png;Assets\Botanical\grain-baked.png;Assets\Botanical\footer-light-baked.png;Assets\Botanical\footer-dark-baked.png" CopyToOutputDirectory="PreserveNewest" />
     <ProjectReference Include="src\Vesper.MediaPlanning\Vesper.MediaPlanning.csproj" />
     <ProjectReference Include="src\Vesper.Engine\Vesper.Engine.csproj" />
     <PackageReference Include="MonoTorrent" Version="3.0.2" />
@@ -49,5 +50,9 @@
   <ItemGroup>
     <Compile Include="src\Shared\BuildInfo.cs" Link="BuildInfo.cs" />
   </ItemGroup>
+
+  <PropertyGroup Condition="'$(PublishAot)' == 'true'">
+    <DefineConstants>$(DefineConstants);VESPER_NATIVE_AOT</DefineConstants>
+  </PropertyGroup>
 
 </Project>

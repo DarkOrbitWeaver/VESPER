@@ -35,11 +35,22 @@ internal sealed class MergeTransfer(DownloadEngine engine, JobSession session, H
         public void Dispose() => File.Dispose();
     }
 
+    // Own both read proofs through publication and cleanup. Recovery creates
+    // fresh proofs; the uninterrupted path can transfer its existing one.
+    internal sealed record VerifiedSwap(VerifiedOutput Output, VerifiedOutput Tracks) : IDisposable
+    {
+        public void Dispose()
+        {
+            Output.Dispose();
+            Tracks.Dispose();
+        }
+    }
+
     internal static string TracksPath(DownloadJob job) => job.PartialPath + ".tracks";
     internal static string MergingPath(DownloadJob job) => job.PartialPath + ".merging";
 
     /// <summary>Removes merge sidecars. Returns false when a file could not be removed (the caller decides how to report it).</summary>
-    internal static bool DeleteSidecars(DownloadJob job)
+    internal static bool DeleteSidecars(DownloadJob job, VerifiedOutput? verifiedTracks = null)
     {
         string tracks = TracksPath(job);
         try
@@ -47,7 +58,7 @@ internal sealed class MergeTransfer(DownloadEngine engine, JobSession session, H
             if (PathExists(MergingPath(job))) return false;
             if (!PathExists(tracks)) return true;
             if (job.MediaState is null) return false;
-            Cursor? cursor = JsonSerializer.Deserialize<Cursor>(job.MediaState);
+            Cursor? cursor = JsonSerializer.Deserialize(job.MediaState, EngineStateJson.Default.MergeCursor);
             if (cursor is not { Phase: "muxed", TracksLength: > 0, TracksSha256: { Length: 64 } digest }) return false;
             string? identity = cursor.TracksIdentity;
             if (identity is not { Length: 64 } || !identity.All(Uri.IsHexDigit)) return false;
@@ -56,10 +67,21 @@ internal sealed class MergeTransfer(DownloadEngine engine, JobSession session, H
                 FileOptions.SequentialScan, allowDelete: true);
             PathSafety.RequireTemporaryIdentity(handle, cursor.TracksIdentity);
             using var file = new FileStream(handle, FileAccess.Read, 1 << 16);
-            if (file.Length != cursor.TracksLength
-                || !Convert.ToHexString(SHA256.HashData(file)).Equals(digest, StringComparison.OrdinalIgnoreCase))
+            if (file.Length != cursor.TracksLength) return false;
+            if (verifiedTracks is not null && OperatingSystem.IsWindows())
+            {
+                // Both handles must name the same object. The first has denied
+                // writes continuously since hashing, including during the rename.
+                if (verifiedTracks.File.CanWrite || verifiedTracks.Identity != identity
+                    || verifiedTracks.File.Length != cursor.TracksLength
+                    || !verifiedTracks.Digest.Equals(digest, StringComparison.OrdinalIgnoreCase)
+                    || PathSafety.TemporaryFileIdentity(verifiedTracks.File.SafeFileHandle) != identity)
+                    return false;
+            }
+            else if (!Convert.ToHexString(SHA256.HashData(file)).Equals(digest, StringComparison.OrdinalIgnoreCase))
                 return false;
             PathSafety.DeleteOpenTemporaryFile(handle, tracks);
+            verifiedTracks?.Dispose(); // release the delete-pending object now
             return true;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException) { return false; }
@@ -77,7 +99,7 @@ internal sealed class MergeTransfer(DownloadEngine engine, JobSession session, H
         Cursor? cursor = null;
         if (Job.MediaState is not null)
         {
-            try { cursor = JsonSerializer.Deserialize<Cursor>(Job.MediaState, new JsonSerializerOptions { MaxDepth = 8 }); }
+            try { cursor = JsonSerializer.Deserialize(Job.MediaState, EngineStateJson.Read8.MergeCursor); }
             catch (JsonException) { return Stop("The saved merge cursor is invalid."); }
             if (cursor is null || cursor.Version != 1 || cursor.Fingerprint != fingerprint)
                 return Stop("The saved data belongs to a different representation. Restart as a separate copy.");
@@ -96,7 +118,7 @@ internal sealed class MergeTransfer(DownloadEngine engine, JobSession session, H
         long total = plan.TotalBytes;
         if (Job.Extents.End > total) return Stop("Committed bytes extend past the planned tracks.");
         if (Job.TotalBytes != total) engine.UpdateJob(Job, j => j.TotalBytes = total);
-        string state = JsonSerializer.Serialize(new Cursor(1, fingerprint, "download"));
+        string state = JsonSerializer.Serialize(new Cursor(1, fingerprint, "download"), EngineStateJson.Default.MergeCursor);
 
         session.OpenFile();
         session.SetPhase(JobState.Downloading);
@@ -403,7 +425,7 @@ internal sealed class MergeTransfer(DownloadEngine engine, JobSession session, H
                             $"The downloaded codecs ({string.Join(", ", expected.Select(t => t.Codec))}) cannot be stored in {plan.OutputContainer} without conversion. Nothing was published; saved data was kept.");
                     using var output = CreateNewSidecar(mergingPath);
                     mergingIdentity = CaptureSidecarIdentity(output);
-                    string staging = JsonSerializer.Serialize(new Cursor(1, fingerprint, "download", MuxIdentity: mergingIdentity));
+                    string staging = JsonSerializer.Serialize(new Cursor(1, fingerprint, "download", MuxIdentity: mergingIdentity), EngineStateJson.Default.MergeCursor);
                     engine.UpdateJob(Job, job => job.MediaState = staging);
                     MergeResult merged = MediaMerger.Merge(inputs, container, output, ct, plan.Metadata, thumbnail);
                     output.Flush(flushToDisk: true);
@@ -439,7 +461,7 @@ internal sealed class MergeTransfer(DownloadEngine engine, JobSession session, H
                     + string.Join(" ", subtitleWarnings.Distinct(StringComparer.Ordinal));
             var swap = new Cursor(1, fingerprint, "swapping", length, sha, tracksLength, tracksSha,
                 mergingIdentity, tracksIdentity, subtitleNotice);
-            string swapState = JsonSerializer.Serialize(swap);
+            string swapState = JsonSerializer.Serialize(swap, EngineStateJson.Default.MergeCursor);
             try
             {
                 engine.UpdateJob(Job, job => job.MediaState = swapState);
@@ -547,16 +569,16 @@ internal sealed class MergeTransfer(DownloadEngine engine, JobSession session, H
 
     private async Task<RunOutcome> FinishSwapAsync(Cursor cursor, CancellationToken ct, VerifiedOutput? verifiedTracks = null)
     {
-        using VerifiedOutput verified = await FinishSwapAsync(engine, Job, cursor.MuxLength, cursor.MuxSha256, cursor.TracksLength,
+        using VerifiedSwap swap = await FinishSwapAsync(engine, Job, cursor.MuxLength, cursor.MuxSha256, cursor.TracksLength,
             cursor.TracksSha256, cursor.MuxIdentity, cursor.TracksIdentity, ct, verifiedTracks)
             .ConfigureAwait(false);
-        verifiedTracks?.Dispose(); // release the saved-track handle before sidecar cleanup
+        VerifiedOutput verified = swap.Output;
         var next = new ExtentSet();
         next.Add(new ByteRange(0, cursor.MuxLength));
-        DownloadJob committed = engine.CommitCheckpoint(Job, next, JsonSerializer.Serialize(cursor with { Phase = "muxed" }),
+        DownloadJob committed = engine.CommitCheckpoint(Job, next, JsonSerializer.Serialize(cursor with { Phase = "muxed" }, EngineStateJson.Default.MergeCursor),
             totalBytes: cursor.MuxLength, partialIdentity: verified.Identity);
         engine.WriteManifest(committed, verified.File.SafeFileHandle);
-        return await PublishAsync(ct, cursor.SubtitleNotice, verified).ConfigureAwait(false);
+        return await PublishAsync(ct, cursor.SubtitleNotice, verified, swap.Tracks).ConfigureAwait(false);
     }
 
     private async Task<RunOutcome> FinalizeMergedAsync(Cursor cursor, CancellationToken ct)
@@ -568,12 +590,13 @@ internal sealed class MergeTransfer(DownloadEngine engine, JobSession session, H
         return await PublishAsync(ct, cursor.SubtitleNotice, verified).ConfigureAwait(false);
     }
 
-    private async Task<RunOutcome> PublishAsync(CancellationToken ct, string? subtitleNotice, VerifiedOutput verified)
+    private async Task<RunOutcome> PublishAsync(CancellationToken ct, string? subtitleNotice, VerifiedOutput verified,
+        VerifiedOutput? verifiedTracks = null)
     {
         RunOutcome outcome = await engine.FinalizeVerifiedMergeAsync(session, verified, ct).ConfigureAwait(false);
         if (outcome.State == JobState.Completed)
         {
-            string? cleanupNotice = DeleteSidecars(Job) ? null
+            string? cleanupNotice = DeleteSidecars(Job, verifiedTracks) ? null
                 : "A temporary track file could not be removed: " + PathSafety.ForDisplay(TracksPath(Job));
             string message = string.Join(" ", new[] { outcome.Message, subtitleNotice, cleanupNotice }
                 .Where(value => !string.IsNullOrWhiteSpace(value)));
@@ -598,7 +621,7 @@ internal sealed class MergeTransfer(DownloadEngine engine, JobSession session, H
             throw new RunnerStop(Stop("The saved tracks could not be restored safely: " + error));
     }
 
-    internal static async Task<VerifiedOutput> FinishSwapAsync(DownloadEngine engine, DownloadJob job, long muxLength, string? muxSha,
+    internal static async Task<VerifiedSwap> FinishSwapAsync(DownloadEngine engine, DownloadJob job, long muxLength, string? muxSha,
         long tracksLength, string? tracksSha, string? muxIdentity, string? tracksIdentity, CancellationToken ct,
         VerifiedOutput? verifiedTracks = null)
     {
@@ -623,29 +646,27 @@ internal sealed class MergeTransfer(DownloadEngine engine, JobSession session, H
         // On an uninterrupted merge the same read-only, write-denying handle
         // has remained open since hashing the source. A recovered swap has no
         // such proof and must rehash every saved byte as before.
-        bool tracksMatch;
-        if (verifiedTracks is not null && OperatingSystem.IsWindows())
-        {
-            tracksMatch = tracksSha is { Length: 64 } && verifiedTracks.Digest.Equals(tracksSha, StringComparison.OrdinalIgnoreCase)
-                && verifiedTracks.Identity == expectedTracksIdentity
-                && verifiedTracks.File.Length == tracksLength
-                && PathSafety.TemporaryFileIdentity(verifiedTracks.File.SafeFileHandle) == expectedTracksIdentity
-                && PathSafety.PathStillNamesFile(tracksLocation, verifiedTracks.File, tracksSha);
-        }
-        else
-        {
-            using (ProcessingTiming.Measure(job.Id, ProcessingPhase.Hash, tracksLength))
-                tracksMatch = await MatchesAsync(tracksLocation, tracksLength, tracksSha, ct, expectedTracksIdentity).ConfigureAwait(false);
-        }
-        if (!tracksMatch)
-            throw new RunnerStop(Stop("The files from the interrupted merge do not match the saved swap."));
-
-        var outputHandle = PathSafety.OpenTemporaryHandle(hasStage ? stage : partial, FileMode.Open, FileAccess.Read,
-            FileShare.Read | FileShare.Delete, FileOptions.SequentialScan, writeAttributes: !hasStage);
+        VerifiedOutput? tracksProof = verifiedTracks;
         FileStream? output = null;
         try
         {
-            output = new FileStream(outputHandle, FileAccess.Read, 1 << 16);
+            if (tracksProof is null)
+            {
+                using (ProcessingTiming.Measure(job.Id, ProcessingPhase.Hash, tracksLength))
+                    tracksProof = await OpenVerifiedTracksAsync(tracksLocation, tracksLength, tracksSha, ct, expectedTracksIdentity).ConfigureAwait(false);
+            }
+            if (tracksProof is null || tracksProof.File.CanWrite || tracksSha is not { Length: 64 }
+                || !tracksProof.Digest.Equals(tracksSha, StringComparison.OrdinalIgnoreCase)
+                || tracksProof.Identity != expectedTracksIdentity
+                || tracksProof.File.Length != tracksLength
+                || PathSafety.TemporaryFileIdentity(tracksProof.File.SafeFileHandle) != expectedTracksIdentity
+                || !PathSafety.PathStillNamesFile(tracksLocation, tracksProof.File, tracksSha))
+                throw new RunnerStop(Stop("The files from the interrupted merge do not match the saved swap."));
+
+            var outputHandle = PathSafety.OpenTemporaryHandle(hasStage ? stage : partial, FileMode.Open, FileAccess.Read,
+                FileShare.Read | FileShare.Delete, FileOptions.SequentialScan, writeAttributes: !hasStage);
+            try { output = new FileStream(outputHandle, FileAccess.Read, 1 << 16); }
+            catch { outputHandle.Dispose(); throw; }
             string? actualMuxIdentity = PathSafety.TemporaryFileIdentity(output.SafeFileHandle);
             bool movedWithChangedTimestamp = !hasStage && PathSafety.SameFileId(muxIdentity, actualMuxIdentity);
             if (actualMuxIdentity != muxIdentity && !movedWithChangedTimestamp)
@@ -674,14 +695,15 @@ internal sealed class MergeTransfer(DownloadEngine engine, JobSession session, H
                     throw new RunnerStop(Stop("The merged output could not be moved safely: " + moveError));
                 engine.Failpoint("merge.afterOutputMove");
             }
-            if (!PathSafety.PathStillNamesFile(partial, output, muxSha))
-                throw new RunnerStop(Stop("The merged output path changed during the swap."));
-            return new VerifiedOutput(output, actualDigest, PathSafety.TemporaryFileIdentity(output.SafeFileHandle));
+            if (!PathSafety.PathStillNamesFile(partial, output, muxSha)
+                || !PathSafety.PathStillNamesFile(tracks, tracksProof.File, tracksSha))
+                throw new RunnerStop(Stop("The merged output or saved tracks path changed during the swap."));
+            return new VerifiedSwap(new VerifiedOutput(output, actualDigest, PathSafety.TemporaryFileIdentity(output.SafeFileHandle)), tracksProof);
         }
         catch
         {
-            if (output is null) outputHandle.Dispose();
-            else output.Dispose();
+            output?.Dispose();
+            tracksProof?.Dispose();
             throw;
         }
     }
@@ -728,18 +750,23 @@ internal sealed class MergeTransfer(DownloadEngine engine, JobSession session, H
         return Convert.ToHexString(await SHA256.HashDataAsync(output, ct).ConfigureAwait(false));
     }
 
-    internal static async Task<bool> MatchesAsync(string path, long length, string? digest, CancellationToken ct,
-        string? expectedIdentity = null)
+    private static async Task<VerifiedOutput?> OpenVerifiedTracksAsync(string path, long length, string? digest,
+        CancellationToken ct, string expectedIdentity)
     {
-        if (length <= 0 || digest is not { Length: 64 }) return false;
-        using var file = PathSafety.OpenTemporaryStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 16, FileOptions.SequentialScan);
-        if (expectedIdentity is not null)
+        if (length <= 0 || digest is not { Length: 64 }) return null;
+        var file = PathSafety.OpenTemporaryStream(path, FileMode.Open, FileAccess.Read,
+            FileShare.Read | FileShare.Delete, 1 << 16, FileOptions.SequentialScan);
+        bool accepted = false;
+        try
         {
-            try { PathSafety.RequireTemporaryIdentity(file.SafeFileHandle, expectedIdentity); }
-            catch (IOException) { return false; }
+            if (PathSafety.TemporaryFileIdentity(file.SafeFileHandle) != expectedIdentity || file.Length != length)
+                return null;
+            string actual = Convert.ToHexString(await SHA256.HashDataAsync(file, ct).ConfigureAwait(false));
+            if (!actual.Equals(digest, StringComparison.OrdinalIgnoreCase)) return null;
+            accepted = true;
+            return new VerifiedOutput(file, actual, expectedIdentity);
         }
-        return file.Length == length
-            && Convert.ToHexString(await SHA256.HashDataAsync(file, ct).ConfigureAwait(false)).Equals(digest, StringComparison.OrdinalIgnoreCase);
+        finally { if (!accepted) file.Dispose(); }
     }
 
     internal static bool PathExists(string path)

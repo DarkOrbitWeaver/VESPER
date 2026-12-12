@@ -123,7 +123,8 @@ function load(nativeReplies = {}, { download, downloadHistory = [], signInPermis
       sendMessage: async (tabId, message, options) => {
         tabMessages.push({ tabId, message, options });
         if (message.type === 'vesper-probe-current' && currentProbe) return {ok:currentProbe(message,options)};
-        if (message.type === 'vesper-open-picker') return playerPicker ? { ok: true } : { ok: false, code: 'no-player' };
+        if (['vesper-open-picker', 'vesper-open-page-media'].includes(message.type)) return playerPicker ? { ok: true } : { ok: false, code: 'no-player' };
+        if (message.type === 'vesper-smart-select') return { ok: true };
         throw new Error('No receiver');
       }
     },
@@ -399,6 +400,36 @@ test('response proof arriving after download creation triggers capture without a
   } finally { app.stopWorker(); }
 });
 
+test('a late safe-download update does not wait for diagnostic storage before staging', async () => {
+  const file = {...newLargeAttachment(), danger:'uncommon'};
+  const app = load({'browser-capture':started,'browser-transfer':m=>transfer(m.operation==='accept'?'active':'failed')},{download:file});
+  try {
+    await app.evaluate('capturePreferencesReady');
+    await observe(app,file);
+    await app.onCreated(file);
+    assert.deepEqual(app.actions,[]);
+    app.evaluate(`(() => {
+      const original=chrome.storage.session.set.bind(chrome.storage.session);
+      let release;
+      const gate=new Promise(resolve=>release=resolve);
+      globalThis.releaseDecisionWrite=release;
+      chrome.storage.session.set=async values=>{
+        if(Object.hasOwn(values,'vesperCaptureDecisions')) await gate;
+        return original(values);
+      };
+    })()`);
+    file.danger='safe';
+    const pending=app.onChanged({id:file.id,danger:{current:'safe'}});
+    try {
+      await waitFor(()=>app.actions.includes('cancel'),'Diagnostic storage blocked native ownership.');
+      assert.deepEqual(app.actions,['native','pause','native','cancel']);
+    } finally {
+      app.evaluate('releaseDecisionWrite()');
+      await pending;
+    }
+  } finally {app.stopWorker();}
+});
+
 test('actual GET proof can recover a refused HEAD without probing again', async () => {
   const file = {...newLargeAttachment(), url:earlyUrl};
   let probes=0;
@@ -469,6 +500,46 @@ test('a repeated Chrome notification cannot replay a refused late capture', asyn
     assert.equal(file.paused, false);
     assert.equal(app.actions.includes('cancel'), false);
   } finally { app.stopWorker(); }
+});
+
+test('verified candidate completed by Chrome is counted as a terminal miss once', async () => {
+  const file = newLargeAttachment();
+  const app = load({
+    'browser-capture': () => {file.bytesReceived=5*1024*1024;return started;},
+    'browser-transfer': transfer('failed')
+  }, {download:file,diagnosticBuild:'terminal-test'});
+  try {
+    await app.evaluate('capturePreferencesReady');
+    await observe(app,file);
+    await app.onCreated(file);
+    assert.equal(file.state,'in_progress');
+    assert.equal(app.actions.includes('cancel'),false);
+    assert.equal(app.sessionData.vesperCaptureDecisions[0].proofReady,true);
+    file.state='complete';file.bytesReceived=file.totalBytes;
+    await Promise.all([app.onChanged({id:file.id,state:{current:'complete'}}),
+      app.onChanged({id:file.id,state:{current:'complete'}})]);
+    const terminal=app.localData.vesperFailureLog.filter(e=>e.kind==='chrome-miss');
+    assert.equal(terminal.length,1);
+    assert.equal(terminal[0].facts.eligible,true);
+    assert.equal(terminal[0].facts.state,'complete');
+    assert.equal(terminal[0].facts.caseId,app.sessionData.vesperCaptureDecisions[0].caseId);
+  } finally {app.stopWorker();}
+});
+
+test('unknown eligibility Chrome completion remains visible and is not a verified miss', async () => {
+  const file=activeDownload();
+  const app=load({}, {download:file,diagnosticBuild:'terminal-test'});
+  try {
+    await app.onCreated(file);
+    file.state='complete';file.bytesReceived=file.totalBytes;
+    await app.onChanged({id:file.id,state:{current:'complete'}});
+    await app.onChanged({id:file.id,state:{current:'complete'}});
+    const rows=app.localData.vesperFailureLog;
+    assert.equal(rows.filter(e=>e.kind==='chrome-miss').length,0);
+    const results=rows.filter(e=>e.kind==='chrome-result');
+    assert.equal(results.length,1);
+    assert.equal(results[0].facts.policy,'eligibility-unknown');
+  } finally {app.stopWorker();}
 });
 
 test('late capture can retry after Chrome temporarily omits the observed item before staging', async () => {
@@ -634,7 +705,7 @@ test('old automatic Chrome monitoring entries are not restored', async () => {
   } finally { app.stopWorker(); }
 });
 
-test('a Chrome download is a miss at zero bytes and stays Chrome-owned as bytes arrive', async () => {
+test('a Chrome download is provisional at zero bytes and stays Chrome-owned as bytes arrive', async () => {
   const file = { ...activeDownload(), url: 'https://example.com/exports/private-name?token=secret',
     finalUrl: 'https://cdn.example.net/files/signed-path/archive.zip?sig=secret-2' };
   const app = load({}, { download: file });
@@ -642,7 +713,7 @@ test('a Chrome download is a miss at zero bytes and stays Chrome-owned as bytes 
   await observe(app, file);
   await app.onCreated(file);
   let miss = app.sessionData.vesperCaptureDecisions[0];
-  assert.equal(miss.outcome, 'failed');
+  assert.equal(miss.outcome, 'observed');
   assert.equal(miss.received, 0);
   assert.equal(miss.redirected, true);
   assert.equal(miss.response.strongEtag, true);
@@ -653,7 +724,7 @@ test('a Chrome download is a miss at zero bytes and stays Chrome-owned as bytes 
   await app.onChanged({ id: file.id, bytesReceived: { current: 1 } });
   miss = app.sessionData.vesperCaptureDecisions[0];
   assert.equal(miss.received, 1);
-  assert.equal(miss.outcome, 'failed');
+  assert.equal(miss.outcome, 'observed');
   assert.deepEqual(app.actions, []);
   assert.equal(file.paused, false);
 });
@@ -666,7 +737,7 @@ test('Chrome downloads with bytes, POSTs, and completed files are left alone wit
     await observe(app, file, { method });
     await app.onCreated(file);
     const [miss] = app.sessionData.vesperCaptureDecisions;
-    assert.equal(miss.outcome, 'failed');
+    assert.equal(miss.outcome, state === 'complete' ? 'complete' : 'observed');
     assert.equal(miss.received, bytesReceived);
     assert.equal(miss.reason, method === 'POST' ? 'post' : 'chrome-created');
     assert.deepEqual(app.actions, []);
@@ -688,7 +759,7 @@ test('Chrome misses omit private windows, deliberately excluded sites, and pause
 
 test('browser and native diagnostic field allowlists agree',()=>{
   const js=readFileSync(new URL('../../extension/diagnostics.js',import.meta.url),'utf8');
-  const cs=readFileSync(new URL('../../src/Vesper.Engine/Bridge/BridgeProtocol.cs',import.meta.url),'utf8');
+  const cs=readFileSync(new URL('../../src/Vesper.Protocol/BridgeProtocol.cs',import.meta.url),'utf8');
   const client=js.match(/const failureFields = new Set\(\[([\s\S]*?)\]\)/)[1];
   const server=cs.match(/DiagnosticFields =\s*\[([\s\S]*?)\];/)[1];
   assert.deepEqual([...client.matchAll(/'([^']+)'/g)].map(m=>m[1]).sort(),[...server.matchAll(/"([^"]+)"/g)].map(m=>m[1]).sort());
@@ -770,7 +841,8 @@ test('browser failure diagnostics survive a worker restart and export once when 
     const batch = second.sent.filter(message => message.type === 'browser-diagnostics');
     assert.equal(batch.length, 1);
     const [miss, stopped, media] = batch[0].entries;
-    assert.equal(miss.kind, 'chrome-miss');
+    assert.equal(miss.kind, 'handoff');
+    assert.equal(miss.code, 'chrome-observed');
     assert.equal(miss.facts.bytes, 7);
     assert.equal(stopped.facts.chromeError, 'NETWORK_FAILED');
     assert.ok(miss.facts.caseId);
@@ -784,6 +856,35 @@ test('browser failure diagnostics survive a worker restart and export once when 
     assert.doesNotMatch(JSON.stringify(batch), /SECRET|PRIVATE_USER|123456789|private-name|user-name/);
     assert.ok(second.localData.vesperFailureLog.every(entry => entry.exported));
   } finally { second.stopWorker(); }
+});
+
+test('generated-file diagnostics retain MIME and distinguish deliberate fallback from failure', async () => {
+  const file = { ...activeDownload(), url: 'blob:https://example.com/PRIVATE-BLOB',
+    finalUrl: 'blob:https://example.com/PRIVATE-BLOB', filename: 'C:\\Downloads\\PRIVATE-NAME.mjs',
+    referrer: 'https://example.com/export?secret=PRIVATE-TOKEN', mime: 'text/javascript; charset=utf-8' };
+  const app = load({ 'browser-diagnostics': { ok: true } }, {download:file, diagnosticBuild:'generated-test'});
+  try {
+    await app.onCreated(file);
+    const sender = {...earlySender,url:'https://example.com/export?secret=PRIVATE-TOKEN'};
+    const message = {type:'diagnostic-failure',category:'generated-fallback',code:'generated-script-policy',
+      facts:{stage:'generated-copy',reason:'browser-fallback'}};
+    assert.equal((await app.message(message,sender)).ok,true);
+    assert.equal((await app.message({...message,code:'invented'},sender)).ok,false);
+    file.state = 'complete';
+    await app.onChanged({id:file.id,state:{current:'complete'}});
+    await app.evaluate('exportPendingFailures()');
+    const entries = app.localData.vesperFailureLog;
+    const miss = entries.find(e=>e.kind==='handoff'&&e.code==='chrome-observed');
+    assert.equal(miss.facts.reason,'browser-generated');
+    assert.equal(miss.facts.mime,'text/javascript');
+    const handoff = entries.find(e=>e.kind==='handoff'&&e.code!=='chrome-observed');
+    assert.equal(handoff.code,'generated-script-policy');
+    assert.equal(entries.find(e=>e.kind==='chrome-result').facts.mime,'text/javascript');
+    assert.doesNotMatch(JSON.stringify(entries), /PRIVATE-BLOB|PRIVATE-NAME|PRIVATE-TOKEN/);
+    assert.ok(app.actions.every(action=>action==='native'));
+    assert.ok(app.sent.every(message=>!isBrowserSubmission(message)));
+    assert.ok(app.sent.some(message=>message.type==='browser-diagnostics'));
+  } finally {app.stopWorker();}
 });
 
 test('repeated Chrome observations share a miss across worker restart without merging reused IDs', async () => {
@@ -802,7 +903,7 @@ test('repeated Chrome observations share a miss across worker restart without me
     await second.onCreated(item);
     await second.onCreated(reused);
     await second.onCreated(item);
-    const misses = second.localData.vesperFailureLog.filter(event => event.kind === 'chrome-miss');
+    const misses = second.localData.vesperFailureLog.filter(event => event.kind === 'handoff' && event.code === 'chrome-observed');
     assert.equal(misses.length, 2);
     assert.equal(misses[0].facts.browserId, misses[1].facts.browserId);
     assert.notEqual(misses[0].facts.caseId, misses[1].facts.caseId);
@@ -963,17 +1064,36 @@ test('YouTube playlist changes use the live watch URL and omit the previous play
 });
 
 test('native collection picker uses the supplied same-frame URL and rejects another origin', async () => {
-  const app = load({ 'media-picker': { ok: true } });
+  const app = load({ 'media-review-open': { ok: true } });
   const home = 'https://www.youtube.com/';
   const page = home + 'watch?v=abcdefghijk&list=PLexample';
   const sender = { url: home, tab: { id: 5, url: home }, frameId: 0, documentId: 'collection' };
   assert.equal((await app.message({ type: 'native-picker', pageUrl: page, title: 'Playlist' }, sender)).ok, true);
-  assert.equal(app.sent.at(-1).type, 'media-picker');
+  assert.equal(app.sent.at(-1).type, 'media-review-open');
   assert.equal(app.sent.at(-1).url, page);
+  assert.equal(app.sent.at(-1).reviewCollection, undefined);
+  const mix = home + 'watch?v=abcdefghijk&list=RDabcdefghijk';
+  assert.equal((await app.message({ type: 'native-picker', pageUrl: mix, title: 'Mix', reviewCollection: true }, sender)).ok, true);
+  assert.equal(app.sent.at(-1).url, mix);
+  assert.equal(app.sent.at(-1).reviewCollection, true);
   const count = app.sent.length;
   for (const url of ['https://other.example/playlist', 'javascript:alert(1)', 'https://user@www.youtube.com/playlist'])
     assert.equal((await app.message({ type: 'native-picker', pageUrl: url }, sender)).code, 'invalid');
   assert.equal(app.sent.length, count);
+});
+
+test('lost review opening acknowledgement only reconciles the original request', async () => {
+  const page = 'https://www.youtube.com/watch?v=abcdefghijk&list=RDabcdefghijk';
+  const sender = { url: page, tab: { id: 5, url: page }, frameId: 0 };
+  const app = load({'media-review-open':{ok:false,code:'timeout'},'media-review-status':{ok:true,code:'review-opened'}});
+  try {
+    const reply = await app.message({type:'native-picker',pageUrl:page,reviewCollection:true},sender);
+    assert.equal(reply.code,'review-opened');
+    assert.deepEqual(app.sent.map(m=>m.type),['media-review-open','media-review-status']);
+    assert.equal(app.sent[0].id,app.sent[1].id);
+    assert.equal(app.sent[1].url,undefined);
+    assert.equal(app.sent.some(isBrowserSubmission),false);
+  } finally {app.stopWorker();}
 });
 
 test('format cache does not reuse collection metadata for another playlist containing the same video', async () => {
@@ -1158,6 +1278,56 @@ test('an exact current ranged player is verified before the specialist and falls
     } finally { app.stopWorker(); }
   }
 });
+test('shared observed discovery cancels only when its last subscriber leaves', async () => {
+  let finish;
+  const app = load({
+    'media-source-options': () => new Promise(resolve => { finish = resolve; }),
+    'media-discovery-cancel': () => { finish?.({ok:false,code:'cancelled'}); return {ok:true}; }
+  });
+  try {
+    const start = name => app.evaluate(`globalThis.${name} = new AbortController();
+      verifyObservedSource({url:'https://cdn.example.test/video.mp4',kind:'direct'},{
+      auth:{},pageUrl:'https://example.test/video',title:'Fixture',tab:42,
+      verificationScope:'42|doc|player',signal:${name}.signal})`);
+    const first = start('firstSubscriber'), second = start('secondSubscriber');
+    for(let i=0;!finish&&i<20;i++) await new Promise(resolve=>setImmediate(resolve));
+    assert.ok(finish);
+    assert.equal(app.sent.filter(m=>m.type==='media-source-options').length,1);
+    app.evaluate('firstSubscriber.abort()');
+    assert.equal((await first).code,'cancelled');
+    assert.equal(app.sent.filter(m=>m.type==='media-discovery-cancel').length,0);
+    app.evaluate('secondSubscriber.abort()');
+    assert.equal((await second).code,'cancelled');
+    for(let i=0;!app.sent.some(m=>m.type==='media-discovery-cancel')&&i<20;i++) await new Promise(resolve=>setImmediate(resolve));
+    const controls = app.sent.filter(m=>m.type==='media-discovery-cancel');
+    assert.equal(controls.length,1);
+    assert.equal(controls[0].operationId,app.sent.find(m=>m.type==='media-source-options').id);
+    assert.equal(app.evaluate('observedFlights.size'),0);
+    assert.equal(app.evaluate('mediaPrefetchCache.size'),0);
+  } finally {app.stopWorker();}
+});
+
+test('winning page lookup cancels its losing observed-source hedge', async () => {
+  let finishPage, finishSource;
+  const app=load({
+    'media-options':()=>new Promise(resolve=>{finishPage=resolve;}),
+    'media-source-options':()=>new Promise(resolve=>{finishSource=resolve;}),
+    'media-discovery-cancel':()=>{finishSource?.({ok:false,code:'cancelled'});return {ok:true};}
+  });
+  try {
+    const result=singleVideoPlayer(app,'https://www.dailymotion.com/video/x123abc')(4);
+    for(let i=0;!finishSource&&i<40;i++) await new Promise(resolve=>setTimeout(resolve,25));
+    assert.ok(finishPage);
+    assert.ok(finishSource,'the bounded hedge started');
+    finishPage({ok:true,data:{choices:[{index:0,label:'720p'}]}});
+    assert.equal((await result).reply.ok,true);
+    for(let i=0;!app.sent.some(m=>m.type==='media-discovery-cancel')&&i<20;i++) await new Promise(resolve=>setImmediate(resolve));
+    const controls=app.sent.filter(m=>m.type==='media-discovery-cancel');
+    assert.equal(controls.length,1);
+    assert.equal(controls[0].operationId,app.sent.find(m=>m.type==='media-source-options').id);
+  } finally {app.stopWorker();}
+});
+
 
 test('a slow social page verdict is read before any CDN lookup', async () => {
   for (const code of ['no-media', 'protected']) {
@@ -1251,6 +1421,31 @@ test('TikTok and reels show resolved formats before offering recently observed s
     assert.equal(app.sent[0].url, page);
     assert.equal(app.sent[0].candidates.length, 0);
   }
+});
+
+test('explicit TikTok first-format request does not cache or replace full comparison', async () => {
+  const page = 'https://www.tiktok.com/@fixture/video/7234567890123456789';
+  const sender = { url: page, tab: { id: 21 }, frameId: 0, documentId: 'video-document' };
+  const app = load({'media-options':message=>({ok:true,data:{
+    provider:'tiktok',mediaId:'7234567890123456789',
+    choices:[{index:0,label:message.firstVerifiedFormat?'1280p · H264':'Best quality'}],
+    ...(message.firstVerifiedFormat?{hasMoreUnverifiedFormats:true}:{})
+  }})});
+  try {
+    const input={type:'media-options',pageUrl:page,playerPageUrl:page,playerUrl:'blob:player',
+      generation:4,playerKey:'player-1',playerPlaying:true,mediaChangedAt:Date.now(),multiplePlayers:false};
+    const first=await app.message({...input,firstVerifiedFormat:true},sender);
+    assert.equal(first.data.hasMoreUnverifiedFormats,true);
+    assert.equal(app.sent.filter(m=>m.type==='media-options').length,1);
+    const full=await app.message({...input,refresh:true},sender);
+    assert.equal(full.data.choices[0].label,'Best quality');
+    assert.equal(full.data.hasMoreUnverifiedFormats,undefined);
+    assert.equal(app.sent.filter(m=>m.type==='media-options').length,2);
+    assert.equal(app.sent.filter(m=>m.type==='media-options')[1].firstVerifiedFormat,undefined);
+    const repeated=await app.message({...input,firstVerifiedFormat:true},sender);
+    assert.equal(repeated.data.hasMoreUnverifiedFormats,true);
+    assert.equal(app.sent.filter(m=>m.type==='media-options').length,3);
+  } finally {app.stopWorker();}
 });
 
 test('social feed playback and prefetch never initiate format probes', async () => {
@@ -3161,7 +3356,7 @@ test('carousel slides and TikTok embed players keep the exact item identity', ()
   const app = load();
   const identity = url => app.evaluate(`VesperPlayerSource.identity(${JSON.stringify(url)})`);
   assert.notEqual(identity('https://www.instagram.com/p/clip/?img_index=2'), identity('https://www.instagram.com/p/clip/'));
-  assert.equal(identity('https://www.instagram.com/p/clip/?img_index=1'), identity('https://www.instagram.com/p/clip/'));
+  assert.notEqual(identity('https://www.instagram.com/p/clip/?img_index=1'), identity('https://www.instagram.com/p/clip/'));
   for (const id of ['7704503448573578527', '7688010685061664021'])
     assert.equal(identity(`https://www.tiktok.com/player/v1/${id}`), identity(`https://www.tiktok.com/@fixture/video/${id}`));
   app.stopWorker();
@@ -3326,6 +3521,66 @@ test('Continue in VESPER follows a non-resumable transfer without acting on the 
   assert.equal(download.state, 'in_progress');
 });
 
+test('manual reservation prevents late capture while connecting and after durable enrollment', async () => {
+  const file = newLargeAttachment();
+  const app = load({'browser-managed': {ok:true}, 'browser-capture':started,
+    'browser-transfer':m=>transfer(m.operation==='accept'?'active':'failed')}, {download:file,activity:true});
+  try {
+    await app.evaluate('capturePreferencesReady');
+    await app.onCreated(file);
+    const action = {type:'continue-managed',id:file.id,startTime:file.startTime};
+    const manual = app.message(action);
+    await observe(app,file);
+    assert.equal((await manual).ok,true);
+    await app.onChanged({id:file.id,filename:{current:file.filename}});
+    assert.equal(app.sent.filter(isBrowserSubmission).length,0);
+    assert.equal(app.sent.filter(m=>m.type==='browser-managed'&&m.operation==='connect').length,1);
+    assert.equal(file.state,'in_progress');
+    assert.equal(file.paused,false);
+    assert.ok(app.localData.vesperExplicitManagedDownloads.some(e=>e.id===file.id));
+  } finally {app.stopWorker();}
+});
+
+test('native reservation refuses competing manual management', async () => {
+  const file = newLargeAttachment();
+  let release;
+  const gate = new Promise(resolve => { release = resolve; });
+  const app=load({'browser-capture':async()=>{await gate;return started;},'browser-transfer':m=>transfer(m.operation==='accept'?'active':'failed'),
+    'browser-managed':{ok:true}}, {download:file,activity:true});
+  try {
+    await app.evaluate('capturePreferencesReady');
+    await observe(app,file);
+    const pending=app.onCreated(file);
+    try {
+      await waitFor(()=>app.sent.some(isBrowserSubmission),'Missing staged request');
+      assert.equal((await app.message({type:'continue-managed',id:file.id,startTime:file.startTime})).ok,false);
+    } finally {release();await pending;}
+    assert.equal(app.sent.filter(m=>m.type==='browser-managed'&&m.operation==='connect').length,0);
+    assert.equal(file.error,'USER_CANCELED');
+  } finally {app.stopWorker();}
+});
+
+test('uncertain manual connect retains consent and prevents native replay after worker restart', async () => {
+  const file=newLargeAttachment();
+  const first=load({'browser-managed':{ok:false,code:'timeout'}},{download:file,activity:true});
+  try {
+    await first.evaluate('capturePreferencesReady');
+    const result=await first.message({type:'continue-managed',id:file.id,startTime:file.startTime});
+    assert.equal(result.ok,false);
+    assert.equal(first.localData.vesperExplicitManagedDownloads.length,1);
+  } finally {first.stopWorker();}
+  const second=load({'browser-capture':started,'browser-transfer':m=>transfer(m.operation==='accept'?'active':'failed')},
+    {download:file,activity:true,localData:first.localData});
+  try {
+    await second.evaluate('capturePreferencesReady');
+    await observe(second,file);
+    await second.onCreated(file);
+    assert.equal(second.sent.filter(isBrowserSubmission).length,0);
+    assert.equal(file.state,'in_progress');
+    assert.equal(file.paused,false);
+  } finally {second.stopWorker();}
+});
+
 test('an enrolled Chrome file can finish while the extension worker is asleep', async () => {
   const download = { id: 12, url: 'blob:https://example.com/export', filename: 'D:\\Chosen\\export.zip',
     state: 'in_progress', danger: 'safe', startTime: '2026-10-10T08:00:00.000Z', bytesReceived: 25 };
@@ -3377,18 +3632,18 @@ test('unsafe downloads remain exclusively Chrome-owned and are not exposed for m
 const contentScript = { tab: { id: 7, url: 'https://shop.example/item' }, url: 'https://shop.example/item', frameId: 0, documentId: 'doc-1' };
 
 test('the native collection picker rejects a page-supplied cross-origin URL instead of opening the wrong page', async () => {
-  const app = load({ 'media-picker': { ok: true } });
+  const app = load({ 'media-review-open': { ok: true } });
   const result = await app.message({ type: 'native-picker', pageUrl: 'https://attacker.example/playlist' }, contentScript);
 
   assert.equal(result.ok, false);
   assert.equal(result.code, 'invalid');
-  assert.equal(app.sent.some(message => message.type === 'media-picker'), false);
+  assert.equal(app.sent.some(message => message.type === 'media-review-open'), false);
 });
 
 test('a content script cannot use the commands reserved for VESPER pages', async () => {
   const file = activeDownload();
   const app = load({ 'browser-submit': started, 'browser-transfer': transfer('active'), hello: { ok: true },
-    probe: { ok: true, data: { kind: 'direct' } }, submit: { ok: true }, 'media-picker': { ok: true } },
+    probe: { ok: true, data: { kind: 'direct' } }, submit: { ok: true }, 'media-review-open': { ok: true } },
     { download: file, signInPermission: true, prefs: { useSignIn: true } });
   await observe(app, file);
   const privileged = [
@@ -3512,6 +3767,37 @@ test('video format prefetch defaults on and skips paused or unbound pages', asyn
   });
   assert.equal(result.data.prefetchSkipped, true);
   assert.equal(unsupported.sent.length, 0);
+});
+
+test('prefetched native session is promoted only for a scoped explicit picker', async () => {
+  const token = 'aa'.repeat(16);
+  const reply = {...mediaOptionsReply,data:{...mediaOptionsReply.data,mediaSession:token,speculativeMedia:true}};
+  const app = load({'media-options':reply,'media-session-promote':{ok:true}});
+  try {
+    const input=videoOptionsMessage(videoPage,{playerKey:'player-1'});
+    assert.equal((await app.message({...input,prefetch:true},videoSender)).ok,true);
+    assert.deepEqual(app.sent.map(m=>m.type),['media-options']);
+    assert.equal(app.sent[0].speculativeMedia,true);
+    const click=await app.message(input,videoSender);
+    assert.equal(click.ok,true);
+    assert.deepEqual(app.sent.map(m=>m.type),['media-options','media-session-promote']);
+    assert.equal(app.sent[1].mediaSession,token);
+    assert.equal(app.sent[1].formatChoice,undefined);
+    assert.equal((await app.message(input,videoSender)).ok,true);
+    assert.equal(app.sent.length,2);
+  } finally {app.stopWorker();}
+});
+
+test('evicted prefetch is discarded rather than displayed as usable', async () => {
+  const reply = {...mediaOptionsReply,data:{...mediaOptionsReply.data,mediaSession:'bb'.repeat(16),speculativeMedia:true}};
+  const app=load({'media-options':reply,'media-session-promote':{ok:false,code:'expired-selection'}});
+  try {
+    const input=videoOptionsMessage(videoPage,{playerKey:'player-1'});
+    await app.message({...input,prefetch:true},videoSender);
+    assert.equal((await app.message(input,videoSender)).code,'expired-selection');
+    assert.equal((await app.message(input,videoSender)).code,'expired-selection');
+    assert.equal(app.sent.filter(m=>m.type==='media-options').length,2);
+  } finally {app.stopWorker();}
 });
 
 test('picker joins an in-flight anonymous prefetch of the exact same player', async () => {
@@ -3824,12 +4110,12 @@ test('legacy modes migrate once and keep other preferences and a later resume', 
 test('the download action opens Find media for the clicked YouTube Mix card', async () => {
   const page = 'https://www.youtube.com/watch?v=abcdefghijk&list=RDabcdefghijk';
   const tab = { id: 9, url: 'https://www.youtube.com/' };
-  const app = load({ 'media-picker': { ok: true } });
+  const app = load({ 'media-review-open': { ok: true } });
   for (const media of [
     {}, { mediaType: 'video', srcUrl: 'blob:https://www.youtube.com/preview' }, { mediaType: 'video' }
   ]) {
     await app.onContextClicked({ menuItemId: 'vesper-download', linkUrl: page, pageUrl: tab.url, ...media }, tab);
-    assert.equal(app.sent.at(-1).type, 'media-picker');
+    assert.equal(app.sent.at(-1).type, 'media-review-open');
     assert.equal(app.sent.at(-1).url, page);
   }
   assert.equal(app.sent.length, 3);
@@ -3838,10 +4124,10 @@ test('the download action opens Find media for the clicked YouTube Mix card', as
 test('the clicked TikTok card takes precedence over its temporary preview file', async () => {
   const page = 'https://www.tiktok.com/@owner/video/12345';
   const tab = { id: 9, url: 'https://www.tiktok.com/' };
-  const app = load({ 'media-picker': { ok: true } });
+  const app = load({ 'media-review-open': { ok: true } });
   await app.onContextClicked({ menuItemId: 'vesper-download', mediaType: 'video', linkUrl: page,
     srcUrl: 'https://cdn.example/preview.mp4', pageUrl: tab.url }, tab);
-  assert.equal(app.sent[0].type, 'media-picker');
+  assert.equal(app.sent[0].type, 'media-review-open');
   assert.equal(app.sent[0].url, page);
 });
 
@@ -3856,11 +4142,11 @@ test('an unavailable generated file explains the failure in the clicked frame', 
 });
 
 test('right-clicking a blob video opens the media picker for the page instead of failing silently', async () => {
-  const app = load({ 'media-picker': { ok: true } });
+  const app = load({ 'media-review-open': { ok: true } });
   const tab = { id: 9, url: 'https://video.example/watch?v=abc' };
   await app.onContextClicked({ menuItemId: 'vesper-download', mediaType: 'video', srcUrl: 'blob:https://video.example/6f1c-uuid', pageUrl: tab.url }, tab);
   assert.equal(app.sent.length, 1);
-  assert.equal(app.sent[0].type, 'media-picker');
+  assert.equal(app.sent[0].type, 'media-review-open');
   assert.equal(app.sent[0].url, tab.url);
   assert.equal([...app.badges].at(-1).text, '✓');
 });
@@ -3887,7 +4173,7 @@ test('download action queues context submissions and verified early captures', a
 
 test('right-clicking a blob video in a frame uses that frame for discovery and sign-in', async () => {
   const frameUrl = 'https://player.example/embed';
-  const app = load({ 'media-picker': { ok: true } }, {
+  const app = load({ 'media-review-open': { ok: true } }, {
     prefs: { useSignIn: true }, signInPermission: true,
     localData: { signInHosts: ['player.example'] },
     cookies: [{ name: 'session', value: 'authorized', sameSite: 'lax', path: '/' }]
@@ -3897,7 +4183,7 @@ test('right-clicking a blob video in a frame uses that frame for discovery and s
     srcUrl: 'blob:https://player.example/video', pageUrl: tab.url, frameUrl, frameId: 2 }, tab);
 
   assert.equal(app.sent.length, 1);
-  assert.equal(app.sent[0].type, 'media-picker');
+  assert.equal(app.sent[0].type, 'media-review-open');
   assert.equal(app.sent[0].url, frameUrl);
   assert.equal(app.sent[0].authorized, true);
   assert.equal(app.sent[0].mediaAuth.cookie, 'session=authorized');
@@ -3922,12 +4208,25 @@ test('Smart Select and Download use separate Chrome right-click contexts', async
   await app.install();
   const registered = app.contextMenuItems.map(menu => [menu.id, Array.from(menu.contexts).join(',')]);
   assert.deepEqual(registered, [
-    ['vesper-smart', 'page'], ['vesper-download', 'link,video,audio'], ['vesper-transfers', 'action']
+    ['vesper-smart', 'page'], ['vesper-page-media', 'page'], ['vesper-download', 'link,video,audio'], ['vesper-transfers', 'action']
   ]);
 });
 
+test('custom-player page menu opens the frame picker or offers explicit selection', async () => {
+  for (const playerPicker of [true, false]) {
+    const app = load({}, { playerPicker });
+    try {
+      await app.onContextClicked({ menuItemId: 'vesper-page-media', frameId: 7 }, { id: 11, url: 'https://player.example/watch' });
+      assert.deepEqual(app.tabMessages.map(x => x.message.type), playerPicker
+        ? ['vesper-open-page-media'] : ['vesper-open-page-media', 'vesper-smart-select']);
+      assert.ok(app.tabMessages.every(x => x.options.frameId === 7));
+      assert.equal(app.sent.length, 0, 'page menu never submits an unselected source');
+    } finally { app.stopWorker(); }
+  }
+});
+
 test('right-clicking a blob video on a page that cannot be inspected says so', async () => {
-  const app = load({ 'media-picker': { ok: true } });
+  const app = load({ 'media-review-open': { ok: true } });
   await app.onContextClicked({ menuItemId: 'vesper-download', mediaType: 'video', srcUrl: 'blob:file:///tmp/x', pageUrl: 'file:///tmp/page.html' },
     { id: 9, url: 'file:///tmp/page.html' });
   assert.equal(app.sent.length, 0);
@@ -3935,7 +4234,6 @@ test('right-clicking a blob video on a page that cannot be inspected says so', a
 });
 
 // ---------------------------------------------------------------- ownership (issue 4)
-
 test('a download that finishes in Chrome before any handoff is left entirely alone', async () => {
   const file = { ...activeDownload(), state: 'complete' };
   const app = load({ 'browser-submit': started }, { download: file });
@@ -4071,6 +4369,37 @@ test('lost media acceptance is reconciled by receipt without replaying the enque
 });
 
 
+test('long media intent keys satisfy the native protocol and recover the same durable receipt', async () => {
+  const token = 'e'.repeat(32);
+  const accepted = new Set();
+  const app = load({
+    'media-select': request => {
+      assert.match(request.id, /^[a-zA-Z0-9_-]{8,64}$/);
+      accepted.add(request.id);
+      return {ok:false,code:'timeout'};
+    },
+    'media-selection-status': request => ({ok:accepted.has(request.id),results:[{status:'already-submitted'}]})
+  });
+  try {
+    const base = {type:'media-select',mediaSession:token,formatChoice:63,mode:'download'};
+    const clip = {start:12345678.123,end:12345679.456};
+    const intent = {audioTrack:'en.original',subtitles:['en','es'],includeAutoSubtitles:true,embedSubtitles:true,range:clip};
+    for (const value of [base,{...base,...intent},{...base,...intent,subtitles:['es','en']},
+      {...base,...intent,range:{...clip,end:clip.end+1}},{...base,...intent,mode:'queue'}]) {
+      const result = await app.message(value);
+      assert.equal(result.ok,true);
+      assert.equal(result.recoveredReceipt,true);
+    }
+    const ids = app.sent.filter(r=>r.type==='media-select').map(r=>r.id);
+    const receipts = app.sent.filter(r=>r.type==='media-selection-status').map(r=>r.id);
+    assert.deepEqual(ids,receipts);
+    assert.equal(ids[0],token+'-63-download');
+    assert.equal(ids[1],ids[2]);
+    assert.notEqual(ids[1],ids[3]);
+    assert.notEqual(ids[1],ids[4]);
+  } finally {app.stopWorker();}
+});
+
 test('Smart Select from a content script cannot bypass native review or choose a destination', async () => {
   const app = load({ 'batch-review': { ok: true, results: [] } });
   const reply = await app.message({ type: 'smart-submit', mode: 'download', destination: 'C:\\Windows',
@@ -4102,7 +4431,7 @@ test('media track intents get safe distinct idempotency keys', async () => {
   assert.equal(requests[0].embedSubtitles, false);
   assert.equal(requests[3].embedSubtitles, true);
   assert.match(requests[0].id, /^[a-z0-9-]+$/i);
-  assert.ok(requests[0].id.length <= 120);
+  for (const request of requests) assert.match(request.id, /^[a-zA-Z0-9_-]{8,64}$/);
 });
 
 test('CHIPS lookup uses the browser-stamped frame partition without serializing cookie reads', async () => {
@@ -4372,7 +4701,7 @@ test('Chrome misses omit response hints shared by different documents', async ()
     await app.onCreated(file);
     assert.equal(app.sent.filter(isBrowserSubmission).length,0);
     assert.equal(file.paused,false);
-    assert.equal(outcomeOf(app), 'failed');
+    assert.equal(outcomeOf(app), 'observed');
     assert.equal(decisions(app)[0].response, undefined);
   } finally {app.stopWorker();}
 });
@@ -4711,12 +5040,27 @@ test('torrent bridge preserves encoded magnet and remote torrent URLs', async ()
     assert.equal((await app.message({type:'torrent-add',url:magnet},earlySender)).ok,true);
     assert.equal((await app.message({type:'torrent-add',url:'https://example.com/files/fixture.torrent'},earlySender)).ok,true);
     assert.equal((await app.message({type:'torrent-add',url:'file:///C:/private.torrent'},earlySender)).ok,false);
+    assert.equal((await app.message({type:'torrent-add',url:'https://example.com/export?id=fixture',explicitMetadata:true},earlySender)).ok,true);
+    assert.equal((await app.message({type:'torrent-add',url:'https://example.com/export?id=fixture'},earlySender)).ok,false);
+    assert.equal((await app.message({type:'torrent-add',url:'https://example.com/export?unknown=one-time',explicitMetadata:true},earlySender)).ok,false);
     const sent=app.sent.filter(message=>message.type==='torrent-add');
-    assert.equal(sent.length,2);
+    assert.equal(sent.length,3);
     assert.equal(sent[0].url,magnet);
   } finally { app.stopWorker(); }
 });
 
+test('explicit download context menu routes magnet and torrent metadata to the torrent bridge', async () => {
+  const app = load({'torrent-add':{ok:true}});
+  try {
+    const magnet='magnet:?xt=urn:btih:0123456789012345678901234567890123456789&dn=Fixture';
+    const torrent='https://example.com/files/fixture.torrent';
+    for (const linkUrl of [magnet,torrent])
+      await app.onContextClicked({menuItemId:'vesper-download',linkUrl,pageUrl:earlySender.url},earlySender.tab);
+    assert.deepEqual(app.sent.filter(m=>m.type==='torrent-add').map(m=>m.url),[magnet,torrent]);
+    await app.onContextClicked({menuItemId:'vesper-download',linkUrl:magnet,pageUrl:earlySender.url},{...earlySender.tab,incognito:true});
+    assert.equal(app.sent.filter(m=>m.type==='torrent-add').length,2);
+  } finally { app.stopWorker(); }
+});
 test('an uncertain early acceptance retains only a receipt and reconciles after worker restart', async () => {
   const app = load({ 'browser-capture': started, 'browser-transfer': {ok:false, code:'timeout'} },
     { earlyFetch: async () => earlyHeaders() });
@@ -5005,7 +5349,7 @@ test('successful startup timing is local, bounded and contains no source identif
     assert.equal(last.facts.clickToAcceptMs, reply.timing.clickToAcceptMs);
     assert.deepEqual(Object.keys(last).sort(), ['build', 'facts', 'kind', 'utc']);
     assert.ok(!JSON.stringify(last).includes('example.com'));
-    const acceptance = app.localData.vesperFailureLog.find(e => e.code === 'native-accepted');
+    const acceptance = app.localData.vesperFailureLog.find(e => e.code === 'early-intercepted');
     assert.ok(acceptance?.facts.caseId);
     assert.equal(acceptance.facts.state, 'accepted');
     assert.notEqual(acceptance.facts.caseId, acceptance.facts.attempt);
@@ -5106,7 +5450,12 @@ test('explicit download labels admit arbitrary routes with verified attachment r
       const click=app.evaluate('VesperEarlyDownload.clickCandidate');
       const anchor={tagName:'A',href:url,textContent:'Download file',hasAttribute:()=>false,getAttribute:()=>null};
       const event={isTrusted:true,defaultPrevented:false,cancelable:true,button:0,composedPath:()=>[anchor]};
-      assert.equal(click(event,earlySender.url).explicitIntent,true);
+      for (const label of ['Download file','Download now','Download installer','Download setup','Download EXE','Download MSI','Download APK','Download CSV','Download ISO','Download DMG','Download 7z','Download RAR']) {
+        assert.equal(click({...event,composedPath:()=>[{...anchor,textContent:label}]},earlySender.url)?.explicitIntent,true,label);
+      }
+      for (const label of ['Download instructions','Download page','Download manager settings','Learn more','Do not download','Download now to read more']) {
+        assert.equal(click({...event,composedPath:()=>[{...anchor,textContent:label}]},earlySender.url),null,label);
+      }
       assert.equal(click({...event,composedPath:()=>[{...anchor,textContent:'Learn more'}]},earlySender.url),null);
       const reply=await app.message({type:'early-download',url,explicitIntent:true},earlySender);
       assert.equal(reply.ok,expected);
@@ -6294,4 +6643,170 @@ test('sample-only Meta verification groups same-asset ranges without authenticat
     assert.equal(result.data.sourceChoices[0].payloadSampleMatch,true);
     assert.equal(result.data.sourceChoices[0].requiresConfirmation,true);
   } finally {app.stopWorker();}
+});
+
+test('picker detach cancels orphaned page discovery without disrupting a shared subscriber', async () => {
+  let finishPage;
+  const app = load({
+    'media-options': () => new Promise(resolve => { finishPage = resolve; }),
+    'media-discovery-cancel': () => { finishPage?.({ ok: false, code: 'cancelled' }); return { ok: true }; }
+  });
+  try {
+    const base = videoOptionsMessage(videoPage, { playerKey: 'player-1', generation: 3 });
+    const prefetch = app.message({ ...base, prefetch: true }, videoSender);
+    await waitFor(() => !!finishPage);
+    const picker = app.message({ ...base, attempt: '11111111-1111-4111-8111-111111111111' }, videoSender);
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(app.sent.filter(m => m.type === 'media-options').length, 1);
+
+    const detached = await app.message({
+      type: 'media-discovery-detach', attempt: '11111111-1111-4111-8111-111111111111',
+      playerKey: 'player-1', generation: 3
+    }, videoSender);
+    assert.equal(detached.ok, true);
+    assert.equal(detached.detached, 1);
+    assert.equal((await picker).code, 'cancelled');
+    assert.equal(app.sent.filter(m => m.type === 'media-discovery-cancel').length, 0);
+
+    const detachedPrefetch = await app.message({ type: 'media-discovery-detach', prefetchOnly: true }, videoSender);
+    assert.equal(detachedPrefetch.detached, 1);
+    assert.equal((await prefetch).code, 'cancelled');
+    await waitFor(() => app.sent.some(m => m.type === 'media-discovery-cancel'));
+    const cancels = app.sent.filter(m => m.type === 'media-discovery-cancel');
+    assert.equal(cancels.length, 1);
+    assert.equal(cancels[0].operationId, app.sent.find(m => m.type === 'media-options').id);
+  } finally { app.stopWorker(); }
+});
+
+test('hedged observed-source probes carry speculativeMedia and recover explicitly if page fails under session pressure', async () => {
+  let finishPage;
+  const app = load({
+    'media-options': () => new Promise(resolve => { finishPage = resolve; }),
+    'media-source-options': req => req.speculativeMedia
+      ? { ok: false, code: 'session-pressure', message: 'All format sessions are in use.' }
+      : { ok: true, data: { mediaSession: 'cc'.repeat(16), choices: [{ index: 0, label: '720p' }] } }
+  });
+  try {
+    const result = singleVideoPlayer(app, 'https://www.dailymotion.com/video/x123abc')(4);
+    await waitFor(() => app.sent.some(m => m.type === 'media-source-options'));
+    assert.equal(app.sent.find(m => m.type === 'media-source-options').speculativeMedia, true);
+    finishPage({ ok: false, code: 'no-media', message: 'No formats on page.' });
+    const resolved = await result;
+    assert.equal(resolved.reply.ok, true, JSON.stringify(resolved.reply));
+    const probes = app.sent.filter(m => m.type === 'media-source-options');
+    assert.equal(probes.length, 2);
+    assert.equal(probes[0].speculativeMedia, true);
+    assert.equal(probes[1].speculativeMedia, undefined);
+  } finally { app.stopWorker(); }
+});
+test('right-clicking HTTP audio or video tries frame picker first before falling back to direct submit', async () => {
+  const pickerApp = load({}, { playerPicker: true });
+  try {
+    const tab = { id: 12, url: 'https://video.example/watch' };
+    await pickerApp.onContextClicked({
+      menuItemId: 'vesper-download', mediaType: 'video',
+      srcUrl: 'https://cdn.example/stream.mp4', pageUrl: tab.url, frameUrl: tab.url, frameId: 0
+    }, tab);
+    assert.equal(pickerApp.tabMessages[0].message.type, 'vesper-open-picker');
+    assert.equal(pickerApp.sent.length, 0);
+  } finally { pickerApp.stopWorker(); }
+});
+
+test('playback-copy-gate enforces pause, private mode, and never-capture host policy', async () => {
+  const page = 'https://video.example/watch';
+  const sender = { tab: { id: 31, url: page }, url: page, frameId: 0, documentId: 'copy-gate-doc' };
+  const app = load({ hello: { ok: true, data: { siteRules: { neverCaptureHosts: ['blocked.example'] } } } });
+  try {
+    const allowed = await app.message({ type: 'playback-copy-gate', pageUrl: page, playerPageUrl: page }, sender);
+    assert.equal(allowed.ok, true);
+
+    const incognito = await app.message({ type: 'playback-copy-gate', pageUrl: page, playerPageUrl: page },
+      { ...sender, tab: { ...sender.tab, incognito: true } });
+    assert.equal(incognito.ok, false);
+    assert.equal(incognito.code, 'blocked');
+
+    const blockedPage = 'https://blocked.example/watch';
+    const blocked = await app.message({ type: 'playback-copy-gate', pageUrl: blockedPage, playerPageUrl: blockedPage },
+      { ...sender, tab: { id: 32, url: blockedPage }, url: blockedPage });
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.code, 'blocked');
+
+    await app.evaluate('chrome.storage.local.set({ vesperPaused: true })');
+    const paused = await app.message({ type: 'playback-copy-gate', pageUrl: page, playerPageUrl: page }, sender);
+    assert.equal(paused.ok, false);
+    assert.equal(paused.code, 'paused');
+  } finally { app.stopWorker(); }
+});
+test('generated-policy-pending diagnostic is accepted when emitted after preferences settle', async () => {
+  const page = 'https://app.example/export';
+  const sender = { tab: { id: 44, url: page }, url: page, frameId: 0, documentId: 'gen-exit-doc' };
+  const app = load({ 'browser-diagnostics': { ok: true } }, { diagnosticBuild: 'generated-test' });
+  try {
+    const res = await app.message({
+      type: 'diagnostic-failure', category: 'generated-fallback', code: 'generated-policy-pending',
+      facts: { stage: 'generated-copy', reason: 'preferences-pending', mime: 'image/png', bytes: 1024 }
+    }, sender);
+    assert.equal(res.ok, true);
+    assert.equal(res.data.kind, 'handoff');
+    assert.equal(res.data.code, 'generated-policy-pending');
+    assert.equal(res.data.facts.reason, 'preferences-pending');
+    assert.equal(res.data.facts.mime, 'image/png');
+  } finally { app.stopWorker(); }
+});
+
+test('late-capture capacity wake drains a queued third download when an active slot finishes', async () => {
+  const startTime = new Date().toISOString(); const d1 = { ...activeDownload(), startTime, id: 71, url: 'https://cdn.example/one.zip', finalUrl: 'https://cdn.example/one.zip' };
+  const d2 = { ...activeDownload(), startTime, id: 72, url: 'https://cdn.example/two.zip', finalUrl: 'https://cdn.example/two.zip' };
+  const d3 = { ...activeDownload(), startTime, id: 73, url: 'https://cdn.example/three.zip', finalUrl: 'https://cdn.example/three.zip' };
+  let finishFirst;
+  const app = load({
+    'browser-capture': req => {
+      if (req.items[0].url === d1.url) return new Promise(resolve => { finishFirst = resolve; });
+      if (req.items[0].url === d2.url) return new Promise(() => {});
+      return started(req);
+    },
+    'browser-transfer': transfer('active')
+  }, { downloadHistory: [d1, d2, d3] });
+  try {
+    for (const d of [d1, d2, d3]) await observe(app, d, { requestId: 'req-' + d.id });
+    const p1 = app.onCreated(d1);
+    const p2 = app.onCreated(d2);
+    await waitFor(() => app.sent.filter(m => m.type === 'browser-capture').length === 2);
+    await app.onCreated(d3);
+    await waitFor(() => !!finishFirst);
+    assert.equal(app.sent.filter(m => m.type === 'browser-capture').length, 2);
+    assert.equal(app.evaluate('lateWakeQueue.size'), 1);
+
+    finishFirst({ ok: true, results: [{ status: 'staged', transferReady: false, transferReason: 'slow' }] });
+    await waitFor(() => app.sent.some(m => m.type === 'browser-capture' && m.items[0].url === d3.url));
+    assert.equal(app.evaluate('lateWakeQueue.size'), 0);
+    await p1;
+  } finally { app.stopWorker(); }
+});
+
+test('crash before pause commit preserves concurrent user pause without resuming Chrome', async () => {
+  for (const pauseAttempted of [false, true]) {
+    const file = { ...activeDownload(), id: 88, paused: true, bytesReceived: 1024 };
+    const app = load({ 'browser-transfer': transfer('failed') }, { diagnosticBuild: 'pause-test',
+      download: file,
+      localData: {
+        browserDownloads: {
+          [file.id]: {
+            startTime: file.startTime, transferId: 'late-pause-prov', stage: 'late-parking',
+            resumeChrome: false, ...(pauseAttempted ? { pauseAttempted: true } : {})
+          }
+        }
+      }
+    });
+    try {
+      await app.recover();
+      assert.deepEqual(app.actions, ['native']);
+      assert.equal(file.paused, true);
+      assert.equal(Object.keys(app.localData.browserDownloads || {}).length, 0);
+      if (pauseAttempted) {
+        const log = app.localData.vesperFailureLog || [];
+        assert.ok(log.some(entry => entry.kind === 'handoff' && entry.code === 'late-pause-uncertain'));
+      }
+    } finally { app.stopWorker(); }
+  }
 });

@@ -47,6 +47,21 @@ function nativeRequest(message, timeoutMs = 330000) {
 
 const envelope = (type, extra = {}) => ({ v: PROTOCOL, id: crypto.randomUUID(), type, ...extra });
 
+const discoveryCancelled = () => ({ok:false,code:'cancelled',message:'Media discovery was cancelled.'});
+async function cancellableDiscoveryRequest(request, timeout, signal) {
+  if (signal?.aborted) return discoveryCancelled();
+  let cancellation;
+  const cancel = () => {
+    cancellation ??= nativeRequest(envelope('media-discovery-cancel', {operationId:request.id}), 5000).catch(() => null);
+  };
+  signal?.addEventListener('abort', cancel, {once:true});
+  try {
+    const reply = await nativeRequest(request, timeout);
+    if (!signal?.aborted) return reply;
+    await cancellation;
+    return discoveryCancelled();
+  } finally { signal?.removeEventListener('abort', cancel); }
+}
 async function useBrowserSignIn() {
   const { useSignIn } = await chrome.storage.sync.get({ useSignIn: true });
   return useSignIn === true;
@@ -652,6 +667,21 @@ async function bindFormatSession(reply, message, sender, evidence = formatReplyE
   // Keep the binding long enough to resolve a lost acknowledgement after the
   // desktop session expires. The desktop still decides whether it can submit.
   if (old?.evidence && JSON.stringify(old.evidence) !== JSON.stringify(evidence)) return expiredFormats();
+  if (reply.data.speculativeMedia === true && !old) {
+    // Promotion is a status-only request: it cannot submit or activate VESPER.
+    const promoted = await nativeRequest(envelope('media-session-promote', {mediaSession:token}), 5000);
+    if (!promoted?.ok) {
+      for (const [key, entry] of mediaPrefetchCache)
+        if (entry.reply?.data?.mediaSession === token) mediaPrefetchCache.delete(key);
+      for (const [key, entry] of recentPageLookups)
+        if (entry.reply?.data?.mediaSession === token) recentPageLookups.delete(key);
+      return expiredFormats();
+    }
+    const concurrent = formatSessions.get(token);
+    if (concurrent && (concurrent.scope !== scope || JSON.stringify(concurrent.evidence) !== JSON.stringify(evidence)))
+      return expiredFormats();
+    if (!await matchesFormatEvidence(evidence, message, sender)) return expiredFormats();
+  }
   formatSessions.set(token, { scope, tab: sender.tab.id, expires: Date.now() + 600_000, ...(evidence ? { evidence } : {}) });
   await persistFormatSessions();
   return reply;
@@ -765,6 +795,39 @@ const MEDIA_PREFETCH_LIMIT = 12;
 const prefetchGovernor = VesperPlanner.createPrefetchGovernor();
 const parentGovernor = VesperPlanner.createPrefetchGovernor();
 const formatLookups = new Map();
+const recentPageLookups = new Map();
+const observedFlights = new Map();
+const activeDiscoverySubscribers = new Set();
+
+function joinDiscoveryFlight(map, key, start, { signal, onSuccess, onTimeout } = {}) {
+  let flight = map.get(key);
+  if (!flight) {
+    flight = { controller: new AbortController(), subscribers: 0, finished: false };
+    const current = flight;
+    map.set(key, current);
+    current.work = (async () => await start(current.controller.signal))().then(reply => {
+      if (map.get(key) === current && !current.controller.signal.aborted) onSuccess?.(reply);
+      return reply;
+    }).finally(() => {
+      current.finished = true;
+      if (map.get(key) === current) map.delete(key);
+    });
+  }
+  flight.subscribers++;
+  let detach;
+  const detached = new Promise(resolve => {
+    detach = () => resolve(discoveryCancelled());
+    if (signal?.aborted) detach();
+    else signal?.addEventListener('abort', detach, { once: true });
+  });
+  return Promise.race([flight.work, detached, ...(onTimeout ? [onTimeout()] : [])]).finally(() => {
+    signal?.removeEventListener('abort', detach);
+    if (--flight.subscribers === 0 && !flight.finished) {
+      if (map.get(key) === flight) map.delete(key);
+      flight.controller.abort();
+    }
+  });
+}
 // Short-lived browser-observed redirect chains. Never replay an intermediate URL.
 const mediaRedirectRequests = new Map(), mediaRedirectBindings = new Map();
 let sourceExpiryScheduled = false;
@@ -785,10 +848,25 @@ function clearMediaPrefetch(tabId) {
   parentGovernor.forgetTab(tabId);
   for (const [key, entry] of mediaPrefetchCache)
     if (entry.tab === tabId) mediaPrefetchCache.delete(key);
-  for (const key of mediaLookups.keys())
-    if (key.startsWith(String(tabId) + '|')) mediaLookups.delete(key);
-  for (const key of formatLookups.keys())
-    if (key.startsWith(String(tabId) + '|')) formatLookups.delete(key);
+  for (const [key, entry] of recentPageLookups)
+    if (entry.tab === tabId) recentPageLookups.delete(key);
+  for (const sub of activeDiscoverySubscribers)
+    if (sub.tab === tabId) sub.controller.abort();
+  for (const [key, flight] of mediaLookups)
+    if (key.startsWith(String(tabId) + '|')) {
+      mediaLookups.delete(key);
+      flight.controller?.abort();
+    }
+  for (const [key, flight] of formatLookups)
+    if (key.startsWith(String(tabId) + '|')) {
+      formatLookups.delete(key);
+      flight.controller?.abort();
+    }
+  for (const [key, flight] of observedFlights)
+    if (key.startsWith(String(tabId) + '|')) {
+      observedFlights.delete(key);
+      flight.controller.abort();
+    }
 }
 
 function cachedMediaOptions(key) {
@@ -987,12 +1065,13 @@ function groupObservedAssets(sources, identity, independentMeta = false) {
   return result.map(source => source.group?.length === 1 ? source.group[0] : source);
 }
 
-function exactSourceRequest(source, auth, pageUrl, title, playbackFingerprints, expectedPlaybackDuration, playbackPayloadFingerprints) {
+function exactSourceRequest(source, auth, pageUrl, title, playbackFingerprints, expectedPlaybackDuration, playbackPayloadFingerprints, speculative = false) {
   const group = source.group || [source];
   const rangedItem = item => isRangedMediaCandidate(item) && !isWholeDirectSource(item);
   const ranged = group.length === 1 && rangedItem(group[0]);
   return envelope(ranged ? 'media-range-options' : group.length > 1 ? 'media-group-options' : 'media-source-options', {
     ...auth, url: pageUrl, pageTitle: title,
+    ...(speculative ? { speculativeMedia: true } : {}),
     ...(playbackFingerprints?.length ? { playbackFingerprints } : {}),
     ...(playbackPayloadFingerprints?.length && group.every(item=>item.kind==='direct') ? { playbackPayloadFingerprints } : {}),
     ...((ranged || group.length > 1) && Number.isFinite(expectedPlaybackDuration)
@@ -1004,16 +1083,17 @@ function exactSourceRequest(source, auth, pageUrl, title, playbackFingerprints, 
 }
 
 async function verifyObservedSource(source, { auth, pageUrl, title, playbackFingerprints, tab, verificationScope,
-  deadline = Date.now() + VERIFY_DEADLINE_MS, trace, expectedPlaybackDuration, playbackPayloadFingerprints }) {
+  deadline = Date.now() + VERIFY_DEADLINE_MS, trace, expectedPlaybackDuration, playbackPayloadFingerprints, signal, speculative = false }) {
   const timedOut = () => ({ ok: false, code: 'timeout', message: 'VESPER ran out of time checking this source.' });
+  if (signal?.aborted) return discoveryCancelled();
   if (Date.now() >= deadline) return timedOut();
-  const request = exactSourceRequest(source, auth, pageUrl, title, playbackFingerprints, expectedPlaybackDuration, playbackPayloadFingerprints);
-  const verify = async () => {
+  const request = exactSourceRequest(source, auth, pageUrl, title, playbackFingerprints, expectedPlaybackDuration, playbackPayloadFingerprints, speculative);
+  const verify = async (flightSignal) => {
     trace?.('candidate-verification-started', { sourceKind:source.kind, bytes:source.bytes, groups:source.group?.length || 0,
       signedIn:auth.authorized === true }, source.url);
     const remaining = deadline - Date.now();
     const reply = remaining > 0
-      ? explainMediaProtocol(await nativeRequest({ ...request, discoveryBudgetMs: Math.min(42_000, remaining) }, remaining))
+      ? explainMediaProtocol(await cancellableDiscoveryRequest({ ...request, discoveryBudgetMs: Math.min(42_000, remaining) }, remaining, flightSignal))
       : timedOut();
     if (trace) {
       const facts = VesperMediaEvidence.mediaFacts(reply);
@@ -1023,28 +1103,23 @@ async function verifyObservedSource(source, { auth, pageUrl, title, playbackFing
     }
     return reply;
   };
-  if (!verificationScope) return verify();
+  if (!verificationScope) return verify(signal);
   const observed = (source.group || [source]).map(item => [item.validator, item.bytes, item.conflictingValidator]);
   const key = `${verificationScope}|verified-source|${JSON.stringify([request.type, request.candidates, request.playbackFingerprints, request.playbackPayloadFingerprints, request.expectedPlaybackDuration, observed, title])}`;
   const cached = cachedMediaOptions(key);
   if (cached) { trace?.('candidate-cache-hit', { sourceKind:source.kind }, source.url); return cached; }
-  const inFlight = formatLookups.get(key);
-  if (inFlight) {
-    trace?.('candidate-shared-lookup', { sourceKind:source.kind }, source.url);
-    let timer;
-    try {
-      return await Promise.race([inFlight,
-        new Promise(resolve => { timer = setTimeout(() => resolve(timedOut()), Math.max(0, deadline - Date.now())); })]);
-    } finally { clearTimeout(timer); }
-  }
+  if (observedFlights.has(key)) trace?.('candidate-shared-lookup', { sourceKind:source.kind }, source.url);
   const generation = captureGeneration;
-  const work = verify();
-  formatLookups.set(key, work);
+  let timer;
   try {
-    const reply = await work;
-    if (formatLookups.get(key) === work && captureAllowed(generation)) rememberMediaOptions(key, tab, reply);
-    return reply;
-  } finally { if (formatLookups.get(key) === work) formatLookups.delete(key); }
+    return await joinDiscoveryFlight(observedFlights, key, verify, {
+      signal,
+      onSuccess: reply => { if (captureAllowed(generation)) rememberMediaOptions(key, tab, reply); },
+      onTimeout: () => new Promise(resolve => { timer = setTimeout(() => resolve(timedOut()), Math.max(0, deadline - Date.now())); })
+    });
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 async function verifyObservedSerial(sources, options, budget) {
@@ -1310,7 +1385,7 @@ async function pruneObservedSources() {
 
 function rememberMediaOptions(key, tab, reply) {
   // Source choices are single-use. A new picker request needs fresh tokens.
-  if (!reply?.ok || !reply.data?.choices?.length || reply.data.browserChoice || reply.data.sourceChoices) return;
+  if (!reply?.ok || !reply.data?.choices?.length || reply.data.browserChoice || reply.data.sourceChoices || reply.data.hasMoreUnverifiedFormats) return;
   const now = Date.now();
   const deadline = Date.parse(reply.data.formatsExpireAt || '');
   const expires = Math.min(now + MEDIA_PREFETCH_TTL, Number.isFinite(deadline) ? deadline - 5000 : now + 30_000);
@@ -2155,17 +2230,19 @@ function reservedParentCandidates(message,sender,state,ranked,now) {
     && !ranked.some(item=>(item.group||[item]).some(member=>member.url===parent.url))) ? parents : [];
 }
 
-async function recoverReservedParent(parents,checked,message,sender,page,player,trace,deadline) {
+async function recoverReservedParent(parents,checked,message,sender,page,player,trace,deadline,signal) {
+  if (signal?.aborted) return discoveryCancelled();
   if (!parents.length || Date.now() >= deadline
       || checked.some(({reply})=>SOCIAL_LOOKUP_STOPS.has(reply?.code) || reply?.code==='expired-selection'
         || !reply?.ok && !VesperPlanner.discoveryCanContinue(reply))) return null;
   const latest = await tabState(sender.tab.id);
   const current = recentParents(latest.sources,sender.documentId,sender.frameId??0,message.mediaChangedAt,Date.now());
   if (await parentSetDigest(current) !== await parentSetDigest(parents)) return null;
-  return recoverObservedParent(message,sender,page,player,latest,trace,deadline);
+  return recoverObservedParent(message,sender,page,player,latest,trace,deadline,signal);
 }
 
-async function recoverObservedParent(message,sender,page,player,state,trace,deadline=Date.now()+VERIFY_DEADLINE_MS) {
+async function recoverObservedParent(message,sender,page,player,state,trace,deadline=Date.now()+VERIFY_DEADLINE_MS,signal) {
+  if (signal?.aborted) return discoveryCancelled();
   if(message.workerMediaSource===true
       || VesperPlayerSource.http(message.playerUrl) || !player.kind || !diagnosticCaseId(message.attempt)
       || Date.now()>=deadline) return null;
@@ -2191,7 +2268,7 @@ async function recoverObservedParent(message,sender,page,player,state,trace,dead
   let checked,stop;
   try{
     checked=await verifyObservedSerial(parents,{auth:{},pageUrl:page.href,title:message.title,tab,
-      deadline,trace,stillCurrent,playbackFingerprints:witnesses,
+      deadline,trace,stillCurrent,playbackFingerprints:witnesses,signal,
       verificationScope:message.refresh!==true?await formatScope(message,sender):null},2);
     stop=checked.find(row=>SOCIAL_LOOKUP_STOPS.has(row.reply?.code)||row.reply?.code==='expired-selection')?.reply;
   }finally{parentGovernor.settle({ticket:admission.ticket,code:stop?.code??(checked?.every(row=>row.reply?.ok)?'ok':undefined),
@@ -2276,7 +2353,8 @@ function attachedObjectEvidence(message) {
       || playbackWitnesses(message.playerPayloadFingerprints,16).length >= 2);
 }
 
-async function independentObjectOptions(message, sender, page, player, missedPost = null, requireExact = false, requireSamples = false) {
+async function independentObjectOptions(message, sender, page, player, missedPost = null, requireExact = false, requireSamples = false, signal = undefined) {
+  if (signal?.aborted) return discoveryCancelled();
   const trace = developmentDiagnosticsEnabled() && !sender.tab?.incognito && message.prefetch !== true
     ? (code, facts, resource) => developmentStep(message, sender, page, 'independent-object', code, facts, resource) : null;
   const direct = (message.serviceWorkerPlayback === true || requireExact)
@@ -2377,7 +2455,7 @@ async function independentObjectOptions(message, sender, page, player, missedPos
         postEvidence:await evidenceDigest(evidenceSignature(candidate)),postChangedAt});
     }
   }
-  if(!candidates.length) return requireExact ? null : recoverObservedParent(message,sender,page,player,state,trace);
+  if(!candidates.length) return requireExact ? null : recoverObservedParent(message,sender,page,player,state,trace,undefined,signal);
   if (redirect) {
     const digest=await evidenceDigest(redirect.target);
     for (let i=0;i<candidates.length;i++)
@@ -2434,7 +2512,7 @@ async function independentObjectOptions(message, sender, page, player, missedPos
   };
   const checked=await verifyObservedSerial(options,{auth,pageUrl:page.href,title:message.title,tab,
     deadline, trace, allowIndependentAlternatives:true,playbackFingerprints:fingerprints,
-    playbackPayloadFingerprints:payloadFingerprints,stopWhen:fullySampled,
+    playbackPayloadFingerprints:payloadFingerprints,stopWhen:fullySampled,signal,
     expectedPlaybackDuration:player.durationSeconds,
     verificationScope: !auth.authorized && message.refresh !== true ? await formatScope(message,sender) : null},budget);
   const usable=distinctVerifiedDeliveries(checked.filter(result=>independentMediaMatch(player,result.reply)
@@ -2450,7 +2528,7 @@ async function independentObjectOptions(message, sender, page, player, missedPos
     || (source.group||[source]).every(item=>exact.has(item.url) && !partial.has(item.url))
     || source.sliceEvidence?.length && source.sliceEvidence.every(item=>exact.has(item.url)));
   if (!corroborated) {
-    const recovered = await recoverReservedParent(parents,checked,message,sender,page,player,trace,deadline);
+    const recovered = await recoverReservedParent(parents,checked,message,sender,page,player,trace,deadline,signal);
     if(recovered && (recovered.ok || !usable.length
         || SOCIAL_LOOKUP_STOPS.has(recovered.code) || recovered.code==='expired-selection'))return recovered;
   }
@@ -2475,7 +2553,8 @@ async function independentObjectOptions(message, sender, page, player, missedPos
     missedPost:!auth.authorized && (direct || (result.source.group || [result.source]).every(item=>exact.has(item.url))) ? missedPost : null})),context)}};
 }
 
-async function playerOptions(message, sender) {
+async function playerOptions(message, sender, signal) {
+  if (signal?.aborted) return discoveryCancelled();
   const page = mediaPage(message, sender);
   if (!page) return { ok: false, code: 'invalid', message: 'This page cannot be inspected.' };
   const identity = VesperPlayerSource.identity(page.href);
@@ -2489,10 +2568,10 @@ async function playerOptions(message, sender) {
     && (!binding || /^https?:/.test(identity));
   let candidateCount = 0, postBound = false;
   let independentAttempted = false;
-  async function independentFallback(requireSamples = false) {
+  async function independentFallback(requireSamples = false, fallbackSignal = signal) {
     if (independentAttempted) return null;
     independentAttempted = true;
-    return independentObjectOptions(message,sender,page,player,null,false,requireSamples);
+    return independentObjectOptions(message,sender,page,player,null,false,requireSamples,fallbackSignal);
   }
   let pageOutcome = null, observedOutcomes = [];
   const player = binding ? VesperMediaEvidence.playerFacts(message.playerFacts) : {};
@@ -2558,10 +2637,10 @@ async function playerOptions(message, sender) {
     }, {
       'adapter-lookup': async () => {
       const auth = await mediaAuthorization(page.href, sender, {userGesture:true});
-      const reply = explainMediaProtocol(await nativeRequest(envelope('media-options', {
+      const reply = explainMediaProtocol(await cancellableDiscoveryRequest(envelope('media-options', {
         ...auth, url:page.href, pageTitle:message.title,
         ...(!sender.tab?.incognito ? acquisitionCorrelation(message) : {})
-      }), 60000));
+      }), 60000, signal));
       const postMatches = reply?.data?.provider === match[1]
         ? (match[1] === 'instagram' ? reply.data.verifiedPostId : reply.data.mediaId) === match[2]
         : reply?.data?.provider === 'generic' && reply.data.verifiedPostId === match[2];
@@ -2634,10 +2713,22 @@ async function playerOptions(message, sender) {
     ? playbackWitnesses(message.playerPartialFingerprints).filter(digest => playbackFingerprints.includes(digest)) : [];
   const playbackPayloadFingerprints = binding && !source && message.generation > 0 && sender.documentId
     ? playbackWitnesses(message.playerPayloadFingerprints,16) : [];
-  const lookupKey = [playerScope, playbackFingerprints.join(','), partialFingerprints.join(','), JSON.stringify(playerPaths), playbackPayloadFingerprints.join(',')].join('|');
+  // A partial format comparison is strictly an explicit, anonymous, post-bound
+  // request. Never share it with a full/quick lookup or a proof-constrained route.
+  const firstVerifiedFormat = message.firstVerifiedFormat === true && !prefetch && !message.refresh
+    && !auth.authorized && !sender.tab?.incognito && binding && !!sender.documentId
+    && Number.isInteger(message.generation) && message.generation > 0
+    && message.multiplePlayers !== true && message.workerMediaSource !== true
+    && !playbackFingerprints.length && !playbackPayloadFingerprints.length
+    && /^tiktok:\d{10,24}$/.test(identity || '');
+  const lookupKey = [playerScope, playbackFingerprints.join(','), partialFingerprints.join(','), JSON.stringify(playerPaths), playbackPayloadFingerprints.join(','), firstVerifiedFormat ? 'first-format' : 'full-formats'].join('|');
   const verificationScope = !auth.authorized && !message.refresh && binding && sender.documentId
     && Number.isInteger(message.generation) && message.generation > 0 ? playerScope : null;
-  if (message.refresh === true && message.prefetch !== true) mediaPrefetchCache.delete(lookupKey);
+  if (message.refresh === true && message.prefetch !== true) {
+    mediaPrefetchCache.delete(lookupKey);
+    for (const key of recentPageLookups.keys())
+      if (key.startsWith(lookupKey + '|')) recentPageLookups.delete(key);
+  }
   const cached = !auth.authorized && cachedMediaOptions(lookupKey);
   if (cached) {
     const guard = formatReplyEvidence.get(cached);
@@ -2651,10 +2742,12 @@ async function playerOptions(message, sender) {
   // Page lookups and exact-source checks can share work. The picker must still
   // run its own selection path because prefetch can return only a status.
   const pendingKey = [lookupKey, prefetch ? 'prefetch' : 'picker', auth.authorized ? 'signed' : ''].join('|');
-  if (mediaLookups.has(pendingKey)) {
-    trace?.('format-shared-lookup', {});
-    return forCurrentPlayer(await mediaLookups.get(pendingKey));
-  }
+  if (mediaLookups.has(pendingKey)) trace?.('format-shared-lookup', {});
+  const runPlayerOptions = (flightSignal) => {
+  const trafficCancellation = new AbortController();
+  const onFlightAbort = () => trafficCancellation.abort();
+  if (flightSignal?.aborted) trafficCancellation.abort();
+  else flightSignal?.addEventListener('abort', onFlightAbort, { once: true });
   const task = (async () => {
     const state = await tabState(tab);
     const now = Date.now();
@@ -2894,8 +2987,8 @@ async function playerOptions(message, sender) {
       if (prefetch) return { ok: true, data: { prefetchSkipped: true } };
       const exact = usableSource ? candidate(usableSource) : matchedManifest;
       if (exact) {
-        const reply = forCurrentPlayer(await nativeRequest(
-          exactSourceRequest(exact, auth, page.href, title, playbackFingerprints), 20000), exact.url);
+        const reply = forCurrentPlayer(await cancellableDiscoveryRequest(
+          exactSourceRequest(exact, auth, page.href, title, playbackFingerprints, undefined, undefined, prefetch), 20000, flightSignal), exact.url);
         observedOutcomes = [mediaLookupTrace(reply)];
         return browserFallback(await checkedSourceReply(reply, matching?.url === exact.url ? matching : exact, auth));
       }
@@ -2905,14 +2998,16 @@ async function playerOptions(message, sender) {
     // A single-video page can give the resolver a better identity than nearby network traffic.
     const pageInput = { ...auth, url: page.href, pageTitle: title,
       candidates: !youTube || candidates.length ? candidates : undefined,
+      ...(firstVerifiedFormat ? { firstVerifiedFormat: true } : {}),
       ...(playbackFingerprints.length ? { playbackFingerprints } : {}) };
     // Only anonymous, exact-input requests share a flight. Signed-in clicks retain their own authorization.
     const pageKey = lookupKey + '|' + JSON.stringify([pageInput.candidates, pageInput.pageTitle]);
     const pageLookup = async () => {
       // Anonymous shared discovery can belong to multiple explicit cases; do not
       // assign a shared native lookup to whichever waiter happened to start it.
-      const lookup = () => nativeRequest(envelope('media-options', { ...pageInput,
-        ...(!prefetch && !sender.tab?.incognito && (auth.authorized || message.refresh === true) ? acquisitionCorrelation(message) : {}) }), 60000);
+      const lookup = (pageSignal) => cancellableDiscoveryRequest(envelope('media-options', { ...pageInput,
+        ...(prefetch ? { speculativeMedia: true } : {}),
+        ...(!prefetch && !sender.tab?.incognito && (auth.authorized || message.refresh === true) ? acquisitionCorrelation(message) : {}) }), 60000, pageSignal);
       const checkedPage = async result => {
         let reply = forCurrentPlayer(result);
         if (!prefetch && reply?.ok && !VesperPlanner.hasDiscoveryResult(reply))
@@ -2924,14 +3019,27 @@ async function playerOptions(message, sender) {
           ...(matching ? { currentResource: await evidenceDigest(evidenceSignature(matching)) } : {}) });
       };
       if (auth.authorized || message.refresh === true)
-        return checkedPage(await lookup());
+        return checkedPage(await lookup(flightSignal));
       const shareLookup = async () => {
-        const existing = formatLookups.get(pageKey);
-        if (existing) return existing;
-        const work = lookup();
-        formatLookups.set(pageKey, work);
-        try { return await work; }
-        finally { if (formatLookups.get(pageKey) === work) formatLookups.delete(pageKey); }
+        const nowTs = Date.now();
+        for (const [key, entry] of recentPageLookups)
+          if (entry.expires <= nowTs) recentPageLookups.delete(key);
+        if (!formatLookups.has(pageKey)) {
+          const recent = recentPageLookups.get(pageKey);
+          if (recent && recent.expires > nowTs) return recent.reply;
+        }
+        return joinDiscoveryFlight(formatLookups, pageKey, lookup, {
+          signal: flightSignal,
+          onSuccess: reply => {
+            if (reply?.ok && reply.data?.choices?.length && !reply.data.browserChoice
+                && !reply.data.sourceChoices && !reply.data.hasMoreUnverifiedFormats) {
+              recentPageLookups.delete(pageKey);
+              while (recentPageLookups.size >= MEDIA_PREFETCH_LIMIT)
+                recentPageLookups.delete(recentPageLookups.keys().next().value);
+              recentPageLookups.set(pageKey, { tab, reply, expires: Date.now() + 10_000 });
+            }
+          }
+        });
       };
       // Skipped prefetch is a local decision and must never become a shared reply.
       const reply = prefetch ? await prepareMediaFormats(tab, page.hostname, shareLookup) : await shareLookup();
@@ -2968,13 +3076,15 @@ async function playerOptions(message, sender) {
       const disposition = VesperPlanner.lookupDisposition(reply);
       lookupRun?.report({ route: 'adapter-lookup', outcome: disposition.outcome });
       pageHealth = disposition.health;
-      return bothRoutes && pageHealth === 'usable' && experienceCase
+      return bothRoutes && pageHealth === 'usable' && experienceCase && !reply?.data?.hasMoreUnverifiedFormats
         ? VesperExperience.note(page.hostname, lookupStrategy, 'verified', Date.now(), experienceCase,
         lookupStartedAt ? Date.now() - lookupStartedAt : null).catch(() => {}) : undefined;
     };
-    let trafficWork;
-    const startTraffic = () => {
+    let trafficWork, trafficSpeculative = false;
+    const startTraffic = (speculative = false) => {
+      if (trafficWork && trafficSpeculative && !speculative) trafficWork = null;
       if (!trafficWork) {
+        trafficSpeculative = speculative;
         trafficStartedAt = Date.now();
         trafficWork = (async () => {
           const pickerTitle = binding ? message.title : undefined;
@@ -2996,14 +3106,14 @@ async function playerOptions(message, sender) {
           const budget = VERIFY_LIMIT - reserve;
           const options = { auth, pageUrl: page.href, title: pickerTitle, playbackFingerprints: [...fingerprints], tab, verificationScope,
             playbackPayloadFingerprints: binding && !source && playbackPayloadFingerprints.length >= 2 ? playbackPayloadFingerprints : undefined,
-            expectedPlaybackDuration: player.durationSeconds, deadline: Date.now() + VERIFY_DEADLINE_MS, trace };
+            expectedPlaybackDuration: player.durationSeconds, deadline: Date.now() + VERIFY_DEADLINE_MS, trace, signal: trafficCancellation.signal, speculative };
           const checked = [];
           if (serialLookups) {
             // Respect refusals and a single shared verification budget, even
             // when a grouped source falls back to its original observed members.
             checked.push(...await verifyObservedSerial(ranked.slice(0, budget), options, budget));
           } else checked.push(...await verifyObservedSources(ranked.slice(0, budget), options, budget));
-          return { pickerTitle, context, fingerprints, exactResources, ranked, options, checked, parents, reserve };
+          return { pickerTitle, context, fingerprints, exactResources, ranked, options, checked, parents, reserve, speculative };
         })();
         // A quick successful page answer may win before a speculative check finishes.
         // The speculative route only asks for formats; it never dispatches a download.
@@ -3014,7 +3124,7 @@ async function playerOptions(message, sender) {
     if ((possibleSources.length === 0 || singleVideo) && !trafficFirst) {
       // Preserve the page's policy/identity verdict. If it is slow, overlap a
       // bounded exact-source check so a refusal does not cost two serial waits.
-      const hedge = bothRoutes && !serialLookups && !formatLookups.has(pageKey) ? setTimeout(startTraffic, LOOKUP_HEDGE_MS) : null;
+      const hedge = bothRoutes && !serialLookups && !formatLookups.has(pageKey) ? setTimeout(() => startTraffic(true), LOOKUP_HEDGE_MS) : null;
       let reply;
       lookupStartedAt = Date.now();
       try { reply = await pageLookup(); }
@@ -3042,7 +3152,7 @@ async function playerOptions(message, sender) {
         if (!prefetch && exact && Number.isInteger(message.generation) && message.generation > 0
             && !(serialLookups && SOCIAL_LOOKUP_STOPS.has(reply.code) && reply.code !== 'browser-context')
             && ['browser-context', 'sign-in', 'site-refused', 'source-changed', 'no-media', 'unavailable', 'source-unavailable', 'source-expired'].includes(reply.code)) {
-          const checked = forCurrentPlayer(await nativeRequest(exactSourceRequest(exact, auth, page.href, title, playbackFingerprints), 20000), exact.url);
+          const checked = forCurrentPlayer(await cancellableDiscoveryRequest(exactSourceRequest(exact, auth, page.href, title, playbackFingerprints), 20000, flightSignal), exact.url);
           observedOutcomes = [mediaLookupTrace(checked)];
           if (checked.ok && checked.data?.choices?.length) return checkedSourceReply(checked, exact, auth);
           if (['protected','blocked','region-restricted','rate-limited','desktop-version-mismatch'].includes(checked.code)) return checked;
@@ -3057,7 +3167,11 @@ async function playerOptions(message, sender) {
       }
     }
     if (possibleSources.length > 0) {
-      const { pickerTitle, context, fingerprints, exactResources, ranked, options, checked, parents, reserve } = await startTraffic();
+      let traffic = await startTraffic(false);
+      if (traffic.speculative && !flightSignal?.aborted && traffic.checked.length > 0
+          && traffic.checked.every(result => result.reply?.code === 'session-pressure'))
+        traffic = await startTraffic(false);
+      const { pickerTitle, context, fingerprints, exactResources, ranked, options, checked, parents, reserve } = traffic;
       const usableReply = result => result.reply?.ok && result.reply.data?.choices?.length;
       // A global failure is not a reason to ask the user to retry every URL.
       const incompatible = checked.find(result => result.reply?.code === 'desktop-version-mismatch');
@@ -3090,7 +3204,9 @@ async function playerOptions(message, sender) {
       for (const node of association.nodes) {
         if (!node.compatible) mismatchedUrls.add(node.entry.source.url);
         trace?.('source-association', { compatible:node.compatible, direct:!!node.direct, witnessed:!!node.witnessed,
-          selected:association.selected===node.entry, sourceKind:node.entry.source.kind },node.entry.source.url);
+          selected:association.selected===node.entry, sourceKind:node.entry.source.kind,
+          mime:node.entry.source.mime, status:node.entry.reply?.data?.status,
+          reason:node.direct ? 'direct-match' : node.witnessed ? 'witnessed-match' : node.compatible ? 'duration-compatible' : 'candidate-rejected' },node.entry.source.url);
       }
       const ordered = association.nodes.map(node => node.entry);
       const usable = distinctVerifiedDeliveries(association.nodes.filter(node => node.compatible).map(node => node.entry),
@@ -3158,21 +3274,31 @@ async function playerOptions(message, sender) {
   })();
   // Share the fully decorated answer (including browser-body availability), not
   // the raw native reply. Otherwise concurrent opens can render different formats.
-  const result = (async () => {
-    let reply = explainMediaProtocol(await task);
+  return (async () => {
+    let rawReply;
+    try { rawReply = await task; }
+    finally {
+      flightSignal?.removeEventListener('abort', onFlightAbort);
+      trafficCancellation.abort();
+    }
+    if (flightSignal?.aborted) return discoveryCancelled();
+    let reply = explainMediaProtocol(rawReply);
     // Recover a scoped object player through the same independent evidence route,
     // regardless of whether Chrome reports a service worker or a native worker.
     if (!prefetch && binding && !source && !candidateCount && !reply?.ok && VesperPlanner.discoveryCanContinue(reply)
         && !independentAttempted) {
-      const alternative = await independentFallback();
+      const alternative = await independentFallback(false, flightSignal);
       if (alternative) reply = alternative;
     }
+    if (flightSignal?.aborted) return discoveryCancelled();
     // A native resolver failure may also allow a verified browser copy.
     if (!prefetch && (reply.data?.browserChoice || !reply.ok && MEDIA_BODY_REFUSALS.includes(reply.code))) {
       const useSignIn = await useBrowserSignIn();
       const proof = await observedBrowserBodyProof(await tabState(tab), message, sender, useSignIn);
       trace?.('browser-body-checked', { bodyProof:!!proof, conflict:!!proof && mismatchedUrls.has(proof.url),
-        signedIn:useSignIn === true, bytes:proof?.length });
+        signedIn:useSignIn === true, bytes:proof?.length, mime:proof?.mime,
+        finalRoute:proof?.url || page.href,
+        reason:proof ? (mismatchedUrls.has(proof.url) ? 'mismatched-candidate' : 'eligible') : (message.workerMediaSource ? 'worker-ineligible' : source ? 'http-body-ineligible' : 'no-body-proof') });
       if (proof && !mismatchedUrls.has(proof.url) && (proof.credentials !== 'include' || useSignIn)) {
         return { ok: true, code: 'ok', data: { ...reply.data, browserBodyAvailable: true,
           browserBodyProof: proof,
@@ -3186,12 +3312,17 @@ async function playerOptions(message, sender) {
         postLookup: pageOutcome, observedLookups: observedOutcomes
       } } };
     }
-    if (!auth.authorized && mediaLookups.get(pendingKey) === result) rememberMediaOptions(lookupKey, tab, reply);
     return reply;
   })();
-  mediaLookups.set(pendingKey, result);
-  try { return await result; }
-  finally { if (mediaLookups.get(pendingKey) === result) mediaLookups.delete(pendingKey); }
+  };
+  return forCurrentPlayer(await joinDiscoveryFlight(mediaLookups, pendingKey, runPlayerOptions, {
+    signal,
+    onSuccess: reply => {
+      if (!auth.authorized && reply?.ok && !reply.data?.prefetchSkipped) rememberMediaOptions(lookupKey, tab, reply);
+      for (const key of recentPageLookups.keys())
+        if (key.startsWith(lookupKey + '|')) recentPageLookups.delete(key);
+    }
+  }));
 }
 
 async function selectBrowserFile(message, sender) {
@@ -3388,7 +3519,7 @@ async function describe(url, durationSeconds) {
 // Content scripts run inside web pages, and a page that breaks out of its sandbox can forge their messages.
 // They get only what the in-page picker needs. Link submissions and settings stay with extension pages.
 const EXTENSION_PAGES = `chrome-extension://${chrome.runtime.id}/`;
-const CONTENT_COMMANDS = new Set(['early-download', 'torrent-add', 'smart-submit', 'media-element', 'media-options', 'media-select', 'media-source-select', 'browser-media-select', 'native-picker',
+const CONTENT_COMMANDS = new Set(['early-download', 'torrent-add', 'smart-submit', 'media-element', 'media-options', 'media-discovery-detach', 'playback-copy-gate', 'media-select', 'media-source-select', 'browser-media-select', 'native-picker',
   'diagnostic-failure', 'acquisition-outcome',
   'batch-arm', 'batch-status', 'batch-clear', 'batch-disarm', 'batch-journal-read', 'batch-journal-write', 'batch-journal-ack', 'browser-body-status', 'browser-body-media-proof']);
 const PAGE_COMMANDS = new Set([...CONTENT_COMMANDS, 'tab-state', 'hello',
@@ -3461,23 +3592,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return false;
   }
   (async () => {
-    if (message.type === 'torrent-add') {
-      const page = VesperPlayerSource.http(sender.url);
-      const address = typeof message.url === 'string' && message.url.length <= 16384 ? message.url : '';
-      const target = VesperPlayerSource.http(address);
-      let magnet = false;
-      try {
-        const uri = new URL(address);
-        magnet = uri.protocol === 'magnet:' && uri.searchParams.getAll('xt').some(value => /^urn:(?:btih|btmh):/i.test(value));
-      } catch {}
-      if (!page || !sender.tab || sender.tab.incognito || !magnet && !target?.pathname.toLowerCase().endsWith('.torrent'))
-        return {ok:false,code:'invalid'};
-      await siteRulesLoaded;
-      if (!await captureCanBegin() || matchesNeverCaptureHost({url:target?.href || page.href,referrer:page.href}))
-        return {ok:false,code:'site-capture-disabled',fallback:true};
-      const result = await nativeRequest(envelope('torrent-add',{url:address,page:page.href}),10000);
-      return result?.code === 'torrent-unavailable' ? {...result,fallback:true} : result;
-    }
+    if (message.type === 'torrent-add') return requestTorrent(message.url, sender, message.explicitMetadata === true);
     if (message.type === 'early-download') return earlyDirectDownload(message, sender);
     if (message.type === 'acquisition-outcome') return observeBrowserCopyOutcome(message, sender);
     if (message.type === 'diagnostic-failure') {
@@ -3485,7 +3600,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       if (!page || sender.tab?.incognito) return { ok: false };
       await siteRulesLoaded;
       if (matchesNeverCaptureHost({ url: page.href })) return { ok: false };
-      const kind = message.category === 'download' ? 'download-failed' : 'media-failed';
+      const generatedFallback = message.category === 'generated-fallback'
+        && ['generated-busy', 'generated-url', 'generated-size', 'generated-name',
+          'generated-mime', 'generated-script-policy', 'generated-policy-pending'].includes(message.code);
+      if (message.category === 'generated-fallback' && (!generatedFallback || !await captureCanBegin()))
+        return { ok: false };
+      const kind = generatedFallback ? 'handoff' : message.category === 'download' ? 'download-failed' : 'media-failed';
       const target = mediaPage(message, sender);
       const entry = await recordFailure(kind, message.code, target?.href || page.href, message.resource, message.facts);
       return { ok: !!entry, data: entry };
@@ -3548,7 +3668,50 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
       case 'managed-downloads': return { ok: true, files: await listManagedCandidates() };
       case 'continue-managed': return continueManagedDownload(message.id, message.startTime);
-      case 'media-options': return bindFormatSession(await playerOptions(message, sender), message, sender);
+      case 'media-options': {
+        const controller = new AbortController();
+        const subscriber = {
+          tab: sender.tab?.id, frame: sender.frameId ?? 0, documentId: sender.documentId || null,
+          playerKey: typeof message.playerKey === 'string' ? message.playerKey : '',
+          generation: Number.isInteger(message.generation) ? message.generation : 0,
+          prefetch: message.prefetch === true,
+          attempt: typeof message.attempt === 'string' ? message.attempt : '',
+          controller
+        };
+        activeDiscoverySubscribers.add(subscriber);
+        try {
+          return bindFormatSession(await playerOptions(message, sender, controller.signal), message, sender);
+        } finally {
+          activeDiscoverySubscribers.delete(subscriber);
+        }
+      }
+      case 'media-discovery-detach': {
+        const tab = sender.tab?.id, frame = sender.frameId ?? 0, doc = sender.documentId || null;
+        if (!Number.isSafeInteger(tab) || !doc) return { ok: false };
+        let detached = 0;
+        for (const sub of activeDiscoverySubscribers) {
+          if (sub.tab !== tab || sub.frame !== frame || sub.documentId !== doc) continue;
+          if (message.prefetchOnly === true && !sub.prefetch) continue;
+          if (typeof message.attempt === 'string' && message.attempt && sub.attempt !== message.attempt) continue;
+          if (typeof message.playerKey === 'string' && message.playerKey && sub.playerKey !== message.playerKey) continue;
+          if (Number.isInteger(message.generation) && sub.generation !== message.generation) continue;
+          sub.controller.abort();
+          detached++;
+        }
+        return { ok: true, detached };
+      }
+      case 'playback-copy-gate': {
+        if (!sender.tab || sender.tab.incognito)
+          return { ok: false, code: 'blocked', message: 'Browser playback copy is unavailable in private windows.' };
+        const page = mediaPage(message, sender);
+        if (!page) return { ok: false, code: 'invalid', message: 'This page cannot be inspected.' };
+        await siteRulesLoaded;
+        if (!await captureCanBegin())
+          return { ok: false, code: 'paused', message: 'VESPER capture is paused.' };
+        if (!(await refreshNeverCaptureHosts()) || matchesNeverCaptureHost({ url: page.href, referrer: sender.url }))
+          return { ok: false, code: 'blocked', message: 'VESPER could not confirm that this site permits native acquisition.' };
+        return { ok: true };
+      }
       case 'media-source-select': return selectMediaSource(message, sender);
       case 'browser-media-select': return selectBrowserFile(message, sender);
       case 'media-select': {
@@ -3579,7 +3742,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           const digest = await crypto.subtle.digest('SHA-256', bytes);
           intentSuffix = '-' + [...new Uint8Array(digest)].slice(0, 16).map(byte => byte.toString(16).padStart(2, '0')).join('');
         }
-        const id = `${mediaSession}-${formatChoice}-${mode}${suffix}${intentSuffix}`;
+        const selectionKey = `${mediaSession}-${formatChoice}-${mode}${suffix}${intentSuffix}`;
+        // Protocol v2 accepts only 8..64 ASCII id characters. Preserve older
+        // valid receipt keys; compact oversized keys deterministically, including
+        // the complete session, format, mode, range and track/subtitle intent.
+        const id = selectionKey.length <= 64 ? selectionKey
+          : 'msel-' + (await evidenceDigest(selectionKey)).slice(0, 56);
         if (!extensionPage && (!await matchesFormatEvidence(session.evidence, message, sender)
             || formatSessions.get(mediaSession) !== session || session.expires <= Date.now())) {
           // A stale guard cannot authorize a new job. Query only the existing receipt.
@@ -3612,12 +3780,13 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         if (!VesperPlayerSource.http(pageUrl))
           return { ok: false, code: 'invalid', message: 'This page address cannot be inspected.' };
         // Media authorization follows the same approved, page-scoped path as media options.
-        return nativeRequest(envelope('media-picker', {
+        const correlation = !sender.tab?.incognito ? acquisitionCorrelation(message) : {};
+        return openNativeMediaReview({
           ...await mediaAuthorization(pageUrl, sender, { userGesture: !!trustedContentPage }),
-          ...(!sender.tab?.incognito ? acquisitionCorrelation(message) : {}),
           url: pageUrl, pageTitle: message.title || state.title || '',
+          ...(message.reviewCollection === true ? {reviewCollection: true} : {}),
           candidates: []
-        }));
+        }, correlation);
       }
       case 'describe': return describe(message.url, message.duration);
       case 'retry': return retryPending(message.id);
@@ -3654,16 +3823,27 @@ function linkedMediaPage(value) {
   if (/^(youtube|instagram|tiktok):/.test(identity)) return page.href;
   if (!isYouTubePage(page)) return null;
   if (['/playlist', '/watch'].includes(page.pathname)
-      && /^[\w-]{2,128}$/.test(page.searchParams.get('list') || '')) return page.href;
+      && /^[\w-]{2,64}$/.test(page.searchParams.get('list') || '')) return page.href;
   return null;
 }
 
+async function openNativeMediaReview(fields, correlation = {}) {
+  const id = crypto.randomUUID();
+  const reply = await nativeRequest(envelope('media-review-open', { ...fields, ...correlation, id }), 15000);
+  if (!reply?.ok && ['timeout','host-error','review-uncertain','review-pending'].includes(reply?.code)) {
+    const receipt = await nativeRequest(envelope('media-review-status', {id, ...correlation}), 5000);
+    if (receipt?.ok || receipt?.code === 'cancelled') return receipt;
+    return {ok:false,code:'review-uncertain',message:'Check the desktop media review before retrying.'};
+  }
+  return reply;
+}
+
 async function openContextMedia(pageUrl, info, tab) {
-  const reply = pageUrl ? await nativeRequest(envelope('media-picker', {
+  const reply = pageUrl ? await openNativeMediaReview({
     ...await mediaAuthorization(pageUrl, { tab, url: info.frameUrl || info.pageUrl || tab?.url || pageUrl,
       frameId: info.frameId ?? 0 }, { userGesture: true }),
     url: pageUrl, pageTitle: '', candidates: []
-  })) : { ok: false, message: 'This page cannot be inspected.' };
+  }) : { ok: false, message: 'This page cannot be inspected.' };
   await flash(tab?.id, reply, info.frameId);
 }
 
@@ -3681,6 +3861,7 @@ chrome.runtime.onInstalled.addListener(async () => {
   scheduleFailureExport();
   await chrome.contextMenus.removeAll();
   chrome.contextMenus.create({ id: 'vesper-smart', title: 'Smart Select files with VESPER', contexts: ['page'] });
+  chrome.contextMenus.create({ id: 'vesper-page-media', title: 'Find media with VESPER', contexts: ['page'] });
   chrome.contextMenus.create({ id: 'vesper-download', title: 'Download with VESPER', contexts: ['link', 'video', 'audio'] });
   chrome.contextMenus.create({ id: 'vesper-transfers', title: 'VESPER transfers…', contexts: ['action'] });
   await updateBadge();
@@ -3711,6 +3892,14 @@ async function runContextAction(info, tab) {
     await chrome.tabs.create({ url: chrome.runtime.getURL('transfers.html') });
     return;
   }
+  if (info.menuItemId === 'vesper-page-media') {
+    try {
+      const options = { frameId: info.frameId ?? 0 };
+      const opened = await chrome.tabs.sendMessage(tab.id, { type: 'vesper-open-page-media' }, options);
+      if (opened?.ok !== true) await chrome.tabs.sendMessage(tab.id, { type: 'vesper-smart-select' }, options);
+    } catch { await flash(tab?.id, { ok: false, message: 'Media discovery is unavailable on this page.' }, info.frameId); }
+    return;
+  }
   if (info.menuItemId === 'vesper-smart') {
     try { await chrome.tabs.sendMessage(tab.id, { type: 'vesper-smart-select' }, { frameId: info.frameId ?? 0 }); }
     catch { await flash(tab?.id, { ok: false, message: 'Smart Select is unavailable on this page.' }, info.frameId); }
@@ -3719,15 +3908,23 @@ async function runContextAction(info, tab) {
   if (info.menuItemId !== 'vesper-download') return;
   const mediaAction = info.mediaType === 'video' || info.mediaType === 'audio';
   const url = mediaAction ? info.srcUrl : info.linkUrl;
+  if (!mediaAction && torrentAddress(url)) {
+    const page = info.frameUrl || info.pageUrl || tab?.url;
+    const reply = await requestTorrent(url, {url:page,tab});
+    await flash(tab?.id, reply || {ok:false,message:'VESPER could not open this torrent.'}, info.frameId);
+    return;
+  }
   const targetPage = linkedMediaPage(info.linkUrl);
   if (targetPage) {
     await openContextMedia(targetPage, info, tab);
     return;
   }
-  if (mediaAction && (!url || url.startsWith('blob:'))) {
+  if (mediaAction) {
     if (url && await openFramePicker(info, tab, url)) return;
-    await openContextMedia(contextPageUrl(info, tab), info, tab);
-    return;
+    if (!url || url.startsWith('blob:')) {
+      await openContextMedia(contextPageUrl(info, tab), info, tab);
+      return;
+    }
   }
   if (!mediaAction && typeof url === 'string' && url.startsWith('blob:')) {
     if (tab?.incognito || !Number.isSafeInteger(tab?.id)) {
@@ -3787,3 +3984,25 @@ importScripts('browser-downloads.js');
 // The first wake event can precede asynchronous restoration; playback progress renews leases.
 const mediaWatchesReady = restoreMediaWatches().catch(()=>{});
 importScripts('browser-managed.js');
+
+// Shared validation for trusted link clicks and explicit context-menu actions.
+function torrentAddress(address) {
+  if (typeof address !== 'string' || address.length > 16384) return false;
+  try {
+    const uri = new URL(address);
+    return uri.protocol === 'magnet:' && uri.searchParams.getAll('xt').some(value => /^urn:(?:btih|btmh):/i.test(value))
+      || !!VesperPlayerSource.http(address) && uri.pathname.toLowerCase().endsWith('.torrent');
+  } catch { return false; }
+}
+
+async function requestTorrent(address, sender, explicitMetadata = false) {
+  const page = VesperPlayerSource.http(sender.url);
+  const target = VesperPlayerSource.http(address);
+  if (!page || !sender.tab || sender.tab.incognito || (!torrentAddress(address) && !(explicitMetadata && target && address.length <= 16384 && VesperEarlyDownload.probeEligible(address))))
+    return {ok:false,code:'invalid',message:'VESPER needs a valid torrent link.'};
+  await siteRulesLoaded;
+  if (!await captureCanBegin() || matchesNeverCaptureHost({url:target?.href || page.href,referrer:page.href}))
+    return {ok:false,code:'site-capture-disabled',fallback:true,message:'Torrent capture is disabled on this site.'};
+  const result = await nativeRequest(envelope('torrent-add',{url:address,page:page.href,...(explicitMetadata ? {explicitMetadata:true} : {})}),10000);
+  return result?.code === 'torrent-unavailable' ? {...result,fallback:true} : result;
+}

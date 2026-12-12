@@ -20,8 +20,8 @@ internal sealed class TorrentFilesForm : VesperPopupForm
     {
         var colors = UiKit.Palette(prefs);
         Text = title;
-        ClientSize = new Size(790, 520);
-        MinimumSize = new Size(680, 450);
+        ClientSize = new Size(880, 560);
+        MinimumSize = new Size(700, 450);
         Font = new Font("Segoe UI", 9);
         BackColor = colors.Surface; ForeColor = colors.Text;
         StartPosition = FormStartPosition.CenterParent;
@@ -36,16 +36,26 @@ internal sealed class TorrentFilesForm : VesperPopupForm
         var heading = new Label { Text = title, Dock = DockStyle.Fill, AutoEllipsis = true, Font = new Font(Font, FontStyle.Bold) };
         _files.Dock = DockStyle.Fill;
         _files.AllowUserToAddRows = _files.AllowUserToDeleteRows = _files.AllowUserToResizeRows = false;
+        _files.AllowUserToOrderColumns = false;
+        _files.SelectionMode = DataGridViewSelectionMode.FullRowSelect;
+        _files.MultiSelect = false;
+        _files.RowTemplate.Height = 30;
+        _files.ColumnHeadersHeight = 32;
+        _files.ColumnHeadersHeightSizeMode = DataGridViewColumnHeadersHeightSizeMode.DisableResizing;
+        _files.BorderStyle = BorderStyle.None;
+        _files.CellBorderStyle = DataGridViewCellBorderStyle.SingleHorizontal;
+        _files.GridColor = colors.Secondary;
+        _files.DefaultCellStyle.Padding = new Padding(6, 0, 6, 0);
         _files.RowHeadersVisible = false; _files.AutoGenerateColumns = false; _files.BackgroundColor = colors.Surface;
         _files.DefaultCellStyle.BackColor = colors.Surface; _files.DefaultCellStyle.ForeColor = colors.Text;
         _files.EnableHeadersVisualStyles = false;
         _files.ColumnHeadersDefaultCellStyle.BackColor = colors.Secondary;
         _files.ColumnHeadersDefaultCellStyle.ForeColor = colors.Text;
-        _files.Columns.Add(new DataGridViewCheckBoxColumn { HeaderText = "Get", Width = 48 });
+        _files.Columns.Add(new DataGridViewCheckBoxColumn { HeaderText = "Get", Width = 64 });
         _files.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "File", AutoSizeMode = DataGridViewAutoSizeColumnMode.Fill, ReadOnly = true });
-        _files.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "Size", Width = 100, ReadOnly = true });
-        _files.Columns.Add(new DataGridViewComboBoxColumn { HeaderText = "Priority", Width = 90, DataSource = new[] { "Low", "Normal", "High" } });
-        _files.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "Progress", Width = 85, ReadOnly = true });
+        _files.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "Size", Width = 105, ReadOnly = true });
+        _files.Columns.Add(new DataGridViewComboBoxColumn { HeaderText = "Priority", Width = 105, DataSource = new[] { "Low", "Normal", "High" } });
+        _files.Columns.Add(new DataGridViewTextBoxColumn { HeaderText = "Progress", Width = 95, ReadOnly = true, Visible = existing });
         foreach (var file in files)
         {
             int i = _files.Rows.Add(file.Priority != Priority.DoNotDownload, file.Path, Formatting.Bytes(file.Length),

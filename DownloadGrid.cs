@@ -58,8 +58,9 @@ public sealed class DownloadGrid : Control
     internal Func<Image?>? LoadEmptyIllustration { get; set; }
 
     private readonly Dictionary<string, Bitmap?> _posters = [];
-    private readonly CancellationTokenSource _posterLifetime = new();
-    private bool _loadingPosters;
+    private CancellationTokenSource? _posterLoad;
+    private bool _presentationSuspended;
+    private bool _posterClosed;
 
     private Font? _emptyFont;
 
@@ -214,7 +215,7 @@ public sealed class DownloadGrid : Control
         _palette = palette;
         _density = density;
         BackColor = palette.Surface;
-        if (density != Density.Gallery) ClearPosters();
+        if (density != Density.Gallery || palette.HighContrast) StopPosters();
         UpdateRowMetrics();
         UpdateScrollArea();
         Invalidate();
@@ -292,19 +293,44 @@ public sealed class DownloadGrid : Control
     protected override void OnVisibleChanged(EventArgs e)
     {
         base.OnVisibleChanged(e);
-        LoadVisiblePosters();
+        if (_posterClosed) return;
+        if (!Visible) StopPosters();
+        else LoadVisiblePosters();
+    }
+
+    internal void SetPresentationSuspended(bool suspended)
+    {
+        if (_posterClosed || _presentationSuspended == suspended) return;
+        _presentationSuspended = suspended;
+        if (suspended)
+        {
+            StopPosters();
+            _emptyFont?.Dispose();
+            _emptyFont = null;
+            _tips.Hide(this);
+        }
+        else LoadVisiblePosters();
+    }
+
+    private bool CanLoadPosters => !_posterClosed && !_presentationSuspended && IsHandleCreated
+        && Visible && _density == Density.Gallery && !_palette.HighContrast && !SystemInformation.HighContrast;
+
+    private void StopPosters()
+    {
+        _posterLoad?.Cancel();
+        ClearPosters();
     }
 
     private async void LoadVisiblePosters()
     {
-        if (_loadingPosters || !IsHandleCreated || !Visible || _density != Density.Gallery || SystemInformation.HighContrast)
-            return;
-        _loadingPosters = true;
+        if (_posterLoad is not null || !CanLoadPosters) return;
+        using var load = new CancellationTokenSource();
+        _posterLoad = load;
         SecureHttpClient? http = null;
         try
         {
-            var token = _posterLifetime.Token;
-            while (!token.IsCancellationRequested && _density == Density.Gallery && Visible)
+            var token = load.Token;
+            while (!token.IsCancellationRequested && CanLoadPosters)
             {
                 int first = Math.Clamp(ScrollOffset / Math.Max(1, _rowHeight), 0, _items.Count);
                 int last = Math.Min(_items.Count, first + Math.Clamp(ClientSize.Height / Math.Max(1, _rowHeight) + 1, 1, 20));
@@ -322,7 +348,7 @@ public sealed class DownloadGrid : Control
 
                 http ??= new SecureHttpClient(EngineHost.MediaNetwork(maxConcurrent: 1));
                 Bitmap? image = await MediaPoster.LoadAsync(http, next, 220, 124, token);
-                if (token.IsCancellationRequested || _density != Density.Gallery) { image?.Dispose(); break; }
+                if (token.IsCancellationRequested || !CanLoadPosters) { image?.Dispose(); break; }
                 if (_posters.Count == 32)
                 {
                     string oldest = _posters.Keys.First();
@@ -333,7 +359,14 @@ public sealed class DownloadGrid : Control
                 if (image is not null) Invalidate();
             }
         }
-        finally { http?.Dispose(); _loadingPosters = false; }
+        finally
+        {
+            http?.Dispose();
+            _posterLoad = null;
+            // A hide/show or density change may have occurred during the
+            // canceled request. Restart only after its resources are released.
+            if (load.IsCancellationRequested && CanLoadPosters) LoadVisiblePosters();
+        }
     }
 
     private void ClearPosters()
@@ -917,9 +950,8 @@ public sealed class DownloadGrid : Control
     {
         if (disposing && !IsDisposed)
         {
-            _posterLifetime.Cancel();
-            _posterLifetime.Dispose();
-            ClearPosters();
+            _posterClosed = true;
+            StopPosters();
             _emptyFont?.Dispose();
             _tips.Dispose();
             _textFont.Dispose(); _headerFont.Dispose(); _nameFont.Dispose(); _subFont.Dispose();

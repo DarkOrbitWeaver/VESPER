@@ -4,7 +4,7 @@ using System.Text.Json;
 
 namespace Vesper.Engine;
 
-public enum ProcessingPhase { Discovery, Probe, Transfer, DiskFlush, CopyQueue, EncoderQueue, Remux, Merge, Encode, Tags, Verify, Hash, Publish }
+public enum ProcessingPhase { Discovery, Probe, Transfer, DiskFlush, CopyQueue, EncoderQueue, Remux, Merge, Encode, Tags, Verify, Hash, Publish, StoreWrite, CheckpointCommit, RecoveryManifest, HostSlotWait, FirstRequest, ProtectState, UnprotectState, CheckpointGroup }
 
 /// <summary>Opt-in local measurements. No names, addresses, headers or media content enter the trace.</summary>
 public static class ProcessingTiming
@@ -38,15 +38,14 @@ public static class ProcessingTiming
             if (_start == 0) return;
             long end = Stopwatch.GetTimestamp();
             IoCounts io = Counters();
-            Write(new { job = _job, phase = _phase.ToString(), startTicks = _start, endTicks = end,
-                frequency = Stopwatch.Frequency, elapsedMs = Stopwatch.GetElapsedTime(_start, end).TotalMilliseconds,
-                bytes = _bytes, processReadBytes = io.ReadBytes - _io.ReadBytes, processWriteBytes = io.WriteBytes - _io.WriteBytes });
+            Write(new TimingRow(_job, _phase.ToString(), _start, end, Stopwatch.Frequency,
+                Stopwatch.GetElapsedTime(_start, end).TotalMilliseconds, _bytes, io.ReadBytes - _io.ReadBytes, io.WriteBytes - _io.WriteBytes));
         }
     }
 
     public static Scope Measure(Guid job, ProcessingPhase phase, long bytes = 0) => Enabled ? new(job, phase, bytes) : default;
 
-    private static void Write(object row)
+    private static void Write(TimingRow row)
     {
         lock (Gate)
         {
@@ -55,13 +54,16 @@ public static class ProcessingTiming
             {
                 if (_file is null)
                 {
-                    string folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "VESPER", "Diagnostics");
+                    string? isolated = Environment.GetEnvironmentVariable("VESPER_PHASE_TIMINGS_DIRECTORY");
+                    string? testData = Environment.GetEnvironmentVariable("VESPER_TEST_DATA_DIRECTORY");
+                    string folder = !string.IsNullOrWhiteSpace(isolated) ? Path.GetFullPath(isolated)
+                        : Path.Combine(string.IsNullOrWhiteSpace(testData) ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "VESPER") : Path.GetFullPath(testData), "Diagnostics");
                     Directory.CreateDirectory(folder);
                     _file = new FileStream(Path.Combine(folder, $"processing-{DateTime.UtcNow:yyyyMMdd-HHmmss}-{Guid.NewGuid():N}.jsonl"),
                         FileMode.CreateNew, FileAccess.Write, FileShare.Read);
                 }
                 if (_file.Length >= 8 * 1024 * 1024) { _file.Dispose(); _closed = true; return; }
-                JsonSerializer.Serialize(_file, row); _file.WriteByte(10); _file.Flush();
+                JsonSerializer.Serialize(_file, row, DiagnosticJson.Default.TimingRow); _file.WriteByte(10); _file.Flush();
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or NotSupportedException)
             { _closed = true; _file?.Dispose(); }

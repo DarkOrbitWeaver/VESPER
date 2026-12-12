@@ -110,7 +110,7 @@ internal sealed class SegmentedMergeTransfer(DownloadEngine engine, JobSession s
             var saved = new Cursor(2, fingerprint, "download", savedTrack, savedNext, offset,
                 Convert.ToHexString(hash.GetCurrentHash()), completed, [.. lengths], sourceFingerprints,
                 KeyFingerprints: keys.Fingerprints.ToArray(), SourceShapeFingerprints: sourceShapes);
-            session.SavePendingMediaState(JsonSerializer.Serialize(saved));
+            session.SavePendingMediaState(JsonSerializer.Serialize(saved, EngineStateJson.Default.SegmentedCursor));
             savedOffset = offset;
         }
 
@@ -250,56 +250,24 @@ internal sealed class SegmentedMergeTransfer(DownloadEngine engine, JobSession s
     private Cursor? ReadCursor()
     {
         if (string.IsNullOrEmpty(Job.MediaState)) return null;
-        try { return JsonSerializer.Deserialize<Cursor>(Job.MediaState, new JsonSerializerOptions { MaxDepth = 16 }); }
+        try { return JsonSerializer.Deserialize(Job.MediaState, EngineStateJson.Read16.SegmentedCursor); }
         catch (JsonException) { return null; }
     }
 
-    internal static string HlsShapeFingerprint(HlsMedia media) => Hash(JsonSerializer.SerializeToUtf8Bytes(new
-    {
-        media.IsVod,
-        media.MediaSequence,
-        media.DiscontinuitySequence,
-        media.TargetDuration,
-        media.PlaylistType,
-        Segments = media.Segments.Select(segment => new
-        {
-            segment.Sequence,
-            segment.Duration,
-            segment.RangeLength,
-            segment.RangeOffset,
-            segment.DiscontinuityBefore,
-            segment.IsGap,
-            segment.DiscontinuitySequence,
-            KeyIv = segment.Key?.Iv is { } keyIv ? Convert.ToHexString(keyIv) : null,
-            Map = segment.Map is { } map ? new
-            {
-                map.Length,
-                map.Offset,
-                KeyIv = map.Key?.Iv is { } mapIv ? Convert.ToHexString(mapIv) : null
-            } : null
-        })
-    }));
+    internal static string HlsShapeFingerprint(HlsMedia media) => Hash(JsonSerializer.SerializeToUtf8Bytes(new HlsShape(
+        media.IsVod, media.MediaSequence, media.DiscontinuitySequence, media.TargetDuration, media.PlaylistType,
+        media.Segments.Select(segment => new HlsSegmentShape(segment.Sequence, segment.Duration, segment.RangeLength,
+            segment.RangeOffset, segment.DiscontinuityBefore, segment.IsGap, segment.DiscontinuitySequence,
+            segment.Key?.Iv is { } keyIv ? Convert.ToHexString(keyIv) : null,
+            segment.Map is { } map ? new HlsMapShape(map.Length, map.Offset,
+                map.Key?.Iv is { } mapIv ? Convert.ToHexString(mapIv) : null) : null)).ToArray()), EngineStateJson.Default.HlsShape));
 
-    private static string DashShapeFingerprint(DashDownloadPlan plan) => Hash(JsonSerializer.SerializeToUtf8Bytes(new
-    {
-        plan.Version,
-        plan.RepresentationId,
-        plan.Provider,
-        plan.MediaId,
-        plan.RequireAudio,
-        plan.RequireVideo,
-        plan.ClipRange,
-        Initialization = DashFragmentShape(plan.Initialization),
-        Fragments = plan.Fragments.Select(DashFragmentShape)
-    }));
+    private static string DashShapeFingerprint(DashDownloadPlan plan) => Hash(JsonSerializer.SerializeToUtf8Bytes(new DashShape(
+        plan.Version, plan.RepresentationId, plan.Provider, plan.MediaId, plan.RequireAudio, plan.RequireVideo,
+        plan.ClipRange, DashFragmentShape(plan.Initialization), plan.Fragments.Select(DashFragmentShape).ToArray()), EngineStateJson.Default.DashShape));
 
-    private static object DashFragmentShape(DashFragment fragment) => new
-    {
-        fragment.Offset,
-        fragment.Length,
-        fragment.DurationSeconds,
-        fragment.StartSeconds
-    };
+    private static DashPartShape DashFragmentShape(DashFragment fragment) => new(
+        fragment.Offset, fragment.Length, fragment.DurationSeconds, fragment.StartSeconds);
 
     private static string Hash(ReadOnlySpan<byte> data) => Convert.ToHexString(SHA256.HashData(data));
 
@@ -435,7 +403,7 @@ internal sealed class SegmentedMergeTransfer(DownloadEngine engine, JobSession s
             KeyFingerprints = keys.Fingerprints.ToArray(),
             SourceShapeFingerprints = tracks.Select(track => (string?)track.SourceShapeFingerprint).ToArray()
         };
-        return (true, JsonSerializer.Serialize(rebased), "");
+        return (true, JsonSerializer.Serialize(rebased, EngineStateJson.Default.SegmentedCursor), "");
     }
 
     private async Task<PreparedTrack> PrepareTrackAsync(MergeTrack track, MediaTimeRange? clipRange, CancellationToken ct)
@@ -477,7 +445,7 @@ internal sealed class SegmentedMergeTransfer(DownloadEngine engine, JobSession s
         foreach (HlsSegment segment in media.Segments)
             hlsParts.Add(new Part(segment.Uri, segment.RangeOffset, segment.RangeLength, segment.Key,
                 segment.Sequence, false, segment.Duration));
-        byte[] fingerprintBytes = JsonSerializer.SerializeToUtf8Bytes(new { Base = baseUri.AbsoluteUri, media.Segments });
+        byte[] fingerprintBytes = JsonSerializer.SerializeToUtf8Bytes(new HlsSourceIdentity(baseUri.AbsoluteUri, media.Segments), EngineStateJson.Default.HlsSourceIdentity);
         string identity = Convert.ToHexString(SHA256.HashData(fingerprintBytes));
         return SelectClip(new PreparedTrack(track, hlsParts, fragmented, identity, HlsShapeFingerprint(media)), clipRange);
     }
@@ -543,45 +511,30 @@ internal sealed class SegmentedMergeTransfer(DownloadEngine engine, JobSession s
                 throw new RunnerStop(NeedsAttention("too-large", "A rendition segment exceeds the supported size limit."));
             if (!HttpFacts.HasTrustworthyBodyBoundary(response, length))
                 throw new RunnerStop(NeedsAttention("unframed-response", "The rendition response did not provide complete body framing or a trusted size. Saved data was kept."));
-            if (lease is not null && response.Content.Headers.ContentLength is long declaredCapacity)
+            long? knownLength = response.Content.Headers.ContentLength ?? length;
+            if (lease is not null && knownLength is long declaredCapacity)
                 lease.Resize(SegmentBufferLimiter.ContentLengthReservation(limit, declaredCapacity, copies));
             using var stall = CancellationTokenSource.CreateLinkedTokenSource(ct);
             stall.CancelAfter(engine.Options.StallTimeout);
             try
             {
                 await using Stream body = await response.Content.ReadAsStreamAsync(stall.Token).ConfigureAwait(false);
-                if (response.Content.Headers.ContentLength is long fixedLength)
+                if (knownLength is long fixedLength)
                 {
                     if (length is long expectedRange && expectedRange != fixedLength)
                         throw new TransientNetworkException("A rendition object ended before its declared size.");
                     return await MediaBodyReader.ReadKnownAsync(body, checked((int)fixedLength), stall,
                         engine.Options.StallTimeout, ct, "A rendition object ended before its declared size.",
-                        session.Limiter, engine.GlobalLimiter).ConfigureAwait(false);
+                        session.Limiter, engine.GlobalLimiter,
+                        oversizedError: () => new RunnerStop(NeedsAttention("too-large", "A rendition segment exceeds the supported size limit."))).ConfigureAwait(false);
                 }
-                int initialCapacity = (int)Math.Min(64 * 1024, limit);
-                using var result = new MemoryStream(initialCapacity);
-                byte[] buffer = ArrayPool<byte>.Shared.Rent(64 * 1024);
-                try
-                {
-                    while (true)
-                    {
-                        int read = await body.ReadAsync(buffer.AsMemory(), stall.Token).ConfigureAwait(false);
-                        if (read == 0) break;
-                        if (result.Length + read > bodyLimit)
-                            throw new RunnerStop(NeedsAttention("too-large", "A rendition segment exceeds the supported size limit."));
-                        stall.CancelAfter(Timeout.InfiniteTimeSpan);
-                        await session.Limiter.AcquireAsync(read, ct).ConfigureAwait(false);
-                        await engine.GlobalLimiter.AcquireAsync(read, ct).ConfigureAwait(false);
-                        result.Write(buffer, 0, read);
-                        stall.CancelAfter(engine.Options.StallTimeout);
-                    }
-                }
-                finally { ArrayPool<byte>.Shared.Return(buffer); }
-                if (response.Content.Headers.ContentLength is long declared && result.Length != declared
-                    || length is long expected && result.Length != expected)
-                    throw new TransientNetworkException("A rendition object ended before its declared size.");
-                if (lease is not null) lease.Resize(SegmentBufferLimiter.CapacityReservation(result.Capacity, copies));
-                return new ReadOnlyMemory<byte>(result.GetBuffer(), 0, checked((int)result.Length));
+                byte[] data = await MediaBodyReader.ReadUnknownAsync(body, checked((int)bodyLimit), stall,
+                    engine.Options.StallTimeout, ct,
+                    () => new RunnerStop(NeedsAttention("too-large", "A rendition segment exceeds the supported size limit.")),
+                    session.Limiter, engine.GlobalLimiter,
+                    spoolDirectory: lease is null ? null : engine.Options.DataDirectory).ConfigureAwait(false);
+                if (lease is not null) lease.Resize(SegmentBufferLimiter.CapacityReservation(data.Length, copies));
+                return data;
             }
             catch (OperationCanceledException) when (!ct.IsCancellationRequested)
             { throw new TransientNetworkException("A rendition response stalled."); }
@@ -619,7 +572,7 @@ internal sealed class SegmentedMergeTransfer(DownloadEngine engine, JobSession s
         bool preserveStageForCrash = false;
         Cursor staging = ReadCursor() ?? throw new MediaContainerException("The committed rendition cursor is missing.");
         void RecordStage() => engine.UpdateJob(Job, job => job.MediaState =
-            JsonSerializer.Serialize(staging with { MuxIdentity = mergingIdentity, SamplesIdentity = samplesIdentity }));
+            JsonSerializer.Serialize(staging with { MuxIdentity = mergingIdentity, SamplesIdentity = samplesIdentity }, EngineStateJson.Default.SegmentedCursor));
         try
         {
             long length;
@@ -734,7 +687,7 @@ internal sealed class SegmentedMergeTransfer(DownloadEngine engine, JobSession s
             var swap = new Cursor(1, fingerprint, "swapping", MuxLength: length, MuxSha256: sha,
                 TracksLength: partLengths.Sum(), TracksSha256: ReadCursor()?.PrefixHash, MuxIdentity: mergingIdentity,
                 TracksIdentity: tracksIdentity, SamplesIdentity: samplesIdentity);
-            string swapState = JsonSerializer.Serialize(swap);
+            string swapState = JsonSerializer.Serialize(swap, EngineStateJson.Default.SegmentedCursor);
             try
             {
                 engine.UpdateJob(Job, job => job.MediaState = swapState);
@@ -763,14 +716,15 @@ internal sealed class SegmentedMergeTransfer(DownloadEngine engine, JobSession s
 
     private async Task<RunOutcome> FinishSwapAsync(Cursor cursor, CancellationToken ct)
     {
-        using MergeTransfer.VerifiedOutput verified = await MergeTransfer.FinishSwapAsync(engine, Job, cursor.MuxLength, cursor.MuxSha256,
+        using MergeTransfer.VerifiedSwap swap = await MergeTransfer.FinishSwapAsync(engine, Job, cursor.MuxLength, cursor.MuxSha256,
             cursor.TracksLength, cursor.TracksSha256, cursor.MuxIdentity, cursor.TracksIdentity, ct).ConfigureAwait(false);
+        MergeTransfer.VerifiedOutput verified = swap.Output;
         var extents = new ExtentSet();
         extents.Add(new ByteRange(0, cursor.MuxLength));
-        DownloadJob committed = engine.CommitCheckpoint(Job, extents, JsonSerializer.Serialize(cursor with { Phase = "muxed" }),
+        DownloadJob committed = engine.CommitCheckpoint(Job, extents, JsonSerializer.Serialize(cursor with { Phase = "muxed" }, EngineStateJson.Default.SegmentedCursor),
             totalBytes: cursor.MuxLength, partialIdentity: verified.Identity);
         engine.WriteManifest(committed, verified.File.SafeFileHandle);
-        return await PublishAsync(ct, verified).ConfigureAwait(false);
+        return await PublishAsync(ct, verified, swap.Tracks).ConfigureAwait(false);
     }
 
     private static List<DemuxedTrack> DemuxFragmented(Stream source, long trackOffset, long[] partLengths,
@@ -890,10 +844,11 @@ internal sealed class SegmentedMergeTransfer(DownloadEngine engine, JobSession s
         return await PublishAsync(ct, verified).ConfigureAwait(false);
     }
 
-    private async Task<RunOutcome> PublishAsync(CancellationToken ct, MergeTransfer.VerifiedOutput verified)
+    private async Task<RunOutcome> PublishAsync(CancellationToken ct, MergeTransfer.VerifiedOutput verified,
+        MergeTransfer.VerifiedOutput? verifiedTracks = null)
     {
         RunOutcome result = await engine.FinalizeVerifiedMergeAsync(session, verified, ct).ConfigureAwait(false);
-        if (result.State == JobState.Completed && !MergeTransfer.DeleteSidecars(Job))
+        if (result.State == JobState.Completed && !MergeTransfer.DeleteSidecars(Job, verifiedTracks))
             engine.UpdateJob(Job, job => job.Message = "Saved. A temporary track file could not be removed: " + PathSafety.ForDisplay(MergeTransfer.TracksPath(job)));
         return result;
     }

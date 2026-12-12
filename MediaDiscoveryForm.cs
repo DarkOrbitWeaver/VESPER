@@ -25,7 +25,12 @@ internal sealed class MediaDiscoveryForm : VesperPopupForm
     private IReadOnlyList<Uri>? _pastedUrls;
     private BrowserDiscoveryMessage? _browserContext;
     private readonly VesperPalette _colors;
+    private const int CollectionPageStep = 20;
+    private const int CollectionCap = 200;
     private readonly DefaultMediaResolver _resolver = new(EngineHost.MediaNetwork());
+    [System.ComponentModel.DesignerSerializationVisibility(System.ComponentModel.DesignerSerializationVisibility.Hidden)]
+    internal IMediaResolver? ResolverOverride { get; set; }
+    private IMediaResolver ActiveResolver => ResolverOverride ?? _resolver;
     private readonly SecureHttpClient _thumbnails = new(EngineHost.MediaNetwork(maxConcurrent: 1));
     private readonly CancellationTokenSource _lifetime = new();
     private readonly Panel _body;
@@ -67,6 +72,15 @@ internal sealed class MediaDiscoveryForm : VesperPopupForm
     private readonly VesperButton _queue;
     private readonly VesperButton _retry;
     private readonly VesperButton _collectionButton;
+    private readonly VesperButton _collectionMoreButton;
+    private readonly List<CollectionEntry> _collectionBuffer = [];
+    private readonly HashSet<string> _collectionSeenIds = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _collectionSeenTokens = new(StringComparer.Ordinal);
+    private readonly Dictionary<int, MediaItem> _resolvedCollectionItems = [];
+    private Uri? _collectionSourceUrl;
+    private string? _collectionNextPageToken;
+    private bool _collectionDynamic;
+    private CollectionKind _collectionKind = CollectionKind.Playlist;
     private readonly VesperButton _viewPage;
     private readonly VesperButton _cancel;
     private readonly List<MediaRepresentation> _playableFormats = [];
@@ -75,6 +89,8 @@ internal sealed class MediaDiscoveryForm : VesperPopupForm
     private readonly Panel _presetOptions;
     private readonly List<MediaQualityOption> _presets = [];
     private readonly MediaItem? _sample;
+    private readonly bool _reviewCollection;
+    internal CollectionIntent InitialCollectionIntent => _reviewCollection ? CollectionIntent.CollectionOnly : CollectionIntent.ItemOnly;
     private readonly Dictionary<int, string> _collectionAvailability = [];
     private string[] _collectionLabels = [];
 
@@ -100,6 +116,7 @@ internal sealed class MediaDiscoveryForm : VesperPopupForm
 
     public MediaDiscoveryForm(VesperPreferences preferences, Uri url, MediaItem? sample = null)
     {
+        CodecCapabilities.Prime();
         _url = url;
         _sample = sample;
         if (SiteRule.ForPage(preferences.SiteRules, url.AbsoluteUri)?.AlwaysAudio == true)
@@ -181,6 +198,14 @@ internal sealed class MediaDiscoveryForm : VesperPopupForm
         _audioTrack.ApplyPalette(_colors);
         _audioTrack.SelectedIndexChanged += (_, _) =>
         {
+            if (_state == ViewState.Collection)
+            {
+                ClearCollectionAvailability();
+                _status.Text = "Audio language preference changed. Check the selected entries again.";
+                _notice.Text = "No entries are added until you confirm; updated Ready or Skipped results will appear in the list.";
+                FitToContent();
+                return;
+            }
             if (_state != ViewState.Ready || _item is null) return;
             RefreshPresets(_item);
             UpdateChoiceSummary();
@@ -224,6 +249,13 @@ internal sealed class MediaDiscoveryForm : VesperPopupForm
         };
         _embedSubtitles.CheckedChanged += (_, _) =>
         {
+            if (_state == ViewState.Collection)
+            {
+                ClearCollectionAvailability();
+                _status.Text = "Subtitle embedding preference changed. Check the selected entries again.";
+                FitToContent();
+                return;
+            }
             if (_state == ViewState.Ready && _item is not null)
             {
                 RefreshPresets(_item);
@@ -233,7 +265,7 @@ internal sealed class MediaDiscoveryForm : VesperPopupForm
         };
         _subtitleChoice.Click += (_, _) =>
         {
-            if (_state == ViewState.Ready && _subtitleTrackOptions.Length > 0)
+            if ((_state is ViewState.Ready or ViewState.Collection) && _subtitleTrackOptions.Length > 0)
                 _subtitleMenu.Show(_subtitleChoice, 0, _subtitleChoice.Height + 1);
         };
         _subtitleLanguages.ItemCheck += (_, _) =>
@@ -242,6 +274,14 @@ internal sealed class MediaDiscoveryForm : VesperPopupForm
                 BeginInvoke(() =>
                 {
                     UpdateSubtitleSummary();
+                    if (_state == ViewState.Collection)
+                    {
+                        ClearCollectionAvailability();
+                        UpdateQualityUi();
+                        _status.Text = "Subtitle preference changed. Check the selected entries again.";
+                        FitToContent();
+                        return;
+                    }
                     if (_state == ViewState.Ready && _item is not null)
                     {
                         UpdateQualityUi();
@@ -323,6 +363,12 @@ internal sealed class MediaDiscoveryForm : VesperPopupForm
         _collectionButton.Click += async (_, _) => await LoadCollectionAsync();
         _canvas.Controls.Add(_collectionButton);
 
+        _collectionMoreButton = B("Show more entries", 172, VesperIcon.Refresh);
+        _collectionMoreButton.AccessibleName = "Show more collection entries";
+        _collectionMoreButton.Visible = false;
+        _collectionMoreButton.Click += async (_, _) => await LoadMoreCollectionEntriesAsync();
+        _canvas.Controls.Add(_collectionMoreButton);
+
         _entries = new VesperCheckedList(_colors)
         {
             CheckOnClick = true, BorderStyle = BorderStyle.None,
@@ -400,10 +446,11 @@ internal sealed class MediaDiscoveryForm : VesperPopupForm
         };
     }
 
-    public MediaDiscoveryForm(VesperPreferences preferences, Uri url, BrowserDiscoveryMessage browser)
+    public MediaDiscoveryForm(VesperPreferences preferences, Uri url, BrowserDiscoveryMessage browser, bool reviewCollection = false)
         : this(preferences, url)
     {
         _browserContext = browser;
+        _reviewCollection = reviewCollection;
     }
 
     public MediaDiscoveryForm(VesperPreferences preferences, IReadOnlyList<Uri> urls)
@@ -516,6 +563,7 @@ internal sealed class MediaDiscoveryForm : VesperPopupForm
             Place(_embedSubtitles, margin, 211, contentWidth, 25);
             Place(_quality, margin, 211 + subtitleShift, contentWidth, 34);
             Place(_entries, margin, 256 + subtitleShift, contentWidth, 152);
+            Place(_collectionMoreButton, margin, 413 + subtitleShift, S(172), 30);
             Place(_presetOptions, margin, 211 + subtitleShift, contentWidth, 181);
             for (int i = 0; i < _presets.Count; i++)
                 _presets[i].SetBounds(0, S(i * 37), contentWidth, S(i < 4 ? 37 : 33));
@@ -538,10 +586,11 @@ internal sealed class MediaDiscoveryForm : VesperPopupForm
             Place(_clipEnd, endX, clipY + 2, endWidth, 25);
             int clipNoteY = clipY + 31;
             Place(_clipNote, margin, clipNoteY, contentWidth, Math.Max(18, _clipExtra - 2));
+            int moreShift = _state == ViewState.Collection && _collectionMoreButton.Visible ? 36 : 0;
             int noticeY = _state switch
             {
                 ViewState.Ready => (IsExactFormat ? (_clipRowShown ? 495 : 464) : (_clipRowShown ? 440 : 402)) + _clipExtra,
-                ViewState.Collection => 417,
+                ViewState.Collection => 417 + subtitleShift + moreShift,
                 ViewState.Unavailable => 213,
                 _ => 191
             };
@@ -587,12 +636,16 @@ internal sealed class MediaDiscoveryForm : VesperPopupForm
 
     private bool IsExactFormat => _state == ViewState.Ready && _presetIndex == 4;
 
+    private bool CollectionHasMore => _state == ViewState.Collection
+        && (_collection?.Count ?? 0) < CollectionCap
+        && (_collectionBuffer.Count > (_collection?.Count ?? 0) || !string.IsNullOrEmpty(_collectionNextPageToken));
+
     private int BodyHeight() => _statusExtra + _noticeExtra + _state switch
     {
         ViewState.Ready => (IsExactFormat ? (_clipRowShown ? 541 : 510)
             : _clipRowShown ? 485 : string.IsNullOrEmpty(_notice.Text) ? 407 : 448)
             + (_embedSubtitles.Visible ? 29 : 0) + _clipExtra,
-        ViewState.Collection => 464,
+        ViewState.Collection => 464 + (_embedSubtitles.Visible ? 29 : 0) + (_collectionMoreButton.Visible ? 36 : 0),
         ViewState.Unavailable => 260,
         _ => 214
     };
@@ -634,6 +687,7 @@ internal sealed class MediaDiscoveryForm : VesperPopupForm
         _presetOptions.Visible = ready;
         _collectionButton.Visible = ready && _item?.Related is not null;
         _entries.Visible = list;
+        _collectionMoreButton.Visible = CollectionHasMore;
         _download.Visible = _queue.Visible = ready || list;
         _retry.Visible = state == ViewState.Unavailable;
         _cancel.Text = state == ViewState.Unavailable ? "Close" : "Cancel";
@@ -669,6 +723,11 @@ internal sealed class MediaDiscoveryForm : VesperPopupForm
         _hasMetadata = false;
         _item = null;
         _collection = null;
+        _collectionBuffer.Clear();
+        _collectionSeenIds.Clear();
+        _collectionSeenTokens.Clear();
+        _resolvedCollectionItems.Clear();
+        _collectionNextPageToken = null;
         _playableFormats.Clear();
         _title.Text = "Checking link…";
         _notice.Text = "";
@@ -685,9 +744,9 @@ internal sealed class MediaDiscoveryForm : VesperPopupForm
         });
         try
         {
-            MediaDiscoveryResult result = await Task.Run(() => _resolver.ResolveAsync(new MediaDiscoveryRequest
+            MediaDiscoveryResult result = await Task.Run(() => ActiveResolver.ResolveAsync(new MediaDiscoveryRequest
             { Url = _url, Browser = _browserContext, Progress = updates,
-                Options = new DiscoveryOptions { CollectionIntent = CollectionIntent.ItemOnly } }, attempt), attempt);
+                Options = new DiscoveryOptions { CollectionIntent = InitialCollectionIntent, MaxCollectionItems = CollectionCap } }, attempt), attempt);
             if (attempt.IsCancellationRequested || IsDisposed) return;
             if (result.Item is { } item)
                 DisplayItem(item);
@@ -940,9 +999,10 @@ internal sealed class MediaDiscoveryForm : VesperPopupForm
     private void UpdateQualityUi()
     {
         bool custom = IsExactFormat && _playableFormats.Count > 0;
-        bool hasTrackChoice = _state == ViewState.Ready && _audioTrackOptions.Length > 1;
-        bool hasSubtitleChoice = _state == ViewState.Ready && _subtitleTrackOptions.Length > 0;
-        bool hasSelectedSubtitle = _state == ViewState.Ready && _subtitleLanguages.CheckedIndices.Count > 0;
+        bool hasTrackChoice = _state == ViewState.Collection
+            || _state == ViewState.Ready && _audioTrackOptions.Length > 1;
+        bool hasSubtitleChoice = (_state is ViewState.Ready or ViewState.Collection) && _subtitleTrackOptions.Length > 0;
+        bool hasSelectedSubtitle = (_state is ViewState.Ready or ViewState.Collection) && _subtitleLanguages.CheckedIndices.Count > 0;
         _audioTrack.Visible = hasTrackChoice;
         _subtitleChoice.Visible = hasSubtitleChoice;
         if (!hasSelectedSubtitle) _embedSubtitles.Checked = false;
@@ -1094,17 +1154,48 @@ internal sealed class MediaDiscoveryForm : VesperPopupForm
         _ => WithSelectedTracks(FormatPreferences.BestQuality)
     };
 
+    private static readonly (string Code, string Label)[] BatchLanguages =
+    [
+        ("en", "English"), ("es", "Spanish"), ("fr", "French"), ("de", "German"),
+        ("ja", "Japanese"), ("ko", "Korean"), ("zh", "Chinese"), ("pt", "Portuguese"), ("ar", "Arabic")
+    ];
+
+    private void ConfigureBatchConstraints()
+    {
+        _audioTrackOptions = [];
+        _audioTrack.SetItems(["Audio: Automatic", .. BatchLanguages.Select(lang => $"Audio: {lang.Label} ({lang.Code})")]);
+        _audioTrack.SelectedIndex = 0;
+        _subtitleTrackOptions = BatchLanguages
+            .Select(lang => new SubtitleTrack(new Uri($"https://vesper.invalid/subtitles/{lang.Code}.vtt"), lang.Code, lang.Label, "vtt"))
+            .Append(new SubtitleTrack(new Uri("https://vesper.invalid/subtitles/en-auto.vtt"), "en", "English", "vtt", IsAutoGenerated: true))
+            .ToArray();
+        _subtitleLanguages.BeginUpdate();
+        _subtitleLanguages.Items.Clear();
+        foreach (SubtitleTrack subtitle in _subtitleTrackOptions)
+            _subtitleLanguages.Items.Add(SubtitleTrackLabel(subtitle));
+        _subtitleLanguages.EndUpdate();
+        int rows = Math.Max(1, Math.Min(7, _subtitleTrackOptions.Length));
+        int width = Math.Max(S(240), _subtitleChoice.Width);
+        _subtitleLanguages.Size = new Size(width, S(rows * 25 + 6));
+        _subtitleHost.Size = _subtitleLanguages.Size;
+        UpdateSubtitleSummary();
+    }
+
     private FormatPreferences WithSelectedTracks(FormatPreferences preferences)
     {
         string? trackId = _state == ViewState.Ready && _audioTrack.Visible && _audioTrack.SelectedIndex > 0
             && _audioTrack.SelectedIndex <= _audioTrackOptions.Length
                 ? _audioTrackOptions[_audioTrack.SelectedIndex - 1].Id : null;
+        string? batchAudioLanguage = _state == ViewState.Collection && _audioTrack.Visible && _audioTrack.SelectedIndex > 0
+            && _audioTrack.SelectedIndex <= BatchLanguages.Length
+                ? BatchLanguages[_audioTrack.SelectedIndex - 1].Code : null;
         FormatPreferences subtitlePreferences = WithSubtitleSelection(preferences, _subtitleTrackOptions,
-            _state == ViewState.Ready ? _subtitleLanguages.CheckedIndices.Cast<int>() : []);
+            _state is ViewState.Ready or ViewState.Collection ? _subtitleLanguages.CheckedIndices.Cast<int>() : []);
         return subtitlePreferences with
         {
             AudioTrackId = trackId,
-            EmbedSubtitles = _state == ViewState.Ready && _embedSubtitles.Checked
+            AudioLanguage = batchAudioLanguage ?? subtitlePreferences.AudioLanguage,
+            EmbedSubtitles = (_state is ViewState.Ready or ViewState.Collection) && _embedSubtitles.Checked
         };
     }
 
@@ -1247,8 +1338,9 @@ internal sealed class MediaDiscoveryForm : VesperPopupForm
         SetBusy(true, "Reading available playlist entries…");
         try
         {
-            var result = await _resolver.ResolveAsync(new MediaDiscoveryRequest
-            { Url = hint.Url, Options = new DiscoveryOptions { CollectionIntent = CollectionIntent.CollectionOnly, MaxCollectionItems = 200 } }, _lifetime.Token);
+            var result = await ActiveResolver.ResolveAsync(new MediaDiscoveryRequest
+            { Url = hint.Url, Browser = _browserContext,
+                Options = new DiscoveryOptions { CollectionIntent = CollectionIntent.CollectionOnly, MaxCollectionItems = CollectionCap } }, _lifetime.Token);
             if (!IsDisposed && result.Collection is { } collection) await DisplayCollectionAsync(collection);
             else if (!IsDisposed)
             {
@@ -1277,27 +1369,141 @@ internal sealed class MediaDiscoveryForm : VesperPopupForm
         _collectionButton.AccessibleName = "Try listing these items again";
     }
 
+    private void AppendCollectionEntries(MediaCollection page)
+    {
+        bool preserveOccurrences = page.Provider == "youtube" && page.Kind == CollectionKind.Playlist && !page.IsDynamic;
+        foreach (CollectionEntry entry in page.Entries)
+        {
+            if (_collectionBuffer.Count >= CollectionCap) break;
+            string dedupKey = preserveOccurrences && entry.OccurrenceId is { } occurrence ? occurrence : entry.MediaId;
+            if (!_collectionSeenIds.Add(dedupKey)) continue;
+            _collectionBuffer.Add(entry);
+        }
+    }
+
+    private void RebuildCollectionRows(bool[]? preservedChecks = null)
+    {
+        if (_collection is null) return;
+        var seenVideos = new HashSet<string>(StringComparer.Ordinal);
+        _collectionLabels = _collection.Select(entry =>
+            (seenVideos.Add(entry.MediaId) ? "" : "Repeated entry · ") + Limit(entry.Title ?? entry.MediaId, 88)).ToArray();
+        _updatingCollectionRows = true;
+        _entries.BeginUpdate();
+        try
+        {
+            _entries.Items.Clear();
+            for (int i = 0; i < _collectionLabels.Length; i++)
+            {
+                string label = _collectionAvailability.TryGetValue(i, out string? status)
+                    ? CollectionRowText(_collectionLabels[i], status) : _collectionLabels[i];
+                bool isChecked = preservedChecks is not null && i < preservedChecks.Length && preservedChecks[i];
+                _entries.Items.Add(label, isChecked);
+            }
+        }
+        finally
+        {
+            _entries.EndUpdate();
+            _updatingCollectionRows = false;
+        }
+    }
+
+    private void UpdateCollectionHeader(string provider)
+    {
+        if (_collection is null) return;
+        bool hasMore = _collectionBuffer.Count > _collection.Count || !string.IsNullOrEmpty(_collectionNextPageToken);
+        _source.Text = hasMore
+            ? $"{provider} · Showing {_collection.Count} of {_collectionBuffer.Count}{(!string.IsNullOrEmpty(_collectionNextPageToken) ? "+" : "")} items"
+            : $"{provider} · {_collection.Count} items";
+        _notice.Text = _truncated
+            ? $"Showing {_collection.Count} entries (up to {CollectionCap} max); this may be a partial collection snapshot."
+            : "Only checked entries are prepared. Incompatible entries are labeled and skipped unless you confirm the available items.";
+    }
+
     private Task DisplayCollectionAsync(MediaCollection collection)
     {
         _quality.SelectedIndex = _presetIndex < 4 ? _presetIndex : 0;
         _item = null;
         _playableFormats.Clear();
-        _collection = collection.Entries.Take(200).ToList();
+        ConfigureBatchConstraints();
+        _collectionBuffer.Clear();
+        _collectionSeenIds.Clear();
+        _collectionSeenTokens.Clear();
+        _resolvedCollectionItems.Clear();
+        _collectionSourceUrl = collection.SourceUrl;
         _collectionProvider = collection.Provider;
-        _truncated = !collection.IsComplete || collection.Entries.Count > 200;
-        _collectionLabels = _collection.Select(entry => Limit(entry.Title ?? entry.MediaId, 105)).ToArray();
+        _collectionKind = collection.Kind;
+        _collectionDynamic = collection.IsDynamic;
+        _collectionNextPageToken = collection.IsDynamic ? null : collection.NextPageToken;
+        AppendCollectionEntries(collection);
+        _collection = _collectionBuffer.Take(CollectionPageStep).ToList();
+        _truncated = !collection.IsComplete || collection.Entries.Count > CollectionCap
+            || _collectionBuffer.Count > _collection.Count || !string.IsNullOrEmpty(_collectionNextPageToken);
         _collectionAvailability.Clear();
         _title.Text = string.IsNullOrWhiteSpace(collection.Title) ? "Media collection" : collection.Title;
-        _source.Text = $"{collection.Provider} · {_collection.Count} items";
         _status.Text = _collection.Count == 0 ? "No accessible entries were listed."
             : "Choose entries and one quality. VESPER finds each selected entry's best matching format.";
-        _entries.Items.Clear();
-        foreach (string label in _collectionLabels)
-            _entries.Items.Add(label, false);
-        _notice.Text = _truncated ? "Showing up to 200 entries; this may be a partial collection snapshot."
-            : "Only checked entries are prepared. Incompatible entries are labeled and skipped unless you confirm the available items.";
+        RebuildCollectionRows();
+        UpdateCollectionHeader(collection.Provider);
         Render(_collection.Count > 0 ? ViewState.Collection : ViewState.Unavailable);
         return Task.CompletedTask;
+    }
+
+    internal async Task LoadMoreCollectionEntriesAsync()
+    {
+        if (_busy || IsDisposed || _collection is null) return;
+        int target = Math.Min(CollectionCap, _collection.Count + CollectionPageStep);
+        SetBusy(true, "Loading more entries…");
+        try
+        {
+            while (_collectionBuffer.Count < target && !string.IsNullOrEmpty(_collectionNextPageToken) && _collectionSourceUrl is not null)
+            {
+                if (!_collectionSeenTokens.Add(_collectionNextPageToken))
+                {
+                    _collectionNextPageToken = null;
+                    _truncated = true;
+                    break;
+                }
+                int before = _collectionBuffer.Count;
+                string token = _collectionNextPageToken;
+                var result = await ActiveResolver.ResolveAsync(new MediaDiscoveryRequest
+                {
+                    Url = _collectionSourceUrl,
+                    Browser = CollectionBrowserContext(_collectionSourceUrl),
+                    Options = new DiscoveryOptions
+                    {
+                        CollectionIntent = CollectionIntent.CollectionOnly,
+                        PageToken = token,
+                        MaxCollectionItems = CollectionCap - _collectionBuffer.Count
+                    }
+                }, _lifetime.Token);
+                if (IsDisposed || _lifetime.IsCancellationRequested) return;
+                if (!result.IsSuccess || result.Collection is not { } next)
+                {
+                    _truncated = true;
+                    _notice.Text = result.Error?.UserMessage ?? "Could not load additional entries; keeping listed entries.";
+                    break;
+                }
+                AppendCollectionEntries(next);
+                _collectionNextPageToken = next.IsDynamic ? null : next.NextPageToken;
+                if (!next.IsComplete || _collectionBuffer.Count >= CollectionCap) _truncated = true;
+                if (_collectionBuffer.Count == before)
+                {
+                    _collectionNextPageToken = null;
+                    break;
+                }
+            }
+
+            bool[] preserved = Enumerable.Range(0, _entries.Items.Count).Select(_entries.GetItemChecked).ToArray();
+            _collection = _collectionBuffer.Take(target).ToList();
+            _truncated |= _collectionBuffer.Count > _collection.Count || !string.IsNullOrEmpty(_collectionNextPageToken);
+            RebuildCollectionRows(preserved);
+            UpdateCollectionHeader(_collectionProvider ?? "Collection");
+            _collectionMoreButton.Visible = CollectionHasMore;
+            _status.Text = $"Showing {_collection.Count} entries. Check items and choose Download or Add to queue.";
+            FitToContent();
+        }
+        catch (OperationCanceledException) { }
+        finally { if (!IsDisposed) SetBusy(false); }
     }
 
     private void SetCollectionAvailability(int[] selected, (MediaDownloadChoice? Choice, string? Error)[] prepared)
@@ -1340,8 +1546,40 @@ internal sealed class MediaDiscoveryForm : VesperPopupForm
         }
     }
 
+    private BrowserDiscoveryMessage? CollectionBrowserContext(Uri targetUrl)
+    {
+        if (_browserContext is null) return null;
+        if (!Uri.TryCreate(_browserContext.PageUrl, UriKind.Absolute, out Uri? origin)) return null;
+        return string.Equals(origin.GetLeftPart(UriPartial.Authority), targetUrl.GetLeftPart(UriPartial.Authority), StringComparison.OrdinalIgnoreCase)
+            ? _browserContext : null;
+    }
+
     internal static (MediaDownloadChoice? Choice, string? Error) PrepareCollectionEntry(MediaItem item,
-        FormatPreferences preferences, MediaOutputPreference output) => Prepare(item, preferences, output: output);
+        FormatPreferences preferences, MediaOutputPreference output)
+    {
+        if (preferences.AudioLanguage is { Length: > 0 } wantedAudio)
+        {
+            string wantedPrimary = TextUtil.PrimaryLang(TextUtil.NormalizeLang(wantedAudio));
+            bool hasTaggedAudio = item.AudioTracks.Any(t => !string.IsNullOrWhiteSpace(t.Language))
+                || item.Representations.Any(r => r.HasAudio && !string.IsNullOrWhiteSpace(r.AudioLanguage));
+            bool matchesAudio = item.AudioTracks.Any(t => !string.IsNullOrWhiteSpace(t.Language)
+                    && TextUtil.PrimaryLang(TextUtil.NormalizeLang(t.Language)) == wantedPrimary)
+                || item.Representations.Any(r => r.HasAudio && !string.IsNullOrWhiteSpace(r.AudioLanguage)
+                    && TextUtil.PrimaryLang(TextUtil.NormalizeLang(r.AudioLanguage)) == wantedPrimary);
+            if (!hasTaggedAudio || !matchesAudio)
+                return (null, $"Requested audio language ({wantedAudio}) unavailable.");
+        }
+        var prepared = Prepare(item, preferences, output: output);
+        if (prepared.Choice is { } choice && preferences.SubtitleLanguages.Count > 0)
+        {
+            var tracks = choice.SubtitleTracks ?? [];
+            bool matchedSub = preferences.SubtitleLanguages.Any(lang =>
+                tracks.Any(track => TextUtil.PrimaryLang(TextUtil.NormalizeLang(track.Language)) == TextUtil.PrimaryLang(TextUtil.NormalizeLang(lang))));
+            if (!matchedSub)
+                return (null, "Requested subtitle language unavailable.");
+        }
+        return prepared;
+    }
 
     internal static string CollectionAvailabilityText(MediaDownloadChoice? choice, string? error) => choice is { } job
         ? $"Ready · {job.DisplayContainer} · {job.DisplayDetail}"
@@ -1376,6 +1614,17 @@ internal sealed class MediaDiscoveryForm : VesperPopupForm
             {
                 int[] selected = _entries.CheckedIndices.Cast<int>().ToArray();
                 if (selected.Length == 0) { _status.Text = "Select at least one item."; return; }
+                if (_collectionProvider == "youtube")
+                {
+                    int[] unique = selected.DistinctBy(i => collection[i].MediaId, StringComparer.Ordinal).ToArray();
+                    if (unique.Length != selected.Length)
+                    {
+                        if (VesperMessageBox.Show(this,
+                            "The checked playlist entries repeat one or more videos. Download each distinct selected video once?",
+                            "Repeated playlist entries", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
+                        selected = unique;
+                    }
+                }
                 var preparedItems = new (MediaDownloadChoice? Choice, string? Error)[selected.Length];
                 int completed = 0;
                 int displayed = 0;
@@ -1394,14 +1643,30 @@ internal sealed class MediaDiscoveryForm : VesperPopupForm
                         new ParallelOptions { MaxDegreeOfParallelism = concurrency,
                             CancellationToken = cancellation }, async (i, token) =>
                     {
-                        CollectionEntry entry = collection[selected[i]];
+                        int entryIndex = selected[i];
+                        CollectionEntry entry = collection[entryIndex];
                         try
                         {
-                            MediaDiscoveryResult result = entry.Resolved is { } ready ? MediaDiscoveryResult.FromItem(ready)
-                                : await _resolver.ResolveAsync(new MediaDiscoveryRequest
-                                { Url = entry.Url, Options = new DiscoveryOptions { CollectionIntent = CollectionIntent.ItemOnly } }, token);
-                            preparedItems[i] = result.Item is { } item ? PrepareCollectionEntry(item, prefs, output)
-                                : (null, result.Error?.UserMessage ?? "Unavailable");
+                            if (entry.Error is { } entryError)
+                            {
+                                preparedItems[i] = (null, entryError.UserMessage);
+                            }
+                            else
+                            {
+                                MediaItem? cachedItem;
+                                lock (_resolvedCollectionItems) _resolvedCollectionItems.TryGetValue(entryIndex, out cachedItem);
+                                MediaDiscoveryResult result = cachedItem is not null ? MediaDiscoveryResult.FromItem(cachedItem)
+                                    : entry.Resolved is { } ready ? MediaDiscoveryResult.FromItem(ready)
+                                    : await ActiveResolver.ResolveAsync(new MediaDiscoveryRequest
+                                    { Url = entry.Url, Browser = CollectionBrowserContext(entry.Url),
+                                        Options = new DiscoveryOptions { CollectionIntent = CollectionIntent.ItemOnly } }, token);
+                                if (result.Item is { } item)
+                                {
+                                    lock (_resolvedCollectionItems) _resolvedCollectionItems[entryIndex] = item;
+                                    preparedItems[i] = PrepareCollectionEntry(item, prefs, output);
+                                }
+                                else preparedItems[i] = (null, result.Error?.UserMessage ?? "Unavailable");
+                            }
                         }
                         catch (OperationCanceledException) { throw; }
                         catch (Exception) { preparedItems[i] = (null, "This item could not be prepared."); }
@@ -1498,6 +1763,7 @@ internal sealed class MediaDiscoveryForm : VesperPopupForm
         if (message is not null) _status.Text = message;
         _retry.Enabled = !_busy;
         _collectionButton.Enabled = !_busy;
+        _collectionMoreButton.Enabled = !_busy && CollectionHasMore;
         _entries.Enabled = !_busy;
         _quality.Enabled = !_busy && _state == ViewState.Collection;
         _audioTrack.Enabled = !_busy;

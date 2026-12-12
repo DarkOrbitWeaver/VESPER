@@ -55,6 +55,45 @@ public sealed class ExtentSet
         Replace(merged);
     }
 
+    /// <summary>
+    /// Allocation-free steady-state insertion for privately owned, externally synchronized sets.
+    /// No caller may retain Ranges or enumerate it concurrently. Published committed
+    /// sets continue to use Add/Clone and are never mutated in place.
+    /// </summary>
+    internal void AddOwned(ByteRange range)
+    {
+        if (range.IsEmpty) return;
+        if (range.Start < 0) throw new ArgumentOutOfRangeException(nameof(range), "Negative offset.");
+
+        int lo = 0, hi = _ranges.Count;
+        while (lo < hi)
+        {
+            int mid = lo + (hi - lo) / 2;
+            if (_ranges[mid].End < range.Start) lo = mid + 1;
+            else hi = mid;
+        }
+
+        int first = lo;
+        long start = range.Start, end = range.End, removed = 0;
+        while (lo < _ranges.Count && _ranges[lo].Start <= end)
+        {
+            ByteRange existing = _ranges[lo++];
+            start = Math.Min(start, existing.Start);
+            end = Math.Max(end, existing.End);
+            removed += existing.Length;
+        }
+
+        var merged = new ByteRange(start, end);
+        if (lo == first)
+            _ranges.Insert(first, merged);
+        else
+        {
+            _ranges[first] = merged;
+            if (lo - first > 1) _ranges.RemoveRange(first + 1, lo - first - 1);
+        }
+        TotalBytes += merged.Length - removed;
+    }
+
     /// <summary>Subtracts a range. Used when a stored piece fails verification.</summary>
     public void Remove(ByteRange range)
     {

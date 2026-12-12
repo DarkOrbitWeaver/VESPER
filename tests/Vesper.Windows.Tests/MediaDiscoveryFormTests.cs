@@ -9,6 +9,20 @@ namespace Vesper.Windows.Tests;
 public sealed class MediaDiscoveryFormTests
 {
     [Fact]
+    public void Explicit_collection_review_starts_in_collection_mode()
+    {
+        OnSta(() =>
+        {
+            var url = new Uri("https://www.youtube.com/watch?v=abcdefghijk&list=RDabcdefghijk");
+            var browser = new BrowserDiscoveryMessage { Schema = BrowserDiscoveryMessage.CurrentSchema, PageUrl = url.AbsoluteUri };
+            using var item = new MediaDiscoveryForm(new VesperPreferences(), url, browser);
+            using var collection = new MediaDiscoveryForm(new VesperPreferences(), url, browser, reviewCollection: true);
+            Assert.Equal(CollectionIntent.ItemOnly, item.InitialCollectionIntent);
+            Assert.Equal(CollectionIntent.CollectionOnly, collection.InitialCollectionIntent);
+        });
+    }
+
+    [Fact]
     public void SubtitleLanguagesStayOffUntilCheckedAndSupportMultipleSelections()
     {
         SubtitleTrack[] options =
@@ -391,6 +405,126 @@ public sealed class MediaDiscoveryFormTests
                 Assert.False(actions[i].Bounds.IntersectsWith(actions[j].Bounds),
                     $"'{actions[i].Text}' overlaps '{actions[j].Text}'.");
         });
+    }
+
+    [Fact]
+    public void CollectionShowsTwentyEntriesInitiallyAndExpandsWithContinuationPreservingChecks()
+    {
+        OnSta(() =>
+        {
+            var resolver = new PagedCollectionResolver();
+            using var form = new MediaDiscoveryForm(new VesperPreferences(), new Uri("https://youtube.com/playlist?list=PLTEST"))
+            {
+                ResolverOverride = resolver,
+                StartPosition = FormStartPosition.Manual
+            };
+            form.Location = new Point(-form.Width - 80, -form.Height - 80);
+            var binding = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+            var entries = (CheckedListBox)typeof(MediaDiscoveryForm).GetField("_entries", binding)!.GetValue(form)!;
+            var more = (Control)typeof(MediaDiscoveryForm).GetField("_collectionMoreButton", binding)!.GetValue(form)!;
+            var busyField = typeof(MediaDiscoveryForm).GetField("_busy", binding)!;
+
+            form.Show();
+            for (int tick = 0; tick < 100 && (entries.Items.Count == 0 || (bool)busyField.GetValue(form)!); tick++)
+            {
+                Application.DoEvents();
+                Thread.Sleep(10);
+            }
+
+            Assert.Equal(20, entries.Items.Count);
+            Assert.True(more.Visible);
+            entries.SetItemChecked(3, true);
+
+            form.LoadMoreCollectionEntriesAsync().GetAwaiter().GetResult();
+            Assert.Equal(40, entries.Items.Count);
+            Assert.True(entries.GetItemChecked(3));
+            Assert.True(more.Visible);
+            Assert.Equal(2, resolver.Requests.Count);
+            Assert.Equal("page-2", resolver.Requests[1].Options.PageToken);
+
+            // Repeated page-2 token stops safely without infinite loop
+            resolver.NextToken = "page-2";
+            form.LoadMoreCollectionEntriesAsync().GetAwaiter().GetResult();
+            Assert.Equal(40, entries.Items.Count);
+            Assert.False(more.Visible);
+        });
+    }
+
+    [Fact]
+    public void BatchLanguageConstraintsRejectMissingAudioOrSubtitlesWithoutSilentLoss()
+    {
+        var enOnly = new MediaItem
+        {
+            SourceUrl = new Uri("https://example.test/watch/en"),
+            Provider = "youtube",
+            Title = "English clip",
+            Representations = [new MediaRepresentation
+            {
+                Id = "en-720", Url = new Uri("https://cdn.example.test/en.mp4"),
+                Content = Vesper.MediaResolver.Models.StreamContent.VideoAndAudio,
+                Container = "mp4", VideoCodec = "h264", AudioCodec = "aac", Height = 720, AudioLanguage = "en"
+            }],
+            Subtitles = [new SubtitleTrack(new Uri("https://cdn.example.test/en.vtt"), "en", "English", "vtt")]
+        };
+        var jaPrefs = FormatPreferences.BestQuality with { AudioLanguage = "ja" };
+        var jaMiss = MediaDiscoveryForm.PrepareCollectionEntry(enOnly, jaPrefs, MediaOutputPreference.Original);
+        Assert.Null(jaMiss.Choice);
+        Assert.Contains("ja", jaMiss.Error, StringComparison.OrdinalIgnoreCase);
+
+        var frSubs = FormatPreferences.BestQuality with { SubtitleLanguages = ["fr"] };
+        var subMiss = MediaDiscoveryForm.PrepareCollectionEntry(enOnly, frSubs, MediaOutputPreference.Original);
+        Assert.Null(subMiss.Choice);
+        Assert.Contains("subtitle", subMiss.Error, StringComparison.OrdinalIgnoreCase);
+
+        var enSubs = FormatPreferences.BestQuality with { SubtitleLanguages = ["en"] };
+        var subHit = MediaDiscoveryForm.PrepareCollectionEntry(enOnly, enSubs, MediaOutputPreference.Original);
+        Assert.NotNull(subHit.Choice);
+    }
+
+    [Fact]
+    public void CollectionBrowserContextForwardsOnlySameOrigin()
+    {
+        OnSta(() =>
+        {
+            var browser = new BrowserDiscoveryMessage
+            {
+                Schema = BrowserDiscoveryMessage.CurrentSchema,
+                PageUrl = "https://youtube.com/playlist?list=PLTEST",
+                Authorization = new BrowserAuthorization { Origin = "https://youtube.com", ConsentGranted = true }
+            };
+            using var form = new MediaDiscoveryForm(new VesperPreferences(), new Uri("https://youtube.com/playlist?list=PLTEST"), browser, reviewCollection: true);
+            var method = typeof(MediaDiscoveryForm).GetMethod("CollectionBrowserContext",
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+            Assert.Same(browser, method.Invoke(form, [new Uri("https://youtube.com/watch?v=abc")]));
+            Assert.Null(method.Invoke(form, [new Uri("https://other.example/watch?v=abc")]));
+        });
+    }
+
+    private sealed class PagedCollectionResolver : Vesper.MediaResolver.Core.IMediaResolver
+    {
+        public List<MediaDiscoveryRequest> Requests { get; } = [];
+        public string? NextToken { get; set; } = "page-3";
+        public Task<MediaDiscoveryResult> ResolveAsync(MediaDiscoveryRequest request, CancellationToken ct = default)
+        {
+            Requests.Add(request);
+            bool first = request.Options.PageToken is null;
+            return Task.FromResult(MediaDiscoveryResult.FromCollection(new MediaCollection
+            {
+                SourceUrl = request.Url,
+                Provider = "youtube",
+                CollectionId = "PLTEST",
+                Title = "Paged Playlist",
+                Entries = Enumerable.Range(first ? 1 : 22, first ? 21 : 19).Select(i => new CollectionEntry
+                {
+                    MediaId = $"vid-{i}",
+                    Url = new Uri($"https://youtube.com/watch?v=vid-{i}"),
+                    Title = $"Item {i}",
+                    Index = i - 1
+                }).ToArray(),
+                NextPageToken = first ? "page-2" : NextToken,
+                IsComplete = !first && NextToken is null
+            }));
+        }
     }
 
     private static MediaItem Item(string provider, IReadOnlyList<MediaRepresentation> formats) => new()

@@ -130,6 +130,15 @@ internal sealed class FaultServer : IAsyncDisposable
         switch (path)
         {
             case "/file": await Serve(ctx, V1, "\"p1\"", Modified); break;
+            case "/bounded-change":
+                await Serve(ctx, hit == 1 ? V1 : V2, hit == 1 ? "\"p1\"" : "\"p2\"", Modified);
+                break;
+            case "/bounded-ignore-later":
+                await Serve(ctx, V1, "\"p1\"", Modified, ranges: hit == 1);
+                break;
+            case "/bounded-short-first":
+                await Serve(ctx, V1, "\"p1\"", Modified, truncate: hit == 1 ? 0.6 : null);
+                break;
             case "/browser-named":
                 res.Headers.ContentDisposition = "attachment; filename=\"fallback.pdf\"; filename*=UTF-8''native%20report.pdf";
                 await Serve(ctx, V1, "\"p1\"", Modified, contentType: "application/pdf");

@@ -14,6 +14,9 @@ internal static class BridgePipe
             throw new InvalidOperationException("A private QA pipe is required.");
         return name;
     }
+    // Keep mutex probes in the same disposable QA namespace as the pipe.
+    public static string NameForCurrentUser(string purpose) => NameForCurrentUser() + "." + purpose;
+
 
     public static Task<NamedPipeClientStream> ConnectAsync(string pipe, TimeSpan timeout, CancellationToken ct) =>
         Vesper.Engine.BridgePipe.ConnectAsync(pipe, timeout, ct);

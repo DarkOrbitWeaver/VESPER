@@ -10,6 +10,29 @@ const nativeAttempts = new Map();
 const chromeStarts = new Map();
 const observedDownloads = new Map();
 const browserOperations = new Map();
+const lateWakeQueue = new Map();
+const MAX_LATE_WAKE_QUEUE = 8;
+
+function enqueueLateWake(item, generation, decision) {
+  if (!Number.isSafeInteger(item?.id) || browserOperations.has(item.id) || lateWakeQueue.has(item.id)) return;
+  while (lateWakeQueue.size >= MAX_LATE_WAKE_QUEUE) lateWakeQueue.delete(lateWakeQueue.keys().next().value);
+  lateWakeQueue.set(item.id, { id: item.id, startTime: item.startTime, generation, decision, queuedAt: Date.now() });
+}
+
+function drainLateWake() {
+  if (browserOperations.size >= 2 || !lateWakeQueue.size) return;
+  const now = Date.now();
+  while (lateWakeQueue.size && browserOperations.size < 2) {
+    const [id, entry] = lateWakeQueue.entries().next().value;
+    lateWakeQueue.delete(id);
+    if (now - entry.queuedAt > LATE_CAPTURE_AGE || !captureAllowed(entry.generation)) continue;
+    void getChromeDownload(id).then(live => {
+      if (live && sameDownload(live, entry) && captureAllowed(entry.generation))
+        return tryLateCapture(live, entry.generation, entry.decision);
+    }).catch(() => {});
+    break;
+  }
+}
 let decisionWrites = Promise.resolve();
 let capturePaused = null;
 let captureGeneration = 0;
@@ -99,7 +122,7 @@ chrome.webRequest.onHeadersReceived.addListener(async details => {
   }
 }, { urls: ['http://*/*', 'https://*/*'], types: DOWNLOAD_TYPES }, ['responseHeaders']);
 
-async function logChromeMiss(item, generation, useEarlyFailure = true) {
+async function logChromeMiss(item, generation, useEarlyFailure = true, handoff = null) {
   if (!item || item.incognito || item.byExtensionId || !Number.isSafeInteger(item.id)
       || !/^(https?:|blob:|data:)/i.test(item.url || '') || !await captureCanBegin(generation)) return;
   await siteRulesLoaded;
@@ -112,8 +135,10 @@ async function logChromeMiss(item, generation, useEarlyFailure = true) {
   const failure = useEarlyFailure && recentDownloadFact(earlyFailures, original);
   const native = recentDownloadFact(nativeAttempts, original) || recentDownloadFact(nativeAttempts, final);
   const received = byteCount(item.bytesReceived);
+  const known = handoff || recentDownloadFact(observedDownloads, item.id);
+  const proofReady = sameDownload(item, known || {}) && known.proofReady === true;
   const entry = {
-    id: item.id, startTime: item.startTime, at: Date.now(), outcome: 'failed',
+    id: item.id, startTime: item.startTime, at: Date.now(), outcome: item.state === 'in_progress' ? 'observed' : item.state,
     caseId: failure?.caseId || native?.caseId || recentDownloadFact(observedDownloads, item.id)?.caseId || crypto.randomUUID(),
     attempt: failure?.attempt || native?.attempt, job: native?.job,
     reason: failure?.reason || (/^(blob:|data:)/i.test(original) ? 'browser-generated'
@@ -121,9 +146,20 @@ async function logChromeMiss(item, generation, useEarlyFailure = true) {
     original: diagnosticRoute(original), final: diagnosticRoute(final),
     redirected: original !== final, hasQuery: original.includes('?') || final.includes('?'),
     received, size: byteCount(item.totalBytes), state: item.state,
+    proofReady,
     response: observed && { method: observed.method, status: observed.status, type: observed.type,
       attachment: observed.attachment, strongEtag: observed.strongEtag, ranges: observed.ranges }
   };
+  let terminalPolicy = null;
+  let nativeCancellation = false;
+  if (['complete', 'interrupted'].includes(item.state)) {
+    const enrolled = (await managedItems()).some(row => row.id === item.id && sameDownload(row, item));
+    const record = item.error === 'USER_CANCELED' ? (await readBrowserRecords())[item.id] : null;
+    nativeCancellation = item.error === 'USER_CANCELED'
+      && (known?.cancelRequested || record?.stage === 'late-cancelling' && sameDownload(record, item));
+    const explicitMode = await VesperBrowserPreferences.readDownloadAction();
+    terminalPolicy = enrolled ? 'managed-chrome' : explicitMode !== 'download' ? 'manual-review' : 'automatic';
+  }
   if (failure) earlyFailures.delete(original);
   const write = decisionWrites.then(async () => {
     if (!captureAllowed(generation)) return;
@@ -131,7 +167,7 @@ async function logChromeMiss(item, generation, useEarlyFailure = true) {
     const older = Array.isArray(saved) ? saved : [];
     const sameItem = old => old.id === entry.id && old.startTime === entry.startTime;
     const prior = older.find(sameItem);
-    if (!useEarlyFailure && !prior) return;
+    if (!useEarlyFailure && !prior && !['complete', 'interrupted'].includes(item.state)) return;
     if (prior) {
       entry.reason = prior.reason;
       entry.caseId = diagnosticCaseId(prior.caseId) || entry.caseId;
@@ -139,6 +175,38 @@ async function logChromeMiss(item, generation, useEarlyFailure = true) {
       entry.job = prior.job || entry.job;
       entry.received = Math.max(entry.received ?? 0, prior.received ?? 0);
       entry.response ??= prior.response;
+      entry.proofReady ||= prior.proofReady === true;
+      entry.terminalState = prior.terminalState;
+      entry.missReported = prior.missReported === true;
+    }
+    // Complete may arrive via onCreated or repeated onChanged callbacks.
+    // The original case and terminal result are retained across worker restart.
+    const firstTerminal = entry.terminalState !== item.state && ['complete', 'interrupted'].includes(item.state);
+    if (firstTerminal) entry.terminalState = item.state;
+    const classification = terminalPolicy !== 'automatic' ? terminalPolicy
+      : entry.proofReady ? 'verified-candidate' : 'eligibility-unknown';
+    const firstMiss = !nativeCancellation && item.state === 'complete'
+      && classification === 'verified-candidate' && !entry.missReported;
+    if (firstMiss) entry.missReported = true;
+    if (terminalPolicy && !nativeCancellation && (firstTerminal || firstMiss) && captureAllowed(generation)) {
+      const facts = {
+        caseId: entry.caseId, attempt: entry.attempt, job: entry.job,
+        browserId: item.id, bytes: byteCount(item.bytesReceived), total: byteCount(item.totalBytes),
+        chromeError: item.error, finalRoute: item.finalUrl, state: item.state,
+        stage: item.state === 'complete' && terminalPolicy !== 'managed-chrome' ? 'browser-only' : terminalPolicy,
+        mime: mimeType(item.mime), policy: classification, reason: entry.reason,
+        ...(entry.proofReady ? { eligible: true } : {})
+      };
+      // Count only a verified eligible Chrome completion as a confirmed miss.
+      // Other terminal Chrome outcomes stay visible, never native successes.
+      if (firstMiss || firstTerminal) {
+        const logged = await recordFailure(firstMiss ? 'chrome-miss' : 'chrome-result',
+          item.state, item.referrer, item.url, facts);
+        if (!logged) {
+          entry.terminalState = prior?.terminalState;
+          entry.missReported = prior?.missReported === true;
+        }
+      }
     }
     await chrome.storage.session.set({ [DECISIONS_KEY]: [entry, ...older.filter(old => !sameItem(old))].slice(0, MAX_DECISIONS) });
     return { entry, firstObservation: !prior };
@@ -147,13 +215,14 @@ async function logChromeMiss(item, generation, useEarlyFailure = true) {
   const saved = await decisionWrites;
   if (!saved) return;
   // Progress updates and repeated observations share a case. Only the first
-  // observation of this Chrome item contributes a miss to the timeline.
+  // observation of this Chrome item is provisional, not a failed acquisition.
   if (useEarlyFailure && saved.firstObservation) {
-    await recordFailure('chrome-miss', entry.reason, item.referrer, original, {
+    await recordFailure('handoff', 'chrome-observed', item.referrer, original, {
+      reason: entry.reason, stage: 'late-handoff',
       caseId: entry.caseId, attempt: entry.attempt, job: entry.job, native: native?.state,
       browserId: item.id, chromeStarted: true, state: item.state,
       finalRoute: final, redirected: entry.redirected, query: entry.hasQuery, bytes: received, total: entry.size,
-      method: observed?.method, status: observed?.status, mime: observed?.type,
+      method: observed?.method, status: observed?.status, mime: observed?.type || mimeType(item.mime),
       attachment: observed?.attachment, ranges: observed?.ranges, proof: observed?.strongEtag ? 'etag' : observed?.lastModified ? 'last-modified' : undefined
     });
   }
@@ -240,8 +309,8 @@ async function recoverLateCapture(id, record) {
   }
   const stopped = await transferCommand(record.transferId, 'abandon', 5000, record);
   if (!stopped?.ok || !['failed', 'complete'].includes(stopped.data?.state)) return false;
+  const item = await getChromeDownload(id);
   if (record.resumeChrome) {
-    const item = await getChromeDownload(id);
     if (sameDownload(item, record) && item.paused && item.state === 'in_progress' && isSafe(item)) {
       // Publication cannot be undone. Resuming the parked original would create a second copy.
       const published = stopped.data.state === 'complete';
@@ -250,6 +319,18 @@ async function recoverLateCapture(id, record) {
       const updated = await getChromeDownload(id);
       if (sameDownload(updated, record) && updated.state === 'in_progress' && (published || updated.paused))
         return false;
+    }
+  } else if (record.pauseAttempted && sameDownload(item, record) && item.paused && item.state === 'in_progress') {
+    // Crash occurred after pause initiation before VESPER committed resume intent:
+    // pause ownership vs a concurrent user pause is uncertain, so preserve Chrome's pause state.
+    if (stopped.data.state === 'complete' && isSafe(item)) {
+      await chrome.downloads.cancel(id);
+      const updated = await getChromeDownload(id);
+      if (sameDownload(updated, record) && updated.state === 'in_progress') return false;
+    } else {
+      await recordFailure('handoff', 'late-pause-uncertain', item.referrer, item.url, {
+        caseId: record.caseId, attempt: record.attemptId, stage: 'late-handoff', browserId: id, reason: 'pause-provenance-uncertain'
+      }).catch(() => {});
     }
   }
   return true;
@@ -388,7 +469,11 @@ function blocksLateCapture(address) {
 async function tryLateCapture(item, generation, decision) {
   const seen = recentDownloadFact(observedDownloads, item?.id);
   if (!seen || !sameDownload(item, seen) || seen.lateAttempted || seen.skipLate
-      || browserOperations.has(item.id) || browserOperations.size >= 2) return;
+      || browserOperations.has(item.id)) return;
+  if (browserOperations.size >= 2) {
+    if (lateCaptureProof(item)) enqueueLateWake(item, generation, decision);
+    return;
+  }
   const candidate = lateCaptureProof(item);
   if (!candidate || [candidate.url, candidate.original].some(address =>
       recentDownloadFact(nativeAttempts, address) || blocksLateCapture(address)
@@ -398,6 +483,14 @@ async function tryLateCapture(item, generation, decision) {
     await siteRulesLoaded;
     if (!captureAllowed(generation) || matchesNeverCaptureHost(item)
         || await VesperBrowserPreferences.readDownloadAction() !== 'download') return;
+    if (!captureAllowed(generation)) return;
+    // The local handshake contains no acquisition request. Overlap it with
+    // ownership journal reads, while Chrome continues its original transfer.
+    // The reservation excludes new manual requests; persisted enrollment
+    // excludes previously authorized Chrome tracking, including after restart.
+    if ((await managedItems()).some(entry => entry.id === item.id && sameDownload(item, entry))) return;
+    if (!captureAllowed(generation)) return;
+    VesperNativeSession.prepare?.(HOST);
     const records = await readBrowserRecords();
     if (await unresolvedEarlySource(records, candidate.original) || await unresolvedEarlySource(records, candidate.url)) return;
     const current = await getChromeDownload(item.id);
@@ -421,7 +514,15 @@ async function tryLateCapture(item, generation, decision) {
       // A missing or outdated Chrome snapshot can be checked again. Once a
       // native request is sent, only the existing receipt recovery may act.
       seen.lateAttempted = true;
+      const localClock = () => globalThis.performance?.now() ?? Date.now();
+      const stageStart = localClock();
       const staged = await nativeRequest(request, 10000);
+      const stageMs = Math.max(0, Math.round(localClock() - stageStart));
+      void recordAcquisitionEvent('late-stage-result', item.referrer, candidate.url, {
+        ...correlation, attempt: correlation.attemptId, stage: 'late-handoff', browserId: item.id,
+        stageMs, elapsedMs: Date.now() - seen.seen, bytes: byteCount(current.bytesReceived),
+        total: candidate.proof.length, reason: staged?.results?.[0]?.transferReady === true && staged?.ok ? 'ready' : 'refused'
+      }).catch(() => {});
       if (!staged?.ok || staged.results?.[0]?.transferReady !== true) {
         void recordAcquisitionEvent('late-stage-refused', item.referrer, candidate.url, {
           ...correlation, attempt: correlation.attemptId, stage: 'late-handoff', browserId: item.id,
@@ -430,6 +531,7 @@ async function tryLateCapture(item, generation, decision) {
         }).catch(() => {});
         return;
       }
+      seen.proofReady = true;
       const currentDecline = async (parked = false) => {
         const live = await getChromeDownload(item.id);
         if (!captureAllowed(generation)) return 'capture-disabled';
@@ -451,20 +553,22 @@ async function tryLateCapture(item, generation, decision) {
         return;
       }
       record.stage = 'late-parking';
+      record.resumeChrome = false;
+      await writeBrowserRecord(item.id, record);
+      if (await currentDecline()) return;
+      record.pauseAttempted = true;
+      await writeBrowserRecord(item.id, record);
+      await chrome.downloads.pause(item.id);
       record.resumeChrome = true;
       await writeBrowserRecord(item.id, record);
-      if (await currentDecline()) {
-        record.resumeChrome = false;
-        await writeBrowserRecord(item.id, record);
-        return;
-      }
-      await chrome.downloads.pause(item.id);
       if (await currentDecline(true)) return;
       record.stage = 'late-accepting';
       await writeBrowserRecord(item.id, record);
+      const acceptStart = localClock();
       let accepted = await transferCommand(request.id, 'accept', 5000, correlation);
       if (!accepted?.ok || !['active', 'complete'].includes(accepted.data?.state))
         accepted = await transferCommand(request.id, 'status', 5000, correlation);
+      const acceptMs = Math.max(0, Math.round(localClock() - acceptStart));
       if (!accepted?.ok || !['active', 'complete'].includes(accepted.data?.state) || await currentDecline(true)) return;
 
       record.stage = 'late-cancelling';
@@ -480,9 +584,9 @@ async function tryLateCapture(item, generation, decision) {
       const cancelled = await getChromeDownload(item.id);
       if (!sameDownload(cancelled, item) || cancelled.state !== 'interrupted' || cancelled.error !== 'USER_CANCELED') return;
       finished = true;
-      void recordAcquisitionEvent('native-accepted', item.referrer, candidate.url, {
+      void recordAcquisitionEvent('late-recovered', item.referrer, candidate.url, {
         ...correlation, attempt: correlation.attemptId, stage: 'late-handoff', browserId: item.id,
-        state: 'accepted', bytes: byteCount(cancelled.bytesReceived), total: candidate.proof.length
+        state: 'accepted', bytes: byteCount(cancelled.bytesReceived), total: candidate.proof.length, stageMs, acceptMs, elapsedMs: Date.now() - seen.seen
       }).catch(() => {});
     } finally {
       // A refusal, timeout or user action keeps Chrome running. If cancellation
@@ -494,7 +598,16 @@ async function tryLateCapture(item, generation, decision) {
   })();
   browserOperations.set(item.id, operation);
   try { await operation; }
-  finally { browserOperations.delete(item.id); }
+  finally {
+    browserOperations.delete(item.id);
+    drainLateWake();
+    // Persist verified staging evidence even if Chrome completed during the
+    // request or no further progress notification occurs inside the TTL.
+    if (seen.proofReady && !seen.cancelRequested && captureAllowed(generation)) {
+      const live = await getChromeDownload(item.id).catch(() => null);
+      if (sameDownload(live, item)) await logChromeMiss(live, generation, false, seen).catch(() => null);
+    }
+  }
 }
 
 chrome.downloads.onCreated.addListener(async item => {
@@ -535,8 +648,17 @@ chrome.downloads.onChanged.addListener(async change => {
         const item = await getChromeDownload(change.id);
         // The decision survives service-worker suspension; use the exact Chrome
         // item ID and start time rather than guessing from a reused resource URL.
+        // A slow diagnostics write must not consume the handoff window.
+        // The live observation already holds the original policy/early-failure
+        // disposition. Start the ownership attempt before updating diagnostics.
+        let capture;
+        if (item?.state === 'in_progress' && seen?.startTime === item.startTime) {
+          if (change.finalUrl && /^https?:/i.test(item.finalUrl || ''))
+            rememberDownloadFact(chromeStarts, item.finalUrl.split('#', 1)[0], {id:item.id});
+          capture = tryLateCapture(item, generation).catch(() => {});
+        }
         const decision = item ? await logChromeMiss(item, generation, false).catch(() => null) : null;
-        if (item && !item.incognito && (!item.byExtensionId || startedByVesper(item))
+        if (item && !item.incognito && startedByVesper(item)
             && !(seen?.cancelRequested && item.error === 'USER_CANCELED')
             && (['complete', 'interrupted'].includes(change.state?.current) || change.error?.current)
             && await captureCanBegin(generation)) {
@@ -546,14 +668,11 @@ chrome.downloads.onChanged.addListener(async change => {
             await recordFailure('chrome-result', item.state, item.referrer, item.url, {
               caseId: decision?.caseId, attempt: decision?.attempt, job: decision?.job,
               browserId: item.id, bytes: byteCount(item.bytesReceived), total: byteCount(item.totalBytes),
-              chromeError: item.error || change.error?.current, finalRoute: item.finalUrl, state: item.state
+              chromeError: item.error || change.error?.current, finalRoute: item.finalUrl, state: item.state,
+              mime: mimeType(item.mime)
             });
         }
-        if (item?.state === 'in_progress' && seen?.startTime === item.startTime) {
-          if (change.finalUrl && /^https?:/i.test(item.finalUrl || ''))
-            rememberDownloadFact(chromeStarts, item.finalUrl.split('#', 1)[0], {id:item.id});
-          await tryLateCapture(item, generation, decision).catch(() => {});
-        }
+        await capture;
         if (change.state?.current === 'complete' || change.state?.current === 'interrupted')
           observedDownloads.delete(change.id);
       }
@@ -654,7 +773,7 @@ async function earlyDirectDownload(message, sender) {
     };
     if (captureAllowed(generation)) {
       void recordStartupTiming(timing, facts);
-      void recordAcquisitionEvent('native-accepted', page.href, url,
+      void recordAcquisitionEvent(browserOwns() ? 'ownership-overlap' : 'early-intercepted', page.href, url,
         { ...facts, stage: 'native-accept', state: 'accepted', elapsedMs: Date.now() - started });
     }
     return { ok: true, state, timing };
@@ -680,7 +799,7 @@ async function earlyDirectDownload(message, sender) {
       // response probe. No stage/accept message may precede verified evidence.
       VesperNativeSession.prepare?.(HOST);
       const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 3500);
+      const timeout = setTimeout(() => controller.abort(), archiveTarget || releaseAsset ? 8000 : 3500);
       let response, signedItems = null;
       facts.stage = 'probe';
       const probeStarted = Date.now();

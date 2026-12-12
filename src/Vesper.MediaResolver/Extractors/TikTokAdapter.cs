@@ -119,6 +119,8 @@ internal sealed class TikTokAdapter : AdapterBase
                 };
             }
             var reps = new List<MediaRepresentation>();
+            bool verifiedCompletePlayback = false;
+            bool incompleteFormats = false;
             var problems = new List<MediaError>();
             // Addresses that answered but were not this video. They explain a failure only when
             // nothing more specific is known, and never change which recovery is attempted.
@@ -136,12 +138,14 @@ internal sealed class TikTokAdapter : AdapterBase
             bool hasDownload = Addresses(download).Any();
             int reserved = Math.Min(budget, (hasPlay ? 1 : 0) + (hasDownload ? 1 : 0));
             int downloadReserve = hasDownload && (!hasPlay || budget >= 2) ? 1 : 0;
-            async Task AddAddressesAsync(JsonElement? address, string id, JsonElement? bitrate = null, int floor = 0)
+            async Task AddAddressesAsync(JsonElement? address, string id, JsonElement? bitrate = null, int floor = 0,
+                Uri? only = null, CancellationToken? timeBudget = null)
             {
                 // CDN mirrors first; a site API address is a last resort (see IsSiteApiAddress).
                 foreach (Uri url in Addresses(address).Take(6).OrderBy(IsSiteApiAddress).Take(4))
                 {
                     if (budget <= floor) return;
+                    if (only is not null && url != only) continue;
                     if (IsSiteApiAddress(url) && reps.Count > 0) continue;
                     if (!seen.Add(url.AbsoluteUri)) continue;
                     budget--;
@@ -155,7 +159,7 @@ internal sealed class TikTokAdapter : AdapterBase
                             problems.Add(MediaErrors.Expired("TikTok supplied an already expired media URL"));
                             continue;
                         }
-                        (probe, start) = await Http.ProbeWithStartAsync(url, ctx, MediaHeaderBytes, probeDeadline.Token).ConfigureAwait(false);
+                        (probe, start) = await Http.ProbeWithStartAsync(url, ctx, MediaHeaderBytes, timeBudget ?? probeDeadline.Token).ConfigureAwait(false);
                     }
                     catch (OperationCanceledException) when (!ct.IsCancellationRequested && probeDeadline.IsCancellationRequested)
                     {
@@ -163,11 +167,26 @@ internal sealed class TikTokAdapter : AdapterBase
                         problems.Add(MediaErrors.Network("Timed out checking TikTok's media sources"));
                         return;
                     }
+                    catch (OperationCanceledException) when (!ct.IsCancellationRequested && timeBudget is { IsCancellationRequested: true })
+                    {
+                        // This was an interrupted probe, not a rejected source.
+                        // A later normal-budget retry may use the remaining
+                        // count allowance; never add a ninth candidate.
+                        seen.Remove(url.AbsoluteUri);
+                        problems.Add(MediaErrors.Network("The first TikTok playback probe timed out."));
+                        return;
+                    }
                     catch (MediaResolverException ex)
                     {
                         if (ex.Error.Code == MediaErrorCode.RateLimited) throw;
                         problems.Add(ex.Error);
                         continue;
+                    }
+                    if (timeBudget is { IsCancellationRequested: true } && !probeDeadline.IsCancellationRequested)
+                    {
+                        seen.Remove(url.AbsoluteUri);
+                        problems.Add(MediaErrors.Network("The first TikTok playback probe timed out."));
+                        return;
                     }
                     if (!probe.IsSuccess)
                     {
@@ -204,7 +223,13 @@ internal sealed class TikTokAdapter : AdapterBase
                         continue;
                     }
                     var facts = start is null ? null : await Mp4HeaderFacts.ReadAsync(Http, url, ctx, probe, start,
-                        MediaHeaderBytes, probeDeadline.Token, ct).ConfigureAwait(false);
+                        MediaHeaderBytes, timeBudget ?? probeDeadline.Token, ct).ConfigureAwait(false);
+                    if (timeBudget is { IsCancellationRequested: true } && !probeDeadline.IsCancellationRequested)
+                    {
+                        seen.Remove(url.AbsoluteUri);
+                        problems.Add(MediaErrors.Network("The first TikTok playback inspection timed out."));
+                        return;
+                    }
                     if (Mp4HeaderFacts.SamplesOutsideExtent(facts, probe.ContentLength))
                     {
                         problems.Add(MediaErrors.NoMedia("TikTok returned a byte slice rather than the complete MP4.", true));
@@ -250,12 +275,59 @@ internal sealed class TikTokAdapter : AdapterBase
                         FileSize = probe.ContentLength ?? declaredSize, FileSizeIsEstimate = probe.ContentLength is null,
                         ExpiresAt = expiry, Context = ctx
                     });
+                    verifiedCompletePlayback = facts is { HasVideo: true, HasAudio: true, Encrypted: false,
+                        CompleteFileCandidate: true, Width: > 0, Height: > 0, VideoCodec: "h264", AudioCodec: "aac" }
+                        && !layoutUnverified && probe.ContentLength is > 0;
+                    request.Publish(new DiscoveryProgress(RepresentationCount: reps.Count));
                     break; // These addresses are mirrors of the same advertised representation, not qualities.
                 }
             }
-            int index = 0;
-            foreach (var b in video.P("bitrateInfo").Items().Take(6))
+            var bitrates = video.P("bitrateInfo").Items().Take(6).ToArray();
+            int firstQuality = -1;
+            bool playVerified = false;
+            bool firstOnly = request.Options.FirstVerifiedFormat && videoId is not null
+                && request.Options.CollectionIntent == CollectionIntent.ItemOnly
+                && !request.Options.ExactBrowserSource && !request.Options.ExactBrowserAssetGroup
+                && !request.Options.CollectPlaybackSamples;
+            if ((request.Options.PreferPlaybackFirst || firstOnly) && bitrates.Length > 0 && budget > downloadReserve)
             {
+                Uri? first = Addresses(play).Take(6).OrderBy(IsSiteApiAddress).Take(4)
+                    .FirstOrDefault(url => !IsSiteApiAddress(url));
+                if (first is not null)
+                {
+                    // When a playback address is also an advertised quality,
+                    // keep the richer representation metadata and its identity.
+                    int[] matches = Enumerable.Range(0, bitrates.Length).Where(i =>
+                        Addresses(bitrates[i].P("PlayAddr") ?? bitrates[i].P("playAddr")).Take(6).Contains(first)).ToArray();
+                    if (matches.Length <= 1)
+                    {
+                        int quality = matches.Length == 1 ? matches[0] : -1;
+                        JsonElement? b = quality >= 0 ? bitrates[quality] : null;
+                        var address = b is null ? play : b.P("PlayAddr") ?? b.P("playAddr");
+                        bool preferredMirror = quality < 0 || Addresses(address).Take(6).OrderBy(IsSiteApiAddress).FirstOrDefault() == first;
+                        if (preferredMirror && !IsUnplayableCodec(b.P("CodecType").Str() ?? video.P("codecType").Str())
+                            && !IsUnplayableCodec(address.P("UrlKey").Str()))
+                        {
+                            using var early = CancellationTokenSource.CreateLinkedTokenSource(probeDeadline.Token);
+                            early.CancelAfter(TimeSpan.FromSeconds(2));
+                            string id = quality < 0 ? "tiktok-play" : $"tiktok-{b.P("GearName").Str() ?? "quality"}-{quality}";
+                            await AddAddressesAsync(address, id, b, downloadReserve, first, early.Token).ConfigureAwait(false);
+                            playVerified = reps.Count > 0;
+                            if (playVerified)
+                            {
+                                firstQuality = quality;
+                                reserved = Math.Min(budget, downloadReserve);
+                                incompleteFormats = firstOnly && verifiedCompletePlayback
+                                    && (bitrates.Length > (firstQuality >= 0 ? 1 : 0) || hasDownload);
+                            }
+                        }
+                    }
+                }
+            }
+            int index = 0;
+            foreach (var b in incompleteFormats ? Array.Empty<JsonElement>() : bitrates)
+            {
+                if (index == firstQuality) { index++; continue; }
                 var mirrors = b.P("PlayAddr") ?? b.P("playAddr");
                 // bytevc2 is ByteDance's private VVC variant. No standard decoder plays it, so offering
                 // it as the best quality would deliver a file that cannot be opened. Spend no probe on it.
@@ -265,8 +337,8 @@ internal sealed class TikTokAdapter : AdapterBase
                     await AddAddressesAsync(mirrors, $"tiktok-{b.P("GearName").Str() ?? "quality"}-{index}", b, reserved).ConfigureAwait(false);
                 index++;
             }
-            await AddAddressesAsync(play, "tiktok-play", floor: downloadReserve).ConfigureAwait(false);
-            await AddAddressesAsync(download, "tiktok-download").ConfigureAwait(false);
+            if (!playVerified) await AddAddressesAsync(play, "tiktok-play", floor: downloadReserve).ConfigureAwait(false);
+            if (!incompleteFormats) await AddAddressesAsync(download, "tiktok-download").ConfigureAwait(false);
             ct.ThrowIfCancellationRequested();
             string? author = s.P("author").P("uniqueId").Str() ?? s.P("author").Str();
             if (reps.Count == 0)
@@ -294,7 +366,7 @@ internal sealed class TikTokAdapter : AdapterBase
                 Title = string.IsNullOrWhiteSpace(desc) ? $"TikTok video by @{author}" : desc,
                 Description = desc, Uploader = author,
                 Duration = video.P("duration").Int() is { } d ? TimeSpan.FromSeconds(d) : null,
-                Thumbnail = Address(video.P("cover")) ?? Address(video.P("originCover")), Representations = reps
+                Thumbnail = Address(video.P("cover")) ?? Address(video.P("originCover")), Representations = reps, HasMoreUnverifiedFormats = incompleteFormats
             });
         }
         finally { state?.Dispose(); }

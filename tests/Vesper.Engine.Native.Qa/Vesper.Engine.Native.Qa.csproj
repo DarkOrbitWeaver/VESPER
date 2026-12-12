@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>vesper-engine-native-qa</AssemblyName>
+    <PublishAot>true</PublishAot>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <ILLinkTreatWarningsAsErrors>true</ILLinkTreatWarningsAsErrors>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../../src/Vesper.Engine/Vesper.Engine.csproj" />
+    <ProjectReference Include="../../src/Vesper.Intelligence/Vesper.Intelligence.csproj" />
+    <ProjectReference Include="../../src/Vesper.MediaResolver/Vesper.MediaResolver.csproj" />
+  </ItemGroup>
+</Project>

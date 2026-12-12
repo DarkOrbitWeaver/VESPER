@@ -36,10 +36,21 @@ internal sealed class InstagramAdapter : AdapterBase
 
     public override bool CanHandle(Uri url) => InstagramTarget.TryParse(url, out _);
 
+    internal static bool HasExplicitSlide(Uri url) =>
+        InstagramTarget.TryParse(url, out var target) && target.SlideIndex.HasValue;
+
+    internal static bool HasInvalidSlide(Uri url) =>
+        InstagramTarget.TryParse(url, out var target) && target.SlideIndex == -1;
+
     public override async Task<MediaDiscoveryResult> ResolveAsync(MediaDiscoveryRequest request, CancellationToken ct)
     {
         if (!InstagramTarget.TryParse(request.Url, out InstagramTarget target))
             return Fail(MediaErrors.NotThisSite("Not an Instagram post, Reel or story URL"));
+
+        if (target.SlideIndex == -1)
+            return Fail(MediaErrors.Invalid("The Instagram slide index is invalid."));
+        if (request.Options.CollectionIntent == CollectionIntent.CollectionOnly)
+            target = target with { SlideIndex = null };
 
         HttpTextResponse page;
         try
@@ -66,6 +77,8 @@ internal sealed class InstagramAdapter : AdapterBase
             return await ResolveCarouselAsync(request, target, page, embedded, ct).ConfigureAwait(false);
 
         List<MediaCandidate> candidates = embedded?.Videos.FirstOrDefault()?.Candidates ?? [];
+        if (target.SlideIndex.HasValue && candidates.Count == 0)
+            return Fail(MediaErrors.NoMedia("The selected Instagram slide has no verified playable video.", false));
         MediaDiscoveryResult result = await _generic.ResolveAsync(request, candidates, ct, includeBrowserCandidates: candidates.Count == 0)
             .ConfigureAwait(false);
         if (candidates.Count > 0 && !result.IsSuccess) request.GenericPageExhausted = true;
@@ -155,7 +168,9 @@ internal sealed class InstagramAdapter : AdapterBase
         if (collectionRequested)
             return MediaDiscoveryResult.FromCollection(collection, warnings);
         if (entries.Count == 0)
-            return Fail(MediaErrors.BrowserContext("Instagram exposed a carousel but no video slide had a verified playable URL. Open the post in Chrome and use the VESPER picker."));
+            return target.SlideIndex.HasValue
+                ? Fail(MediaErrors.NoMedia("The selected Instagram slide has no verified playable video.", false))
+                : Fail(MediaErrors.BrowserContext("Instagram exposed a carousel but no video slide had a verified playable URL. Open the post in Chrome and use the VESPER picker."));
 
         MediaItem first = entries[0].Resolved!;
         if (carousel.SlideCount > 1)
@@ -203,7 +218,7 @@ internal sealed class InstagramAdapter : AdapterBase
                 }
                 // The additional GraphQL layouts require the exact requested
                 // shortcode; they may also contain recommended videos.
-                if (!allowUnlabelled && !hasShortcode) continue;
+                if ((!allowUnlabelled || target.SlideIndex.HasValue) && !hasShortcode) continue;
                 bool useImmediately = hasShortcode || target.Shortcode is null;
                 string? caption = media.P("caption").P("text").Str();
                 string? uploader = media.P("owner").P("username").Str() ?? media.P("user").P("username").Str();
@@ -222,6 +237,7 @@ internal sealed class InstagramAdapter : AdapterBase
                             break;
                         }
                         int index = slideIndex++;
+                        if (target.SlideIndex is int selected && index != selected) continue;
                         int choices = Math.Min(4, maxCandidates - candidateCount);
                         EmbeddedVideo? video = ReadVideo(slide, $"{target.MediaId}-{index + 1}", index, caption, uploader, choices);
                         if (video is not null)
@@ -230,7 +246,7 @@ internal sealed class InstagramAdapter : AdapterBase
                             candidateCount += video.Candidates.Count;
                         }
                     }
-                    if (videos.Count > 0)
+                    if (videos.Count > 0 || target.SlideIndex.HasValue)
                     {
                         var candidate = new EmbeddedPageMedia(videos, true, slideCount, truncated, caption, uploader, null);
                         if (useImmediately) return candidate;
@@ -240,6 +256,7 @@ internal sealed class InstagramAdapter : AdapterBase
                     }
                 }
 
+                if (target.SlideIndex is > 0) continue;
                 EmbeddedVideo? single = ReadVideo(media, target.MediaId, 0, caption, uploader, Math.Min(MaxVideoChoices, maxCandidates));
                 if (single is not null)
                 {
@@ -372,7 +389,7 @@ internal sealed class InstagramAdapter : AdapterBase
 
     private static bool Matches(Uri url) => InstagramTarget.TryParse(url, out _);
 
-    private readonly record struct InstagramTarget(string MediaId, string? Shortcode = null)
+    private readonly record struct InstagramTarget(string MediaId, string? Shortcode = null, int? SlideIndex = null)
     {
         public static bool TryParse(Uri url, out InstagramTarget target)
         {
@@ -388,7 +405,11 @@ internal sealed class InstagramAdapter : AdapterBase
                 && parts[kind + 1] is { Length: <= 128 } code && code != "audio"
                 && code.All(c => char.IsAsciiLetterOrDigit(c) || c is '_' or '-'))
             {
-                target = new InstagramTarget(code, code);
+                string? index = UrlUtil.QueryValue(url, "img_index");
+                int? slide = index is null ? null :
+                    index.Length is >= 1 and <= 4 && index[0] != '0' && index.All(char.IsAsciiDigit)
+                    && int.TryParse(index, out int oneBased) ? oneBased - 1 : -1;
+                target = new InstagramTarget(code, code, slide);
                 return true;
             }
 

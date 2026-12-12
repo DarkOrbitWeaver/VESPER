@@ -3,6 +3,7 @@
   <Folder Name="/src/">
     <Project Path="src/Vesper.MediaPlanning/Vesper.MediaPlanning.csproj" />
     <Project Path="src/Vesper.Engine/Vesper.Engine.csproj" />
+    <Project Path="src/Vesper.Protocol/Vesper.Protocol.csproj" />
     <Project Path="src/Vesper.Intelligence/Vesper.Intelligence.csproj" />
     <Project Path="src/Vesper.MediaResolver/Vesper.MediaResolver.csproj" />
     <Project Path="src/Vesper.NativeHost/Vesper.NativeHost.csproj" />

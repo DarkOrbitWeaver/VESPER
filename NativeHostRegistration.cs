@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 namespace VESPER;
 
@@ -27,14 +28,9 @@ internal static class NativeHostRegistration
     public static string ManifestPath(string dataDirectory) =>
         Path.Combine(dataDirectory, "native-host", HostName + ".json");
 
-    public static string Manifest(string executable) => JsonSerializer.Serialize(new
-    {
-        name = HostName,
-        description = "VESPER download manager",
-        path = executable,
-        type = "stdio",
-        allowed_origins = new[] { $"chrome-extension://{ExtensionId}/" }
-    }, new JsonSerializerOptions { WriteIndented = true });
+    public static string Manifest(string executable) => JsonSerializer.Serialize(
+        new NativeHostManifest(HostName, "VESPER download manager", executable, "stdio",
+            [$"chrome-extension://{ExtensionId}/"]), NativeHostManifestContext.Default.NativeHostManifest);
 
     public static NativeHostRegistrationStatus GetRegistrationStatus(
         IReadOnlyList<string?> registeredManifestPaths,
@@ -149,3 +145,8 @@ internal static class NativeHostRegistration
     private static bool PathEquals(string left, string right) =>
         string.Equals(left, right, StringComparison.OrdinalIgnoreCase);
 }
+internal sealed record NativeHostManifest(string name, string description, string path, string type, string[] allowed_origins);
+
+[JsonSourceGenerationOptions(WriteIndented = true)]
+[JsonSerializable(typeof(NativeHostManifest))]
+internal partial class NativeHostManifestContext : JsonSerializerContext { }

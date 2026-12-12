@@ -10,7 +10,8 @@ namespace VESPER;
 // State is independent of the HTTP database and the peer engine is created only
 // when the user opens or restores a torrent.
 internal sealed record TorrentRecord(Guid Id, string Name, string Destination, DateTime CreatedUtc,
-    Dictionary<string, Priority> Selection, bool Wanted, bool Seed);
+    Dictionary<string, Priority> Selection, bool Wanted, bool Seed,
+    double[]? LastProgress = null, bool LastHashChecked = false, string? LastMetadataIdentity = null);
 internal sealed record TorrentFileView(string Path, long Length, Priority Priority, double Percent);
 internal sealed record TorrentView(TorrentRecord Record, TorrentState State, long Length, double Percent,
     long Speed, int Peers, bool Complete, string Error, TorrentFileView[] Files);
@@ -20,8 +21,16 @@ internal sealed class TorrentTransfers : IAsyncDisposable
     internal const int MaxMetadataBytes = 8 * 1024 * 1024;
     private readonly string _root;
     private readonly SemaphoreSlim _gate = new(1);
+    // Never hold this synchronous view lock across an await. Async controls own _gate.
+    private readonly object _viewGate = new();
     private readonly Dictionary<Guid, (TorrentRecord Record, TorrentManager Manager)> _entries = [];
+    private sealed record DormantTorrent(TorrentView View, InfoHashes Hashes);
+    private readonly Dictionary<Guid, DormantTorrent> _dormant = [];
     private ClientEngine? _client;
+    internal bool HasLiveClient => Volatile.Read(ref _client) is not null;
+    private TorrentNetworkPolicy? _networkPolicy;
+    internal TorrentNetworkPolicy.DiscoveryProgress Discovery => _networkPolicy?.Discovery ?? default;
+    private readonly bool _allowPrivateNetworks;
     private Task<byte[]>? _metadataLookup;
     private CancellationTokenSource? _metadataCancellation;
     private bool _loaded, _closing, _schedulePaused;
@@ -29,19 +38,32 @@ internal sealed class TorrentTransfers : IAsyncDisposable
     private readonly bool _direct;
     private int _downloadLimit, _uploadLimit;
     private readonly Func<ClientEngine>? _createClient;
-    internal TorrentTransfers(string dataDirectory, bool direct, int downloadLimit, int uploadLimit = 0, Func<ClientEngine>? createClient = null)
+    internal TorrentTransfers(string dataDirectory, bool direct, int downloadLimit, int uploadLimit = 0, Func<ClientEngine>? createClient = null, bool allowPrivateNetworks = false)
     {
         _root = Path.Combine(dataDirectory, "torrents");
         _direct = direct;
         _downloadLimit = Math.Max(0, downloadLimit);
         _uploadLimit = Math.Max(0, uploadLimit);
         _createClient = createClient;
+        _allowPrivateNetworks = allowPrivateNetworks;
     }
 
-    internal int ActiveDownloadCount => _entries.Values.Count(entry =>
-        entry.Manager.State is not (TorrentState.Stopped or TorrentState.Paused or TorrentState.Error or TorrentState.Seeding));
+    internal int ActiveDownloadCount
+    {
+        get
+        {
+            lock (_viewGate)
+            {
+                int count = 0;
+                foreach (var entry in _entries.Values)
+                    if (entry.Manager.State is not (TorrentState.Stopped or TorrentState.Paused or TorrentState.Error or TorrentState.Seeding))
+                        count++;
+                return count;
+            }
+        }
+    }
 
-    internal bool HasScheduleHeld => _scheduleHeld.Count > 0;
+    internal bool HasScheduleHeld { get { lock (_viewGate) return _scheduleHeld.Count > 0; } }
 
     internal int CurrentDownloadLimit => Volatile.Read(ref _downloadLimit);
     internal int CurrentUploadLimit => Volatile.Read(ref _uploadLimit);
@@ -83,22 +105,25 @@ internal sealed class TorrentTransfers : IAsyncDisposable
                 {
                     if (record.Wanted && manager.State is not (TorrentState.Stopped or TorrentState.Paused or TorrentState.Error))
                     {
-                        _scheduleHeld.Add(record.Id);
+                        lock (_viewGate) _scheduleHeld.Add(record.Id);
                         await manager.StopAsync();
                     }
                 }
+                await ReleaseUnusedClientLockedAsync();
                 return;
             }
             if (_scheduleHeld.Count == 0) return;
             foreach (Guid id in _scheduleHeld.ToArray())
             {
-                _scheduleHeld.Remove(id);
-                if (_entries.TryGetValue(id, out var entry) && entry.Record.Wanted
+                if (_dormant.TryGetValue(id, out var dormant) && dormant.View.Record.Wanted)
+                    await WakeDormantAsync(id, dormant);
+                else if (_entries.TryGetValue(id, out var entry) && entry.Record.Wanted
                     && entry.Manager.State is TorrentState.Stopped or TorrentState.Paused)
                 {
                     CheckPaths(entry.Manager.Torrent!, entry.Record.Destination);
                     await entry.Manager.StartAsync();
                 }
+                lock (_viewGate) _scheduleHeld.Remove(id);
             }
         }
         finally { _gate.Release(); }
@@ -118,20 +143,29 @@ internal sealed class TorrentTransfers : IAsyncDisposable
         ObjectDisposedException.ThrowIf(_closing, this);
         Directory.CreateDirectory(_root);
         EnsureUnlinked(_root);
-        return _client ??= _createClient?.Invoke() ?? new ClientEngine(new EngineSettingsBuilder
+        if (_client is not null) return _client;
+        if (_createClient is not null) return _client = _createClient();
+        var policy = new TorrentNetworkPolicy(_allowPrivateNetworks);
+        try
         {
-            CacheDirectory = Path.Combine(_root, "cache"),
-            AutoSaveLoadFastResume = true,
-            FastResumeMode = FastResumeMode.Accurate,
-            AllowPortForwarding = false,
-            AllowLocalPeerDiscovery = false,
-            MaximumDownloadRate = _downloadLimit,
-            MaximumUploadRate = _uploadLimit,
-            MaximumConnections = 80,
-            MaximumOpenFiles = 32,
-            DiskCacheBytes = 4 * 1024 * 1024,
-            UsePartialFiles = true
-        }.ToSettings());
+            _client = new ClientEngine(new EngineSettingsBuilder
+            {
+                CacheDirectory = Path.Combine(_root, "cache"),
+                AutoSaveLoadFastResume = true,
+                FastResumeMode = FastResumeMode.Accurate,
+                AllowPortForwarding = false,
+                AllowLocalPeerDiscovery = false,
+                MaximumDownloadRate = _downloadLimit,
+                MaximumUploadRate = _uploadLimit,
+                MaximumConnections = 80,
+                MaximumOpenFiles = 32,
+                DiskCacheBytes = 4 * 1024 * 1024,
+                UsePartialFiles = true
+            }.ToSettings(), policy.Factories());
+            _networkPolicy = policy;
+            return _client;
+        }
+        catch { policy.Dispose(); throw; }
     }
     internal static void EnsureUnlinked(string path)
     {
@@ -197,22 +231,86 @@ internal sealed class TorrentTransfers : IAsyncDisposable
             if (client.Contains(link.InfoHashes)) throw new InvalidOperationException("This torrent is already in VESPER.");
             if (_metadataLookup is not null) throw new InvalidOperationException("Another magnet link is being resolved.");
             _metadataCancellation = cancellation;
+            _networkPolicy?.BeginMetadata(link.InfoHashes, cancellation.Token);
             _metadataLookup = lookup = ReadMagnetAsync(client, link, cancellation.Token);
         }
         finally { _gate.Release(); }
 
         // Peer discovery may take minutes. It must not hold the control gate.
-        try { return await lookup.ConfigureAwait(false); }
+        try
+        {
+            byte[] result = await lookup.ConfigureAwait(false);
+            cancellation.Token.ThrowIfCancellationRequested();
+            return result;
+        }
         finally
         {
             await _gate.WaitAsync().ConfigureAwait(false);
             try
             {
                 _metadataLookup = null;
+                _networkPolicy?.EndMetadata();
                 _metadataCancellation = null;
             }
             finally { _gate.Release(); }
         }
+    }
+
+    // A canceled lookup or abandoned selection must not retain an otherwise
+    // unused peer engine. Registered managers continue owning their client.
+    internal async Task ReleaseUnusedClientAsync()
+    {
+        await _gate.WaitAsync().ConfigureAwait(false);
+        try
+        {
+            await ReleaseUnusedClientLockedAsync().ConfigureAwait(false);
+        }
+        finally { _gate.Release(); }
+    }
+
+    // When no transfer needs the engine, retain only the last verified display
+    // snapshot and the library's fast-resume cache. No listeners, disk manager
+    // or peer managers remain resident. Never evict intentional seeding.
+    private async Task ReleaseUnusedClientLockedAsync()
+    {
+        if (_closing || _metadataLookup is not null || _client is null
+            || _entries.Values.Any(e => e.Manager.State != TorrentState.Stopped)) return;
+        var client = _client;
+        foreach (var (record, manager) in _entries.Values.ToArray())
+        {
+            TorrentView view = LiveView(record, manager);
+            var saved = record with
+            {
+                LastProgress = view.Files.Select(f => f.Percent).ToArray(),
+                LastHashChecked = manager.HashChecked,
+                LastMetadataIdentity = MetadataIdentity(manager.InfoHashes)
+            };
+            Save(saved);
+            var dormant = new DormantTorrent(view with { Record = saved, Speed = 0, Peers = 0 }, manager.InfoHashes);
+            // Readers must stop using the manager before MonoTorrent disposes it.
+            lock (_viewGate)
+            {
+                _dormant.Add(saved.Id, dormant);
+                _entries.Remove(saved.Id);
+            }
+            try
+            {
+                if (!await client.RemoveAsync(manager, RemoveMode.KeepAllData).ConfigureAwait(false))
+                    throw new InvalidOperationException("The stopped torrent could not be detached.");
+            }
+            catch
+            {
+                // All remaining managers are stopped. Keep durable history and
+                // release the entire engine below, rather than revive a possibly
+                // disposed manager.
+                System.Diagnostics.Trace.TraceWarning("Stopped torrent detach failed; releasing idle client.");
+            }
+        }
+        var policy = _networkPolicy;
+        _client = null;
+        _networkPolicy = null;
+        try { await Task.Run(client.Dispose).ConfigureAwait(false); }
+        finally { policy?.Dispose(); }
     }
 
     private static async Task<byte[]> ReadMagnetAsync(ClientEngine client, MagnetLink link, CancellationToken ct)
@@ -236,7 +334,7 @@ internal sealed class TorrentTransfers : IAsyncDisposable
         }
         finally { if (File.Exists(temp)) File.Delete(temp); }
     }
-    private void Save(TorrentRecord record) => WriteAtomic(Manifest(record.Id), JsonSerializer.SerializeToUtf8Bytes(record));
+    private void Save(TorrentRecord record) => WriteAtomic(Manifest(record.Id), JsonSerializer.SerializeToUtf8Bytes(record, TorrentJson.Default.TorrentRecord));
     private static bool ValidPriority(Priority value) => value is Priority.DoNotDownload or Priority.Low or Priority.Normal or Priority.High;
     private static void CheckPaths(Torrent torrent, string destination)
     {
@@ -254,13 +352,63 @@ internal sealed class TorrentTransfers : IAsyncDisposable
     private static bool SelectedComplete(TorrentManager manager) => manager.HashChecked
         && manager.Files.Any(file => file.Priority != Priority.DoNotDownload)
         && manager.Files.Where(file => file.Priority != Priority.DoNotDownload).All(file => file.Length == 0 || file.BitField.AllTrue);
-    private async Task<TorrentManager> RegisterAsync(TorrentRecord record, Torrent torrent)
+    private static void ValidateRecord(TorrentRecord record, Torrent torrent)
     {
         if (!PathSafety.TryResolveFolder(record.Destination, false, out _, out string error)) throw new IOException(error);
         CheckPaths(torrent, record.Destination);
         if (record.Selection.Count != torrent.Files.Count || torrent.Files.Any(f => !record.Selection.TryGetValue(f.Path, out var p) || !ValidPriority(p))
             || record.Selection.Values.All(p => p == Priority.DoNotDownload))
             throw new InvalidDataException("Invalid saved torrent selection.");
+    }
+
+    private async Task<Torrent> ReadSavedTorrentAsync(TorrentRecord record)
+    {
+        await using var stream = File.OpenRead(Metadata(record.Id));
+        return Torrent.Load(await ReadMetadataAsync(stream, CancellationToken.None));
+    }
+
+    private static string MetadataIdentity(InfoHashes hashes) => (hashes.V1?.ToHex() ?? "") + ":" + (hashes.V2?.ToHex() ?? "");
+
+    private static TorrentView DormantView(TorrentRecord record, Torrent torrent)
+    {
+        ValidateRecord(record, torrent);
+        var progress = record.LastProgress;
+        bool valid = record.LastHashChecked && record.LastMetadataIdentity == MetadataIdentity(torrent.InfoHashes)
+            && progress is not null && progress.Length == torrent.Files.Count
+            && progress.All(p => double.IsFinite(p) && p is >= 0 and <= 100);
+        var files = torrent.Files.Select((f, index) =>
+        {
+            double percent = valid ? progress![index] : 0;
+            // Cached progress is history, not a new verification. Missing or
+            // resized completed files must not be presented as complete.
+            if (percent >= 100 && f.Length > 0)
+            {
+                var file = new FileInfo(Path.Combine(record.Destination, f.Path));
+                if (!file.Exists || file.Length != f.Length) percent = 0;
+            }
+            return new TorrentFileView(f.Path, f.Length, record.Selection[f.Path], percent);
+        }).ToArray();
+        return BuildView(record, TorrentState.Stopped, files, 0, 0,
+            valid && files.Where(f => f.Priority != Priority.DoNotDownload).All(f => f.Percent >= 100), "");
+    }
+
+    private async Task WakeDormantAsync(Guid id, DormantTorrent dormant)
+    {
+        TorrentRecord record = dormant.View.Record;
+        var torrent = await ReadSavedTorrentAsync(record);
+        if (torrent.InfoHashes != dormant.Hashes) throw new InvalidDataException("Saved torrent metadata changed.");
+        var manager = await RegisterAsync(record, torrent);
+        lock (_viewGate)
+        {
+            _dormant.Remove(id);
+            _entries.Add(id, (record, manager));
+        }
+        await manager.StartAsync();
+    }
+
+    private async Task<TorrentManager> RegisterAsync(TorrentRecord record, Torrent torrent)
+    {
+        ValidateRecord(record, torrent);
         var manager = await Client().AddAsync(torrent, record.Destination, Settings());
         try
         {
@@ -289,22 +437,33 @@ internal sealed class TorrentTransfers : IAsyncDisposable
                 try
                 {
                     if (new FileInfo(path).Length > MaxMetadataBytes) throw new InvalidDataException("Oversized torrent state.");
-                    var record = JsonSerializer.Deserialize<TorrentRecord>(await File.ReadAllBytesAsync(path))
+                    var record = JsonSerializer.Deserialize(await File.ReadAllBytesAsync(path), TorrentJson.Default.TorrentRecord)
                         ?? throw new InvalidDataException("Invalid torrent state.");
-                    if (path != Manifest(record.Id) || _entries.ContainsKey(record.Id)) continue;
-                    await using var stream = File.OpenRead(Metadata(record.Id));
-                    var torrent = Torrent.Load(await ReadMetadataAsync(stream, CancellationToken.None));
-                    var manager = await RegisterAsync(record, torrent);
-                    _entries.Add(record.Id, (record, manager));
-                    if (record.Wanted)
+                    if (!string.Equals(path, Manifest(record.Id), StringComparison.OrdinalIgnoreCase)
+                        || _entries.ContainsKey(record.Id) || _dormant.ContainsKey(record.Id)) continue;
+                    var torrent = await ReadSavedTorrentAsync(record);
+                    if (_dormant.Values.Any(e => e.Hashes == torrent.InfoHashes)
+                        || _client?.Contains(torrent.InfoHashes) == true)
+                        throw new InvalidDataException("Duplicate saved torrent.");
+                    if ((!record.Wanted || _schedulePaused) && record.LastProgress is not null)
                     {
-                        if (_schedulePaused) _scheduleHeld.Add(record.Id);
-                        else await manager.StartAsync();
+                        var dormant = new DormantTorrent(DormantView(record, torrent), torrent.InfoHashes);
+                        lock (_viewGate) _dormant.Add(record.Id, dormant);
                     }
+                    else
+                    {
+                        // Legacy inactive manifests get one ordinary framework
+                        // restore to preserve existing fast-resume history.
+                        var manager = await RegisterAsync(record, torrent);
+                        lock (_viewGate) _entries.Add(record.Id, (record, manager));
+                        if (record.Wanted && !_schedulePaused) await manager.StartAsync();
+                    }
+                    if (record.Wanted && _schedulePaused) lock (_viewGate) _scheduleHeld.Add(record.Id);
                 }
                 catch (Exception ex) when (ex is not OutOfMemoryException) { errors.Add(Path.GetFileName(path) + ": " + ex.Message); }
             }
             _loaded = true;
+            await ReleaseUnusedClientLockedAsync();
             if (errors.Count > 0) throw new IOException("Some torrents could not be restored; their data was kept.\n" + string.Join("\n", errors));
         }
         finally { _gate.Release(); }
@@ -319,8 +478,10 @@ internal sealed class TorrentTransfers : IAsyncDisposable
         {
             if (!PathSafety.TryResolveFolder(folder, true, out string destination, out string error)) throw new IOException(error);
             EnsureUnlinked(destination);
+            if (_dormant.Values.Any(e => e.Hashes == torrent.InfoHashes)
+                || _client?.Contains(torrent.InfoHashes) == true)
+                throw new InvalidOperationException("This torrent is already in VESPER.");
             var client = Client();
-            if (client.Contains(torrent.InfoHashes)) throw new InvalidOperationException("This torrent is already in VESPER.");
             Guid id = Guid.NewGuid();
             string name = FileNames.Sanitize(torrent.Name);
             string target = Path.Combine(destination, name);
@@ -333,39 +494,64 @@ internal sealed class TorrentTransfers : IAsyncDisposable
             {
                 WriteAtomic(Metadata(id), bytes);
                 Save(record);
-                _entries.Add(id, (record, manager));
+                lock (_viewGate) _entries.Add(id, (record, manager));
             }
             catch { await client.RemoveAsync(manager); throw; }
             if (start)
             {
-                if (_schedulePaused) _scheduleHeld.Add(id);
+                if (_schedulePaused) lock (_viewGate) _scheduleHeld.Add(id);
                 else await manager.StartAsync();
             }
+            await ReleaseUnusedClientLockedAsync();
             return id;
         }
         finally { _gate.Release(); }
     }
     internal TorrentView[] Views()
     {
-        // Calls are serialized on the desktop thread. The library owns the bitfields.
-        return _entries.Values.Select(entry =>
-        {
-            var (record, manager) = entry;
-            var files = manager.Files.Select(f => new TorrentFileView(f.Path, f.Length, f.Priority,
-                manager.HashChecked ? f.Length == 0 ? 100 : f.BitField.PercentComplete : 0)).ToArray();
-            var selected = files.Where(f => f.Priority != Priority.DoNotDownload).ToArray();
-            long length = selected.Sum(f => f.Length);
-            double percent = length == 0 ? (SelectedComplete(manager) ? 100 : 0) :
-                selected.Sum(f => f.Length * f.Percent) / length;
-            return new TorrentView(record, manager.State, length, Math.Clamp(percent, 0, 100), manager.Monitor.DownloadRate,
-                manager.OpenConnections, SelectedComplete(manager), manager.State == TorrentState.Error ? manager.Error?.ToString() ?? "Torrent error" : "", files);
-        }).ToArray();
+        // Async controls may resume on a different thread; protect collection ownership.
+        // MonoTorrent continues to own and synchronize its live manager state/bitfields.
+        lock (_viewGate) return _entries.Values.Select(entry => LiveView(entry.Record, entry.Manager))
+            .Concat(_dormant.Values.Select(entry => entry.View)).ToArray();
+    }
+
+    private static TorrentView LiveView(TorrentRecord record, TorrentManager manager)
+    {
+        var files = manager.Files.Select(f => new TorrentFileView(f.Path, f.Length, f.Priority,
+            manager.HashChecked ? f.Length == 0 ? 100 : f.BitField.PercentComplete : 0)).ToArray();
+        return BuildView(record, manager.State, files, manager.Monitor.DownloadRate,
+            manager.OpenConnections, SelectedComplete(manager),
+            manager.State == TorrentState.Error ? manager.Error?.ToString() ?? "Torrent error" : "");
+    }
+
+    private static TorrentView BuildView(TorrentRecord record, TorrentState state, TorrentFileView[] files,
+        long speed, int peers, bool complete, string error)
+    {
+        var selected = files.Where(f => f.Priority != Priority.DoNotDownload).ToArray();
+        long length = selected.Sum(f => f.Length);
+        double percent = length == 0 ? (complete ? 100 : 0) : selected.Sum(f => f.Length * f.Percent) / length;
+        return new TorrentView(record, state, length, Math.Clamp(percent, 0, 100), speed, peers, complete, error, files);
     }
     internal async Task SetSelectionAsync(Guid id, IReadOnlyDictionary<string, Priority> selection, bool seed)
     {
         await _gate.WaitAsync();
         try
         {
+            if (_closing) return;
+            if (_dormant.TryGetValue(id, out var dormant))
+            {
+                var files = dormant.View.Files;
+                if (selection.Count != files.Length || selection.Values.All(p => p == Priority.DoNotDownload)
+                    || files.Any(f => !selection.TryGetValue(f.Path, out var p) || !ValidPriority(p)))
+                    throw new InvalidDataException("Choose at least one file and valid priorities.");
+                var updatedRecord = dormant.View.Record with { Selection = new(selection), Seed = seed };
+                var updated = files.Select(f => f with { Priority = selection[f.Path] }).ToArray();
+                var view = BuildView(updatedRecord, TorrentState.Stopped, updated, 0, 0,
+                    updatedRecord.LastHashChecked && updated.Where(f => f.Priority != Priority.DoNotDownload).All(f => f.Percent >= 100), "");
+                Save(updatedRecord);
+                lock (_viewGate) _dormant[id] = dormant with { View = view };
+                return;
+            }
             if (!_entries.TryGetValue(id, out var entry)) return;
             var (record, manager) = entry;
             if (selection.Count != manager.Files.Count || selection.Values.All(p => p == Priority.DoNotDownload)
@@ -373,7 +559,7 @@ internal sealed class TorrentTransfers : IAsyncDisposable
                 throw new InvalidDataException("Choose at least one file and valid priorities.");
             var next = record with { Selection = new(selection), Seed = seed };
             Save(next);
-            _entries[id] = (next, manager);
+            lock (_viewGate) _entries[id] = (next, manager);
             foreach (var file in manager.Files) await manager.SetFilePriorityAsync(file, selection[file.Path]);
         }
         finally { _gate.Release(); }
@@ -383,26 +569,48 @@ internal sealed class TorrentTransfers : IAsyncDisposable
         await _gate.WaitAsync();
         try
         {
+            if (_closing) return;
+            if (_dormant.TryGetValue(id, out var dormant))
+            {
+                var updatedRecord = dormant.View.Record with { Wanted = start };
+                if (start)
+                {
+                    var torrent = await ReadSavedTorrentAsync(updatedRecord);
+                    if (torrent.InfoHashes != dormant.Hashes) throw new InvalidDataException("Saved torrent metadata changed.");
+                    ValidateRecord(updatedRecord, torrent);
+                }
+                Save(updatedRecord);
+                dormant = dormant with { View = dormant.View with { Record = updatedRecord } };
+                lock (_viewGate)
+                {
+                    _dormant[id] = dormant;
+                    if (start && _schedulePaused) _scheduleHeld.Add(id);
+                    else _scheduleHeld.Remove(id);
+                }
+                if (start && !_schedulePaused) await WakeDormantAsync(id, dormant);
+                return;
+            }
             if (!_entries.TryGetValue(id, out var entry)) return;
             var (record, manager) = entry;
             if (start) CheckPaths(manager.Torrent!, record.Destination);
             var next = record with { Wanted = start };
             Save(next);
-            _entries[id] = (next, manager);
+            lock (_viewGate) _entries[id] = (next, manager);
             if (start)
             {
-                if (_schedulePaused) _scheduleHeld.Add(id);
+                if (_schedulePaused) lock (_viewGate) _scheduleHeld.Add(id);
                 else
                 {
-                    _scheduleHeld.Remove(id);
+                    lock (_viewGate) _scheduleHeld.Remove(id);
                     await manager.StartAsync();
                 }
             }
             else
             {
-                _scheduleHeld.Remove(id);
+                lock (_viewGate) _scheduleHeld.Remove(id);
                 if (manager.State != TorrentState.Stopped) await manager.StopAsync();
             }
+            await ReleaseUnusedClientLockedAsync();
         }
         finally { _gate.Release(); }
     }
@@ -411,16 +619,18 @@ internal sealed class TorrentTransfers : IAsyncDisposable
         if (!_gate.Wait(0)) return;
         try
         {
+            if (_closing) return;
             foreach (var (record, manager) in _entries.Values.ToArray())
             {
                 if (!record.Seed && manager.State is TorrentState.Seeding or TorrentState.Downloading && SelectedComplete(manager))
                 {
                     var next = record with { Wanted = false };
                     Save(next);
-                    _entries[record.Id] = (next, manager);
+                    lock (_viewGate) _entries[record.Id] = (next, manager);
                     await manager.StopAsync();
                 }
             }
+            await ReleaseUnusedClientLockedAsync();
         }
         finally { _gate.Release(); }
     }
@@ -429,14 +639,28 @@ internal sealed class TorrentTransfers : IAsyncDisposable
         await _gate.WaitAsync();
         try
         {
+            if (_closing) return;
+            if (_dormant.TryGetValue(id, out var dormant))
+            {
+                // Only delete the app-owned resume cache, never payload files.
+                string cache = new EngineSettingsBuilder { CacheDirectory = Path.Combine(_root, "cache") }
+                    .ToSettings().GetFastResumePath(dormant.Hashes);
+                EnsureUnlinked(cache);
+                if (File.Exists(cache)) File.Delete(cache);
+                File.Delete(Manifest(id));
+                lock (_viewGate) { _scheduleHeld.Remove(id); _dormant.Remove(id); }
+                File.Delete(Metadata(id));
+                return;
+            }
             if (!_entries.TryGetValue(id, out var entry)) return;
             if (entry.Manager.State != TorrentState.Stopped) await entry.Manager.StopAsync();
             await Client().RemoveAsync(entry.Manager);
             // Removing a row never deletes payload files. The user can delete them in Explorer.
             File.Delete(Manifest(id));
-            _scheduleHeld.Remove(id);
-            _entries.Remove(id);
+            lock (_viewGate) _scheduleHeld.Remove(id);
+            lock (_viewGate) _entries.Remove(id);
             File.Delete(Metadata(id));
+            await ReleaseUnusedClientLockedAsync();
         }
         finally { _gate.Release(); }
     }
@@ -464,9 +688,29 @@ internal sealed class TorrentTransfers : IAsyncDisposable
                         .Select(entry => entry.Manager.StopAsync(TimeSpan.FromSeconds(2))).ToArray();
                     await Task.WhenAll(stopping).ConfigureAwait(false);
                 }
-                finally { _client.Dispose(); _client = null; }
+                finally
+                {
+                    // Finish any view reader before invalidating managers, but never
+                    // call the library's disposal code while holding the view lock.
+                    lock (_viewGate)
+                    {
+                        _entries.Clear();
+                        _dormant.Clear();
+                        _scheduleHeld.Clear();
+                    }
+                    try { _client.Dispose(); }
+                    finally
+                    {
+                        _client = null;
+                        _networkPolicy?.Dispose();
+                        _networkPolicy = null;
+                    }
+                }
             }
+            else lock (_viewGate) { _entries.Clear(); _dormant.Clear(); _scheduleHeld.Clear(); }
         }
         finally { _gate.Release(); }
     }
 }
+
+[System.Text.Json.Serialization.JsonSerializable(typeof(TorrentRecord))] internal partial class TorrentJson : System.Text.Json.Serialization.JsonSerializerContext { }

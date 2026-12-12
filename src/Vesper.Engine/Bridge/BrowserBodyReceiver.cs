@@ -12,8 +12,8 @@ namespace Vesper.Engine;
 /// </summary>
 internal sealed class BrowserBodyReceiver : IDisposable
 {
-    internal const int ChunkBytes = 512 * 1024;
-    internal const long MaxBytes = 16L * 1024 * 1024 * 1024;
+    internal const int ChunkBytes = BrowserBodyLimits.ChunkBytes;
+    internal const long MaxBytes = BrowserBodyLimits.MaxBytes;
     internal const int MaxConcurrentTransfers = 4;
     internal const long StreamingMinReserve = 64L * 1024 * 1024;
     private const long StreamingSpaceCheckInterval = 4L * 1024 * 1024;
@@ -28,25 +28,27 @@ internal sealed class BrowserBodyReceiver : IDisposable
     private readonly Dictionary<string, Transfer> _active = new(StringComparer.Ordinal);
     private int _activeCount;
     private bool _disposed;
-    private Timer? _expiry;
+    private readonly TimeProvider _clock;
+    private ITimer? _expiry;
 
     internal int ActiveCount => Volatile.Read(ref _activeCount);
 
     internal BrowserBodyReceiver(
         string dataDirectory,
         Func<string, long, string?> destination,
-        Func<string, long, bool>? hasFreeSpace = null, Action? slotReleased = null)
+        Func<string, long, bool>? hasFreeSpace = null, Action? slotReleased = null, TimeProvider? clock = null)
     {
         _journal = Path.Combine(Path.GetFullPath(dataDirectory), JournalFileName);
         _partialsFolder = PartialFile.PrivateFolder(dataDirectory);
         _destination = destination;
         _hasFreeSpace = hasFreeSpace;
         _slotReleased = slotReleased;
+        _clock = clock ?? TimeProvider.System;
     }
 
     internal sealed record Reply(bool Ok, string Code, long Offset = 0, Guid? JobId = null);
 
-    private sealed record JournalEntry(string Id, string Path, string State, string? Identity = null);
+    internal sealed record JournalEntry(string Id, string Path, string State, string? Identity = null);
 
     internal sealed class Transfer(
         Guid jobId,
@@ -83,7 +85,7 @@ internal sealed class BrowserBodyReceiver : IDisposable
         internal long NextSpaceCheckOffset { get; set; } = StreamingSpaceCheckInterval;
         internal int LastLength { get; set; }
         internal string? LastHash { get; set; }
-        internal DateTimeOffset LastActivity { get; set; } = DateTimeOffset.UtcNow;
+        internal long LastActivity { get; set; }
         internal bool Claimed { get; set; }
         internal TaskCompletionSource? Operation { get; set; }
         public void Dispose() { try { File.Dispose(); } finally { Hash.Dispose(); } }
@@ -114,32 +116,48 @@ internal sealed class BrowserBodyReceiver : IDisposable
 
     private void Prune()
     {
-        DateTimeOffset cutoff = DateTimeOffset.UtcNow - Idle;
-        foreach (string id in _active.Where(pair => pair.Value.Operation is null && pair.Value.LastActivity < cutoff).Select(pair => pair.Key).ToArray())
+        long now = _clock.GetTimestamp();
+        foreach (string id in _active.Where(pair => pair.Value.Operation is null
+            && _clock.GetElapsedTime(pair.Value.LastActivity, now) >= Idle).Select(pair => pair.Key).ToArray())
             Remove(id);
     }
 
     private void Renew(Transfer transfer)
     {
-        transfer.LastActivity = DateTimeOffset.UtcNow;
-        _expiry ??= new Timer(_ =>
+        transfer.LastActivity = _clock.GetTimestamp();
+        ScheduleExpiryLocked();
+    }
+
+    // Always schedule the oldest idle transfer. Activity on another transfer
+    // cannot extend its deadline; active I/O is not eligible for expiry.
+    private void ScheduleExpiryLocked()
+    {
+        if (_disposed) return;
+        long now = _clock.GetTimestamp();
+        TimeSpan? earliest = null;
+        foreach (Transfer candidate in _active.Values)
+        {
+            if (candidate.Operation is not null) continue;
+            TimeSpan remaining = Idle - _clock.GetElapsedTime(candidate.LastActivity, now);
+            if (earliest is null || remaining < earliest.Value) earliest = remaining;
+        }
+        if (earliest is null)
+        {
+            _expiry?.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+            return;
+        }
+        _expiry ??= _clock.CreateTimer(_ =>
         {
             _gate.Wait();
             try
             {
                 if (_disposed) return;
                 Prune();
-                DateTimeOffset? oldest = _active.Values.Where(entry => entry.Operation is null)
-                    .Select(entry => (DateTimeOffset?)entry.LastActivity).Min();
-                if (oldest is { } time)
-                {
-                    TimeSpan remaining = time + Idle - DateTimeOffset.UtcNow;
-                    _expiry!.Change(remaining > TimeSpan.Zero ? remaining : TimeSpan.FromMilliseconds(1), Timeout.InfiniteTimeSpan);
-                }
+                ScheduleExpiryLocked();
             }
             finally { _gate.Release(); }
-        });
-        _expiry.Change(Idle, Timeout.InfiniteTimeSpan);
+        }, null, Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+        _expiry.Change(earliest.Value > TimeSpan.Zero ? earliest.Value : TimeSpan.FromMilliseconds(1), Timeout.InfiniteTimeSpan);
     }
 
     internal async Task<Reply> BeginAsync(
@@ -237,6 +255,7 @@ internal sealed class BrowserBodyReceiver : IDisposable
                 if (transfer.Operation is null)
                 {
                     transfer.Operation = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                    ScheduleExpiryLocked();
                     return (transfer, "ok");
                 }
                 pending = transfer.Operation.Task;
@@ -252,16 +271,17 @@ internal sealed class BrowserBodyReceiver : IDisposable
         try
         {
             var operation = transfer.Operation!;
+            transfer.Operation = null;
             try
             {
-                if (remove || _disposed) Remove(id);
+                if (remove || _disposed)
+                {
+                    Remove(id);
+                    ScheduleExpiryLocked();
+                }
                 else Renew(transfer);
             }
-            finally
-            {
-                transfer.Operation = null;
-                operation.TrySetResult();
-            }
+            finally { operation.TrySetResult(); }
         }
         finally { _gate.Release(); }
     }
@@ -381,7 +401,7 @@ internal sealed class BrowserBodyReceiver : IDisposable
     private static List<JournalEntry> ReadJournal(string path)
     {
         if (!System.IO.File.Exists(path)) return [];
-        var entries = JsonSerializer.Deserialize<List<JournalEntry>>(System.IO.File.ReadAllText(path)) ?? [];
+        var entries = JsonSerializer.Deserialize(System.IO.File.ReadAllText(path), EngineStateJson.Default.BrowserJournal) ?? [];
         return entries.Where(entry => entry is { Id.Length: > 0, Path.Length: > 0, State: "receiving" or "committing" }).ToList();
     }
 
@@ -395,7 +415,7 @@ internal sealed class BrowserBodyReceiver : IDisposable
         string temporary = _journal + ".tmp";
         using (var stream = new FileStream(temporary, FileMode.Create, FileAccess.Write, FileShare.None))
         {
-            JsonSerializer.Serialize(stream, entries);
+            JsonSerializer.Serialize(stream, entries, EngineStateJson.Default.BrowserJournal);
             stream.Flush(flushToDisk: true);
         }
         System.IO.File.Move(temporary, _journal, overwrite: true);

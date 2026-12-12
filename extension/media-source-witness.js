@@ -2,8 +2,8 @@
 // shadow-DOM player discovery, and live player-config inspection across any website.
 (() => {
   'use strict';
-  if (globalThis.__vesperMediaSourceWitnessV2) return;
-  globalThis.__vesperMediaSourceWitnessV2 = true;
+  // Registered exactly once by the static MAIN-world manifest entry.
+  // Do not let a page-controlled global disable this witness or serve as auth.
 
   if (typeof WeakRef !== 'function') return;
 
@@ -17,7 +17,12 @@
   const SPILL_THRESHOLD = 12 * 1024 * 1024;
   const MAX_SPILL_BYTES = 16 * 1024 * 1024 * 1024;
   const spillAvailable = typeof globalThis.navigator?.storage?.getDirectory === 'function';
+  // Include retired files until deletion succeeds. Otherwise rapid track
+  // replacement can exceed the document budget while cleanup is pending.
   let totalSpillBytes = 0;
+  const retiringSpills = new Set();
+  const MAX_SPILL_READS = 4;
+  let activeSpillReads = 0;
   let spillSerial = 0;
   let scratchDirectory;
   // A directory's age does not prove its owner is dead. Only the new namespace
@@ -772,12 +777,20 @@
     const spill = track.spill;
     if (spill) {
       spill.dead = true;
-      totalSpillBytes -= spill.length;
       // Pending write buffers remain charged until the asynchronous write releases them.
-      void spill.queue.then(async () => {
+      // Keep disk reservations until the underlying file is actually gone.
+      spill.queue = spill.queue.then(async () => {
         try { await spill.writer?.abort(); } catch {}
-        try { await spill.directory?.removeEntry(spill.name); } catch {}
-      });
+        try {
+          await spill.directory?.removeEntry(spill.name);
+        } catch (error) {
+          if (error?.name !== 'NotFoundError') return;
+        }
+        totalSpillBytes -= spill.length;
+      }).catch(() => {});
+      const cleanup = spill.queue;
+      retiringSpills.add(cleanup);
+      void cleanup.finally(() => retiringSpills.delete(cleanup));
       track.spill = null;
     }
     totalRetainedBytes -= track.memoryBytes - (spill?.pending || 0);
@@ -898,6 +911,9 @@
   async function readSpill(track, offset, count) {
     const spill = track.spill;
     if (!spill || spill.dead) throw new Error('Playback storage expired.');
+    if (spill.reading || activeSpillReads >= MAX_SPILL_READS) throw new Error('Playback storage busy.');
+    spill.reading = true;
+    activeSpillReads++;
     let result;
     const read = spill.queue.then(async () => {
       if (spill.dead || spill.written !== spill.length) throw new Error('Playback storage incomplete.');
@@ -911,15 +927,20 @@
       if (result.byteLength !== count) throw new Error('Playback storage incomplete.');
     });
     spill.queue = read.catch(() => { if (track.spill === spill) discardTrack(track, 'playback-storage-unavailable'); });
-    await read;
-    return result;
+    try {
+      await read;
+      return result;
+    } finally {
+      spill.reading = false;
+      activeSpillReads--;
+    }
   }
 
   globalThis.addEventListener?.('pagehide', event => {
     if (event.persisted) return;
-    const spills = retainedMseOrder.map(track => track.spill).filter(Boolean);
+    retentionEnabled = false;
     for (const track of retainedMseOrder) if (!track.evicted) discardTrack(track);
-    void Promise.all(spills.map(spill => spill.queue)).then(async () => {
+    void Promise.all([...retiringSpills]).then(async () => {
       if (!scratchDirectory) return;
       const {root,dir} = await scratchDirectory;
       await root.removeEntry(dir.name, {recursive:true});
@@ -1256,7 +1277,10 @@
   if (typeof Element === 'function' && Element.prototype.attachShadow) {
     replace(Element.prototype, 'attachShadow', original => function (init) {
       const root = apply(original, this, [init]);
-      try { this.setAttribute('data-vesper-shadow-host', ''); } catch {}
+      // Custom-element constructors must return with no added attributes.
+      // Defer the discovery marker until the constructor stack has unwound;
+      // mutating the host synchronously breaks React/custom-element creation.
+      queueMicrotask(() => { try { this.setAttribute('data-vesper-shadow-host', ''); } catch {} });
       return root;
     });
   }
@@ -1482,6 +1506,9 @@
       }
       if (spill && index > 0) {
         if (req.subOffset !== 0 || typeof req.requestId !== 'string' || req.requestId.length > 80) return;
+        // MAIN-world events are untrusted. Do not enqueue arbitrary reads or
+        // overwrite an outstanding reply marker for a busy track.
+        if (spill.reading || activeSpillReads >= MAX_SPILL_READS) return;
         const attr = 'data-vesper-mse-export-chunk';
         const marker = JSON.stringify({pending:true,requestId:req.requestId});
         player.setAttribute(attr, marker);

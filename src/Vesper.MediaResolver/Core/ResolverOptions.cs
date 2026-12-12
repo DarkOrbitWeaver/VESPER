@@ -34,6 +34,9 @@ public sealed class ResolverOptions
     public int MaxCandidatesPerPage { get; init; } = 24;
     public int MaxManifestsPerPage { get; init; } = 4;
 
+    /// <summary>Overlap guaranteed declared-manifest slots with ordinary direct probes.</summary>
+    internal bool OverlapDeclaredManifests { get; init; } = true;
+
     /// <summary>Directory containing hot-updated signed declarative extractor packs (%LOCALAPPDATA%\VESPER\rules).</summary>
     public string? RulePackDirectory { get; init; }
 

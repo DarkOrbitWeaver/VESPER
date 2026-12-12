@@ -8,7 +8,7 @@ public sealed class DownloadActionsTests
     private static readonly string[] RunnableExtensions =
     [
         ".exe", ".msi", ".msp", ".mst", ".bat", ".cmd", ".ps1", ".psm1", ".psd1", ".vbs",
-        ".vbe", ".js", ".jse", ".wsf", ".wsh", ".scr", ".com", ".lnk", ".hta", ".jar",
+        ".vbe", ".js", ".mjs", ".cjs", ".jse", ".wsf", ".wsh", ".scr", ".com", ".lnk", ".hta", ".jar",
         ".reg", ".msix", ".appx", ".appinstaller", ".application", ".appref-ms", ".url", ".scf",
         ".cpl", ".chm", ".pif", ".xll", ".one", ".library-ms", ".search-ms", ".settingcontent-ms",
         ".iso", ".img", ".vhd", ".vhdx"
@@ -17,7 +17,7 @@ public sealed class DownloadActionsTests
     [Fact]
     public void OpenConfirmationCoversEveryRunnableAndMountableExtension()
     {
-        Assert.Equal(40, RunnableExtensions.Length);
+        Assert.Equal(42, RunnableExtensions.Length);
         Assert.Equal(RunnableExtensions.Length, RunnableExtensions.Distinct(StringComparer.OrdinalIgnoreCase).Count());
 
         foreach (string extension in RunnableExtensions)

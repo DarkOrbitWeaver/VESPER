@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Diagnostics;
 using System.Security.Cryptography;
 using Microsoft.Win32.SafeHandles;
@@ -194,17 +195,22 @@ public sealed partial class DownloadEngine
     private static string HashFile(PartialFile file, long length, CancellationToken ct)
     {
         using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
-        var buffer = new byte[1024 * 1024];
-        long offset = 0;
-        while (offset < length)
+        const int bufferSize = 1024 * 1024;
+        byte[] buffer = ArrayPool<byte>.Shared.Rent(bufferSize);
+        try
         {
-            ct.ThrowIfCancellationRequested();
-            int read = file.Read(buffer.AsSpan(0, (int)Math.Min(buffer.Length, length - offset)), offset);
-            if (read <= 0) throw new LocalStorageException("The partial file ended unexpectedly while verifying.", new EndOfStreamException());
-            hash.AppendData(buffer, 0, read);
-            offset += read;
+            long offset = 0;
+            while (offset < length)
+            {
+                ct.ThrowIfCancellationRequested();
+                int read = file.Read(buffer.AsSpan(0, (int)Math.Min(bufferSize, length - offset)), offset);
+                if (read <= 0) throw new LocalStorageException("The partial file ended unexpectedly while verifying.", new EndOfStreamException());
+                hash.AppendData(buffer, 0, read);
+                offset += read;
+            }
+            return Convert.ToHexString(hash.GetHashAndReset());
         }
-        return Convert.ToHexString(hash.GetHashAndReset());
+        finally { ArrayPool<byte>.Shared.Return(buffer, clearArray: true); }
     }
 
     private static bool LooksLikeHtmlFile(PartialFile file, long length)
@@ -483,6 +489,14 @@ public sealed partial class DownloadEngine
         finally { System.Buffers.ArrayPool<byte>.Shared.Return(buffer); }
     }
 
+    // Persist only HTTP(S) origin/path, never credentials, signed queries or fragments.
+    internal static string MarkOfTheWebUrl(string? value)
+    {
+        if (!Uri.TryCreate(value, UriKind.Absolute, out Uri? uri) || uri.Scheme is not ("http" or "https"))
+            return "";
+        return uri.GetComponents(UriComponents.SchemeAndServer | UriComponents.Path, UriFormat.UriEscaped);
+    }
+
     /// <summary>Marks the file as downloaded from the internet so Windows applies SmartScreen/Office protections.</summary>
     private void WriteMarkOfTheWeb(DownloadJob job, string path, string? expectedIdentity)
     {
@@ -496,8 +510,8 @@ public sealed partial class DownloadEngine
             using SafeFileHandle file = PathSafety.OpenTemporaryHandle(path, FileMode.Open,
                 FileAccess.Read, FileShare.Read);
             PathSafety.RequireTemporaryIdentity(file, expectedIdentity);
-            string host = Uri.TryCreate(job.SourceUrl, UriKind.Absolute, out Uri? source) ? source.GetLeftPart(UriPartial.Path) : "";
-            string referrer = Uri.TryCreate(job.Referer, UriKind.Absolute, out Uri? r) ? r.GetLeftPart(UriPartial.Path) : "";
+            string host = MarkOfTheWebUrl(job.SourceUrl);
+            string referrer = MarkOfTheWebUrl(job.Referer);
             File.WriteAllText(path + ":Zone.Identifier",
                 $"[ZoneTransfer]\r\nZoneId=3\r\n{(referrer.Length > 0 ? $"ReferrerUrl={referrer}\r\n" : "")}HostUrl={host}\r\n");
             PathSafety.RequireTemporaryIdentity(file, expectedIdentity);
@@ -941,6 +955,7 @@ public sealed partial class DownloadEngine
 
         foreach ((Guid id, string path, string? identity) in targets)
         {
+            if (operation.Token.IsCancellationRequested) break;
             FileCheck check = PathSafety.Inspect(path);
             bool missing = !check.Exists;
             if (!missing && identity is not null)

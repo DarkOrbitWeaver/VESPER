@@ -8,6 +8,11 @@ internal static class NetworkConnector
 {
     public static async ValueTask<Stream> ConnectAsync(IPAddress[] addresses, int port, CancellationToken ct)
     {
+        // Most literal and many DNS lookups yield a single address. Avoid
+        // allocating queues, racing tasks and a second cancellation source.
+        if (addresses.Length == 1 && addresses[0].AddressFamily is AddressFamily.InterNetwork or AddressFamily.InterNetworkV6)
+            return new NetworkStream(await ConnectOne(addresses[0], port, ct).ConfigureAwait(false), ownsSocket: true);
+
         var v6 = new Queue<IPAddress>(addresses.Where(a => a.AddressFamily == AddressFamily.InterNetworkV6));
         var v4 = new Queue<IPAddress>(addresses.Where(a => a.AddressFamily == AddressFamily.InterNetwork));
         var ordered = new Queue<IPAddress>();

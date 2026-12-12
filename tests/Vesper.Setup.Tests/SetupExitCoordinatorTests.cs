@@ -118,18 +118,37 @@ public sealed class SetupExitCoordinatorTests
         string mutexName = MutexName();
         using var mutex = new Mutex(false, mutexName);
         using var owned = new ManualResetEventSlim();
+        using var exitOwner = new ManualResetEventSlim();
+        uint nativeThreadId = 0;
         Thread owner = new(() =>
         {
             mutex.WaitOne();
+            nativeThreadId = GetCurrentThreadId();
             owned.Set();
+            exitOwner.Wait();
         }) { IsBackground = true };
         owner.Start();
-        Assert.True(owned.Wait(TimeSpan.FromSeconds(2)));
-        Assert.True(owner.Join(TimeSpan.FromSeconds(2)));
+        try
+        {
+            Assert.True(owned.Wait(TimeSpan.FromSeconds(2)));
+            // A managed Join can return before the Windows kernel has finished
+            // terminating the native thread and abandoning its mutex.
+            // Observe actual OS termination, without acquiring the mutex first.
+            using var nativeThread = OpenThread(0x00100000, false, nativeThreadId); // SYNCHRONIZE
+            Assert.False(nativeThread.IsInvalid);
+            exitOwner.Set();
+            Assert.Equal(0u, WaitForSingleObject(nativeThread, 2000)); // WAIT_OBJECT_0
+            Assert.True(owner.Join(TimeSpan.FromSeconds(2)));
 
-        using IDisposable appLock = Program.AcquireAppLock(mutexName,
-            _ => throw new InvalidOperationException("An abandoned mutex means the app owner already exited."),
-            TimeSpan.FromSeconds(1));
+            using IDisposable appLock = Program.AcquireAppLock(mutexName,
+                _ => throw new InvalidOperationException("An abandoned mutex means the app owner already exited."),
+                TimeSpan.FromSeconds(1));
+        }
+        finally
+        {
+            exitOwner.Set();
+            owner.Join(TimeSpan.FromSeconds(2));
+        }
     }
 
     [Fact]
@@ -178,6 +197,17 @@ public sealed class SetupExitCoordinatorTests
         using var probe = new Mutex(false, mutexName);
         Assert.False(probe.WaitOne(0));
     }
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll")]
+    private static extern uint GetCurrentThreadId();
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+    private static extern Microsoft.Win32.SafeHandles.SafeWaitHandle OpenThread(uint access,
+        [System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)] bool inheritHandle,
+        uint threadId);
+
+    [System.Runtime.InteropServices.DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint WaitForSingleObject(Microsoft.Win32.SafeHandles.SafeWaitHandle handle, uint milliseconds);
 
     private static string MutexName() => $@"Local\VESPER.Setup.Tests-{Guid.NewGuid():N}";
 }

@@ -17,6 +17,7 @@ public sealed class FakeHttpHandler : HttpMessageHandler
 
     public List<Recorded> Requests { get; } = new();
     public TimeSpan Delay { get; set; }
+    public Func<Uri, TimeSpan>? DelayFor { get; set; }
 
     public int Count(string urlContains) => Requests.Count(r => r.Url.AbsoluteUri.Contains(urlContains, StringComparison.Ordinal));
 
@@ -56,7 +57,8 @@ public sealed class FakeHttpHandler : HttpMessageHandler
             Requests.Add(new Recorded(request.Method, request.RequestUri!,
                 request.Headers.ToDictionary(h => h.Key, h => string.Join(",", h.Value), StringComparer.OrdinalIgnoreCase), body));
         }
-        if (Delay > TimeSpan.Zero) await Task.Delay(Delay, cancellationToken);
+        TimeSpan delay = DelayFor?.Invoke(request.RequestUri!) ?? Delay;
+        if (delay > TimeSpan.Zero) await Task.Delay(delay, cancellationToken);
 
         if (!_routes.TryGetValue(request.RequestUri!.AbsoluteUri, out var r))
             r = new Route(404, "not found", "text/plain");

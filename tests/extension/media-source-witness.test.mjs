@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 const script = name => readFileSync(new URL('../../extension/'+name+'.js', import.meta.url), 'utf8');
 
-function setup(site='https://site.test', storage = undefined, enabled = true) {
+function setup(site='https://site.test', storage = undefined, enabled = true, spoofMarker = false, spillLimit = null) {
   let time = 100_000, serial = 0;
   const listeners = new Map();
   class WitnessURL extends URL {
@@ -66,8 +66,11 @@ function setup(site='https://site.test', storage = undefined, enabled = true) {
     crypto:webcrypto, navigator:{storage},
     Date: class extends Date { static now() { return time; } },
     Event, document: { addEventListener: (type, fn) => listeners.set(type, fn) } });
+  if (spoofMarker) context.__vesperMediaSourceWitnessV2 = true;
   vm.runInContext(script('player-source'), context);
-  vm.runInContext(script('media-source-witness'), context);
+  const witness = script('media-source-witness');
+  vm.runInContext(spillLimit === null ? witness : witness.replace(
+    'const MAX_SPILL_BYTES = 16 * 1024 * 1024 * 1024;', 'const MAX_SPILL_BYTES = ' + spillLimit + ';'), context);
   const setRetention = enabled => listeners.get('vesper-retention-policy')({detail:enabled});
   setRetention(enabled);
   const player = () => {
@@ -99,6 +102,19 @@ function setup(site='https://site.test', storage = undefined, enabled = true) {
   return {player, declaration, postDeclaration, request: el => provenance(el).paths, provenance, exportChunk, FetchResponse, Xhr, WitnessURL, MediaSource: Source, Player, context,
     setRetention, advance: ms => time += ms};
 }
+
+test('static witness ignores a preseeded page marker and does not expose a new one',()=>{
+  const manifest=JSON.parse(readFileSync(new URL('../../extension/manifest.json',import.meta.url),'utf8'));
+  const registrations=manifest.content_scripts.filter(entry=>entry.js.includes('media-source-witness.js'));
+  assert.equal(registrations.length,1);
+  assert.equal(registrations[0].world,'MAIN');
+  const normal=setup();
+  assert.equal(normal.context.__vesperMediaSourceWitnessV2,undefined);
+  const spoofed=setup('https://site.test',undefined,true,true);
+  const {el}=spoofed.player();
+  assert.ok(Array.isArray(spoofed.provenance(el).tracks));
+  assert.equal(spoofed.context.__vesperMediaSourceWitnessV2,true);
+});
 
 test('live consumed JSON and text declare only the requested Instagram post, without another fetch',async()=>{
   const b=setup('https://www.instagram.com');
@@ -269,6 +285,108 @@ test('large complete MSE spills to storage and exports byte-exact slices, then r
   assert.equal(files.size,0);
   assert.equal(b.provenance(el).tracks[0].bufferedComplete,false);
   // The URL mock has no browser object-URL registry to retain the attached MediaSource.
+  assert.equal(source.activeSourceBuffers[0],buffer);
+});
+
+test('disk budget remains reserved while retired files are being removed', async () => {
+  const files = new Map();
+  let releaseRemoval;
+  const deletion = new Promise(resolve => { releaseRemoval = resolve; });
+  let holdRemoval = true;
+  const directory = {
+    async getFileHandle(name) {
+      files.set(name, 0);
+      return { async createWritable() {
+        return { async write(bytes) { files.set(name, files.get(name) + bytes.byteLength); },
+          async close() {}, async abort() {} };
+      } };
+    },
+    async removeEntry(name) {
+      if (holdRemoval) await deletion;
+      files.delete(name);
+    }
+  };
+  const b = setup('https://site.test', {async getDirectory() {
+    return { async getDirectoryHandle() { return directory; } };
+  }}, true, false, 26 * 1024 * 1024);
+  const init = Uint8Array.of(0,0,0,8,102,116,121,112,0,0,0,8,109,111,111,118);
+  const segment = new Uint8Array(1024 * 1024);
+  new DataView(segment.buffer).setUint32(0, segment.length);
+  segment.set([109,100,97,116], 4);
+  const tick = () => new Promise(resolve => setImmediate(resolve));
+  async function fill() {
+    const p = b.player();
+    p.el.duration = 10;
+    p.el.buffered = p.buffer.buffered;
+    p.buffer.appendBuffer(init);
+    for (let i=0; i<16; i++) {
+      p.buffer.appendBuffer(segment);
+      await tick();
+    }
+    return p;
+  }
+  const first = await fill();
+  assert.equal(b.provenance(first.el).tracks[0].bufferedComplete, true);
+  first.buffer.remove(0, 1);
+  await tick();
+  assert.equal(files.size, 1, 'Retired storage deletion must still be pending.');
+  const blocked = await fill();
+  assert.equal(b.provenance(blocked.el).tracks[0].bufferedComplete, false);
+  assert.equal(b.provenance(blocked.el).tracks[0].retainedBytes, 0);
+  assert.ok([...files.values()].reduce((a,c)=>a+c,0) <= 26 * 1024 * 1024);
+  holdRemoval = false;
+  releaseRemoval();
+  await tick();
+  assert.equal(files.size, 0);
+  const fresh = await fill();
+  assert.equal(b.provenance(fresh.el).tracks[0].bufferedComplete, true);
+});
+
+test('overlapping disk export requests cannot queue extra reads or prevent later valid exports', async () => {
+  let reads = 0, releaseRead;
+  const reading = new Promise(resolve => { releaseRead = resolve; });
+  const chunks = [];
+  const directory = {
+    async getFileHandle() {
+      return {
+        async createWritable() { return { async write(bytes) { chunks.push(bytes.slice()); }, async close() {}, async abort() {} }; },
+        async getFile() {
+          const blob = new Blob(chunks);
+          return { size:blob.size, slice(start,end) {
+            return { async arrayBuffer() { reads++; await reading; return blob.slice(start,end).arrayBuffer(); } };
+          } };
+        }
+      };
+    },
+    async removeEntry() {}
+  };
+  const b = setup('https://site.test', {async getDirectory() {return {async getDirectoryHandle(){return directory;}};}});
+  const {source,el,buffer} = b.player();
+  el.duration=10; el.buffered=buffer.buffered;
+  buffer.appendBuffer(Uint8Array.of(0,0,0,8,102,116,121,112,0,0,0,8,109,111,111,118));
+  const segment = new Uint8Array(1024*1024);
+  new DataView(segment.buffer).setUint32(0,segment.length);
+  segment.set([109,100,97,116],4);
+  const tick = () => new Promise(resolve=>setImmediate(resolve));
+  for (let i=0;i<16;i++) { buffer.appendBuffer(segment); await tick(); }
+  const t = b.provenance(el).tracks[0];
+  assert.equal(t.bufferedComplete,true);
+  const query = {trackId:t.id,tracks:[{id:t.id,revision:t.revision,length:t.retainedBytes}],partIndex:1,subOffset:0,requestId:'first'};
+  assert.equal(b.exportChunk(el,query)?.pending,true);
+  await tick();
+  for(let i=0;i<100;i++) assert.equal(b.exportChunk(el,{...query,requestId:'busy-'+i}),null);
+  assert.equal(reads,1);
+  releaseRead();
+  await tick();
+  assert.equal(reads,1);
+  assert.equal(b.provenance(el).tracks[0].bufferedComplete,true);
+  assert.equal(b.exportChunk(el,{...query,requestId:'fresh'})?.pending,true);
+  await tick();
+  const reply=JSON.parse(el.getAttribute('data-vesper-mse-export-chunk'));
+  assert.equal(reply.requestId,'fresh');
+  assert.equal(reply.byteLength,384*1024);
+  assert.deepEqual(globalThis.Buffer.from(reply.chunk,'base64'),globalThis.Buffer.from(segment.subarray(0,384*1024)));
+  assert.equal(reads,2);
   assert.equal(source.activeSourceBuffers[0],buffer);
 });
 

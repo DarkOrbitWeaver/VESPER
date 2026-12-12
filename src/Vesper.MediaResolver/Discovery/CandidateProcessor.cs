@@ -43,6 +43,24 @@ internal sealed class CandidateProcessor
         var ordered = candidates.DistinctBy(c => c.Url.AbsoluteUri, StringComparer.Ordinal)
             .Take(_o.MaxCandidatesPerPage).ToArray();
         var direct = new DirectProbe?[ordered.Length];
+        var manifests = new CandidateOutcome?[ordered.Length];
+        int parallelism = Math.Max(1, _o.MaxConcurrentRequests);
+        bool DeclaredManifest(int i) => ordered[i].Kind is CandidateKind.Hls or CandidateKind.Dash;
+        var directSlots = Enumerable.Range(0, ordered.Length).Where(i => !DeclaredManifest(i)).ToArray();
+        // An early slot must fit even if every preceding ambiguous direct
+        // turns out to be a manifest. Never speculate beyond the quota.
+        var earlySlots = _o.OverlapDeclaredManifests && parallelism > 1 && directSlots.Length > 0
+            && !exactAssetGroup && !collectPlaybackSamples && !ordered.Any(c => c.HasRangeEvidence)
+            ? Enumerable.Range(0, Math.Min(ordered.Length, Math.Max(0, _o.MaxManifestsPerPage)))
+                .Where(DeclaredManifest).Take(Math.Min(2, parallelism - 1)).ToArray()
+            : Array.Empty<int>();
+        async Task ResolveManifest(int i, CancellationToken token)
+        {
+            var result = new CandidateOutcome();
+            try { await AddManifestAsync(ordered[i].Url, ctx, result, token).ConfigureAwait(false); }
+            catch (MediaResolverException ex) { result.Problems.Add(ex.Error); }
+            manifests[i] = result;
+        }
         using var headerDeadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
         headerDeadline.CancelAfter(TimeSpan.FromSeconds(ordered.Any(c => c.HasRangeEvidence) ? 12 : 6));
         // Reserve header slots in input order; network completion order must not change the result.
@@ -50,11 +68,15 @@ internal sealed class CandidateProcessor
             .Where(x => x.c.Kind is not (CandidateKind.Hls or CandidateKind.Dash)
                 && (x.c.HasRangeEvidence || UrlUtil.Extension(x.c.Url) is null or "mp4" or "m4v" or "m4a" or "mov" or "webm" or "ogg" or "oga" or "ogv" or "opus"))
             .Take(MaxHeaderReads).Select(x => x.i).ToHashSet();
-        await Parallel.ForEachAsync(Enumerable.Range(0, ordered.Length),
-            new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, _o.MaxConcurrentRequests), CancellationToken = ct },
+        await Parallel.ForEachAsync(earlySlots.Concat(directSlots),
+            new ParallelOptions { MaxDegreeOfParallelism = parallelism, CancellationToken = ct },
             async (i, token) =>
             {
-                if (ordered[i].Kind is CandidateKind.Hls or CandidateKind.Dash) return;
+                if (DeclaredManifest(i))
+                {
+                    await ResolveManifest(i, token).ConfigureAwait(false);
+                    return;
+                }
                 direct[i] = await ProbeDirectAsync(ordered[i], ctx, exactAssetGroup,
                     headerSlots.Contains(i), headerDeadline.Token, token, expectedPlaybackDuration, collectPlaybackSamples).ConfigureAwait(false);
             }).ConfigureAwait(false);
@@ -63,25 +85,20 @@ internal sealed class CandidateProcessor
         var manifestSlots = Enumerable.Range(0, ordered.Length)
             .Where(i => ordered[i].Kind is CandidateKind.Hls or CandidateKind.Dash || direct[i]?.Manifest == true)
             .Take(_o.MaxManifestsPerPage).ToArray();
-        var manifests = new CandidateOutcome?[ordered.Length];
-        await Parallel.ForEachAsync(Enumerable.Range(0, manifestSlots.Length),
-            new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, Math.Min(2, _o.MaxConcurrentRequests)), CancellationToken = ct },
-            async (slot, token) =>
-            {
-                int i = manifestSlots[slot];
-                var result = new CandidateOutcome();
-                try { await AddManifestAsync(ordered[i].Url, ctx, result, slot, token).ConfigureAwait(false); }
-                catch (MediaResolverException ex) { result.Problems.Add(ex.Error); }
-                manifests[i] = result;
-            }).ConfigureAwait(false);
+        await Parallel.ForEachAsync(manifestSlots.Where(i => manifests[i] is null),
+            new ParallelOptions { MaxDegreeOfParallelism = Math.Max(1, Math.Min(2, parallelism)), CancellationToken = ct },
+            async (i, token) => await ResolveManifest(i, token).ConfigureAwait(false)).ConfigureAwait(false);
 
+        int manifestIndex = 0;
         int directIndex = 0;
         for (int i = 0; i < ordered.Length; i++)
         {
             ct.ThrowIfCancellationRequested();
             if (manifests[i] is { } manifest)
             {
-                outcome.Representations.AddRange(manifest.Representations);
+                int slot = manifestIndex++;
+                outcome.Representations.AddRange(manifest.Representations.Select(r =>
+                    slot == 0 ? r : r with { Id = $"m{slot}-{r.Id}" }));
                 outcome.AudioTracks.AddRange(manifest.AudioTracks);
                 outcome.Subtitles.AddRange(manifest.Subtitles);
                 outcome.Problems.AddRange(manifest.Problems);
@@ -307,11 +324,10 @@ internal sealed class CandidateProcessor
                                         : facts.AudioCodec is "aac" or "mp3"));
     }
 
-    private async Task AddManifestAsync(Uri url, MediaRequestContext ctx, CandidateOutcome outcome, int index, CancellationToken ct)
+    private async Task AddManifestAsync(Uri url, MediaRequestContext ctx, CandidateOutcome outcome, CancellationToken ct)
     {
         var m = await _manifests.ResolveAsync(url, ctx, ct).ConfigureAwait(false);
-        foreach (var r in m.Representations)
-            outcome.Representations.Add(index == 0 ? r : r with { Id = $"m{index}-{r.Id}" });
+        outcome.Representations.AddRange(m.Representations);
         outcome.AudioTracks.AddRange(m.AudioTracks);
         outcome.Subtitles.AddRange(m.Subtitles);
         outcome.Duration ??= m.Duration;

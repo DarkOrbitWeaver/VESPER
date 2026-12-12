@@ -58,11 +58,13 @@ internal static class EngineHost
         {
             DataDirectory = DataDirectory,
             DiagnosticBuild = build,
-            EnableDevelopmentTrace = build.Contains("-aaa.", StringComparison.Ordinal),
+            EnableDevelopmentTrace = Environment.GetEnvironmentVariable("VESPER_DEV_TRACE") == "1",
             BrowserDownloadsFolder = WindowsDownloadsFolder(),
+            MaxConnectionsPerHost = ConnectionAdvisor.DesktopHostLimit,
             AllowPrivateNetworks = p.AllowPrivateNetworks,
             PauseOnMeteredNetwork = p.PauseOnMeteredNetwork,
             EnableAdaptiveHttp2 = p.EnableAdaptiveHttp2,
+            EnableEarlyRangeRamp = true,
             Proxy = Enum.TryParse(p.ProxyMode, out ProxyMode mode) ? mode : ProxyMode.Direct,
             ProxyAddress = string.IsNullOrWhiteSpace(p.ProxyAddress) ? null : p.ProxyAddress
         };
@@ -89,7 +91,9 @@ internal static class EngineHost
             ? folder : p.DefaultFolder;
         options.MaxConcurrentJobs = Math.Max(1, p.ConcurrentTransfers);
         options.MaxJobsPerHost = Math.Clamp(p.ConcurrentDownloadsPerHost, 1, 8);
-        options.MaxConnectionsPerJob = Math.Clamp(p.MaxConnectionsPerJob, 1, 8);
+        options.MaxConnectionsPerJob = p.MaxConnectionsPerJob == 0
+            ? ConnectionAdvisor.AutomaticJobLimit(options.MaxConcurrentJobs)
+            : Math.Clamp(p.MaxConnectionsPerJob, 1, ConnectionAdvisor.MaximumConfiguredConnections);
         options.GlobalLimitBytesPerSecond = p.GlobalRateLimitKbs * 1000L;
         options.CategorySubfolders = p.CategoryFolders;
         options.FileNameTemplate = p.FileNameTemplate;

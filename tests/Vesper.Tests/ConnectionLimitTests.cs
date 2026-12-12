@@ -11,6 +11,31 @@ namespace Vesper.Tests;
 public sealed class ConnectionLimitTests
 {
     [Fact]
+    public void Host_gate_leases_share_capacity_and_retire_inactive_origins()
+    {
+        using var h = new Harness(tweak: options => options.MaxConnectionsPerHost = 1);
+        using (var first = h.Engine.RentHostGate("EXAMPLE.test"))
+        {
+            using (var second = h.Engine.RentHostGate("example.test"))
+            {
+                Assert.Same(first.Gate, second.Gate);
+                Assert.True(first.Gate.Wait(0));
+                Assert.False(second.Gate.Wait(0));
+                Assert.Equal(1, h.Engine.ActiveHostGateCount);
+            }
+            first.Gate.Release();
+            Assert.Equal(1, h.Engine.ActiveHostGateCount);
+        }
+        Assert.Equal(0, h.Engine.ActiveHostGateCount);
+        for (int i = 0; i < 10_000; i++)
+        {
+            using var gate = h.Engine.RentHostGate($"origin-{i}.test");
+            Assert.Equal(1, h.Engine.ActiveHostGateCount);
+        }
+        Assert.Equal(0, h.Engine.ActiveHostGateCount);
+    }
+
+    [Fact]
     public async Task Download_reserves_its_host_slot_before_opening_the_first_response()
     {
         var builder = WebApplication.CreateSlimBuilder();
@@ -32,7 +57,8 @@ public sealed class ConnectionLimitTests
 
         using var harness = new Harness(tweak: options => options.MaxConnectionsPerHost = 1);
         var uri = new Uri(app.Urls.Single() + "/file.bin");
-        SemaphoreSlim slot = harness.Engine.HostGate(uri.Host);
+        using var lease = harness.Engine.RentHostGate(uri.Host);
+        SemaphoreSlim slot = lease.Gate;
         await slot.WaitAsync();
         Guid id;
         try

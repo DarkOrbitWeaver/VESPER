@@ -91,6 +91,14 @@ test('active media page uses only the exact witnessed YouTube ID', () => {
   assert.equal(activeYouTubePage(video), 'https://www.youtube.com/watch?v=abcdefghijk');
   assert.equal(activeYouTubePage(video, 'https://www.youtube.com/watch?v=abcdefghijk&list=PLabc123456'),
     'https://www.youtube.com/watch?v=abcdefghijk&list=PLabc123456');
+  hostname.href = 'https://www.youtube.com/watch?v=abcdefghijk';
+  assert.equal(activeYouTubePage(video, 'https://www.youtube.com/watch?v=abcdefghijk&list=PLabc123456&start_radio=1'),
+    'https://www.youtube.com/watch?v=abcdefghijk&list=PLabc123456&start_radio=1');
+  for (const list of ['a','x'.repeat(65),'wrong%20list','PL123&list=PL456']) {
+    assert.equal(activeYouTubePage(video, 'https://www.youtube.com/watch?v=abcdefghijk&list='+list),
+      'https://www.youtube.com/watch?v=abcdefghijk&list=');
+  }
+  delete hostname.href;
   assert.equal(activeYouTubePage(video, 'https://www.youtube.com/watch?v=other-video1&list=PLabc123456'),
     'https://www.youtube.com/watch?v=abcdefghijk');
   assert.equal(activeYouTubePage(video, 'https://attacker.example/watch?v=abcdefghijk&list=PLabc123456'),

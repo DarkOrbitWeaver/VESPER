@@ -36,11 +36,9 @@ internal sealed class DevelopmentTraceWriter : IDisposable
     {
         var row = pending.Observation;
         row = row with { Detail = Diagnostics.Scrub(row.Detail) };
-        return JsonSerializer.Serialize(new { schemaVersion = 2, build = _build, sessionId = _session,
-            sequence = ++_sequence, receivedUtc = pending.ReceivedUtc,
-            observationsWrittenBeforeBatch = _written, droppedObservations = pending.Dropped,
-            observedBeforeSession = DateTime.TryParse(row.Utc, out DateTime utc) && utc.ToUniversalTime() < _started.AddSeconds(-2),
-            observation = row, trainingEligible = false }, BridgeProtocol.Json);
+        return JsonSerializer.Serialize(new TraceLine(2, _build, _session, ++_sequence, pending.ReceivedUtc, _written, pending.Dropped,
+            DateTime.TryParse(row.Utc, out DateTime utc) && utc.ToUniversalTime() < _started.AddSeconds(-2),
+            row, false), DiagnosticJson.Default.TraceLine);
     }
 
     private async Task DrainAsync()

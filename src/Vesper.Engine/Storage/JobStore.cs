@@ -38,7 +38,8 @@ public sealed record AcquisitionTimelineEvent(Guid? EventId, Guid? CaseId, Guid?
         "handoff" => code == "possible-dual-ownership" ? "uncertain" : "observation",
         "acquisition" => code switch
         {
-            "native-accepted" or "copy-accepted" or "accepted" or "queued" or "started" => "receipt",
+            "native-accepted" or "early-intercepted" or "late-recovered" or "copy-accepted" or "accepted" or "queued" or "started" => "receipt",
+            "ownership-overlap" => "uncertain",
             "duplicate" => "existing-receipt",
             "managed-chrome-completed" => "chrome-completed",
             "copy-cancelled" or "cancelled" => "cancelled",
@@ -67,7 +68,7 @@ public sealed class StoreTooNewException(int found, int supported)
 /// The authoritative durable state. SQLite in WAL mode with synchronous=FULL, so a committed
 /// checkpoint survives power loss. Only the engine writes here.
 /// </summary>
-public sealed class JobStore : IDisposable
+public sealed partial class JobStore : IDisposable
 {
     private static readonly string[] JournalSuffixes = ["-wal", "-shm", "-journal"];
     // Index + 1 is the schema version. Append only; never edit a shipped migration.
@@ -153,6 +154,7 @@ public sealed class JobStore : IDisposable
     private readonly string _path;
     private readonly object _gate = new();
     private byte[]? _sourceKey;
+    private SqliteCommand? _checkpointCommand;
     private int _eventsSinceTrim;
     private DevelopmentTraceWriter? _developmentTrace;
     private string? _developmentTracePath => _developmentTrace?.Path;
@@ -197,28 +199,35 @@ public sealed class JobStore : IDisposable
     /// Opens the database, migrating if needed. A damaged database is quarantined (renamed, never deleted)
     /// and replaced with an empty one so the app still starts; the caller may then import recovery manifests.
     /// </summary>
-    public static JobStore Open(string path)
+    public static JobStore Open(string path) => Open(path, enableEnvelope: false);
+
+    internal static JobStore Open(string path, bool enableEnvelope)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(path)!);
         string? interruptedBackup = RecoverQuarantine(path);
-        if (interruptedBackup is not null) return OpenAfterQuarantine(path, interruptedBackup);
-        try { return OpenInitialized(path); }
+        if (interruptedBackup is not null) return OpenAfterQuarantine(path, interruptedBackup, enableEnvelope);
+        try { return OpenInitialized(path, enableEnvelope); }
         catch (SqliteException ex) when (File.Exists(path) && (ex.SqliteErrorCode is 11 or 26))
         {
-            return OpenAfterQuarantine(path, Quarantine(path, keepMarker: true));
+            return OpenAfterQuarantine(path, Quarantine(path, keepMarker: true), enableEnvelope);
         }
     }
 
-    private static JobStore OpenInitialized(string path)
+    private static JobStore OpenInitialized(string path, bool enableEnvelope)
     {
         var store = new JobStore(path);
-        try { store.Initialize(); return store; }
+        try
+        {
+            store.Initialize();
+            if (enableEnvelope && store._envelope is null) store.UpgradeToEnvelope();
+            return store;
+        }
         catch { store.Dispose(); throw; }
     }
 
-    private static JobStore OpenAfterQuarantine(string path, string backup)
+    private static JobStore OpenAfterQuarantine(string path, string backup, bool enableEnvelope)
     {
-        JobStore store = OpenInitialized(path);
+        JobStore store = OpenInitialized(path, enableEnvelope);
         store.RecoveredFromCorruption = true;
         store.CorruptBackupPath = backup;
         return store;
@@ -343,21 +352,22 @@ public sealed class JobStore : IDisposable
             throw new SqliteException("Database integrity check failed.", 11);
 
         int version = Convert.ToInt32(Scalar("PRAGMA user_version;"), CultureInfo.InvariantCulture);
-        if (version > Migrations.Length) throw new StoreTooNewException(version, Migrations.Length);
+        if (version > EnvelopeSchemaVersion) throw new StoreTooNewException(version, EnvelopeSchemaVersion);
+        if (version == EnvelopeSchemaVersion) { ReadEnvelopeKey(); return; }
         if (version == Migrations.Length) return;
 
         if (version > 0) BackupBeforeMigration(version);   // rollback = restore this copy next to the database
+        using SqliteTransaction tx = _db.BeginTransaction();
+        using SqliteCommand command = _db.CreateCommand();
+        command.Transaction = tx;
         for (int v = version; v < Migrations.Length; v++)
         {
-            using SqliteTransaction tx = _db.BeginTransaction();
-            using SqliteCommand command = _db.CreateCommand();
-            command.Transaction = tx;
             command.CommandText = Migrations[v];
             command.ExecuteNonQuery();
             command.CommandText = $"PRAGMA user_version = {v + 1};";
             command.ExecuteNonQuery();
-            tx.Commit();
         }
+        tx.Commit();
     }
 
     private void BackupBeforeMigration(int version)
@@ -387,21 +397,80 @@ public sealed class JobStore : IDisposable
     }
 
     // jobs
-    private static readonly string[] Columns =
-    [
-        "id", "kind", "source_url", "previous_urls", "file_name", "name_locked", "destination", "partial_path", "final_path",
-        "pending_final_path", "total_bytes", "extents", "committed_bytes", "state", "reason", "message", "priority", "queue_order",
-        "speed_limit", "created_utc", "updated_utc", "completed_utc", "retry_count", "next_retry_utc", "etag", "last_modified",
-        "accepts_ranges", "identity_level", "content_type", "category", "referer", "user_agent", "expected_sha256", "piece_map",
-        "rescue_candidate", "rescue_mode", "sha256_verified", "unverified_resume", "non_resumable", "media_state", "generation",
-        "original_page_url", "media_provider", "media_id", "media_quality", "media_thumbnail_url", "media_expires_at", "media_plan_json", "media_format_id",
-        "media_output", "pending_conversion_bytes", "pending_conversion_digest", "browser_proof", "media_metadata_json", "published_sha256",
-        "partial_identity", "final_resource_identity", "published_file_identity", "pending_conversion_identity", "publication_copy_identity",
-        "delivery_elapsed_ms"
-    ];
+    // Use exact SQLite identifiers so the ordered projection and ordinal constants
+    // have a single source of truth. This enum is private to the storage adapter.
+    private enum JobColumn
+    {
+        id = 0,
+        kind = 1,
+        source_url = 2,
+        previous_urls = 3,
+        file_name = 4,
+        name_locked = 5,
+        destination = 6,
+        partial_path = 7,
+        final_path = 8,
+        pending_final_path = 9,
+        total_bytes = 10,
+        extents = 11,
+        committed_bytes = 12,
+        state = 13,
+        reason = 14,
+        message = 15,
+        priority = 16,
+        queue_order = 17,
+        speed_limit = 18,
+        created_utc = 19,
+        updated_utc = 20,
+        completed_utc = 21,
+        retry_count = 22,
+        next_retry_utc = 23,
+        etag = 24,
+        last_modified = 25,
+        accepts_ranges = 26,
+        identity_level = 27,
+        content_type = 28,
+        category = 29,
+        referer = 30,
+        user_agent = 31,
+        expected_sha256 = 32,
+        piece_map = 33,
+        rescue_candidate = 34,
+        rescue_mode = 35,
+        sha256_verified = 36,
+        unverified_resume = 37,
+        non_resumable = 38,
+        media_state = 39,
+        generation = 40,
+        original_page_url = 41,
+        media_provider = 42,
+        media_id = 43,
+        media_quality = 44,
+        media_thumbnail_url = 45,
+        media_expires_at = 46,
+        media_plan_json = 47,
+        media_format_id = 48,
+        media_output = 49,
+        pending_conversion_bytes = 50,
+        pending_conversion_digest = 51,
+        browser_proof = 52,
+        media_metadata_json = 53,
+        published_sha256 = 54,
+        partial_identity = 55,
+        final_resource_identity = 56,
+        published_file_identity = 57,
+        pending_conversion_identity = 58,
+        publication_copy_identity = 59,
+        delivery_elapsed_ms = 60,
+    }
+
+    private static readonly string[] Columns = Enum.GetNames<JobColumn>();
+    // Projection order and enum ordinals are fixed together. Names are allocated once,
+    // rather than concatenating parameter names during every full job save.
+    private static readonly string[] JobParameters = Columns.Select(static c => "$" + c).ToArray();
 
     private static readonly string UpsertSql =
-        $"INSERT INTO jobs ({string.Join(',', Columns)}) VALUES ({string.Join(',', Columns.Select(c => "$" + c))}) " +
+        $"INSERT INTO jobs ({string.Join(',', Columns)}) VALUES ({string.Join(',', JobParameters)}) " +
         $"ON CONFLICT(id) DO UPDATE SET {string.Join(',', Columns.Skip(1).Select(c => $"{c}=excluded.{c}"))};";
 
     private const string UpsertSourceLookup = """
@@ -409,7 +478,163 @@ public sealed class JobStore : IDisposable
         ON CONFLICT(job_id) DO UPDATE SET stamp=excluded.stamp WHERE stamp IS NOT excluded.stamp;
         """;
 
+    /// <summary>
+    /// Persist only the fields changed by CloneForCommit. The caller has already
+    /// flushed the partial and holds the engine lock. The single UPDATE is a
+    /// FULL-synchronous SQLite autocommit transaction, not a deferred write.
+    /// Never recreate a missing row or overwrite a newer checkpoint.
+    /// </summary>
+    internal void SaveCheckpoint(DownloadJob job, long previousGeneration, bool mediaChanged)
+    {
+        lock (_gate) SaveCheckpointCore(job, previousGeneration, mediaChanged, null);
+    }
+
+    // Only flushed, independent jobs may enter this transaction. No caller
+    // publishes extents or retires pending bytes until Commit returns.
+    internal void SaveCheckpointBatch(IReadOnlyList<(DownloadJob Job, long PreviousGeneration)> batch,
+        Action<int>? testBoundary = null)
+    {
+        if (batch.Count is < 1 or > CheckpointCoordinator.Capacity
+            || batch.Select(x => x.Job.Id).Distinct().Count() != batch.Count)
+            throw new ArgumentException("Expected a bounded batch of distinct jobs.", nameof(batch));
+        lock (_gate)
+        {
+            using SqliteTransaction tx = _db.BeginTransaction();
+            int written = 0;
+            foreach (var item in batch)
+            {
+                SaveCheckpointCore(item.Job, item.PreviousGeneration, mediaChanged: false, tx);
+                testBoundary?.Invoke(++written);
+            }
+            tx.Commit();
+            testBoundary?.Invoke(-1);
+        }
+    }
+
+    private void SaveCheckpointCore(DownloadJob job, long previousGeneration, bool mediaChanged, SqliteTransaction? tx)
+    {
+        if (job.Generation != checked(previousGeneration + 1))
+            throw new ArgumentException("The checkpoint generation must advance by one.", nameof(job));
+        SqliteCommand command = _checkpointCommand ??= CreateCheckpointCommand();
+        command.Transaction = tx;
+        try
+        {
+            command.Parameters["$id"].Value = job.Id.ToString("D");
+            command.Parameters["$previous"].Value = previousGeneration;
+            command.Parameters["$generation"].Value = job.Generation;
+            command.Parameters["$total"].Value = (object?)job.TotalBytes ?? DBNull.Value;
+            command.Parameters["$extents"].Value = job.Extents.Serialize();
+            command.Parameters["$committed"].Value = job.Extents.TotalBytes;
+            command.Parameters["$media_changed"].Value = mediaChanged ? 1 : 0;
+            command.Parameters["$media"].Value = mediaChanged
+                ? (object?)ProtectValue(job.MediaState, job.Id, ProtectedField.MediaState) ?? DBNull.Value : DBNull.Value;
+            command.Parameters["$partial"].Value = (object?)job.PartialIdentity ?? DBNull.Value;
+            command.Parameters["$updated"].Value = Iso(DateTime.UtcNow);
+            if (command.ExecuteNonQuery() != 1)
+                throw new SqliteException("The durable checkpoint row is missing or has a different generation.", 19);
+        }
+        finally { command.Transaction = null; }
+    }
+
+    private SqliteCommand CreateCheckpointCommand()
+    {
+        var command = _db.CreateCommand();
+        command.CommandText = """
+            UPDATE jobs SET total_bytes=$total, extents=$extents, committed_bytes=$committed,
+                media_state=CASE WHEN $media_changed=1 THEN $media ELSE media_state END,
+                generation=$generation, partial_identity=$partial, updated_utc=$updated
+            WHERE id=$id AND generation=$previous;
+            """;
+        foreach (string name in new[] { "$id", "$extents", "$media", "$partial", "$updated" })
+            command.Parameters.Add(name, SqliteType.Text);
+        foreach (string name in new[] { "$previous", "$generation", "$total", "$committed", "$media_changed" })
+            command.Parameters.Add(name, SqliteType.Integer);
+        return command;
+    }
+
     /// <summary>Durably writes the job and optional browser submission ID together.</summary>
+    /// <summary>Durably claim a new partial without rewriting unrelated columns.</summary>
+    internal void SavePartialIdentity(DownloadJob job, string identity)
+    {
+        lock (_gate)
+        {
+            if (_developmentTrace is not null)
+            {
+                var staged = job.CopyForUiMutation();
+                staged.PartialIdentity = identity;
+                Save(staged);
+                return;
+            }
+            if (Execute("""
+                UPDATE jobs SET partial_identity=$partial, updated_utc=$utc
+                WHERE id=$id AND generation=$generation AND state=$state
+                    AND partial_identity IS NULL AND committed_bytes=0 AND partial_path=$path;
+                """, ("$partial", identity), ("$utc", Iso(DateTime.UtcNow)),
+                ("$id", job.Id.ToString("D")), ("$generation", job.Generation),
+                ("$state", (int)job.State), ("$path", job.PartialPath)) != 1)
+                throw new SqliteException("The new partial's durable ownership row is missing or has changed.", 19);
+        }
+    }
+
+    // Only the validated HTTP response metadata is persisted here. Do not
+    // rewrite the source, credentials, media plans, extents or ownership.
+    internal void SaveHttpResponseMetadata(DownloadJob current, DownloadJob staged)
+    {
+        if (current.Id != staged.Id || current.Kind != JobKind.Http || staged.State != JobState.Downloading)
+            throw new ArgumentException("Expected a validated HTTP response transition.", nameof(staged));
+        lock (_gate)
+        {
+            if (_developmentTrace is not null)
+            {
+                Save(staged);
+                return;
+            }
+            if (Execute("""
+                UPDATE jobs SET final_resource_identity=$resource, etag=$etag, last_modified=$modified,
+                    identity_level=$identity, total_bytes=$total, non_resumable=$nonresumable,
+                    accepts_ranges=$ranges, content_type=$type, file_name=$name, category=$category,
+                    state=$state, reason=$reason, message=$message, updated_utc=$utc
+                WHERE id=$id AND generation=$generation AND state=$previous
+                    AND kind=$kind AND partial_identity IS $partial AND partial_path=$path;
+                """, ("$resource", staged.FinalResourceIdentity), ("$etag", staged.ETag),
+                ("$modified", staged.LastModified?.ToString("O", CultureInfo.InvariantCulture)),
+                ("$identity", (int)staged.Identity), ("$total", staged.TotalBytes),
+                ("$nonresumable", staged.NonResumable ? 1 : 0), ("$ranges", staged.AcceptsRanges ? 1 : 0),
+                ("$type", staged.ContentType), ("$name", staged.FileName), ("$category", staged.Category),
+                ("$state", (int)staged.State), ("$reason", staged.Reason), ("$message", staged.Message),
+                ("$utc", Iso(DateTime.UtcNow)), ("$id", current.Id.ToString("D")),
+                ("$generation", current.Generation), ("$previous", (int)current.State),
+                ("$kind", (int)JobKind.Http), ("$partial", current.PartialIdentity),
+                ("$path", current.PartialPath)) != 1)
+                throw new SqliteException("The HTTP metadata row is missing or has changed.", 19);
+        }
+    }
+
+    internal void SavePhase(DownloadJob job, JobState state)
+    {
+        lock (_gate)
+        {
+            // Keep the existing traced transition path when explicitly requested.
+            if (_developmentTrace is not null)
+            {
+                var staged = job.CopyForUiMutation();
+                staged.State = state;
+                Save(staged);
+                return;
+            }
+
+            // Fail closed on a missing or stale row. The engine serializes phase
+            // changes and all generation updates under its ownership lock.
+            if (Execute("""
+                UPDATE jobs SET state=$state, updated_utc=$utc
+                WHERE id=$id AND generation=$generation AND state=$previous;
+                """, ("$state", (int)state), ("$utc", Iso(DateTime.UtcNow)),
+                ("$id", job.Id.ToString("D")), ("$generation", job.Generation),
+                ("$previous", (int)job.State)) != 1)
+                throw new SqliteException("The phase row is missing or has changed.", 19);
+        }
+    }
+
     public void Save(DownloadJob job, string? submissionId = null, Guid? caseId = null, Guid? attemptId = null,
         string? addedDetail = null)
     {
@@ -428,8 +653,8 @@ public sealed class JobStore : IDisposable
     {
         lock (_gate)
         {
-            string storedSource = job.DeferredSource?.Stored ?? ProtectedMediaState.Protect(job.SourceUrl) ?? "";
-            bool cacheSource = MayDeferSource(job) && ProtectedMediaState.IsProtected(storedSource);
+            string storedSource = StoreSource(job);
+            bool cacheSource = MayDeferSource(job) && IsStoredProtected(storedSource);
             if (cacheSource)
             {
                 if (job.SourceLookup is { Length: 32 } previous)
@@ -453,8 +678,7 @@ public sealed class JobStore : IDisposable
             using SqliteCommand command = _db.CreateCommand();
             command.Transaction = tx;
             command.CommandText = UpsertSql;
-            foreach ((string name, object? value) in Values(job, storedSource))
-                command.Parameters.AddWithValue("$" + name, value ?? DBNull.Value);
+            BindJob(command.Parameters, job, storedSource);
             command.ExecuteNonQuery();
             if (cacheSource && job.SourceLookup is { } lookup)
             {
@@ -513,9 +737,8 @@ public sealed class JobStore : IDisposable
             if (traceTransition)
             {
                 string? host = Uri.TryCreate(job.SourceUrl, UriKind.Absolute, out var uri) ? uri.Host : null;
-                string detail = JsonSerializer.Serialize(new { state = job.State.ToString(), kind = job.Kind.ToString(), host,
-                    committedBytes = job.Extents.TotalBytes, totalBytes = job.TotalBytes, retryCount = job.RetryCount,
-                    identity = job.Identity.ToString(), message = job.Message }, BridgeProtocol.Json);
+                string detail = JsonSerializer.Serialize(new JobDiagnosticDetail(job.State.ToString(), job.Kind.ToString(), host,
+                    job.Extents.TotalBytes, job.TotalBytes, job.RetryCount, job.Identity.ToString(), job.Message), DiagnosticJson.Default.JobDiagnosticDetail);
                 TraceEvent(null, caseId, attemptId, job.Id, DateTime.UtcNow, "job-state", detail, job.Reason,
                     "native-state", AcquisitionTimelineEvent.NativeOutcome(job.State));
             }
@@ -586,19 +809,20 @@ public sealed class JobStore : IDisposable
                         job.DestinationFolder = destination;
                     else
                         destinations.Add(job.DestinationFolder);
-                    string storedSource = reader.GetString(2);
+                    string storedSource = reader.GetString((int)JobColumn.source_url);
                     var lookup = hasLookups ? reader.GetValue(Columns.Length) as byte[] : null;
                     if (lookup is { Length: 32 } && storedSource.Length <= 32_768
-                        && MayDeferSource(job) && ProtectedMediaState.IsProtected(storedSource)
+                        && MayDeferSource(job) && IsStoredProtected(storedSource)
                         && ValidSourceLookup(job.Id, lookup, storedSource))
                     {
-                        job.DeferSource(ProtectedMediaState.ParseCiphertext(storedSource));
+                        if (_envelope is null) job.DeferSource(ProtectedMediaState.ParseCiphertext(storedSource));
+                        else job.DeferSource(storedSource, _envelope);
                         job.SourceLookup = lookup;
                     }
                     else
                     {
-                        job.SourceUrl = ProtectedMediaState.Unprotect(storedSource) ?? "";
-                        if (deferHistory && MayDeferSource(job) && ProtectedMediaState.IsProtected(storedSource))
+                        job.SourceUrl = ReadProtectedValue(storedSource, job.Id, ProtectedField.Source) ?? "";
+                        if (deferHistory && MayDeferSource(job) && IsStoredProtected(storedSource))
                             backfill.Add((job, storedSource));
                     }
                     jobs.Add(job);
@@ -684,6 +908,14 @@ public sealed class JobStore : IDisposable
         {
             if (_sourceKey is not null) return;
             using var command = _db.CreateCommand();
+            // Healthy lookup metadata requires no write transaction.
+            // Missing or invalid metadata is rechecked under the write lock.
+            command.CommandText = "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('source_lookup_key','job_source_lookup');";
+            if (Convert.ToInt64(command.ExecuteScalar(), CultureInfo.InvariantCulture) == 2)
+            {
+                byte[]? existing = ReadSourceKey(command);
+                if (existing is { Length: 32 }) { _sourceKey = existing; return; }
+            }
             using var transaction = _db.BeginTransaction();
             command.Transaction = transaction;
             // Derived data. Keep the job schema version unchanged so an older preview can reopen it.
@@ -692,15 +924,7 @@ public sealed class JobStore : IDisposable
                 CREATE TABLE IF NOT EXISTS job_source_lookup (job_id TEXT PRIMARY KEY, stamp BLOB NOT NULL);
                 """;
             command.ExecuteNonQuery();
-            command.CommandText = "SELECT protected_key FROM source_lookup_key WHERE id=1;";
-            var stored = command.ExecuteScalar() as string;
-            byte[]? key = null;
-            if (stored is not null && (!OperatingSystem.IsWindows() || ProtectedMediaState.IsProtected(stored)))
-            {
-                try { key = Convert.FromBase64String(ProtectedMediaState.Unprotect(stored)!); }
-                catch (FormatException) { }
-                catch (CryptographicException) { }
-            }
+            byte[]? key = ReadSourceKey(command);
             if (key is not { Length: 32 })
             {
                 key = RandomNumberGenerator.GetBytes(32);
@@ -714,6 +938,16 @@ public sealed class JobStore : IDisposable
             transaction.Commit();
             _sourceKey = key;
         }
+    }
+
+    private static byte[]? ReadSourceKey(SqliteCommand command)
+    {
+        command.CommandText = "SELECT protected_key FROM source_lookup_key WHERE id=1;";
+        var stored = command.ExecuteScalar() as string;
+        if (stored is null || OperatingSystem.IsWindows() && !ProtectedMediaState.IsProtected(stored)) return null;
+        try { return Convert.FromBase64String(ProtectedMediaState.Unprotect(stored)!); }
+        catch (FormatException) { return null; }
+        catch (CryptographicException) { return null; }
     }
 
     private bool SourceLookupExists()
@@ -743,141 +977,143 @@ public sealed class JobStore : IDisposable
         }
     }
 
-    private static IEnumerable<(string, object?)> Values(DownloadJob j, string storedSource)
+    private void BindJob(SqliteParameterCollection parameters, DownloadJob j, string storedSource)
     {
-        yield return ("id", j.Id.ToString("D"));
-        yield return ("kind", (int)j.Kind);
-        yield return ("source_url", storedSource);
-        yield return ("previous_urls", ProtectedMediaState.Protect(j.PreviousUrls));
-        yield return ("file_name", j.FileName);
-        yield return ("name_locked", j.NameLocked ? 1 : 0);
-        yield return ("destination", j.DestinationFolder);
-        yield return ("partial_path", j.PartialPath);
-        yield return ("final_path", j.FinalPath);
-        yield return ("pending_final_path", j.PendingFinalPath);
-        yield return ("total_bytes", j.TotalBytes);
-        yield return ("extents", j.Extents.Serialize());
-        yield return ("committed_bytes", j.Extents.TotalBytes);
-        yield return ("state", (int)j.State);
-        yield return ("reason", j.Reason);
-        yield return ("message", j.Message);
-        yield return ("priority", (int)j.Priority);
-        yield return ("queue_order", j.QueueOrder);
-        yield return ("speed_limit", j.SpeedLimitBytes);
-        yield return ("created_utc", Iso(j.CreatedUtc));
-        yield return ("updated_utc", Iso(DateTime.UtcNow));
-        yield return ("completed_utc", j.CompletedUtc is { } c ? Iso(c) : null);
-        yield return ("retry_count", j.RetryCount);
-        yield return ("next_retry_utc", j.NextRetryUtc is { } n ? Iso(n) : null);
-        yield return ("etag", j.ETag);
-        yield return ("last_modified", j.LastModified?.ToString("O", CultureInfo.InvariantCulture));
-        yield return ("accepts_ranges", j.AcceptsRanges ? 1 : 0);
-        yield return ("identity_level", (int)j.Identity);
-        yield return ("content_type", j.ContentType);
-        yield return ("category", j.Category);
-        yield return ("referer", ProtectedMediaState.Protect(j.Referer));
-        yield return ("user_agent", j.UserAgent);
-        yield return ("expected_sha256", j.ExpectedSha256);
-        yield return ("piece_map", j.PieceMapJson);
-        yield return ("rescue_candidate", j.RescueCandidate ? 1 : 0);
-        yield return ("rescue_mode", (int)j.RescueMode);
-        yield return ("sha256_verified", j.Sha256Verified ? 1 : 0);
-        yield return ("unverified_resume", j.UnverifiedResumeApproved ? 1 : 0);
-        yield return ("non_resumable", j.NonResumable ? 1 : 0);
-        yield return ("media_state", ProtectedMediaState.Protect(j.MediaState));
-        yield return ("media_plan_json", ProtectedMediaState.Protect(j.MediaPlanJson));
-        yield return ("media_format_id", j.MediaFormatId);
-        yield return ("media_output", (int)j.Output);
-        yield return ("pending_conversion_bytes", j.PendingConversionBytes);
-        yield return ("pending_conversion_digest", j.PendingConversionDigest);
-        yield return ("pending_conversion_identity", j.PendingConversionIdentity);
-        yield return ("publication_copy_identity", j.PublicationCopyIdentity);
-        yield return ("published_sha256", j.PublishedSha256);
-        yield return ("delivery_elapsed_ms", j.DeliveryElapsedMilliseconds);
-        yield return ("partial_identity", j.PartialIdentity);
-        yield return ("final_resource_identity", j.FinalResourceIdentity);
-        yield return ("published_file_identity", j.PublishedFileIdentity);
-        yield return ("browser_proof", j.BrowserProof is null ? null : JsonSerializer.Serialize(j.BrowserProof));
-        yield return ("media_metadata_json", ProtectedMediaState.Protect(j.MediaMetadataJson));
-        yield return ("generation", j.Generation);
-        yield return ("original_page_url", ProtectedMediaState.Protect(j.OriginalPageUrl));
-        yield return ("media_provider", j.MediaProvider);
-        yield return ("media_id", j.MediaId);
-        yield return ("media_quality", j.MediaQuality);
-        yield return ("media_thumbnail_url", ProtectedMediaState.Protect(j.MediaThumbnailUrl));
-        yield return ("media_expires_at", j.MediaExpiresAt?.ToString("O", CultureInfo.InvariantCulture));
+        void Set(JobColumn column, object? value) => parameters.AddWithValue(JobParameters[(int)column], value ?? DBNull.Value);
+        Set(JobColumn.id, j.Id.ToString("D"));
+        Set(JobColumn.kind, (int)j.Kind);
+        Set(JobColumn.source_url, storedSource);
+        Set(JobColumn.previous_urls, ProtectValue(j.PreviousUrls, j.Id, ProtectedField.PreviousUrls));
+        Set(JobColumn.file_name, j.FileName);
+        Set(JobColumn.name_locked, j.NameLocked ? 1 : 0);
+        Set(JobColumn.destination, j.DestinationFolder);
+        Set(JobColumn.partial_path, j.PartialPath);
+        Set(JobColumn.final_path, j.FinalPath);
+        Set(JobColumn.pending_final_path, j.PendingFinalPath);
+        Set(JobColumn.total_bytes, j.TotalBytes);
+        Set(JobColumn.extents, j.Extents.Serialize());
+        Set(JobColumn.committed_bytes, j.Extents.TotalBytes);
+        Set(JobColumn.state, (int)j.State);
+        Set(JobColumn.reason, j.Reason);
+        Set(JobColumn.message, j.Message);
+        Set(JobColumn.priority, (int)j.Priority);
+        Set(JobColumn.queue_order, j.QueueOrder);
+        Set(JobColumn.speed_limit, j.SpeedLimitBytes);
+        Set(JobColumn.created_utc, Iso(j.CreatedUtc));
+        Set(JobColumn.updated_utc, Iso(DateTime.UtcNow));
+        Set(JobColumn.completed_utc, j.CompletedUtc is { } c ? Iso(c) : null);
+        Set(JobColumn.retry_count, j.RetryCount);
+        Set(JobColumn.next_retry_utc, j.NextRetryUtc is { } n ? Iso(n) : null);
+        Set(JobColumn.etag, j.ETag);
+        Set(JobColumn.last_modified, j.LastModified?.ToString("O", CultureInfo.InvariantCulture));
+        Set(JobColumn.accepts_ranges, j.AcceptsRanges ? 1 : 0);
+        Set(JobColumn.identity_level, (int)j.Identity);
+        Set(JobColumn.content_type, j.ContentType);
+        Set(JobColumn.category, j.Category);
+        Set(JobColumn.referer, ProtectValue(j.Referer, j.Id, ProtectedField.Referer));
+        Set(JobColumn.user_agent, j.UserAgent);
+        Set(JobColumn.expected_sha256, j.ExpectedSha256);
+        Set(JobColumn.piece_map, j.PieceMapJson);
+        Set(JobColumn.rescue_candidate, j.RescueCandidate ? 1 : 0);
+        Set(JobColumn.rescue_mode, (int)j.RescueMode);
+        Set(JobColumn.sha256_verified, j.Sha256Verified ? 1 : 0);
+        Set(JobColumn.unverified_resume, j.UnverifiedResumeApproved ? 1 : 0);
+        Set(JobColumn.non_resumable, j.NonResumable ? 1 : 0);
+        Set(JobColumn.media_state, ProtectValue(j.MediaState, j.Id, ProtectedField.MediaState));
+        Set(JobColumn.media_plan_json, ProtectValue(j.MediaPlanJson, j.Id, ProtectedField.MediaPlan));
+        Set(JobColumn.media_format_id, j.MediaFormatId);
+        Set(JobColumn.media_output, (int)j.Output);
+        Set(JobColumn.pending_conversion_bytes, j.PendingConversionBytes);
+        Set(JobColumn.pending_conversion_digest, j.PendingConversionDigest);
+        Set(JobColumn.pending_conversion_identity, j.PendingConversionIdentity);
+        Set(JobColumn.publication_copy_identity, j.PublicationCopyIdentity);
+        Set(JobColumn.published_sha256, j.PublishedSha256);
+        Set(JobColumn.delivery_elapsed_ms, j.DeliveryElapsedMilliseconds);
+        Set(JobColumn.partial_identity, j.PartialIdentity);
+        Set(JobColumn.final_resource_identity, j.FinalResourceIdentity);
+        Set(JobColumn.published_file_identity, j.PublishedFileIdentity);
+        Set(JobColumn.browser_proof, j.BrowserProof is null ? null : JsonSerializer.Serialize(j.BrowserProof, EngineStateJson.Default.BrowserTransferProof));
+        Set(JobColumn.media_metadata_json, ProtectValue(j.MediaMetadataJson, j.Id, ProtectedField.MediaMetadata));
+        Set(JobColumn.generation, j.Generation);
+        Set(JobColumn.original_page_url, ProtectValue(j.OriginalPageUrl, j.Id, ProtectedField.OriginalPage));
+        Set(JobColumn.media_provider, j.MediaProvider);
+        Set(JobColumn.media_id, j.MediaId);
+        Set(JobColumn.media_quality, j.MediaQuality);
+        Set(JobColumn.media_thumbnail_url, ProtectValue(j.MediaThumbnailUrl, j.Id, ProtectedField.Thumbnail));
+        Set(JobColumn.media_expires_at, j.MediaExpiresAt?.ToString("O", CultureInfo.InvariantCulture));
     }
 
-    private static DownloadJob Read(SqliteDataReader r)
+    private DownloadJob Read(SqliteDataReader r)
     {
-        string Str(string c) => NStr(c) ?? "";
-        string? NStr(string c) { int i = r.GetOrdinal(c); return r.IsDBNull(i) ? null : r.GetString(i); }
-        long Int(string c) => NInt(c) ?? 0;
-        long? NInt(string c) { int i = r.GetOrdinal(c); return r.IsDBNull(i) ? null : r.GetInt64(i); }
-        DateTime? Date(string c) => NStr(c) is { } s ? DateTime.Parse(s, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind).ToUniversalTime() : null;
+        string Str(JobColumn c) => NStr(c) ?? "";
+        string? NStr(JobColumn c) { int i = (int)c; return r.IsDBNull(i) ? null : r.GetString(i); }
+        long Int(JobColumn c) => NInt(c) ?? 0;
+        long? NInt(JobColumn c) { int i = (int)c; return r.IsDBNull(i) ? null : r.GetInt64(i); }
+        DateTime? Date(JobColumn c) => NStr(c) is { } s ? DateTime.Parse(s, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind).ToUniversalTime() : null;
 
-        ExtentSet.TryParse(Str("extents"), out ExtentSet extents);   // an unparsable value yields an empty set: nothing is trusted
+        Guid id = Guid.Parse(Str(JobColumn.id));
+        ExtentSet.TryParse(Str(JobColumn.extents), out ExtentSet extents);   // an unparsable value yields an empty set: nothing is trusted
         return new DownloadJob
         {
-            Id = Guid.Parse(Str("id")),
-            Kind = (JobKind)Int("kind"),
-            PreviousUrls = ProtectedMediaState.Unprotect(Str("previous_urls")) ?? "",
-            FileName = Str("file_name"),
-            NameLocked = Int("name_locked") != 0,
-            DestinationFolder = Str("destination"),
-            PartialPath = Str("partial_path"),
-            FinalPath = NStr("final_path"),
-            PendingFinalPath = NStr("pending_final_path"),
-            PendingConversionBytes = NInt("pending_conversion_bytes"),
-            PendingConversionDigest = NStr("pending_conversion_digest"),
-            PendingConversionIdentity = NStr("pending_conversion_identity"),
-            PublicationCopyIdentity = NStr("publication_copy_identity"),
-            PublishedSha256 = NStr("published_sha256"),
-            PartialIdentity = NStr("partial_identity"),
-            FinalResourceIdentity = NStr("final_resource_identity"),
-            PublishedFileIdentity = NStr("published_file_identity"),
-            BrowserProof = NStr("browser_proof") is { } proof ? JsonSerializer.Deserialize<BrowserTransferProof>(proof) : null,
-            TotalBytes = NInt("total_bytes"),
+            Id = id,
+            Kind = (JobKind)Int(JobColumn.kind),
+            PreviousUrls = ReadProtectedValue(Str(JobColumn.previous_urls), id, ProtectedField.PreviousUrls) ?? "",
+            FileName = Str(JobColumn.file_name),
+            NameLocked = Int(JobColumn.name_locked) != 0,
+            DestinationFolder = Str(JobColumn.destination),
+            PartialPath = Str(JobColumn.partial_path),
+            FinalPath = NStr(JobColumn.final_path),
+            PendingFinalPath = NStr(JobColumn.pending_final_path),
+            PendingConversionBytes = NInt(JobColumn.pending_conversion_bytes),
+            PendingConversionDigest = NStr(JobColumn.pending_conversion_digest),
+            PendingConversionIdentity = NStr(JobColumn.pending_conversion_identity),
+            PublicationCopyIdentity = NStr(JobColumn.publication_copy_identity),
+            PublishedSha256 = NStr(JobColumn.published_sha256),
+            PartialIdentity = NStr(JobColumn.partial_identity),
+            FinalResourceIdentity = NStr(JobColumn.final_resource_identity),
+            PublishedFileIdentity = NStr(JobColumn.published_file_identity),
+            BrowserProof = NStr(JobColumn.browser_proof) is { } proof ? JsonSerializer.Deserialize(proof, EngineStateJson.Default.BrowserTransferProof) : null,
+            TotalBytes = NInt(JobColumn.total_bytes),
             Extents = extents,
-            State = (JobState)Int("state"),
-            Reason = Str("reason"),
-            Message = Str("message"),
-            Priority = (JobPriority)Int("priority"),
-            QueueOrder = Int("queue_order"),
-            SpeedLimitBytes = Int("speed_limit"),
-            CreatedUtc = Date("created_utc") ?? DateTime.UtcNow,
-            UpdatedUtc = Date("updated_utc") ?? DateTime.UtcNow,
-            CompletedUtc = Date("completed_utc"),
-            DeliveryElapsedMilliseconds = NInt("delivery_elapsed_ms"),
-            RetryCount = (int)Int("retry_count"),
-            NextRetryUtc = Date("next_retry_utc"),
-            ETag = NStr("etag"),
-            LastModified = NStr("last_modified") is { } lm ? DateTimeOffset.Parse(lm, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind) : null,
-            AcceptsRanges = Int("accepts_ranges") != 0,
-            Identity = (IdentityLevel)Int("identity_level"),
-            ContentType = NStr("content_type"),
-            Category = Str("category"),
-            Referer = ProtectedMediaState.Unprotect(NStr("referer")),
-            UserAgent = NStr("user_agent"),
-            ExpectedSha256 = NStr("expected_sha256"),
-            PieceMapJson = NStr("piece_map"),
-            RescueCandidate = Int("rescue_candidate") != 0,
-            RescueMode = (RescueMode)Int("rescue_mode"),
-            Sha256Verified = Int("sha256_verified") != 0,
-            UnverifiedResumeApproved = Int("unverified_resume") != 0,
-            NonResumable = Int("non_resumable") != 0,
-            MediaState = ProtectedMediaState.Unprotect(NStr("media_state")),
-            MediaPlanJson = ProtectedMediaState.Unprotect(NStr("media_plan_json")),
-            MediaMetadataJson = ProtectedMediaState.Unprotect(NStr("media_metadata_json")),
-            MediaFormatId = NStr("media_format_id"),
-            Output = (MediaOutput)Int("media_output"),
-            Generation = Int("generation"),
-            OriginalPageUrl = ProtectedMediaState.Unprotect(NStr("original_page_url")),
-            MediaProvider = NStr("media_provider"),
-            MediaId = NStr("media_id"),
-            MediaQuality = NStr("media_quality"),
-            MediaThumbnailUrl = ProtectedMediaState.Unprotect(NStr("media_thumbnail_url")),
-            MediaExpiresAt = NStr("media_expires_at") is { } expiry ? DateTimeOffset.Parse(expiry, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind) : null
+            State = (JobState)Int(JobColumn.state),
+            Reason = Str(JobColumn.reason),
+            Message = Str(JobColumn.message),
+            Priority = (JobPriority)Int(JobColumn.priority),
+            QueueOrder = Int(JobColumn.queue_order),
+            SpeedLimitBytes = Int(JobColumn.speed_limit),
+            CreatedUtc = Date(JobColumn.created_utc) ?? DateTime.UtcNow,
+            UpdatedUtc = Date(JobColumn.updated_utc) ?? DateTime.UtcNow,
+            CompletedUtc = Date(JobColumn.completed_utc),
+            DeliveryElapsedMilliseconds = NInt(JobColumn.delivery_elapsed_ms),
+            RetryCount = (int)Int(JobColumn.retry_count),
+            NextRetryUtc = Date(JobColumn.next_retry_utc),
+            ETag = NStr(JobColumn.etag),
+            LastModified = NStr(JobColumn.last_modified) is { } lm ? DateTimeOffset.Parse(lm, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind) : null,
+            AcceptsRanges = Int(JobColumn.accepts_ranges) != 0,
+            Identity = (IdentityLevel)Int(JobColumn.identity_level),
+            ContentType = NStr(JobColumn.content_type),
+            Category = Str(JobColumn.category),
+            Referer = ReadProtectedValue(NStr(JobColumn.referer), id, ProtectedField.Referer),
+            UserAgent = NStr(JobColumn.user_agent),
+            ExpectedSha256 = NStr(JobColumn.expected_sha256),
+            PieceMapJson = NStr(JobColumn.piece_map),
+            RescueCandidate = Int(JobColumn.rescue_candidate) != 0,
+            RescueMode = (RescueMode)Int(JobColumn.rescue_mode),
+            Sha256Verified = Int(JobColumn.sha256_verified) != 0,
+            UnverifiedResumeApproved = Int(JobColumn.unverified_resume) != 0,
+            NonResumable = Int(JobColumn.non_resumable) != 0,
+            MediaState = ReadProtectedValue(NStr(JobColumn.media_state), id, ProtectedField.MediaState),
+            MediaPlanJson = ReadProtectedValue(NStr(JobColumn.media_plan_json), id, ProtectedField.MediaPlan),
+            MediaMetadataJson = ReadProtectedValue(NStr(JobColumn.media_metadata_json), id, ProtectedField.MediaMetadata),
+            MediaFormatId = NStr(JobColumn.media_format_id),
+            Output = (MediaOutput)Int(JobColumn.media_output),
+            Generation = Int(JobColumn.generation),
+            OriginalPageUrl = ReadProtectedValue(NStr(JobColumn.original_page_url), id, ProtectedField.OriginalPage),
+            MediaProvider = NStr(JobColumn.media_provider),
+            MediaId = NStr(JobColumn.media_id),
+            MediaQuality = NStr(JobColumn.media_quality),
+            MediaThumbnailUrl = ReadProtectedValue(NStr(JobColumn.media_thumbnail_url), id, ProtectedField.Thumbnail),
+            MediaExpiresAt = NStr(JobColumn.media_expires_at) is { } expiry ? DateTimeOffset.Parse(expiry, CultureInfo.InvariantCulture, DateTimeStyles.RoundtripKind) : null
         };
     }
 
@@ -1014,7 +1250,14 @@ public sealed class JobStore : IDisposable
         {
             trace = _developmentTrace;
             _developmentTrace = null;
+            _checkpointCommand?.Dispose();
+            _checkpointCommand = null;
             _db.Dispose();
+            // Deferred history snapshots may outlive this store. Drop our
+            // reference; the envelope owner clears the key on collection.
+            _envelope = null;
+            if (_sourceKey is not null) CryptographicOperations.ZeroMemory(_sourceKey);
+            _sourceKey = null;
         }
         trace?.Dispose();
     }

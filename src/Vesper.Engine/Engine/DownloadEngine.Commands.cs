@@ -335,7 +335,7 @@ public sealed partial class DownloadEngine
                 MediaFormatId = request.MediaFormatId is { Length: <= 256 } ? request.MediaFormatId : null,
                 MediaQuality = request.MediaQuality is { Length: <= 180 } ? request.MediaQuality : null,
                 MediaThumbnailUrl = request.MediaThumbnailUrl is { Length: <= 4096 } ? request.MediaThumbnailUrl : null,
-                MediaMetadataJson = mediaMetadata is null ? null : JsonSerializer.Serialize(mediaMetadata),
+                MediaMetadataJson = mediaMetadata is null ? null : JsonSerializer.Serialize(mediaMetadata, MediaPlanJson.Default.MediaMergeMetadata),
                 MediaExpiresAt = request.MediaExpiresAt,
                 Output = request.Output,
                 BrowserProof = request.BrowserProof,
@@ -381,10 +381,7 @@ public sealed partial class DownloadEngine
     }
 
     internal static bool TryNormalizeSha256(string text, out string normalized)
-    {
-        normalized = text.Trim().Replace(" ", "").ToLowerInvariant();
-        return normalized.Length == 64 && normalized.All(Uri.IsHexDigit);
-    }
+        => HashText.TryNormalizeSha256(text, out normalized);
 
     private bool SameRequestPlan(DownloadJob existing, AddRequest request)
     {
@@ -536,15 +533,18 @@ public sealed partial class DownloadEngine
     {
         lock (_lock)
         {
-            DownloadJob[] ordered = [.. _jobs.Values.OrderBy(j => j.QueueOrder)
-                .ThenBy(j => j.CreatedUtc).ThenBy(j => j.Id)];
-            if (ordered.Length < 2) return;
-
-            bool duplicateOrders = ordered.Select(j => j.QueueOrder).Distinct().Count() != ordered.Length;
-            bool atBoundary = ordered[0].QueueOrder == long.MinValue || ordered[^1].QueueOrder == long.MaxValue;
-            if (!duplicateOrders && !atBoundary) return;
-
-            RebaseQueueOrdersLocked(publishChanges: false);
+            if (_jobs.Count < 2) return;
+            // Normal startup only needs to detect duplicates and exhausted
+            // boundaries. Sort deterministically only when a rebase is needed.
+            var seen = new HashSet<long>(_jobs.Count);
+            foreach (DownloadJob job in _jobs.Values)
+            {
+                if (job.QueueOrder is long.MinValue or long.MaxValue || !seen.Add(job.QueueOrder))
+                {
+                    RebaseQueueOrdersLocked(publishChanges: false);
+                    return;
+                }
+            }
         }
     }
 
@@ -1175,14 +1175,32 @@ public static class Diagnostics
                 var cases = acquisition.Where(row => row.CaseId.HasValue).GroupBy(row => row.CaseId).Select(group =>
                 {
                     var first = group.FirstOrDefault(row => row.FailureClass is not null);
-                    return new { caseId = group.Key, observations = group.Count(),
-                        firstObservedFailure = first is null ? null : new { first.Utc, first.Stage, first.Code, first.FailureClass, first.AttemptId },
-                        linkedJobs = group.Where(row => row.JobId.HasValue).Select(row => row.JobId).Distinct().ToArray() };
+                    return new AcquisitionCase(group.Key, group.Count(),
+                        first is null ? null : new AcquisitionFailure(first.Utc, first.Stage, first.Code, first.FailureClass, first.AttemptId),
+                        group.Where(row => row.JobId.HasValue).Select(row => row.JobId).Distinct().ToArray());
                 });
-                AddText(archive, "acquisition-events.json", JsonSerializer.Serialize(new
+                // Count routes by correlated case, never by native receipts alone.
+                // Historical native-accepted entries retain their original stage.
+                int early = 0, late = 0, browserOnly = 0, unresolved = 0, overlap = 0;
+                foreach (var group in acquisition.Where(row => row.CaseId.HasValue).GroupBy(row => row.CaseId))
                 {
-                    schemaVersion = 2, events = acquisition, cases
-                }, BridgeProtocol.Json));
+                    bool chromeStarted = group.Any(row => row.Code == "chrome-observed");
+                    bool earlyAccepted = group.Any(row => row.Code == "early-intercepted"
+                        || row.Code == "native-accepted" && row.Stage == "native-accept");
+                    bool recovered = group.Any(row => row.Code == "late-recovered"
+                        || row.Code == "native-accepted" && row.Stage == "late-handoff");
+                    bool only = group.Any(row => row.Outcome == "chrome-completed" && row.Stage == "browser-only"
+                        || row.Kind == "chrome-miss" && row.Code == "complete");
+                    if (group.Any(row => row.Code == "ownership-overlap" || row.Code == "possible-dual-ownership")
+                        || earlyAccepted && chromeStarted) overlap++;
+                    else if (recovered) late++;
+                    else if (only) browserOnly++;
+                    else if (earlyAccepted) early++;
+                    else if (chromeStarted) unresolved++;
+                }
+                AddText(archive, "acquisition-events.json", JsonSerializer.Serialize(
+                    new AcquisitionExport(2, acquisition, cases.ToArray(), new(early, late, browserOnly, unresolved, overlap)),
+                    DiagnosticJson.Default.AcquisitionExport));
                 bool developmentTrace = false;
                 if (engine.Options.EnableDevelopmentTrace)
                 {

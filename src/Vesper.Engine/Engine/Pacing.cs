@@ -13,6 +13,8 @@ public sealed class RateLimiter
     private long _revision;
     private long _lastRefill;
     private double _tokens;
+    // A single published state: unlimited and no outstanding FIFO reservation.
+    private bool _unlimitedFastPath = true;
 
     private const double BurstSeconds = 0.25;
 
@@ -36,6 +38,8 @@ public sealed class RateLimiter
             long previous = _bytesPerSecond;
             if (previous == value) return;
 
+            // A fast-path caller observing true may linearize before this transition.
+            Volatile.Write(ref _unlimitedFastPath, false);
             long now = _timeProvider.GetTimestamp();
             RefillTokensLocked(now, CapacityForHeadLocked(previous));
             Interlocked.Exchange(ref _bytesPerSecond, value);
@@ -50,6 +54,7 @@ public sealed class RateLimiter
 
             _lastRefill = now;
             PulseHeadLocked();
+            PublishFastPathLocked();
         }
     }
 
@@ -57,6 +62,7 @@ public sealed class RateLimiter
     {
         if (bytes <= 0) return ValueTask.CompletedTask;
         ct.ThrowIfCancellationRequested();
+        if (Volatile.Read(ref _unlimitedFastPath)) return ValueTask.CompletedTask;
 
         Waiter waiter;
         lock (_gate)
@@ -190,7 +196,11 @@ public sealed class RateLimiter
         if (waiter.Node is null) return;
         _waiters.Remove(waiter.Node);
         waiter.Node = null;
+        PublishFastPathLocked();
     }
+
+    private void PublishFastPathLocked() =>
+        Volatile.Write(ref _unlimitedFastPath, _bytesPerSecond == 0 && _waiters.Count == 0);
 
     private void RefillTokensLocked(long now, double capacity)
     {
@@ -253,6 +263,28 @@ public sealed class ConnectionAdvisor
     internal const long SmallFileMinimum = 1024 * 1024;
     internal const long SmallSplitMinimum = 256 * 1024;
 
+    // Admission ceiling, not a target. Preserve room for another job and
+    // other transfers. The independent allocator remains the hard cap.
+    internal const int MaximumConfiguredConnections = 24;
+    internal const int DesktopHostLimit = 24;
+
+    // Reserve half the HTTP array budget for other operations. Provision
+    // 512 KiB per potential worker, four times the ordinary read buffer.
+    // These are admission estimates, not a process memory guarantee.
+    internal static int AutomaticJobLimit(int concurrentJobs) =>
+        (int)Math.Clamp(HttpTransferBuffers.DefaultMaxBytes / 2 /
+            (512L * 1024 * Math.Max(1, concurrentJobs)), 1, MaximumConfiguredConnections);
+
+    internal static int ResourceCeiling(int jobLimit, int hostLimit, int hostJobs, long activeBytes)
+    {
+        int ceiling = Math.Max(1, Math.Min(jobLimit, Math.Max(1, hostLimit / Math.Max(1, hostJobs))));
+        if (activeBytes >= HttpTransferBuffers.DefaultMaxBytes * 3 / 4)
+            ceiling = Math.Min(ceiling, 2);
+        else if (activeBytes >= HttpTransferBuffers.DefaultMaxBytes / 2)
+            ceiling = Math.Min(ceiling, 4);
+        return ceiling;
+    }
+
     // A probe costs a request and may cut an already productive response.
     // Fast streams need a longer remaining horizon to justify that cost.
     internal static bool WorthParallelProbe(int active, double rate, long remaining)
@@ -261,6 +293,12 @@ public sealed class ConnectionAdvisor
         double horizon = active > 1 ? 2 : rate >= 64 * 1024 * 1024 ? 8 : 3;
         return remaining / rate > horizon;
     }
+
+    // Fast local/storage-bound responses are not evidence that more connections help.
+    // Only spend an early probe on a measured, slower stream with work left to recover its cost.
+    internal static bool WorthEarlyRangeProbe(double rate, long remaining) =>
+        double.IsFinite(rate) && rate > 0 && rate <= 64 * 1024 * 1024
+        && remaining / rate > 1.5;
 
     // Keep a bounded time horizon rather than issuing many tiny requests
     // on fast connections. Unknown rates begin with a moderate window.
@@ -328,7 +366,8 @@ public sealed class ConnectionAdvisor
             bool up = current > _baselineCount;
             // Accept more workers only for a meaningful gain; accept fewer
             // when they retain at least 95% of throughput.
-            bool useful = up ? gain >= 1.10 : gain >= 0.95;
+            double addedFraction = up ? (double)(current - _baselineCount) / _baselineCount : 0;
+            bool useful = up ? gain >= 1 + Math.Max(0.10, addedFraction * 0.25) : gain >= 0.95;
             _probeCount = 0;
             if (!useful)
             {
@@ -336,7 +375,11 @@ public sealed class ConnectionAdvisor
                 _preferDown = up;
                 return _baselineCount;
             }
-            step = up && gain >= 1.35 && current < 4 ? 2 : 1;
+            // Efficient scaling earns a proportionate next probe, not a blind
+            // jump to the configured maximum. Weak scaling uses one worker.
+            double ideal = (double)current / _baselineCount;
+            step = up && gain >= 1.35 && gain >= 1 + (ideal - 1) * 0.75
+                ? Math.Max(2, current / 2) : 1;
             _baselineCount = current;
             _baselineRate = bytesPerSecond;
             if (!up || current == _ceiling)

@@ -18,7 +18,8 @@ public partial class Form1
         // No torrent engine or polling is created for an HTTP-only profile.
         _torrents = new TorrentTransfers(EngineHost.DataDirectory,
             string.Equals(_prefs.ProxyMode, "Direct", StringComparison.OrdinalIgnoreCase),
-            (int)Math.Clamp((long)_prefs.GlobalRateLimitKbs * 1000L, 0, int.MaxValue));
+            (int)Math.Clamp((long)_prefs.GlobalRateLimitKbs * 1000L, 0, int.MaxValue),
+            allowPrivateNetworks: _prefs.AllowPrivateNetworks);
         _torrentTimer = new System.Windows.Forms.Timer { Interval = 1000 };
         _torrentTimer.Tick += async (_, _) =>
         {
@@ -104,7 +105,7 @@ public partial class Form1
         }
         if (removed.Length > 0) _grid.PruneChecks(_items.Keys);
         if (structure) { InvalidateSortedFilterItems(); RefreshList(); }
-        else if (changed.Count > 0)
+        else if (!_presentationSuspended && changed.Count > 0)
         {
             if (Visible) _grid.RefreshRows(changed, id => id);
             UpdateFooter();
@@ -191,7 +192,7 @@ public partial class Form1
     internal bool RequestTorrentFromBrowser(string address, string? page)
     {
         if (IsDisposed || _exiting || !IsHandleCreated || _engine is null || _torrentBusy) return false;
-        if (!TorrentTransfers.IsMagnet(address) && !TorrentTransfers.IsTorrentUrl(address)) return false;
+        if (!TorrentTransfers.IsMagnet(address) && !UrlPolicy.TryParse(address, out _, out _)) return false;
         if (SiteRule.ForPage(SiteRule.Normalize(_prefs.SiteRules), page)?.NeverCapture == true
             || SiteRule.ForPage(SiteRule.Normalize(_prefs.SiteRules), address)?.NeverCapture == true) return false;
         try
@@ -200,14 +201,39 @@ public partial class Form1
             {
                 ShowFromTray();
                 if (_torrentBusy) { TorrentError(new InvalidOperationException("Finish the open torrent dialog first.")); return; }
-                await AddTorrentAsync(address, _prefs.DefaultFolder, true, fromBrowser: true);
+                await AddTorrentAsync(address, _prefs.DefaultFolder, true, remoteMetadata: true);
+            }));
+            return true;
+        }
+        catch (InvalidOperationException) { return false; }
+    }
+    internal bool RequestTorrentFromShell(string operand)
+    {
+        if (IsDisposed || _exiting || !IsHandleCreated || _engine is null || _torrentBusy
+            || !TorrentShellActivation.Valid(operand)) return false;
+        try
+        {
+            BeginInvoke((Action)(async () =>
+            {
+                ShowFromTray();
+                if (_torrentBusy) { TorrentError(new InvalidOperationException("Finish the open torrent dialog first.")); return; }
+                await AddTorrentAsync(operand, _prefs.DefaultFolder, true);
             }));
             return true;
         }
         catch (InvalidOperationException) { return false; }
     }
 
-    private async Task AddTorrentAsync(string source, string folder, bool start, bool fromBrowser = false)
+    internal async Task OpenTorrentFromHistoryAsync(string path)
+    {
+        if (_torrentBusy) { TorrentError(new InvalidOperationException("Finish the open torrent dialog first.")); return; }
+        ShowFromTray();
+        await AddTorrentAsync(path, _prefs.DefaultFolder, true);
+    }
+
+    private bool _torrentPrivacyAcknowledged;
+
+    private async Task AddTorrentAsync(string source, string folder, bool start, bool remoteMetadata = false)
     {
         if (_engine is null || _torrentClosing || _torrentBusy) return;
         if (_engine.IsMeteredNetworkBlocked())
@@ -220,60 +246,73 @@ public partial class Form1
             TorrentError(new InvalidOperationException("Torrents use direct peer connections, not the HTTP proxy. Switch to Direct network mode and restart VESPER if you want to use torrents."));
             return;
         }
-        if (fromBrowser || TorrentTransfers.IsMagnet(source))
+        if (TorrentTransfers.IsMagnet(source) && !_torrentPrivacyAcknowledged)
         {
-            if (VesperMessageBox.Show(this, "Open torrent metadata? BitTorrent peers and trackers may see your network address. Files will not be downloaded until you choose them.",
+            if (VesperMessageBox.Show(this, "BitTorrent peers and trackers can see your network address. Continue with torrent metadata lookup?",
                 "Open torrent", MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+            _torrentPrivacyAcknowledged = true;
         }
         _torrentBusy = true;
         CancelQueueCompletionPrompt();
         using var cancel = new CancellationTokenSource(TimeSpan.FromMinutes(3));
         _torrentOperation = cancel;
-        Form? waiting = null;
+        TorrentMetadataForm? waiting = null;
+        Exception? problem = null;
         try
         {
             var service = Torrents();
             await service.RestoreAsync();
             byte[] bytes;
-            if (TorrentTransfers.IsMagnet(source) || TorrentTransfers.IsTorrentUrl(source))
+            if (TorrentTransfers.IsMagnet(source) || TorrentTransfers.IsTorrentUrl(source) || remoteMetadata)
             {
-                waiting = new VesperPopupForm { Text = "Getting torrent metadata", Size = new Size(400, 150),
-                    StartPosition = FormStartPosition.CenterParent, ShowInTaskbar = false, MaximizeBox = false, MinimizeBox = false,
-                    BackColor = _colors.Surface, ForeColor = _colors.Text };
-                var label = new Label { Dock = DockStyle.Fill, Text = "Getting torrent metadata…", TextAlign = ContentAlignment.MiddleCenter };
-                var stop = new Button { Dock = DockStyle.Bottom, Text = "Cancel", Height = 35 };
-                stop.Click += (_, _) => cancel.Cancel();
-                waiting.FormClosing += (_, _) => { if (!cancel.IsCancellationRequested && waiting.Visible) cancel.Cancel(); };
-                waiting.Controls.Add(label); waiting.Controls.Add(stop);
+                waiting = new TorrentMetadataForm(_colors, TorrentTransfers.IsMagnet(source), cancel, () => service.Discovery);
+                waiting.CenterOn(this);
                 waiting.Show(this);
                 bytes = TorrentTransfers.IsMagnet(source)
                     ? await service.ResolveMagnetAsync(source, cancel.Token)
                     : await _engine.ReadTorrentMetadataAsync(source, cancel.Token);
-                waiting.Hide(); waiting.Dispose(); waiting = null;
+                waiting.Finish(); waiting.Dispose(); waiting = null;
             }
             else
             {
                 await using var stream = File.OpenRead(source);
                 bytes = await TorrentTransfers.ReadMetadataAsync(stream, cancel.Token);
             }
+            cancel.Token.ThrowIfCancellationRequested();
+            // The deadline applies to acquisition, not time spent selecting files.
+            cancel.CancelAfter(Timeout.InfiniteTimeSpan);
             var metadata = Torrent.Load(bytes);
             TorrentTransfers.ValidateMetadata(metadata);
             if (IsDisposed || _torrentClosing || cancel.IsCancellationRequested) return;
             using var picker = new TorrentFilesForm(metadata.Name, metadata.Files.Select(file =>
                 new TorrentFileView(file.Path, file.Length, Priority.Normal, 0)).ToArray(), folder, _prefs);
-            if (picker.ShowDialog(this) != DialogResult.OK) return;
+            if (picker.ShowDialog(this) != DialogResult.OK || _torrentClosing || cancel.IsCancellationRequested) return;
             await service.ApplyScheduleAsync(_engine.IsScheduleOpenNow() && !_engine.IsMeteredNetworkBlocked());
             await service.AddAsync(bytes, picker.Destination, picker.Selection, start, picker.Seed);
             await SyncUnifiedBandwidthAndScheduleAsync();
         }
-        catch (OperationCanceledException) { }
-        catch (Exception ex) when (ex is not OutOfMemoryException) { TorrentError(ex); }
+        catch (OperationCanceledException) when (cancel.IsCancellationRequested)
+        {
+            bool timedOut = waiting is { UserCancelled: false } && !_torrentClosing;
+            if (timedOut)
+                problem = new TimeoutException("Torrent metadata was not available within three minutes. Try again when peers or the source are available.");
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            if (!cancel.IsCancellationRequested) problem = ex;
+        }
         finally
         {
-            if (waiting is not null) { waiting.Hide(); waiting.Dispose(); }
+            if (_torrents is { } torrents && !_torrentClosing)
+            {
+                try { await torrents.ReleaseUnusedClientAsync(); }
+                catch (Exception ex) { System.Diagnostics.Trace.WriteLine(ex.Message, "Torrent idle cleanup"); }
+            }
+            if (waiting is not null) { waiting.Finish(); waiting.Dispose(); }
             _torrentOperation = null;
             _torrentBusy = false;
             UpdateTorrentRows();
+            if (problem is not null) TorrentError(problem);
         }
     }
 
@@ -324,6 +363,7 @@ public partial class Form1
         try
         {
             await _torrents.RemoveAsync(id);
+            await _torrents.ReleaseUnusedClientAsync();
             await SyncUnifiedBandwidthAndScheduleAsync();
         }
         catch (Exception ex) { TorrentError(ex); }

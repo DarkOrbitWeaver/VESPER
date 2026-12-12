@@ -66,7 +66,17 @@ public sealed class EngineOptions
     /// <summary>Smart HTTP/2 + HTTP/1.1 multiplexing with automatic per-CDN fallback and multi-connection scaling.</summary>
     public bool EnableAdaptiveHttp2 { get; init; }
     internal bool Http2Experiment { get; init; }
-    // E01 experimental qualification. No production setting enables it.
+    // Controlled qualification only; production retains the runtime default.
+    internal int? Http2InitialWindowBytes { get; init; }
+    // The desktop enables the qualified early ramp; external engine callers may retain the legacy default.
+    internal bool EnableEarlyRangeRamp { get; set; }
+    internal bool EnableBoundedRangeScheduler { get; set; }
+    internal bool EnableBufferedRangeWrites { get; set; }
+    internal bool EnableSetupDelayTailSplit { get; set; }
+    // Explicit isolated qualification only. Existing v15 stores always reopen with their key.
+    internal bool EnableEnvelopeStorage { get; set; }
+    internal bool SkipRedundantCompletionSave { get; init; } = true;
+    // E01 exact-origin override for historical controlled qualification.
     internal Uri? EarlyRangeExperimentOrigin { get; set; }
 
     public RetryOptions Retry { get; init; } = new();
@@ -77,6 +87,12 @@ public sealed class EngineOptions
     /// <summary>Durability checkpoint cadence: whichever limit is reached first.</summary>
     public long CheckpointBytes { get; init; } = 4L * 1024 * 1024;
     public TimeSpan CheckpointInterval { get; init; } = TimeSpan.FromSeconds(2);
+    // Qualification only: partial files share a volume. Zero preserves shipped behavior.
+    internal int CheckpointFlushParallelism { get; init; }
+    // Qualification only. Coalesce early checkpoints for ordinary validated HTTP.
+    internal bool EnableBoundedCheckpointCoalescing { get; init; }
+    // Qualification only: dedicated flush lanes and grouped HTTP checkpoint commits.
+    internal bool EnableGroupedCheckpoints { get; init; }
 
     public long MinSegmentedSize { get; init; } = 4L * 1024 * 1024;
     public long MinSplitBytes { get; init; } = 1L * 1024 * 1024;

@@ -10,7 +10,7 @@ namespace Vesper.Windows.Tests;
 
 public sealed class TorrentTests
 {
-    private static ClientEngine Loopback(string cache, int port = 0)
+    private static ClientEngine Loopback(string cache, int port = 0, Factories? factories = null)
     {
         var settings = new EngineSettingsBuilder
         {
@@ -20,7 +20,7 @@ public sealed class TorrentTests
         };
         settings.ListenEndPoints.Clear();
         settings.ListenEndPoints.Add("ipv4", new IPEndPoint(IPAddress.Loopback, port));
-        return new ClientEngine(settings.ToSettings());
+        return new ClientEngine(settings.ToSettings(), factories ?? Factories.Default);
     }
     private static int FreePort()
     {
@@ -35,6 +35,131 @@ public sealed class TorrentTests
         while (!condition()) await Task.Delay(30, ct);
     }
 
+    [Fact]
+    public async Task Concurrent_torrent_views_remain_safe_during_control_and_removal()
+    {
+        string root = Directory.CreateTempSubdirectory("vesper-torrent-views-").FullName;
+        try
+        {
+            string source = Path.Combine(root, "fixture.bin");
+            File.WriteAllBytes(source, new byte[64 * 1024]);
+            string metadataPath = Path.Combine(root, "fixture.torrent");
+            await new TorrentCreator().CreateAsync(new TorrentFileSource(source), metadataPath);
+            byte[] metadata = File.ReadAllBytes(metadataPath);
+            var selection = Torrent.Load(metadata).Files.ToDictionary(f => f.Path, _ => Priority.Normal);
+            await using var service = new TorrentTransfers(Path.Combine(root, "data"), true, 0,
+                createClient: () => Loopback(Path.Combine(root, "cache")));
+            await service.ApplyScheduleAsync(false);
+            using var stop = new CancellationTokenSource();
+            var readerReady = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            Task reader = Task.Run(async () =>
+            {
+                readerReady.TrySetResult();
+                while (!stop.IsCancellationRequested)
+                {
+                    _ = service.ActiveDownloadCount;
+                    _ = service.HasScheduleHeld;
+                    _ = service.Views();
+                    await Task.Yield();
+                }
+            });
+            try
+            {
+                await readerReady.Task.WaitAsync(TimeSpan.FromSeconds(5));
+                for (int i = 0; i < 6; i++)
+                {
+                    Guid id = await service.AddAsync(metadata, Path.Combine(root, $"out-{i}"), selection, true);
+                    Assert.True(service.HasScheduleHeld);
+                    Assert.False(service.HasLiveClient);
+                    Assert.Equal(id, Assert.Single(service.Views()).Record.Id);
+                    Assert.Equal(0, service.ActiveDownloadCount);
+                    await service.ControlAsync(id, false);
+                    Assert.False(service.HasScheduleHeld);
+                    Assert.False(service.HasLiveClient);
+                    await service.RemoveAsync(id);
+                    Assert.Empty(service.Views());
+                }
+            }
+            finally { stop.Cancel(); await reader.WaitAsync(TimeSpan.FromSeconds(5)); }
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
+    public async Task Cancelled_magnet_releases_metadata_manager_and_unused_client_then_allows_retry()
+    {
+        string root = Directory.CreateTempSubdirectory("vesper-magnet-retry-").FullName;
+        try
+        {
+            var clients = new List<ClientEngine>();
+            await using var service = new TorrentTransfers(root, true, 0, createClient: () =>
+            {
+                var client = Loopback(Path.Combine(root, "cache"));
+                clients.Add(client);
+                return client;
+            });
+            const string address = "magnet:?xt=urn:btih:0123456789012345678901234567890123456789";
+            var hash = MagnetLink.Parse(address).InfoHashes;
+            for (int attempt = 0; attempt < 2; attempt++)
+            {
+                using var cancel = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                Task<byte[]> lookup = service.ResolveMagnetAsync(address, cancel.Token);
+                await Wait(() => clients.Count == attempt + 1 && clients[attempt].Contains(hash), cancel.Token);
+                cancel.Cancel();
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => lookup.WaitAsync(TimeSpan.FromSeconds(5)));
+                Assert.False(clients[attempt].Contains(hash));
+                Assert.Empty(service.Views());
+                await service.ReleaseUnusedClientAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            }
+            Assert.Equal(2, clients.Count);
+            Assert.False(TorrentTransfers.HasSaved(root));
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
+    public void Metadata_dialog_uses_branded_controls_and_hides_immediately_on_cancel()
+    {
+        Exception? failure = null;
+        var thread = new Thread(() =>
+        {
+            try
+            {
+                using var token = new CancellationTokenSource();
+                using var form = new TorrentMetadataForm(VesperPalette.BotanicalDark, true, token);
+                Assert.Equal(FormBorderStyle.None, form.FormBorderStyle);
+                Assert.False(form.ShowInTaskbar);
+                Assert.NotNull(form.DialogPalette);
+                form.Show();
+                form.PerformLayout();
+                static IEnumerable<Control> Descendants(Control parent) => parent.Controls.Cast<Control>()
+                    .SelectMany(child => new[] { child }.Concat(Descendants(child)));
+                var cancel = Assert.Single(Descendants(form).OfType<VesperButton>(), b => b.Text == "Cancel");
+                Assert.True(cancel.Height >= UiKit.Scale(form, 30));
+                var bounds = cancel.RectangleToScreen(cancel.ClientRectangle);
+                for (Control? parent = cancel.Parent; parent is not null; parent = parent.Parent)
+                    Assert.True(parent.RectangleToScreen(parent.ClientRectangle).Contains(bounds), "Cancel button is clipped by its parent.");
+                if (Environment.GetEnvironmentVariable("VESPER_TORRENT_UI_CAPTURE") is { Length: > 0 } capture)
+                {
+                    using var bitmap = new Bitmap(form.Width, form.Height);
+                    form.DrawToBitmap(bitmap, new Rectangle(0, 0, bitmap.Width, bitmap.Height));
+                    bitmap.Save(capture, System.Drawing.Imaging.ImageFormat.Png);
+                }
+                form.Close(); // caption or Alt+F4 must request cancellation.
+                Assert.True(token.IsCancellationRequested);
+                Assert.True(form.UserCancelled);
+                Assert.False(form.IsDisposed);
+                Assert.False(form.Visible);
+                form.Finish();
+                Assert.False(form.Visible);
+            }
+            catch (Exception ex) { failure = ex; }
+        }) { IsBackground = true };
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        Assert.True(thread.Join(TimeSpan.FromSeconds(15)));
+        if (failure is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
+    }
     [Fact]
     public async Task Magnet_lookup_does_not_block_controls_and_shutdown_cancels_it()
     {
@@ -86,7 +211,9 @@ public sealed class TorrentTests
             var torrent = Torrent.Load(metadata);
             TorrentTransfers.ValidateMetadata(torrent);
             int port = FreePort();
-            using var seed = Loopback(Path.Combine(root, "seed-cache"), port);
+            using var seedPolicy = new TorrentNetworkPolicy(true);
+            using var downloadPolicy = new TorrentNetworkPolicy(true);
+            using var seed = Loopback(Path.Combine(root, "seed-cache"), port, seedPolicy.Factories());
             var manager = await seed.AddAsync(torrent, Path.Combine(root, "seed"),
                 new TorrentSettingsBuilder { AllowDht = false, AllowPeerExchange = false }.ToSettings());
             foreach (var file in manager.Files)
@@ -101,7 +228,7 @@ public sealed class TorrentTests
             string data = Path.Combine(root, "data"), output = Path.Combine(root, "output");
             Directory.CreateDirectory(output);
             ClientEngine? download = null;
-            TorrentTransfers NewService() => new(data, true, 0, createClient: () => download = Loopback(Path.Combine(data, "cache")));
+            TorrentTransfers NewService() => new(data, true, 0, createClient: () => download = Loopback(Path.Combine(data, "cache"), factories: downloadPolicy.Factories()));
             var selection = torrent.Files.ToDictionary(f => f.Path,
                 f => Path.GetFileName(f.Path) == "a.bin" ? Priority.High : Priority.DoNotDownload);
             Guid id;
@@ -149,29 +276,38 @@ public sealed class TorrentTests
                 var job = Assert.Single(download!.Torrents);
                 await job.AddPeerAsync(new PeerInfo(new Uri($"ipv4://127.0.0.1:{port}")));
                 await Wait(() => service.Views().Single().Complete, timeout.Token);
-                await service.StopCompletedAsync();
-                await Wait(() => job.State == TorrentState.Stopped, timeout.Token);
-                var view = Assert.Single(service.Views());
-                Assert.False(view.Record.Wanted);
                 firstPath = job.Files.Single(f => Path.GetFileName(f.Path) == "a.bin").FullPath;
                 secondPath = job.Files.Single(f => Path.GetFileName(f.Path) == "b.bin").DownloadCompleteFullPath;
-                Assert.Equal(a, File.ReadAllBytes(firstPath));
                 Assert.False(job.Files.Single(f => Path.GetFileName(f.Path) == "b.bin").BitField.AllTrue);
+                await service.StopCompletedAsync();
+                Assert.False(service.HasLiveClient);
+                Assert.True(download.Disposed);
+                var view = Assert.Single(service.Views());
+                Assert.False(view.Record.Wanted);
+                Assert.True(view.Complete);
+                Assert.Equal(a, File.ReadAllBytes(firstPath));
             }
             await using (var restored = NewService())
             {
                 await restored.RestoreAsync();
+                Assert.False(restored.HasLiveClient);
                 var view = Assert.Single(restored.Views());
+                Assert.True(view.Complete);
                 Assert.Equal(id, view.Record.Id);
                 Assert.Equal(selection, view.Record.Selection);
                 Assert.Equal(TorrentState.Stopped, view.State);
                 var next = torrent.Files.ToDictionary(f => f.Path, _ => Priority.Normal);
                 await restored.SetSelectionAsync(id, next, false);
+                Assert.False(restored.HasLiveClient);
+                Assert.False(Assert.Single(restored.Views()).Complete);
                 await restored.ControlAsync(id, true);
+                Assert.True(restored.HasLiveClient);
                 var job = Assert.Single(download!.Torrents);
                 await job.AddPeerAsync(new PeerInfo(new Uri($"ipv4://127.0.0.1:{port}")));
                 await Wait(() => restored.Views().Single().Complete, timeout.Token);
                 await restored.StopCompletedAsync();
+                Assert.False(restored.HasLiveClient);
+                Assert.True(download.Disposed);
                 Assert.Equal(b, File.ReadAllBytes(secondPath));
                 Assert.Equal(a, File.ReadAllBytes(firstPath));
                 await restored.RemoveAsync(id);

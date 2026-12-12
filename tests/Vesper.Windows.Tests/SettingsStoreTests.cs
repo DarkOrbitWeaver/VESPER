@@ -51,6 +51,20 @@ public sealed class SettingsStoreTests : IDisposable
         Assert.Equal("{name} - {host}", SettingsStore.Load(_root).FileNameTemplate);
     }
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(8)]
+    [InlineData(24)]
+    public void AutomaticAndExplicitConnectionLimitsSurviveSaveAndCopy(int limit)
+    {
+        Assert.Equal(0, new VesperPreferences().MaxConnectionsPerJob);
+        var destination = new VesperPreferences();
+        Form1.CopyPreferences(new VesperPreferences { MaxConnectionsPerJob = limit }, destination);
+        Assert.Equal(limit, destination.MaxConnectionsPerJob);
+        Assert.Null(SettingsStore.Save(destination, _root));
+        Assert.Equal(limit, SettingsStore.Load(_root).MaxConnectionsPerJob);
+    }
+
     [Fact]
     public void AdaptiveHttp2IsOptInAndSurvivesPreferencesCopyAndSave()
     {

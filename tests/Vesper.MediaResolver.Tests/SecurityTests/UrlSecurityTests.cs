@@ -18,6 +18,9 @@ public class UrlSecurityTests
     [InlineData("data:text/html,hello")]
     [InlineData("http://user:pass@example.com/")]
     [InlineData("http://localhost/a")]
+    [InlineData("http://localhost./a")]
+    [InlineData("http://printer.local./a")]
+    [InlineData("http://service.home.arpa./a")]
     [InlineData("http://sub.localhost/a")]
     [InlineData("http://127.0.0.1/")]
     [InlineData("http://2130706433/")]                  // decimal form of 127.0.0.1
@@ -73,6 +76,11 @@ public class UrlSecurityTests
     [InlineData("ff02::1", false)]
     [InlineData("::ffff:10.0.0.1", false)]
     [InlineData("2001:db8::1", false)]
+    [InlineData("100:0:0:1::1", false)]
+    [InlineData("2001:2::1", false)]
+    [InlineData("2001:10::1", false)]
+    [InlineData("3fff:fff::1", false)]
+    [InlineData("5f00::1", false)]
     [InlineData("64:ff9b::7f00:1", false)]     // NAT64 embedding 127.0.0.1
     [InlineData("2002:7f00:1::", false)]       // 6to4 embedding 127.0.0.1
     public void IpClassifier(string ip, bool isPublic) => Assert.Equal(isPublic, IpAddressClassifier.IsPublic(IPAddress.Parse(ip)));
