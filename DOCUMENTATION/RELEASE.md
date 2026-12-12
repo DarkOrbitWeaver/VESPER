@@ -25,15 +25,14 @@ Use the .NET 10 SDK and Node.js on Windows. Native AOT publication also requires
 .\scripts\Build-Release.ps1 -AllowUnsigned
 ```
 
-The supported default uses composite ReadyToRun for the desktop and Native AOT for the browser helper and maintenance utility. The full-native desktop and setup are opt-in; use the shared source version with the experimental suffix. For example, the 2.0.10-aaa.96 candidate:
+The supported default uses composite ReadyToRun for the desktop and Native AOT for the browser helper and maintenance utility. The full-native desktop and setup are opt-in; use the shared source version with the experimental suffix. For example, the 2.0.11-aaa.97 candidate:
 
 ```powershell
-.\scripts\Build-Release.ps1 -Version 2.0.10-aaa.96-native-experimental -ExperimentalDesktopAot -ExperimentalSetupAot -AllowUnsigned
+.\scripts\Build-Release.ps1 -Version 2.0.11-aaa.97-native-experimental -ExperimentalDesktopAot -ExperimentalSetupAot -AllowUnsigned
 ```
 
 WinForms Native AOT requires unsupported framework trimming. The experimental installer replaces the normal installation. Qualification includes native desktop behavior, staged helper communication, payload verification and isolated upgrade/rollback. A passing regression suite does not guarantee every site or UI path will work.
-
-Output: `release/setup-<version>/VESPER-Setup.exe` and `SHA256SUMS.txt`. Unsigned builds are local test candidates; configure an Authenticode certificate for public distribution.
+Output: `release/setup-<version>/VESPER-Setup.exe` and `SHA256SUMS.txt`. Unsigned preview builds are clearly identified as such and may trigger Windows security warnings. Configure an Authenticode certificate for general distribution.
 
 ## Maintenance
 

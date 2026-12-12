@@ -27,12 +27,7 @@ internal static class Program
         var mode = args.Contains("--uninstall") ? SetupMode.Uninstall : args.Contains("--repair") ? SetupMode.Repair : SetupMode.Install;
         try
         {
-            if (mode == SetupMode.Install && InstallPayload.ReadManifest().Version.EndsWith("-native-experimental", StringComparison.Ordinal))
-            {
-                if (MessageBox.Show("This experimental Native AOT build uses unsupported Windows Forms trimming. Installing it replaces the normal VESPER application; it does not create a second installation. Keep the previous supported installer and back up your VESPER settings and history before proceeding.\n\nContinue with the experimental installation?",
-                    "VESPER — Experimental build", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
-                    return;
-            }
+            // Compatibility caveats are disclosed in the release notes; use the normal setup flow.
             var paths = InstallPaths.ForUser();
             string executable = Environment.ProcessPath ?? throw new IOException("Windows could not locate setup.");
             if (executable.Equals(paths.Setup, StringComparison.OrdinalIgnoreCase))
