@@ -96,8 +96,12 @@ public sealed class DownloadGrid : Control
         }
     }
 
-    public DownloadGrid()
+    public DownloadGrid() : this(VesperPalette.Light, Density.Compact) { }
+
+    internal DownloadGrid(VesperPalette palette, Density density)
     {
+        _palette = palette;
+        _density = density;
         SetStyle(ControlStyles.UserPaint | ControlStyles.AllPaintingInWmPaint |
             ControlStyles.OptimizedDoubleBuffer | ControlStyles.ResizeRedraw |
             ControlStyles.Selectable, true);
@@ -110,12 +114,12 @@ public sealed class DownloadGrid : Control
         };
         Controls.Add(_scrollBar);
         TabStop = true;
-        BackColor = Color.White;
+        BackColor = palette.Surface;
         AccessibleName = "Downloads";
         AccessibleDescription = "Use the arrow keys to browse downloads. Space selects a record, Enter opens details, and Shift+F10 opens actions.";
         if (LicenseManager.UsageMode == LicenseUsageMode.Designtime)
             _items = DownloadItem.DesignerSamples(); // Visual Studio designer preview only.
-        ApplyAppearance(VesperPalette.Light, Density.Compact);
+        ApplyAppearance(palette, density);
     }
 
     internal IReadOnlyList<DownloadItem> VisibleItems => _items;

@@ -204,7 +204,7 @@ public partial class Form1 : Form
     private BridgeServer? _bridge;
     private BrowserBridgeHandler? _browserHandler;
     private DownloadItem? _menuTarget;
-    private VesperPalette _colors = VesperPalette.Light;
+    private VesperPalette _colors;
 
     private readonly bool _startHidden;
     private bool _presentationSuspended;

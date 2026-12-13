@@ -163,6 +163,62 @@ public sealed class DownloadGridTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public void FirstShowUsesSelectedThemeAndLiveSwitchPreservesPresentation(bool dark)
+    {
+        RunOnSta(() =>
+        {
+            var prefs = new VesperPreferences { Theme = dark ? ThemeChoice.Dark : ThemeChoice.Light };
+            using var form = new Form1(prefs, null, startHidden: false);
+            T Field<T>(string name) where T : class => (T)typeof(Form1)
+                .GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(form)!;
+            var grid = Field<DownloadGrid>("_grid");
+            var row = new DownloadItem { Id = Guid.NewGuid(), Name = "retained.zip", Status = JobStatus.Completed };
+            form.LoadPreviewRows([row]);
+            grid.CheckAllVisible();
+
+            void AssertPalette()
+            {
+                VesperPalette expected = UiKit.Palette(prefs);
+                Assert.Equal(expected.Back.ToArgb(), form.BackColor.ToArgb());
+                Assert.Equal(expected.Surface.ToArgb(), Field<Control>("_mast").BackColor.ToArgb());
+                Assert.Equal((expected.Botanical ? expected.Surface : expected.Back).ToArgb(), Field<Control>("_toolbar").BackColor.ToArgb());
+                Assert.Equal(expected.Surface.ToArgb(), Field<TextBox>("_search").BackColor.ToArgb());
+                Assert.Equal(expected.Surface.ToArgb(), Field<VesperSearchFrame>("_searchFrame").FillColor.ToArgb());
+                Assert.Equal(expected.Surface.ToArgb(), grid.BackColor.ToArgb());
+                Assert.Equal((expected.Botanical ? expected.Surface : expected.Secondary).ToArgb(), Field<Control>("_footer").BackColor.ToArgb());
+            }
+
+            Assert.False(form.Visible);
+            AssertPalette();
+            bool shownWithTheme = false;
+            form.VisibleChanged += (_, _) =>
+            {
+                if (!form.Visible) return;
+                AssertPalette();
+                shownWithTheme = true;
+            };
+            form.ShowFromTray();
+            Assert.True(shownWithTheme);
+
+            prefs.Theme = dark ? ThemeChoice.Light : ThemeChoice.Dark;
+            form.RefreshPreviewAppearance();
+            Assert.True(form.Visible);
+            AssertPalette();
+            Assert.Same(row, Assert.Single(grid.VisibleItems));
+            Assert.True(grid.IsChecked(row));
+
+            prefs.Theme = dark ? ThemeChoice.Dark : ThemeChoice.Light;
+            form.RefreshPreviewAppearance();
+            Assert.True(form.Visible);
+            AssertPalette();
+            Assert.True(grid.IsChecked(row));
+            form.Hide();
+        });
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public void TrayWakeRestoresPresentationBeforeExposingWindow(bool minimized)
     {
         RunOnSta(() =>

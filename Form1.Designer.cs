@@ -58,7 +58,7 @@ partial class Form1
         _clear = new VesperButton();
         _footer = new VesperPanel();
         _footerLabel = new VesperSurfaceLabel();
-        _grid = new DownloadGrid();
+        _grid = new DownloadGrid(_colors, _prefs.Density);
         _mast.SuspendLayout();
         ((System.ComponentModel.ISupportInitialize)_brandIcon).BeginInit();
         _toolbar.SuspendLayout();
@@ -70,7 +70,7 @@ partial class Form1
         // Masthead: native caption/title bar remains outside this panel.
         _mast.Name = "mastheadPanel";
         _mast.Dock = DockStyle.Top;
-        _mast.BackColor = Color.White;
+        _mast.BackColor = _colors.Surface;
         _mast.Size = new Size(1010, 76);
         _mast.Controls.AddRange(new Control[] {_brandIcon, _brandText, _brandCaption, _add, _settings});
         _brandIcon.Name = "mothMark";
@@ -82,13 +82,13 @@ partial class Form1
         _brandText.AutoSize = true;
         _brandText.Location = new Point(90, 13);
         _brandText.Font = new Font("Georgia", 21.75F);
-        _brandText.ForeColor = Color.FromArgb(40, 50, 41);
+        _brandText.ForeColor = _colors.Text;
         _brandText.Text = "VESPER";
         _brandCaption.Name = "brandSubtitle";
         _brandCaption.AutoSize = true;
         _brandCaption.Location = new Point(91, 49);
         _brandCaption.Font = new Font("Segoe UI", 7.2F);
-        _brandCaption.ForeColor = Color.FromArgb(104, 116, 107);
+        _brandCaption.ForeColor = _colors.Muted;
         _brandCaption.Text = "D O W N L O A D   M A N A G E R";
         _add.Name = "addDownloadButton";
         _add.Text = "Add download";
@@ -107,7 +107,7 @@ partial class Form1
         // Toolbar
         _toolbar.Name = "toolbarPanel";
         _toolbar.Dock = DockStyle.Top;
-        _toolbar.BackColor = Color.FromArgb(248, 249, 246);
+        _toolbar.BackColor = _normalTools.BackColor = _colors.Botanical ? _colors.Surface : _colors.Back;
         _toolbar.Size = new Size(1010, 57);
         _normalTools.Name = "searchAndFilterPanel";
         _normalTools.Dock = DockStyle.Fill;
@@ -115,11 +115,16 @@ partial class Form1
         _searchFrame.Name = "searchBoxFrame";
         _searchFrame.Location = new Point(24, 12);
         _searchFrame.Size = new Size(405, 32);
+        _searchFrame.FillColor = _colors.Surface;
+        _searchFrame.OutlineColor = _colors.Border;
+        _searchFrame.FocusColor = _colors.MutedGreen;
+        _searchFrame.SearchIconColor = VesperDrawing.Ink(VesperIcon.Search, _colors);
         _searchFrame.Controls.Add(_search);
         _search.Name = "searchDownloads";
         _search.AccessibleName = "Search downloads";
         _search.BorderStyle = BorderStyle.None;
-        _search.BackColor = Color.White;
+        _search.BackColor = _colors.Surface;
+        _search.ForeColor = _colors.Text;
         _search.Font = new Font("Segoe UI", 9F);
         _search.Location = new Point(36, 7);
         _search.Size = new Size(355, 19);
@@ -139,11 +144,13 @@ partial class Form1
         _selectedTools.Name = "selectedActionsPanel";
         _selectedTools.Dock = DockStyle.Fill;
         _selectedTools.Visible = false;
+        _selectedTools.BackColor = _colors.HighContrast ? _colors.Surface : _colors.Selection;
         _selectedTools.Controls.AddRange(new Control[] {_selectedLabel, _pause, _resume, _remove, _clear});
         _selectedLabel.Name = "selectedCountLabel";
         _selectedLabel.AutoSize = true;
         _selectedLabel.Font = new Font("Segoe UI", 9F, FontStyle.Bold);
         _selectedLabel.Text = "0 selected";
+        _selectedLabel.ForeColor = _colors.Text;
         _selectedLabel.Location = new Point(24, 20);
         _pause.Text = "Pause"; _pause.Symbol = VesperIcon.Pause; _pause.Location = new Point(126, 12); _pause.Size = new Size(86, 32); _pause.Name = "pauseSelected";
         _resume.Text = "Resume"; _resume.Symbol = VesperIcon.Play; _resume.Location = new Point(219, 12); _resume.Size = new Size(86, 32); _resume.Name = "resumeSelected";
@@ -158,19 +165,20 @@ partial class Form1
         _footer.Name = "footerPanel";
         _footer.Dock = DockStyle.Bottom;
         _footer.Size = new Size(1010, 30);
-        _footer.BackColor = Color.FromArgb(242, 244, 239);
+        _footer.BackColor = _colors.Botanical ? _colors.Surface : _colors.Secondary;
         _footerLabel.Name = "statusText";
         _footerLabel.Dock = DockStyle.Fill;
         _footerLabel.Padding = new Padding(21, 0, 0, 0);
         _footerLabel.Font = new Font("Segoe UI", 8F);
-        _footerLabel.ForeColor = Color.FromArgb(104, 116, 107);
+        _footerLabel.ForeColor = _colors.Muted;
         _footerLabel.Text = "";
         _footerLabel.TextAlign = ContentAlignment.MiddleLeft;
         _footer.Controls.Add(_footerLabel);
         // Form
         AutoScaleDimensions = new SizeF(96F, 96F);
         AutoScaleMode = AutoScaleMode.Dpi;
-        BackColor = Color.White;
+        BackColor = _colors.Back;
+        ForeColor = _colors.Text;
         ClientSize = new Size(950, 625);
         Font = new Font("Segoe UI", 9F);
         KeyPreview = true;
@@ -178,6 +186,14 @@ partial class Form1
         Name = "Form1";
         StartPosition = FormStartPosition.CenterScreen;
         Text = "VESPER — Download Manager";
+        _add.ApplyPalette(_colors);
+        _settings.ApplyPalette(_colors);
+        _pause.ApplyPalette(_colors);
+        _resume.ApplyPalette(_colors);
+        _remove.ApplyPalette(_colors);
+        _clear.ApplyPalette(_colors);
+        _filter.ApplyPalette(_colors);
+        _sort.ApplyPalette(_colors);
         Controls.Add(_grid);
         Controls.Add(_footer);
         Controls.Add(_toolbar);
