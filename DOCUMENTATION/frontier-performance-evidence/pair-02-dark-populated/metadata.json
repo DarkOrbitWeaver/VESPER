@@ -1,0 +1,290 @@
+﻿[
+    {
+        "label":  "candidate",
+        "executableSha256":  "0C7A9880E167378F7A999B770E5F770F4B0ABE8A733D1B273B14AF23155070E7",
+        "fixture":  "Populated",
+        "theme":  "Dark",
+        "wallMs":  122009,
+        "processCountEarly":  2,
+        "processCountLate":  2,
+        "earlyTree":  [
+                          {
+                              "ProcessId":  30436,
+                              "ParentProcessId":  11944,
+                              "Name":  "Vesper.StartupProbe.exe"
+                          },
+                          {
+                              "ProcessId":  19816,
+                              "ParentProcessId":  30436,
+                              "Name":  "conhost.exe"
+                          }
+                      ],
+        "lateTree":  [
+                         {
+                             "ProcessId":  30436,
+                             "ParentProcessId":  11944,
+                             "Name":  "Vesper.StartupProbe.exe"
+                         },
+                         {
+                             "ProcessId":  19816,
+                             "ParentProcessId":  30436,
+                             "Name":  "conhost.exe"
+                         }
+                     ],
+        "before":  {
+                       "label":  "candidate-before",
+                       "utc":  "2026-12-13T00:23:31.1415271Z",
+                       "freePhysicalKiB":  2816784,
+                       "freeVirtualKiB":  4234792,
+                       "cpuPercent":  [
+                                          12
+                                      ],
+                       "developmentProcesses":  [
+                                                    {
+                                                        "ProcessName":  "dotnet",
+                                                        "Id":  32260,
+                                                        "CPU":  55.25,
+                                                        "WorkingSet64":  335790080
+                                                    },
+                                                    {
+                                                        "ProcessName":  "Unity",
+                                                        "Id":  18720,
+                                                        "CPU":  26.203125,
+                                                        "WorkingSet64":  901136384
+                                                    },
+                                                    {
+                                                        "ProcessName":  "unity",
+                                                        "Id":  18724,
+                                                        "CPU":  0.0625,
+                                                        "WorkingSet64":  27746304
+                                                    },
+                                                    {
+                                                        "ProcessName":  "Unity",
+                                                        "Id":  26336,
+                                                        "CPU":  23.90625,
+                                                        "WorkingSet64":  928219136
+                                                    },
+                                                    {
+                                                        "ProcessName":  "Unity",
+                                                        "Id":  30072,
+                                                        "CPU":  29325.78125,
+                                                        "WorkingSet64":  2694664192
+                                                    }
+                                                ]
+                   },
+        "during":  {
+                       "label":  "candidate-hidden",
+                       "utc":  "2026-12-13T00:23:48.1566202Z",
+                       "freePhysicalKiB":  2673336,
+                       "freeVirtualKiB":  4029284,
+                       "cpuPercent":  [
+                                          29
+                                      ],
+                       "developmentProcesses":  [
+                                                    {
+                                                        "ProcessName":  "dotnet",
+                                                        "Id":  32260,
+                                                        "CPU":  55.25,
+                                                        "WorkingSet64":  335699968
+                                                    },
+                                                    {
+                                                        "ProcessName":  "unity",
+                                                        "Id":  11232,
+                                                        "CPU":  0.078125,
+                                                        "WorkingSet64":  25526272
+                                                    },
+                                                    {
+                                                        "ProcessName":  "Unity",
+                                                        "Id":  18720,
+                                                        "CPU":  26.34375,
+                                                        "WorkingSet64":  901136384
+                                                    },
+                                                    {
+                                                        "ProcessName":  "Unity",
+                                                        "Id":  26336,
+                                                        "CPU":  23.984375,
+                                                        "WorkingSet64":  928219136
+                                                    },
+                                                    {
+                                                        "ProcessName":  "Unity",
+                                                        "Id":  30072,
+                                                        "CPU":  29389.828125,
+                                                        "WorkingSet64":  2771742720
+                                                    }
+                                                ]
+                   },
+        "after":  {
+                      "label":  "candidate-after",
+                      "utc":  "2026-12-13T00:25:35.0488382Z",
+                      "freePhysicalKiB":  2570068,
+                      "freeVirtualKiB":  4210640,
+                      "cpuPercent":  [
+                                         8
+                                     ],
+                      "developmentProcesses":  [
+                                                   {
+                                                       "ProcessName":  "dotnet",
+                                                       "Id":  32260,
+                                                       "CPU":  55.25,
+                                                       "WorkingSet64":  335618048
+                                                   },
+                                                   {
+                                                       "ProcessName":  "Unity",
+                                                       "Id":  18720,
+                                                       "CPU":  27.015625,
+                                                       "WorkingSet64":  902094848
+                                                   },
+                                                   {
+                                                       "ProcessName":  "Unity",
+                                                       "Id":  26336,
+                                                       "CPU":  25.125,
+                                                       "WorkingSet64":  960753664
+                                                   },
+                                                   {
+                                                       "ProcessName":  "Unity",
+                                                       "Id":  30072,
+                                                       "CPU":  29415.828125,
+                                                       "WorkingSet64":  2901819392
+                                                   }
+                                               ]
+                  }
+    },
+    {
+        "label":  "baseline",
+        "executableSha256":  "45CD71AE293EBFC5ACFA6A7422432943FC3CC48EFBE85B9982B8E0AE9B6C8897",
+        "fixture":  "Populated",
+        "theme":  "Dark",
+        "wallMs":  121953,
+        "processCountEarly":  2,
+        "processCountLate":  2,
+        "earlyTree":  [
+                          {
+                              "ProcessId":  19964,
+                              "ParentProcessId":  11944,
+                              "Name":  "Vesper.StartupProbe.exe"
+                          },
+                          {
+                              "ProcessId":  35724,
+                              "ParentProcessId":  19964,
+                              "Name":  "conhost.exe"
+                          }
+                      ],
+        "lateTree":  [
+                         {
+                             "ProcessId":  19964,
+                             "ParentProcessId":  11944,
+                             "Name":  "Vesper.StartupProbe.exe"
+                         },
+                         {
+                             "ProcessId":  35724,
+                             "ParentProcessId":  19964,
+                             "Name":  "conhost.exe"
+                         }
+                     ],
+        "before":  {
+                       "label":  "baseline-before",
+                       "utc":  "2026-12-13T00:25:36.1664175Z",
+                       "freePhysicalKiB":  2567080,
+                       "freeVirtualKiB":  4175724,
+                       "cpuPercent":  [
+                                          2
+                                      ],
+                       "developmentProcesses":  [
+                                                    {
+                                                        "ProcessName":  "dotnet",
+                                                        "Id":  32260,
+                                                        "CPU":  55.25,
+                                                        "WorkingSet64":  335618048
+                                                    },
+                                                    {
+                                                        "ProcessName":  "Unity",
+                                                        "Id":  18720,
+                                                        "CPU":  27.015625,
+                                                        "WorkingSet64":  902094848
+                                                    },
+                                                    {
+                                                        "ProcessName":  "Unity",
+                                                        "Id":  26336,
+                                                        "CPU":  25.125,
+                                                        "WorkingSet64":  960753664
+                                                    },
+                                                    {
+                                                        "ProcessName":  "Unity",
+                                                        "Id":  30072,
+                                                        "CPU":  29415.890625,
+                                                        "WorkingSet64":  2901671936
+                                                    }
+                                                ]
+                   },
+        "during":  {
+                       "label":  "baseline-hidden",
+                       "utc":  "2026-12-13T00:25:52.9436013Z",
+                       "freePhysicalKiB":  2546460,
+                       "freeVirtualKiB":  4161400,
+                       "cpuPercent":  [
+                                          8
+                                      ],
+                       "developmentProcesses":  [
+                                                    {
+                                                        "ProcessName":  "dotnet",
+                                                        "Id":  32260,
+                                                        "CPU":  55.25,
+                                                        "WorkingSet64":  335618048
+                                                    },
+                                                    {
+                                                        "ProcessName":  "Unity",
+                                                        "Id":  18720,
+                                                        "CPU":  27.015625,
+                                                        "WorkingSet64":  902094848
+                                                    },
+                                                    {
+                                                        "ProcessName":  "Unity",
+                                                        "Id":  26336,
+                                                        "CPU":  25.15625,
+                                                        "WorkingSet64":  960753664
+                                                    },
+                                                    {
+                                                        "ProcessName":  "Unity",
+                                                        "Id":  30072,
+                                                        "CPU":  29416.125,
+                                                        "WorkingSet64":  2881662976
+                                                    }
+                                                ]
+                   },
+        "after":  {
+                      "label":  "baseline-after",
+                      "utc":  "2026-12-13T00:27:39.8165471Z",
+                      "freePhysicalKiB":  2551932,
+                      "freeVirtualKiB":  4013852,
+                      "cpuPercent":  [
+                                         6
+                                     ],
+                      "developmentProcesses":  [
+                                                   {
+                                                       "ProcessName":  "dotnet",
+                                                       "Id":  32260,
+                                                       "CPU":  55.859375,
+                                                       "WorkingSet64":  397934592
+                                                   },
+                                                   {
+                                                       "ProcessName":  "Unity",
+                                                       "Id":  18720,
+                                                       "CPU":  31.734375,
+                                                       "WorkingSet64":  866885632
+                                                   },
+                                                   {
+                                                       "ProcessName":  "Unity",
+                                                       "Id":  19828,
+                                                       "CPU":  9.59375,
+                                                       "WorkingSet64":  1304182784
+                                                   },
+                                                   {
+                                                       "ProcessName":  "Unity",
+                                                       "Id":  30072,
+                                                       "CPU":  29509.703125,
+                                                       "WorkingSet64":  2930896896
+                                                   }
+                                               ]
+                  }
+    }
+]
