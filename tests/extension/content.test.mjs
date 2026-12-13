@@ -617,7 +617,7 @@ test('a temporary layout gap keeps the live overlay and rearms only after the pl
   const player = { isConnected: true, getBoundingClientRect: () => rect };
   const context = vm.createContext({
     VesperPlayerSource: {isSocialFeedSite: () => false}, pageAddress: () => 'https://example.test/',
-    alive: () => true, video: player, manualPlayer: null, panelMedia: null, host: { isConnected: false },
+    alive: () => true, video: player, manualPlayer: null, panelMedia: null, activePreview: null, host: { isConnected: false },
     mount() { context.host.isConnected = true; }, fullscreenTarget: () => null, fullscreenPlayer: false,
     holdMissingPreview: () => false, visiblePlayer: () => rendered ? rect : null, pickerTransitionRect: () => null,
     clippedPlayerRect: () => onScreen ? rect : null, playerAnchor: p => p,
@@ -1123,6 +1123,7 @@ test('a butterfly left behind by an ended hover preview never leaves from under 
   const video = new FakeVideo();
   const elsewhere = new FakeElement();
   let watchLink = null;
+  let extraLink = null;
   let hovering = false;
   let now = 1_000_000;
   const scheduled = [];
@@ -1133,7 +1134,7 @@ test('a butterfly left behind by an ended hover preview never leaves from under 
   });
   card.parentElement = body;
   elsewhere.parentElement = body;
-  card.querySelectorAll = selector => selector === 'a[href]' ? [watchLink || { href: item }] : selector === 'video' ? [video] : [];
+  card.querySelectorAll = selector => selector === 'a[href]' ? [watchLink || { href: item }, extraLink].filter(Boolean) : selector === 'video' ? [video] : [];
   video.parentElement = card;
   let hoverTarget = card;
   const document = Object.assign(new EventTarget(), {
@@ -1225,13 +1226,46 @@ test('a butterfly left behind by an ended hover preview never leaves from under 
   assert.equal(page.isCurrentRequest(request), true);
   page.resetPlayerSource(video, 'emptied');
   assert.equal(page.isCurrentRequest(request), true, 'the watch picker survives another media reset');
+  const oldLink = watchLink;
+  oldLink.isConnected = false;
+  watchLink = Object.assign(new FakeElement(), { tagName: 'A', href: item, isConnected: true, parentElement: card, hasAttribute: () => false });
+  assert.equal(page.isCurrentRequest(request), true, 'a replacement node with the same unique permalink stays valid');
+  extraLink = Object.assign(new FakeElement(), { tagName: 'A', href: 'https://www.youtube.com/watch?v=ZYXWVUTSRQP', isConnected: true, parentElement: card, hasAttribute: () => false });
+  assert.equal(page.isCurrentRequest(request), false, 'a competing new identity invalidates even a still-connected old watch link');
+  extraLink = null;
+  await page.loadFormats();
+  const again = page.request();
+  assert.equal(page.isCurrentRequest(again), true);
   watchLink.href = 'https://www.youtube.com/watch?v=ZYXWVUTSRQP';
-  assert.equal(page.isCurrentRequest(request), false, 'a recycled card invalidates the old picker');
+  assert.equal(page.isCurrentRequest(again), false, 'a recycled card invalidates the old picker');
+});
+
+test('a linked preview on a listing page uses the same exact-permalink path, but never overrides the current watch page', () => {
+  const content = source('content');
+  const start = content.indexOf('  function cardPreview(');
+  const end = content.indexOf('  function activatePreview(', start);
+  const item = 'https://www.youtube.com/watch?v=abcdefghijk';
+  const player = {};
+  const card = { isConnected: true };
+  const link = { isConnected: true, href: item };
+  let page = 'https://www.youtube.com/results?search_query=public';
+  const links = [{ element: link, href: item }];
+  const context = vm.createContext({ pageAddress: () => page, location: {origin:'https://www.youtube.com'},
+    cardContext: () => ({ page:item, player, card, links, playerCount:1 }),
+    playerSource: () => '', playback: new WeakMap(), activePreview: null,
+    composedParent: () => null, nearby: new Set(), URL });
+  vm.runInContext(source('player-source'), context);
+  const recognize = vm.runInContext(content.slice(start, end) + '\ncardPreview;', context);
+  assert.equal(recognize(card).watchLink, link);
+  page = item;
+  assert.equal(recognize(card).watchLink, undefined);
+  page = 'https://www.youtube.com/watch?v=ZYXWVUTSRQP';
+  assert.equal(recognize(card).watchLink, undefined, 'a main watch page may contain unrelated next-video links');
 });
 
 test('a pointer still heading for the butterfly gets extra time, with a limit', async () => {
   assert.match(source('content'), /const approaching = distance < previewPointerDistance - 6;/);
-  assert.match(source('content'), /\(previewLatched\(\) \|\| approaching\) && Date\.now\(\) - previewRemovedAt < PREVIEW_MAX_LATCH/);
+  assert.match(source('content'), /\(previewLatched\(\) \|\| approaching\) && Date\.now\(\) - previewRemovedAt < limit/);
 });
 
 test('feed DOM discovery queues only added subtrees and marks removed players for pruning', () => {
