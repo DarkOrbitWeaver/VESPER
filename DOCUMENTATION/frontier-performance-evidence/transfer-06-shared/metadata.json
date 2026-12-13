@@ -1,0 +1,86 @@
+﻿[
+    {
+        "name":  "1-automatic",
+        "workload":  "shared",
+        "pair":  1,
+        "variant":  "automatic",
+        "sha256":  "10DCB2D0A5CB2C103ECD6F58265A2D917C39055F210B67B64524FDB7C5CFA95B",
+        "utc":  "2026-12-13T10:18:26.5785104Z",
+        "freePhysicalKiB":  3794896,
+        "freeVirtualKiB":  4475552,
+        "cpuPercent":  [
+                           1
+                       ],
+        "result":  "FAIRNESS workload=shared conservative=False limit=16 elapsedMs=25200.24 cpuMs=1031.25 arrivalMs=1024.70 beforeSecondConnections=1 beforeSecondBytes=3670016 lateFirstBodyMs=111.83 lateCompleteMs=9752.91 peakFirst=5 peakSecond=2 peakTotal=5 sharedSamples=150 bothProgressSamples=144 sharedBytesFirst=15794176 sharedBytesSecond=16646144 peakPrivate=13799424 peakWorkingSet=30404608 peakServerResponses=5 requests=13 wireBodyBytes=84738048 throttles=0 retryDelayMs=0.00 retryFloorVerified=False verified=2"
+    },
+    {
+        "name":  "1-cap4",
+        "workload":  "shared",
+        "pair":  1,
+        "variant":  "cap4",
+        "sha256":  "10DCB2D0A5CB2C103ECD6F58265A2D917C39055F210B67B64524FDB7C5CFA95B",
+        "utc":  "2026-12-13T10:18:53.0749640Z",
+        "freePhysicalKiB":  3688516,
+        "freeVirtualKiB":  4371788,
+        "cpuPercent":  [
+                           3
+                       ],
+        "result":  "FAIRNESS workload=shared conservative=True limit=4 elapsedMs=25137.74 cpuMs=796.88 arrivalMs=1021.94 beforeSecondConnections=1 beforeSecondBytes=3670016 lateFirstBodyMs=110.89 lateCompleteMs=10018.81 peakFirst=4 peakSecond=2 peakTotal=4 sharedSamples=154 bothProgressSamples=146 sharedBytesFirst=15925248 sharedBytesSecond=16646144 peakPrivate=13496320 peakWorkingSet=29360128 peakServerResponses=4 requests=12 wireBodyBytes=85196800 throttles=0 retryDelayMs=0.00 retryFloorVerified=False verified=2"
+    },
+    {
+        "name":  "2-cap4",
+        "workload":  "shared",
+        "pair":  2,
+        "variant":  "cap4",
+        "sha256":  "10DCB2D0A5CB2C103ECD6F58265A2D917C39055F210B67B64524FDB7C5CFA95B",
+        "utc":  "2026-12-13T10:19:19.4149757Z",
+        "freePhysicalKiB":  3720112,
+        "freeVirtualKiB":  4371208,
+        "cpuPercent":  [
+                           0
+                       ],
+        "result":  "FAIRNESS workload=shared conservative=True limit=4 elapsedMs=24992.18 cpuMs=1015.62 arrivalMs=1017.55 beforeSecondConnections=1 beforeSecondBytes=3604480 lateFirstBodyMs=110.33 lateCompleteMs=9995.91 peakFirst=4 peakSecond=2 peakTotal=4 sharedSamples=154 bothProgressSamples=146 sharedBytesFirst=16056320 sharedBytesSecond=16646144 peakPrivate=13271040 peakWorkingSet=29331456 peakServerResponses=4 requests=11 wireBodyBytes=84803584 throttles=0 retryDelayMs=0.00 retryFloorVerified=False verified=2"
+    },
+    {
+        "name":  "2-automatic",
+        "workload":  "shared",
+        "pair":  2,
+        "variant":  "automatic",
+        "sha256":  "10DCB2D0A5CB2C103ECD6F58265A2D917C39055F210B67B64524FDB7C5CFA95B",
+        "utc":  "2026-12-13T10:19:46.1395801Z",
+        "freePhysicalKiB":  3721704,
+        "freeVirtualKiB":  4377972,
+        "cpuPercent":  [
+                           0
+                       ],
+        "result":  "FAIRNESS workload=shared conservative=False limit=16 elapsedMs=25355.23 cpuMs=1140.62 arrivalMs=1027.26 beforeSecondConnections=1 beforeSecondBytes=3670016 lateFirstBodyMs=110.37 lateCompleteMs=10200.34 peakFirst=5 peakSecond=2 peakTotal=5 sharedSamples=158 bothProgressSamples=150 sharedBytesFirst=16252928 sharedBytesSecond=16646144 peakPrivate=13602816 peakWorkingSet=29655040 peakServerResponses=5 requests=12 wireBodyBytes=84475904 throttles=0 retryDelayMs=0.00 retryFloorVerified=False verified=2"
+    },
+    {
+        "name":  "3-automatic",
+        "workload":  "shared",
+        "pair":  3,
+        "variant":  "automatic",
+        "sha256":  "10DCB2D0A5CB2C103ECD6F58265A2D917C39055F210B67B64524FDB7C5CFA95B",
+        "utc":  "2026-12-13T10:20:12.8582301Z",
+        "freePhysicalKiB":  3717876,
+        "freeVirtualKiB":  4378984,
+        "cpuPercent":  [
+                           0
+                       ],
+        "result":  "FAIRNESS workload=shared conservative=False limit=16 elapsedMs=25350.73 cpuMs=968.75 arrivalMs=1010.64 beforeSecondConnections=1 beforeSecondBytes=3604480 lateFirstBodyMs=112.67 lateCompleteMs=10057.44 peakFirst=5 peakSecond=2 peakTotal=5 sharedSamples=155 bothProgressSamples=149 sharedBytesFirst=16056320 sharedBytesSecond=16646144 peakPrivate=13565952 peakWorkingSet=29585408 peakServerResponses=5 requests=13 wireBodyBytes=84738048 throttles=0 retryDelayMs=0.00 retryFloorVerified=False verified=2"
+    },
+    {
+        "name":  "3-cap4",
+        "workload":  "shared",
+        "pair":  3,
+        "variant":  "cap4",
+        "sha256":  "10DCB2D0A5CB2C103ECD6F58265A2D917C39055F210B67B64524FDB7C5CFA95B",
+        "utc":  "2026-12-13T10:20:39.2656606Z",
+        "freePhysicalKiB":  3732900,
+        "freeVirtualKiB":  4390976,
+        "cpuPercent":  [
+                           1
+                       ],
+        "result":  "FAIRNESS workload=shared conservative=True limit=4 elapsedMs=25056.05 cpuMs=1015.62 arrivalMs=1024.51 beforeSecondConnections=1 beforeSecondBytes=3670016 lateFirstBodyMs=111.95 lateCompleteMs=9727.07 peakFirst=4 peakSecond=2 peakTotal=4 sharedSamples=150 bothProgressSamples=148 sharedBytesFirst=15597568 sharedBytesSecond=16646144 peakPrivate=13258752 peakWorkingSet=29282304 peakServerResponses=4 requests=11 wireBodyBytes=84869120 throttles=0 retryDelayMs=0.00 retryFloorVerified=False verified=2"
+    }
+]

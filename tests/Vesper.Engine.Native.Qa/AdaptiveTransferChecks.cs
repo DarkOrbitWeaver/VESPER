@@ -85,7 +85,7 @@ internal static class AdaptiveTransferChecks
         if (await Console.In.ReadLineAsync(deadline.Token) != "stop")
             throw new InvalidOperationException("Fixture owner did not request shutdown.");
         await server.StopAsync();
-        Console.WriteLine($"peakServerResponses={server.Peak} requests={server.Requests} wireBodyBytes={server.Bytes}");
+        Console.WriteLine($"peakServerResponses={server.Peak} requests={server.Requests} wireBodyBytes={server.Bytes} {server.BackoffStats}");
     }
 
     private sealed class FixtureProcess(Process process, string url, Task<string> errors) : IDisposable
@@ -350,7 +350,7 @@ internal static class AdaptiveTransferChecks
 
     // Late-arriving same-origin workload: compare the desktop's automatic
     // ceiling to a conservative cap. Both retain adaptive ramp and hard limits.
-    internal static async Task RunFrontierFairnessAsync(bool conservative)
+    internal static async Task RunFrontierFairnessAsync(bool conservative, bool bottleneck = false, bool backoff = false)
     {
         const long firstLength = 64L * MiB, secondLength = 16L * MiB;
         string firstHash = ExpectedHash(firstLength), secondHash = ExpectedHash(secondLength);
@@ -391,13 +391,14 @@ internal static class AdaptiveTransferChecks
                     if (!result.Ok) throw new InvalidOperationException(result.Message);
                     return result.JobId;
                 }
-                Guid first = Add("/frontier-paced-large-0.bin", "first.bin", firstHash);
+                string route = backoff ? "backoff" : bottleneck ? "shared" : "paced";
+                Guid first = Add($"/frontier-{route}-large-0.bin", "first.bin", firstHash);
                 // Fixed arrival time, not a worker-count-dependent trigger:
                 // admission is identical across configurations.
                 await Task.Delay(1000, deadline.Token);
                 var beforeSecond = engine.Snapshot(first) ?? throw new InvalidOperationException("Missing first job.");
                 long secondSubmitted = Stopwatch.GetTimestamp();
-                Guid second = Add("/frontier-paced-1.bin", "second.bin", secondHash);
+                Guid second = Add($"/frontier-{route}-1.bin", "second.bin", secondHash);
                 int peakFirst = beforeSecond.Connections, peakSecond = 0, peakTotal = peakFirst;
                 int shared = 0, bothProgress = 0;
                 long previousA = beforeSecond.ProgressBytes, previousB = 0;
@@ -444,7 +445,9 @@ internal static class AdaptiveTransferChecks
                         throw new InvalidOperationException("Fairness fixture hash mismatch.");
                 }
                 string stats = await fixture.StopAsync(deadline.Token);
-                Console.WriteLine($"FAIRNESS conservative={conservative} limit={options.MaxConnectionsPerJob} elapsedMs={wall:F2} cpuMs={cpu:F2} arrivalMs={Stopwatch.GetElapsedTime(start, secondSubmitted).TotalMilliseconds:F2} beforeSecondConnections={beforeSecond.Connections} beforeSecondBytes={beforeSecond.ProgressBytes} lateFirstBodyMs={Stopwatch.GetElapsedTime(secondSubmitted, firstBody[second]).TotalMilliseconds:F2} lateCompleteMs={Stopwatch.GetElapsedTime(secondSubmitted, completed[second]).TotalMilliseconds:F2} peakFirst={peakFirst} peakSecond={peakSecond} peakTotal={peakTotal} sharedSamples={shared} bothProgressSamples={bothProgress} sharedBytesFirst={sharedBytesA} sharedBytesSecond={sharedBytesB} peakPrivate={peakPrivate} peakWorkingSet={peakWs} {stats} verified=2");
+                if (backoff && (!stats.Contains("throttles=1 ", StringComparison.Ordinal) || !stats.Contains("retryFloorVerified=True", StringComparison.Ordinal)))
+                    throw new InvalidOperationException("Expected a verified server Retry-After recovery: " + stats);
+                Console.WriteLine($"FAIRNESS workload={route} conservative={conservative} limit={options.MaxConnectionsPerJob} elapsedMs={wall:F2} cpuMs={cpu:F2} arrivalMs={Stopwatch.GetElapsedTime(start, secondSubmitted).TotalMilliseconds:F2} beforeSecondConnections={beforeSecond.Connections} beforeSecondBytes={beforeSecond.ProgressBytes} lateFirstBodyMs={Stopwatch.GetElapsedTime(secondSubmitted, firstBody[second]).TotalMilliseconds:F2} lateCompleteMs={Stopwatch.GetElapsedTime(secondSubmitted, completed[second]).TotalMilliseconds:F2} peakFirst={peakFirst} peakSecond={peakSecond} peakTotal={peakTotal} sharedSamples={shared} bothProgressSamples={bothProgress} sharedBytesFirst={sharedBytesA} sharedBytesSecond={sharedBytesB} peakPrivate={peakPrivate} peakWorkingSet={peakWs} {stats} verified=2");
             }
             using var reopened = DownloadEngine.Start(options);
             if (reopened.Snapshots().Count != 2 || reopened.Snapshots().Any(j => j.State != JobState.Completed || !j.Sha256Verified))
@@ -603,6 +606,19 @@ internal static class AdaptiveTransferChecks
         private readonly bool _batch;
         private int _active, _peak, _requests;
         private long _bytes;
+        private readonly SemaphoreSlim _sharedLink = new(1, 1);
+        private readonly long _created = Stopwatch.GetTimestamp();
+        private long _throttledAt, _retriedAt;
+        private int _throttles;
+        internal string BackoffStats
+        {
+            get
+            {
+                long start = Interlocked.Read(ref _throttledAt), end = Interlocked.Read(ref _retriedAt);
+                double delay = start > 0 && end >= start ? Stopwatch.GetElapsedTime(start, end).TotalMilliseconds : 0;
+                return $"throttles={_throttles} retryDelayMs={delay:F2} retryFloorVerified={delay >= 950}";
+            }
+        }
         internal int Peak => Volatile.Read(ref _peak);
         internal int Requests => Volatile.Read(ref _requests);
         internal long Bytes => Interlocked.Read(ref _bytes);
@@ -654,10 +670,12 @@ internal static class AdaptiveTransferChecks
                     bool fast = !_batch && request.Contains("/fast.bin", StringComparison.Ordinal);
                     long length = !_batch ? (shortPaced || fast ? 32L * MiB : Length)
                         : request.Contains("/small-", StringComparison.Ordinal) ? MiB
-                        : (request.Contains("/large-", StringComparison.Ordinal) || request.Contains("/frontier-paced-large-", StringComparison.Ordinal) ? 64L : 16L) * MiB;
+                        : (request.Contains("/large-", StringComparison.Ordinal) || (request.Contains("/frontier-", StringComparison.Ordinal) && request.Contains("-large-", StringComparison.Ordinal)) ? 64L : 16L) * MiB;
                     long start = 0, end = length - 1;
                     bool ranged = false;
+                    bool frontierShared = _batch && (request.Contains("/frontier-shared-", StringComparison.Ordinal) || request.Contains("/frontier-backoff-", StringComparison.Ordinal));
                     bool frontierPaced = _batch && request.Contains("/frontier-paced-", StringComparison.Ordinal);
+                    bool rejectOnce = _batch && request.Contains("/frontier-backoff-1.bin", StringComparison.Ordinal);
                     bool frontierNoRange = _batch && request.Contains("/frontier-norange-", StringComparison.Ordinal);
                     while (await reader.ReadLineAsync(ct) is { Length: > 0 } header)
                     {
@@ -669,7 +687,18 @@ internal static class AdaptiveTransferChecks
                         ranged = true;
                     }
                     if (frontierNoRange) { start = 0; end = length - 1; ranged = false; }
-                    if (frontierPaced) await Task.Delay(60, ct);
+                    if (rejectOnce)
+                    {
+                        long now = Stopwatch.GetTimestamp();
+                        if (Interlocked.CompareExchange(ref _throttledAt, now, 0) == 0)
+                        {
+                            Interlocked.Increment(ref _throttles);
+                            await stream.WriteAsync("HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"u8.ToArray(), ct);
+                            return;
+                        }
+                        Interlocked.CompareExchange(ref _retriedAt, now, 0);
+                    }
+                    if (frontierPaced || frontierShared) await Task.Delay(60, ct);
                     if (!_batch && !fast) await Task.Delay(shortPaced ? 150 : 80, ct);
                     string headers = $"HTTP/1.1 {(ranged ? "206 Partial Content" : "200 OK")}\r\n" +
                         $"Content-Length: {end - start + 1}\r\nContent-Type: application/octet-stream\r\n" +
@@ -690,7 +719,21 @@ internal static class AdaptiveTransferChecks
                         }
                         int from = (int)(offset % Block.Length);
                         int size = (int)Math.Min(end - offset + 1, Math.Min(_batch || fast ? Block.Length : 16 * 1024, Block.Length - from));
-                        await stream.WriteAsync(payload.AsMemory(from, size), ct);
+                        if (frontierShared)
+                        {
+                            // One shared serialized link across every response. Change the
+                            // nominal service rate every two seconds; actual rate depends
+                            // on scheduling and loopback writes. No per-worker rate bonus.
+                            await _sharedLink.WaitAsync(ct);
+                            try
+                            {
+                                int delay = ((int)(Stopwatch.GetElapsedTime(_created).TotalSeconds / 2) % 2 == 0) ? 4 : 16;
+                                await Task.Delay(delay, ct);
+                                await stream.WriteAsync(payload.AsMemory(from, size), ct);
+                            }
+                            finally { _sharedLink.Release(); }
+                        }
+                        else await stream.WriteAsync(payload.AsMemory(from, size), ct);
                         Interlocked.Add(ref _bytes, size);
                         offset += size;
                         if (frontierPaced) await Task.Delay(5, ct);
@@ -714,7 +757,7 @@ internal static class AdaptiveTransferChecks
         public void Dispose()
         {
             try { StopAsync().GetAwaiter().GetResult(); }
-            finally { _stop.Dispose(); }
+            finally { _sharedLink.Dispose(); _stop.Dispose(); }
         }
     }
 }

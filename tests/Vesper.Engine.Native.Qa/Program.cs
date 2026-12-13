@@ -67,9 +67,12 @@ if (args[0] == "--serve-batch")
     await AdaptiveTransferChecks.ServeFixtureAsync(batch: true);
     return;
 }
-if (args[0] is "--frontier-fairness" or "--frontier-fairness-cap4")
+if (args[0] is "--frontier-fairness" or "--frontier-fairness-cap4"
+    or "--frontier-shared" or "--frontier-shared-cap4"
+    or "--frontier-backoff" or "--frontier-backoff-cap4")
 {
-    await AdaptiveTransferChecks.RunFrontierFairnessAsync(args[0].EndsWith("-cap4", StringComparison.Ordinal));
+    await AdaptiveTransferChecks.RunFrontierFairnessAsync(args[0].EndsWith("-cap4", StringComparison.Ordinal),
+        bottleneck: args[0].Contains("-shared", StringComparison.Ordinal), backoff: args[0].Contains("-backoff", StringComparison.Ordinal));
     return;
 }
 if (args[0] is "--frontier-fast" or "--frontier-fast-grouped"

@@ -1,6 +1,7 @@
 param(
     [Parameter(Mandatory=$true)][string]$ProbeExe,
-    [Parameter(Mandatory=$true)][string]$EvidenceDirectory
+    [Parameter(Mandatory=$true)][string]$EvidenceDirectory,
+    [ValidateSet('fairness','shared','backoff')][string]$Workload='fairness'
 )
 $ErrorActionPreference='Stop'
 $exe=(Resolve-Path -LiteralPath $ProbeExe).Path
@@ -18,7 +19,7 @@ for($pair=1;$pair -le 3;$pair++){
         if($os.FreeVirtualMemory -lt 1048576){throw 'Insufficient commit headroom.'}
         $info=New-Object Diagnostics.ProcessStartInfo
         $info.FileName=$exe
-        $info.Arguments=if($variant -eq 'cap4'){'--frontier-fairness-cap4'}else{'--frontier-fairness'}
+        $info.Arguments="--frontier-$Workload"+$(if($variant -eq 'cap4'){'-cap4'}else{''})
         $info.WorkingDirectory=[IO.Path]::GetDirectoryName($exe)
         $info.UseShellExecute=$false
         $info.CreateNoWindow=$true
@@ -41,7 +42,7 @@ for($pair=1;$pair -le 3;$pair++){
             if($code -ne 0){throw "Native QA exit $code : $name"}
             $lines=@($stdout -split '\r?\n'|Where-Object {$_ -like 'FAIRNESS *'})
             if($lines.Count -ne 1 -or $lines[0] -notmatch ' verified=2$'){throw "Missing verified result: $name"}
-            $meta+=[pscustomobject]@{name=$name;pair=$pair;variant=$variant;sha256=(Get-FileHash -LiteralPath $exe).Hash;utc=[DateTime]::UtcNow.ToString('o');freePhysicalKiB=$os.FreePhysicalMemory;freeVirtualKiB=$os.FreeVirtualMemory;cpuPercent=@($cpu|ForEach-Object {$_.LoadPercentage});result=$lines[0]}
+            $meta+=[pscustomobject]@{name=$name;workload=$Workload;pair=$pair;variant=$variant;sha256=(Get-FileHash -LiteralPath $exe).Hash;utc=[DateTime]::UtcNow.ToString('o');freePhysicalKiB=$os.FreePhysicalMemory;freeVirtualKiB=$os.FreeVirtualMemory;cpuPercent=@($cpu|ForEach-Object {$_.LoadPercentage});result=$lines[0]}
             $meta|ConvertTo-Json -Depth 5|Set-Content -LiteralPath (Join-Path $evidence 'metadata.json') -Encoding UTF8
             Write-Output "$name $($lines[0])"
         }finally{
