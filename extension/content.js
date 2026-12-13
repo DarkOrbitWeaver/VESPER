@@ -221,6 +221,20 @@
       || [...player.querySelectorAll(':scope > source[src]')].some(child => VesperPlayerSource.http(child.src)?.href === selected));
   }
 
+  // Read only the structural-reset marker for object-backed playback. The page
+  // can never gain authority from this marker; a change only invalidates old work.
+  function playerMediaEpoch(player) {
+    if (!player || player.mediaKeys || workerMediaSource(player)
+        || !(player.srcObject || /^blob:https?:/i.test(playerSource(player)))) return null;
+    const attribute = 'data-vesper-media-epoch';
+    try {
+      player.removeAttribute(attribute);
+      player.dispatchEvent(new Event('vesper-media-epoch-request', { bubbles: true, composed: true }));
+      const value = player.getAttribute(attribute);
+      return typeof value === 'string' && /^\d{1,16}$/.test(value) && Number.isSafeInteger(Number(value)) ? Number(value) : null;
+    } catch { return null; } finally { try { player.removeAttribute(attribute); } catch {} }
+  }
+
   // Revalidate live identity before acting on a cached picker. Media events
   // and mutation observers may not yet have observed a recycled feed card.
   function pickerPlayerState(player) {
@@ -228,6 +242,7 @@
       identity: VesperPlayerSource.identity(pageForPlayer(player)),
       current: playerSource(player),
       srcObject: player.srcObject || null,
+      mediaEpoch: playerMediaEpoch(player),
       assigned: player.src || '',
       alternatives: [...player.querySelectorAll(':scope > source[src]')].slice(0, 12).map(el => el.src)
     };
@@ -259,7 +274,8 @@
     if (!player?.isConnected || !before || player.mediaKeys || protectedVideos.has(player)) return false;
     const now = pickerPlayerState(player);
     return before.identity === now.identity && before.current === now.current
-      && before.srcObject === now.srcObject && before.assigned === now.assigned
+      && before.srcObject === now.srcObject && (before.mediaEpoch ?? null) === now.mediaEpoch
+      && before.assigned === now.assigned
       && before.alternatives.length === now.alternatives.length
       && before.alternatives.every((src, i) => src === now.alternatives[i])
       && matchesWorkerDeclaration(media);
@@ -1043,7 +1059,7 @@
         : !panelMedia.src || panelMedia.src === src);
   }
 
-  function consider(el) {
+  function consider(el, checkEpoch = false) {
     if (!alive() || !(el instanceof HTMLMediaElement)) return;
     const src = playerSource(el);
     if (!observed.has(el)) {
@@ -1067,13 +1083,19 @@
       mediaUrl: src, stableId: VesperPlayerSource.identity(page) || '', duration: el.duration });
     const previous = playback.get(el) || (isCurrentEndedPlayer(el) ? endedPlayer.binding : null);
     const samePage = previous?.page === page || previous && VesperPlayerSource.identity(previous.page) === VesperPlayerSource.identity(page);
-    if (el.readyState >= 1 && (previous?.src !== src || previous?.srcObject !== el.srcObject || !samePage)
+    // Only explicit lookup boundaries query the page bridge; ordinary playback
+    // observation does not add a per-frame or per-timeupdate DOM roundtrip.
+    const mediaEpoch = checkEpoch ? pickerPlayerState(el).mediaEpoch : undefined;
+    const epochChanged = checkEpoch && previous?.mediaEpoch !== undefined && previous.mediaEpoch !== mediaEpoch;
+    if (checkEpoch && previous && previous.mediaEpoch === undefined) previous.mediaEpoch = mediaEpoch;
+    if ((el.readyState >= 1 || epochChanged) && (epochChanged || previous?.src !== src || previous?.srcObject !== el.srcObject || !samePage)
         && !(isCurrentEndedPlayer(el) && !src)) {
-      const adoptInitial = canAdoptInitialBinding(el, previous, src, page);
-      const recoverDiscovery = !adoptInitial && panelMedia?.phase === 'discover' && !panelMedia.recovery
+      const adoptInitial = !epochChanged && canAdoptInitialBinding(el, previous, src, page);
+      const recoverDiscovery = !epochChanged && !adoptInitial && panelMedia?.phase === 'discover' && !panelMedia.recovery
         && sameRecoveryTarget(panelMedia, el, src, page);
       const changedAt = Date.now();
-      const binding = { src, srcObject: el.srcObject, page, generation: ++generation, changedAt };
+      const binding = { src, srcObject: el.srcObject, page, generation: ++generation, changedAt,
+        ...(checkEpoch ? { mediaEpoch } : {}) };
       playback.set(el, binding);
       if (endedPlayer?.player === el && binding.generation !== endedPlayer.binding.generation) {
         endedPlayer = null;
@@ -2563,7 +2585,7 @@
       try { player.dispatchEvent(new Event('vesper-retention-focus',{bubbles:true,composed:true})); } catch {}
     // The first click can arrive before the observer has bound a loaded player.
     // Establish the current generation synchronously before opening the picker.
-    if (player?.isConnected && player.readyState >= 1 && !activeBrowserCopy && !watchPreview) consider(player);
+    if (player?.isConnected && (player.readyState >= 1 || playback.has(player)) && !activeBrowserCopy && !watchPreview) consider(player, true);
     const request = ++panelRequest;
     // Reopening the butterfly must not start a second copy of the same Blob.
     if (activeBrowserCopy && activeBrowserCopy.player === player) {

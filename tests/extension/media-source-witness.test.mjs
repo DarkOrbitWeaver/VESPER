@@ -105,6 +105,7 @@ function setup(site='https://site.test', storage = undefined, enabled = true, sp
     return el.getAttribute('data-vesper-playback-post') || null;
   };
   return {player, declaration, postDeclaration, postIdentity, request: el => provenance(el).paths, provenance, exportChunk, FetchResponse, Xhr, WitnessURL, MediaSource: Source, Player, context,
+    epochRequest:el=>listeners.get('vesper-media-epoch-request')({target:el}),
     setRetention, focus: el=>listeners.get('vesper-retention-focus')({target:el}), playing: el=>listeners.get('playing')({target:el}), advance: ms => time += ms};
 }
 
@@ -1113,4 +1114,50 @@ test('Instagram Relay text and consumed byte responses yield bounded post declar
   assert.deepEqual(b.postDeclaration(player,'instagram:FixtureReel3'),[three]);
   await new b.FetchResponse('https://www.instagram.com/unrelated','text/plain',JSON.stringify(row('Ignored',one))).text();
   assert.deepEqual(b.postDeclaration(player,'instagram:Ignored'),[]);
+});
+
+
+test('same-MediaSource continuity marker changes only on structural resets and remains player scoped', async () => {
+  const b=setup(),a=b.player(),other=b.player();
+  const attribute='data-vesper-media-epoch';
+  const epoch=el=>{
+    el.removeAttribute(attribute);
+    b.epochRequest(el);
+    return el.getAttribute(attribute);
+  };
+  const init=Uint8Array.of(0,0,0,8,102,116,121,112,0,0,0,8,109,111,111,118);
+  const media=Uint8Array.of(0,0,0,8,109,100,97,116);
+  assert.equal(epoch(a.el),'0');
+  assert.equal(epoch(other.el),'0');
+  a.buffer.appendBuffer(init);a.buffer.appendBuffer(media);a.buffer.appendBuffer(init);
+  assert.equal(epoch(a.el),'0','normal append and identical init do not invalidate picker');
+  a.buffer.remove(0,1);
+  assert.equal(epoch(a.el),'0','ordinary partial trim does not invalidate picker');
+  a.buffer.remove(0,10);
+  assert.equal(epoch(a.el),'1','finite complete removal invalidates picker');
+  a.buffer.buffered={length:0};
+  a.buffer.appendBuffer(init);a.buffer.appendBuffer(media);
+  assert.equal(epoch(a.el),'1','repopulation is not another reset');
+  a.buffer.changeType('video/mp4');
+  assert.equal(epoch(a.el),'2');
+  a.source.removeSourceBuffer(a.buffer);
+  assert.equal(epoch(a.el),'3','removing active buffer invalidates continuity');
+  assert.equal(epoch(other.el),'0','unrelated player remains valid');
+  a.el.mediaKeys={};
+  assert.equal(epoch(a.el) ?? null,null,'protected playback provides no continuity marker');
+});
+
+test('non-identical initialization invalidates continuity but no retained-media authority is granted',()=>{
+  const b=setup(),a=b.player(),attribute='data-vesper-media-epoch';
+  const epoch=()=>{
+    a.el.removeAttribute(attribute);b.epochRequest(a.el);return a.el.getAttribute(attribute);
+  };
+  const init=Uint8Array.of(0,0,0,8,102,116,121,112,0,0,0,8,109,111,111,118);
+  const different=Uint8Array.of(...init,0,0,0,8,102,114,101,101);
+  a.buffer.appendBuffer(init);
+  a.buffer.appendBuffer(Uint8Array.of(0,0,0,8,109,100,97,116));
+  assert.equal(epoch(),'0');
+  a.buffer.appendBuffer(different);
+  assert.equal(epoch(),'1');
+  assert.equal(b.provenance(a.el).tracks[0].bufferedComplete,false);
 });

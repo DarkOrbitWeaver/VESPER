@@ -83,6 +83,12 @@
 
   const objectUrls = new Map();       // blobUrl -> { ref: WeakRef<MediaSource|Blob>, createdAt, tracks: Set<TrackState>, paths: Map }
   const playerRecords = new WeakMap(); // active element -> exact object URL and weak object reference
+  // A structural reset can change the program without changing the MediaSource URL.
+  // This counter is a negative continuity signal, never an identity or acquisition proof.
+  const invalidateContinuity = track => {
+    const owner = track?.ownerRef.deref(), state = owner && mediaSources.get(owner);
+    if (state) state.epoch = (state.epoch || 0) + 1;
+  };
   const sourceOwners = new WeakMap(); // SourceBuffer -> TrackState
   const mediaSources = new WeakMap(); // MediaSource -> tracks
   const bufferProvenance = new WeakMap(); // ArrayBuffer | Blob -> ProvenanceRecord
@@ -1179,7 +1185,7 @@
         if (obj instanceof MediaSource) {
           let msState = mediaSources.get(obj);
           if (!msState) {
-            msState = { tracks: new Set() };
+            msState = { tracks: new Set(), epoch: 0 };
             mediaSources.set(obj, msState);
           }
           objectUrls.set(url, { kind: 'mse', ref: new WeakRef(obj), msState, createdAt: now() });
@@ -1201,7 +1207,7 @@
       try {
         let msState = mediaSources.get(this);
         if (!msState) {
-          msState = { tracks: new Set() };
+          msState = { tracks: new Set(), epoch: 0 };
           mediaSources.set(this, msState);
         }
         const track = {
@@ -1231,6 +1237,7 @@
         msState.tracks.add(track);
         sourceOwners.set(sb, track);
         for (const event of ['error', 'abort']) sb.addEventListener?.(event, () => {
+          invalidateContinuity(track);
           track.paths.clear();
           track.payloadSamples = [];
           discardTrack(track);
@@ -1254,6 +1261,7 @@
         discardTrack(track);
         track.awaitingEmpty = removesAll;
         if (track.awaitingEmpty) {
+          invalidateContinuity(track);
           track.paths.clear();
           track.payloadSamples = [];
         }
@@ -1264,6 +1272,7 @@
       const result = apply(original, this, [mimeType, ...rest]);
       const track = sourceOwners.get(this);
       if (track) {
+        invalidateContinuity(track);
         discardTrack(track);
         track.paths.clear();
         track.payloadSamples = [];
@@ -1279,6 +1288,7 @@
       const result = apply(original, this, [buffer]);
       const track = sourceOwners.get(buffer);
       if (track) {
+        invalidateContinuity(track);
         discardTrack(track);
         mediaSources.get(this)?.tracks.delete(track);
         sourceOwners.delete(buffer);
@@ -1348,6 +1358,7 @@
             const repeated = !inspected.hasMedia && track.initEnd === rawBytes.byteLength
               && track.initBytes.subarray(0, track.initEnd).every((byte, index) => byte === rawBytes[index]);
             if (!repeated) {
+              invalidateContinuity(track);
               track.paths.clear();
               track.payloadSamples = [];
               discardTrack(track);
@@ -1507,6 +1518,15 @@
     const player = event.composedPath?.()[0] || event.target;
     if (activePlayback?.player.deref() === player && now()-activePlayback.at < 1000) return;
     markPlayback(player);
+  }, true);
+
+  // A cheap, on-demand snapshot: do not serialize paths, tracks or retained bytes.
+  // Missing state (including opaque worker handles) is not a continuity witness.
+  document.addEventListener('vesper-media-epoch-request', event => {
+    const player = event.composedPath?.()[0] || event.target;
+    if (!(player instanceof HTMLMediaElement) || player.mediaKeys) return;
+    const state = mediaSourceState(player);
+    if (state) player.setAttribute('data-vesper-media-epoch', String(state.epoch || 0));
   }, true);
 
   // Rich provenance inspection for isolated content script

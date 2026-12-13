@@ -8,7 +8,8 @@ import {spawn} from 'node:child_process';
 import {once} from 'node:events';
 import {createHash} from 'node:crypto';
 import vm from 'node:vm';
-const [chrome,repo,sandbox,out]=process.argv.slice(2);
+const [chrome,repo,sandbox,out,mode]=process.argv.slice(2);
+const pickerReset=mode==='--picker-reset';
 if(!chrome||!repo||!sandbox||!out)throw Error('Missing explicit paths');
 const sha=x=>createHash('sha256').update(x).digest('hex');
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
@@ -30,6 +31,18 @@ const streamA=[paths.shared,paths.a2,paths.a3],streamB=[paths.shared,paths.b2,pa
 const playlist=segments=>['#EXTM3U','#EXT-X-VERSION:7','#EXT-X-TARGETDURATION:1','#EXT-X-PLAYLIST-TYPE:VOD','#EXT-X-MAP:URI="'+paths.init+'"',...segments.flatMap(p=>['#EXTINF:1.0,',p]),'#EXT-X-ENDLIST'].join('\n');
 const mpd=segments=>'<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" type="static" mediaPresentationDuration="PT3S"><Period><AdaptationSet contentType="video" mimeType="video/mp4"><Representation id="v" bandwidth="1200000" codecs="'+codec+'"><SegmentList timescale="1" duration="1"><Initialization sourceURL="'+paths.init+'"/>'+segments.map(p=>'<SegmentURL media="'+p+'"/>').join('')+'</SegmentList></Representation></AdaptationSet></Period></MPD>';
 const scripts=await Promise.all(['player-source','media-source-witness'].map(n=>readFile(join(repo,'extension',n+'.js'))));
+const contentNames=['theme','player-source','vesper-companion','vesper-intelligence','vesper-model','vesper-inference','vesper-control-evidence','vesper-evidence-graph','browser-preferences','browser-body','content'];
+const content=pickerReset?await Promise.all(contentNames.map(n=>readFile(join(repo,'extension',n+'.js'),'utf8'))):[];
+if(pickerReset){
+  const last=content.length-1;
+  if(!/\}\)\(\);\s*$/.test(content[last]))throw Error('Unexpected content closure');
+  content[last]=content[last].replace(/\}\)\(\);\s*$/, `window.__pickerProbe={snapshot:player=>pickerPlayerState(player),
+    matches:(player,before)=>matchesPickerPlayer({player,playerState:before}),
+    binding:player=>playback.get(player)?.generation||0,
+    panel:()=>panelMedia?{generation:panelMedia.generation,attempt:panelMedia.attempt,playerKey:panelMedia.playerKey,request:panelRequest}:null,
+    current:request=>isCurrentRequest(request)};})();`);
+}
+const atlas=pickerReset?'data:image/png;base64,'+(await readFile(join(repo,'extension','icons','vesper-companion-atlas.png'))).toString('base64'):'';
 const routes=new Map([
  ['/',['text/html; charset=utf-8',Buffer.from('<!doctype html><meta charset=utf-8><title>Controlled adaptive fixture</title><video id="a" muted width="480" height="270"></video><video id="b" muted width="480" height="270"></video><script src="/player-source.js"></script><script src="/media-source-witness.js"></script>')]],
  ['/player-source.js',['text/javascript',scripts[0]]],['/media-source-witness.js',['text/javascript',scripts[1]]],
@@ -111,11 +124,52 @@ try {
     async function append(id,n){const s=states.get(id),p=s.segments[n],bytes=await (await fetch(p)).arrayBuffer();const updated=once(s.buffer,'updateend');s.buffer.appendBuffer(bytes);await updated;return p;}
     async function play(id){const s=states.get(id);await s.v.play();const start=s.v.currentTime;for(let i=0;i<30;i++){await new Promise(r=>setTimeout(r,50));if(s.v.currentTime>start+.08){s.v.pause();return {progressed:true,duration:s.v.duration,ready:s.v.readyState};}}s.v.pause();return {progressed:false,duration:s.v.duration,ready:s.v.readyState};}
     function evidence(id){const v=document.getElementById(id);v.removeAttribute('data-vesper-media-provenance');v.dispatchEvent(new Event('vesper-media-provenance-request',{bubbles:true,composed:true}));const raw=v.getAttribute('data-vesper-media-provenance');v.removeAttribute('data-vesper-media-provenance');const o=raw?JSON.parse(raw):{paths:[],tracks:[]};return {paths:o.paths.map(p=>({path:p.path,fingerprint:p.fingerprint||null,fragmentOnly:!!p.fragmentOnly})),tracks:o.tracks.map(t=>({id:t.id,revision:t.revision,role:t.role,hasInit:t.hasInit,totalAppendedBytes:t.totalAppendedBytes}))};}
-    window.lab={open,append,play,evidence};
+    async function reset(id,kind){
+      const s=states.get(id);
+      s.v.pause();
+      if(kind==='remove'){
+        const done=once(s.buffer,'updateend');s.buffer.remove(0,Infinity);await done;
+      }else if(kind==='changeType'){
+        s.buffer.changeType(mime);
+      }else if(kind==='replace'){
+        s.ms.removeSourceBuffer(s.buffer);s.buffer=s.ms.addSourceBuffer(mime);
+      }
+      return {src:s.v.currentSrc,empty:s.buffer.buffered.length===0};
+    }
+    async function init(id){const s=states.get(id),bytes=await(await fetch(s.init)).arrayBuffer();const done=once(s.buffer,'updateend');s.buffer.appendBuffer(bytes);await done;return true;}
+    window.lab={open,append,play,evidence,reset,init};
     return true;
   };
   await ev('('+browserCode.toString()+')('+JSON.stringify(mime)+')');
   const call=(method,...args)=>ev('lab.'+method+'('+args.map(x=>JSON.stringify(x)).join(',')+')');
+  if(pickerReset){
+    await ev('window.__messages=[];window.__listeners=[];Object.defineProperty(window.chrome,"runtime",{configurable:true,value:{id:"offline-picker-fixture",getURL:()=>'+JSON.stringify(atlas)+',sendMessage:async m=>{window.__messages.push(m);return m.type==="media-options"?{ok:false,code:"protected"}:{ok:true}},onMessage:{addListener(fn){window.__listeners.push(fn)}}}});Object.defineProperty(window.chrome,"storage",{configurable:true,value:{local:{get:async()=>({vesperPauseMigrated:true,vesperPaused:false,vesperHiddenButterflyHosts:[]})},sync:{get:async defaults=>({...defaults,motion:"still"})},onChanged:{addListener(){},removeListener(){}}}});true');
+    for(const script of content)await ev(script+'\n;true');
+    await sleep(100);
+    // The actual picker is opened through its public explicit entry point.
+    // Native responses are stubbed; no downloads or native host.
+    const snap=async()=>ev('window.__pickerProbe.snapshot(document.querySelector("#a"))');
+    const matches=async()=>ev('window.__pickerProbe.matches(document.querySelector("#a"),window.__oldState)');
+    const openPicker=async()=>{await ev('VesperMediaPicker.openIntent({player:document.querySelector("#a"),reason:"context-picker"})');await sleep(120);return ev('window.__pickerProbe.panel()');};
+    const probeCurrent=async panel=>panel?ev('(()=>{let reply;for(const fn of window.__listeners)fn('+JSON.stringify({type:'vesper-probe-current',...panel,witnesses:[sha(origin+paths.shared)],controlled:false})+',{id:chrome.runtime.id},r=>{reply=r});return reply?.ok??null})()'):null;
+    for(const kind of ['remove','changeType']){
+      await call('open','a','/a/index.m3u8');await call('append','a',0);await call('play','a');await sleep(100);
+      const before=await snap();
+      await ev('window.__oldState=window.__pickerProbe.snapshot(document.querySelector("#a"));true');
+      const panel=await openPicker();
+      await call('append','a',1);await sleep(80);
+      const ordinary=await matches(),ordinaryProbe=await probeCurrent(panel);
+      const reset=await call('reset','a',kind);
+      await call('init','a');await call('append','a',0);await sleep(100);
+      const after=await snap(),same=await matches();
+      const staleProbe=await probeCurrent(panel);
+      const current=panel?await ev('window.__pickerProbe.current('+JSON.stringify(panel.request)+')'):null;
+      const fresh=await openPicker();
+      assert('same-object '+kind+' invalidates stale picker, ordinary append does not',!!(panel&&ordinary&&ordinaryProbe===true&&before.current===after.current&&!same&&staleProbe===false&&current===false&&fresh?.generation>panel.generation),
+        {kind,before:{current:before.current,epoch:before.mediaEpoch??null},after:{current:after.current,epoch:after.mediaEpoch??null},panel,fresh,ordinary,ordinaryProbe,same,staleProbe,current,reset});
+    }
+    report.status=report.cases.every(c=>c.pass)?'passed':'failed';
+  }else{
   const a=await call('open','a','/a/index.m3u8'),b=await call('open','b','/b/index.mpd');
   const fingerprints=e=>new Set(e.paths.map(p=>p.fingerprint).filter(Boolean));
   const digest=p=>sha(origin+p);
@@ -151,6 +205,7 @@ try {
   assert('recycled element drops prior generation media witnesses',!fingerprints(recycled).has(digest(paths.a2))&&!fingerprints(recycled).has(digest(paths.a3))&&fingerprints(recycled).has(digest(paths.b2)),{recycled,stillB});
   report.status=report.cases.every(c=>c.pass)?'passed':'failed';
   report.manifests={hls:playlist(streamA),dash:mpd(streamB)};
+  }
 }catch(e){if(report.status==='not-run')report.status='error';report.error=e.message;}
 finally{
   report.requests=requests;
