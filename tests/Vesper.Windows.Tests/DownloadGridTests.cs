@@ -160,6 +160,39 @@ public sealed class DownloadGridTests
         });
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TrayWakeRestoresPresentationBeforeExposingWindow(bool minimized)
+    {
+        RunOnSta(() =>
+        {
+            using var form = new Form1(new VesperPreferences { Theme = ThemeChoice.Dark },
+                null, startHidden: false);
+            var grid = (DownloadGrid)typeof(Form1).GetField("_grid", BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(form)!;
+            var suspended = typeof(Form1).GetField("_presentationSuspended", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            var row = new DownloadItem { Id = Guid.NewGuid(), Name = "retained.zip", Status = JobStatus.Completed };
+            if (minimized) form.WindowState = FormWindowState.Minimized;
+            form.SetPresentationSuspended(true);
+            form.LoadPreviewRows([row]);
+            Assert.Empty(grid.VisibleItems);
+            bool visible = false;
+            form.VisibleChanged += (_, _) =>
+            {
+                if (!form.Visible) return;
+                visible = true;
+                Assert.False((bool)suspended.GetValue(form)!);
+                Assert.Same(row, Assert.Single(grid.VisibleItems));
+            };
+            form.ShowFromTray();
+            Assert.True(visible);
+            Assert.False((bool)suspended.GetValue(form)!);
+            Assert.Equal(FormWindowState.Normal, form.WindowState);
+            Assert.Same(row, Assert.Single(grid.VisibleItems));
+            form.Hide();
+        });
+    }
+
     [Fact]
     public void EverythingShowsTheEmptyStateWhenOnlyHiddenMissingFilesRemain()
     {

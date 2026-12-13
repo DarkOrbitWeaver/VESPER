@@ -226,6 +226,9 @@ public partial class Form1 : Form
         string? bridgeName = null, Task<DownloadEngine>? pendingEngine = null, Action<DownloadEngine>? beforeAttach = null)
     {
         _prefs = preferences;
+        // Handle creation can precede full control initialization. Its chrome
+        // must use the selected palette rather than the field's light default.
+        _colors = UiKit.Palette(_prefs);
         _requestSleep = requestSleep ?? EngineHost.SleepComputer;
         _requestShutdown = requestShutdown ?? EngineHost.ShutdownComputer;
         _hasActiveDownloads = hasActiveDownloads ?? (() => engine?.HasActiveJobs == true);
@@ -922,6 +925,10 @@ public partial class Form1 : Form
     internal void ShowFromTray()
     {
         _allowVisible = true;
+        // Restore the presentation while still hidden/minimized. Showing
+        // first lets the compositor expose a frame with retired artwork or
+        // an unreconciled grid while VisibleChanged resumes presentation.
+        SetPresentationSuspended(false);
         Show();
         if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
         Activate();
