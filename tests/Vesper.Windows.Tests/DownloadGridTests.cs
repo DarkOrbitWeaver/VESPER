@@ -302,56 +302,146 @@ public sealed class DownloadGridTests
         });
     }
 
+    [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+    private struct NativeRect { public int Left, Top, Right, Bottom; }
+
     [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "GetWindowLongW")]
     private static extern int GetWindowLong(IntPtr hwnd, int index);
 
+    [System.Runtime.InteropServices.DllImport("user32.dll")]
+    private static extern bool GetUpdateRect(IntPtr hwnd, out NativeRect rect, bool erase);
+
+    [System.Runtime.InteropServices.DllImport("dwmapi.dll")]
+    private static extern int DwmGetWindowAttribute(IntPtr hwnd, int attribute, out int value, int size);
+
+    private static List<string> DirtyVisibleControls(Control root)
+    {
+        var dirty = new List<string>();
+        void Visit(Control c)
+        {
+            if (!c.Visible) return;
+            if (c.IsHandleCreated && GetUpdateRect(c.Handle, out _, false))
+                dirty.Add(string.IsNullOrEmpty(c.Name) ? c.GetType().Name : c.Name);
+            foreach (Control child in c.Controls) Visit(child);
+        }
+        Visit(root);
+        return dirty;
+    }
+
+    private static int GetCloakedState(Form form)
+    {
+        const int DWMWA_CLOAKED = 14;
+        return DwmGetWindowAttribute(form.Handle, DWMWA_CLOAKED, out int value, sizeof(int)) >= 0 ? value : 0;
+    }
+
     [Fact]
-    public void DwmTransitionDiagnosticAcceptsCreatedWindowAndPreservesVisibility()
+    public void ShowFromTrayPaintsEntireVisibleTreeBeforeRevealAndUncloaks()
     {
         RunOnSta(() =>
         {
-            using var form = new Form1(new VesperPreferences { Theme = ThemeChoice.Dark }, null, false);
-            Assert.False(form.Visible);
+            var prefs = new VesperPreferences { Theme = ThemeChoice.Dark, Botanical = true };
+            using var form = new Form1(prefs, null, startHidden: false);
+            T Field<T>(string name) where T : Control => (T)typeof(Form1)
+                .GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(form)!;
+
+            var rows = Enumerable.Range(0, 50)
+                .Select(i => new DownloadItem { Id = Guid.NewGuid(), Name = $"track-{i:D2}.mkv", Status = JobStatus.Completed })
+                .ToList();
+            form.LoadPreviewRows(rows);
+
+            // First reveal
             form.ShowFromTray();
-            Assert.True(form.Visible);
             IntPtr hwnd = form.Handle;
-            Assert.True(VesperWindowChrome.TryDisableTrayTransitions(form));
             Assert.True(form.Visible);
+            Assert.Equal(0, GetCloakedState(form));
+            Assert.Empty(DirtyVisibleControls(form));
+            Application.DoEvents();
+
+            // Simulate user interaction (search, filter, sort, scroll) before closing to tray
+            var search = Field<TextBox>("_search");
+            var filter = Field<VesperChoice>("_filter");
+            var sort = Field<VesperChoice>("_sort");
+            var grid = Field<DownloadGrid>("_grid");
+            search.Focus();
+            search.Text = "track-";
+            Application.DoEvents();
+            filter.SelectedIndex = 4;
+            sort.SelectedIndex = 1;
+            grid.Reveal(rows[35].Id);
+            Application.DoEvents();
+
+            // Hide to tray and restore: every visible control must be painted synchronously before ShowFromTray returns.
             form.Hide();
-            Assert.False(form.Visible);
-            Assert.True(VesperWindowChrome.TryDisableTrayTransitions(form));
+            form.SetPresentationSuspended(true);
+            Application.DoEvents();
+
             form.ShowFromTray();
             Assert.True(form.Visible);
             Assert.Equal(hwnd, form.Handle);
             Assert.Equal(FormWindowState.Normal, form.WindowState);
+            Assert.Equal(0, GetCloakedState(form));
+            Assert.Empty(DirtyVisibleControls(form));
+
+            // Restoring from minimized also paints synchronously and uncloaks.
+            form.WindowState = FormWindowState.Minimized;
+            form.SetPresentationSuspended(true);
+            Application.DoEvents();
+
+            form.ShowFromTray();
+            Assert.True(form.Visible);
+            Assert.Equal(FormWindowState.Normal, form.WindowState);
+            Assert.Equal(0, GetCloakedState(form));
+            Assert.Empty(DirtyVisibleControls(form));
+
+            // Maximized state survives hide/show from tray cleanly.
+            form.WindowState = FormWindowState.Maximized;
+            Application.DoEvents();
+            form.Hide();
+            form.SetPresentationSuspended(true);
+            Application.DoEvents();
+
+            form.ShowFromTray();
+            Assert.True(form.Visible);
+            Assert.Equal(FormWindowState.Maximized, form.WindowState);
+            Assert.Equal(0, GetCloakedState(form));
+            Assert.Empty(DirtyVisibleControls(form));
+
+            // Already-visible ShowFromTray keeps window visible and uncloaked.
+            form.ShowFromTray();
+            Assert.True(form.Visible);
+            Assert.Equal(0, GetCloakedState(form));
+
+            // RevealPainted always uncloaks even if the reveal callback throws.
+            form.WindowState = FormWindowState.Normal;
+            form.Hide();
+            Assert.Throws<InvalidOperationException>(() =>
+                VesperWindowChrome.RevealPainted(form, () => throw new InvalidOperationException("boom")));
+            Assert.Equal(0, GetCloakedState(form));
             form.Hide();
         });
     }
 
     [Fact]
-    public void NativeCompositionIsScopedToArtworkAndSurvivesTrayWake()
+    public void StartHiddenFirstTrayWakePaintsSynchronouslyWithoutChildCompositing()
     {
         RunOnSta(() =>
         {
             const int GWL_EXSTYLE = -20, WS_EX_COMPOSITED = 0x02000000;
-            using var form = new Form1(new VesperPreferences { Theme = ThemeChoice.Dark, Botanical = true }, null, false);
+            using var form = new Form1(new VesperPreferences { Theme = ThemeChoice.Dark, Botanical = true }, null, startHidden: true);
             T Field<T>(string name) where T : Control => (T)typeof(Form1)
                 .GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(form)!;
             bool Composited(Control control) => (GetWindowLong(control.Handle, GWL_EXSTYLE) & WS_EX_COMPOSITED) != 0;
+
+            Assert.False(form.Visible);
             form.ShowFromTray();
-            for (int i = 0; i < 3; i++)
-            {
-                Assert.True(Composited(Field<VesperPanel>("_mast")));
-                Assert.True(Composited(Field<VesperPanel>("_footer")));
-                Assert.False(Composited(form));
-                Assert.False(Composited(Field<DownloadGrid>("_grid")));
-                Assert.False(Composited(Field<Panel>("_toolbar")));
-                form.Hide();
-                form.SetPresentationSuspended(true);
-                form.ShowFromTray();
-            }
-            using var ordinaryPanel = new VesperPanel();
-            Assert.False(Composited(ordinaryPanel));
+            Assert.True(form.Visible);
+            Assert.Equal(0, GetCloakedState(form));
+            Assert.Empty(DirtyVisibleControls(form));
+            Assert.False(Composited(form));
+            Assert.False(Composited(Field<VesperPanel>("_mast")));
+            Assert.False(Composited(Field<VesperPanel>("_footer")));
+            Assert.False(Composited(Field<DownloadGrid>("_grid")));
+            Assert.False(Composited(Field<Panel>("_toolbar")));
             form.Hide();
         });
     }

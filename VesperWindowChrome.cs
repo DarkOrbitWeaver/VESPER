@@ -8,6 +8,9 @@ internal static class VesperWindowChrome
     private const int ShowMinimizedWithoutActivation = 7;
     private const uint ShowWindowMessage = 0x0018;
     private const uint FlashTray = 2;
+    private const int DwmCloakAttribute = 13;
+    private const uint RedrawAllChildren = 0x0080;
+    private const uint RedrawUpdateNow = 0x0100;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct FlashInfo
@@ -33,6 +36,27 @@ internal static class VesperWindowChrome
 
     [DllImport("user32.dll")]
     private static extern int FlashWindowEx(ref FlashInfo info);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeRect
+    {
+        public int Left, Top, Right, Bottom;
+    }
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern int RedrawWindow(IntPtr window, IntPtr updateRect, IntPtr updateRegion, uint flags);
+
+    [DllImport("user32.dll", ExactSpelling = true)]
+    private static extern int GetUpdateRect(IntPtr window, out NativeRect rect, int erase);
+
+    [DllImport("gdi32.dll", ExactSpelling = true)]
+    private static extern int GdiFlush();
+
+    [DllImport("dwmapi.dll")]
+    private static extern int DwmSetWindowAttribute(IntPtr handle, int attribute, ref int value, int size);
+
+    [DllImport("dwmapi.dll", ExactSpelling = true)]
+    private static extern int DwmFlush();
 
     internal static void ShowMinimized(Form window)
     {
@@ -71,26 +95,70 @@ internal static class VesperWindowChrome
         catch (ArgumentException) { }
     }
 
-    [DllImport("dwmapi.dll")]
-    private static extern int DwmSetWindowAttribute(IntPtr handle, int attribute, ref int value, int size);
-
-    // Diagnostic: turn off DWM transitions for this HWND only. Keep the
-    // existing paint path unchanged so the tray reveal can be compared fairly.
-    // This attribute is set-only; the HRESULT reports whether DWM accepted it.
-    internal static bool TryDisableTrayTransitions(Form window)
+    internal static bool TrySetCloaked(Form window, bool cloaked)
     {
-        if (!OperatingSystem.IsWindowsVersionAtLeast(10) || !window.IsHandleCreated) return false;
+        if (!OperatingSystem.IsWindowsVersionAtLeast(10) || window.IsDisposed || !window.IsHandleCreated) return false;
         try
         {
-            const int DWMWA_TRANSITIONS_FORCEDISABLED = 3;
-            int disabled = 1;
-            int result = DwmSetWindowAttribute(window.Handle, DWMWA_TRANSITIONS_FORCEDISABLED, ref disabled, sizeof(int));
-            if (result < 0)
-                System.Diagnostics.Trace.WriteLine($"VESPER tray transition diagnostic HRESULT=0x{result:X8}");
-            return result >= 0;
+            int value = cloaked ? 1 : 0;
+            return DwmSetWindowAttribute(window.Handle, DwmCloakAttribute, ref value, sizeof(int)) >= 0;
         }
         catch (DllNotFoundException) { return false; }
         catch (EntryPointNotFoundException) { return false; }
+    }
+
+    private static bool HasPendingPaint(Control control)
+    {
+        if (control.IsDisposed || !control.Visible) return false;
+        if (control.IsHandleCreated && GetUpdateRect(control.Handle, out _, 0) != 0) return true;
+        foreach (Control child in control.Controls)
+            if (HasPendingPaint(child)) return true;
+        return false;
+    }
+
+    private static void PaintSynchronously(Form window)
+    {
+        if (window.IsDisposed || !window.IsHandleCreated || !window.Visible) return;
+        for (int pass = 0; pass < 3; pass++)
+        {
+            RedrawWindow(window.Handle, IntPtr.Zero, IntPtr.Zero, RedrawUpdateNow | RedrawAllChildren);
+            if (!HasPendingPaint(window)) break;
+        }
+        GdiFlush();
+    }
+
+    private static void TryFlushDwm()
+    {
+        if (!OperatingSystem.IsWindowsVersionAtLeast(10)) return;
+        try { _ = DwmFlush(); }
+        catch (DllNotFoundException) { }
+        catch (EntryPointNotFoundException) { }
+    }
+
+    // Conceal a hidden or minimized window from DWM composition while WinForms
+    // shows, activates, and synchronously paints its full child HWND hierarchy.
+    // This prevents DWM from compositing an unpainted redirection surface on tray restore.
+    internal static void RevealPainted(Form window, Action showAndActivate)
+    {
+        bool needsReveal = !window.Visible || window.WindowState == FormWindowState.Minimized;
+        if (!needsReveal)
+        {
+            showAndActivate();
+            return;
+        }
+
+        if (!window.IsHandleCreated) _ = window.Handle;
+        bool cloaked = TrySetCloaked(window, true);
+        try
+        {
+            showAndActivate();
+            PaintSynchronously(window);
+            if (cloaked) TryFlushDwm();
+        }
+        finally
+        {
+            if (cloaked) TrySetCloaked(window, false);
+        }
     }
 
     public static void Apply(Form window, VesperPalette palette)

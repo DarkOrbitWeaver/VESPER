@@ -6,7 +6,7 @@ namespace VESPER;
 
 // Used for the few surfaces that paint their own decoration or border.
 // Ordinary layout panels do not need a separate backing bitmap.
-public class VesperPanel : Panel
+public sealed class VesperPanel : Panel
 {
     // This callback draws only the panel's surface. A child can sample its part
     // without invoking WinForms transparent painting or drawing any other HWND.
@@ -115,22 +115,6 @@ public class VesperPanel : Panel
                 draw(e.Graphics, clip);
         }
         finally { e.Graphics.Restore(saved); }
-    }
-}
-
-// Native descendant composition is deliberately limited to the main artwork
-// strips. Do not apply it to the download grid or the top-level form.
-internal sealed class VesperCompositedPanel : VesperPanel
-{
-    protected override CreateParams CreateParams
-    {
-        get
-        {
-            const int WS_EX_COMPOSITED = 0x02000000;
-            CreateParams parameters = base.CreateParams;
-            parameters.ExStyle |= WS_EX_COMPOSITED;
-            return parameters;
-        }
     }
 }
 

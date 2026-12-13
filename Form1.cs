@@ -927,19 +927,20 @@ public partial class Form1 : Form
     internal void ShowFromTray()
     {
         _allowVisible = true;
-        // Restore the presentation while still hidden/minimized. Showing
-        // first lets the compositor expose a frame with retired artwork or
-        // an unreconciled grid while VisibleChanged resumes presentation.
+        // Restore presentation and synchronously paint the visible child tree
+        // while DWM keeps the window cloaked, so tray restoration never exposes
+        // an unpainted redirection surface before WM_PAINT finishes.
         _restoringPresentation = true;
         try
         {
-            // Apply to the existing hidden HWND before Show starts its transition.
-            if (!Visible) VesperWindowChrome.TryDisableTrayTransitions(this);
-            SetPresentationSuspended(false);
-            PrepareDecorativeSurfaces();
-            Show();
-            if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
-            Activate();
+            VesperWindowChrome.RevealPainted(this, () =>
+            {
+                SetPresentationSuspended(false);
+                PrepareDecorativeSurfaces();
+                Show();
+                if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+                Activate();
+            });
         }
         finally { _restoringPresentation = false; }
     }
@@ -952,12 +953,7 @@ public partial class Form1 : Form
         if (_engine is not null && !_exiting && e.CloseReason == CloseReason.UserClosing)
         {
             e.Cancel = true;
-            if (_prefs.CloseToTray)
-            {
-                // The hide animation must use the same policy as the subsequent show.
-                VesperWindowChrome.TryDisableTrayTransitions(this);
-                Hide();
-            }
+            if (_prefs.CloseToTray) Hide();
             else ExitApplication();
             return;
         }
@@ -1731,10 +1727,11 @@ public partial class Form1 : Form
     {
         if (_presentationSuspended) return;
         int count = _grid.CheckedCount;
-        _selectedTools.Visible = count > 0;
-        _normalTools.Visible = count == 0;
-        if (count > 0) _selectedTools.BringToFront();
-        else _normalTools.BringToFront();
+        bool showSelected = count > 0;
+        if (_selectedTools.Visible != showSelected) _selectedTools.Visible = showSelected;
+        if (_normalTools.Visible == showSelected) _normalTools.Visible = !showSelected;
+        Control activeTools = showSelected ? _selectedTools : _normalTools;
+        if (_toolbar.Controls.GetChildIndex(activeTools) != 0) activeTools.BringToFront();
 
         _selectedLabel.Text = $"{count} selected";
         var selected = _grid.CheckedItems;
@@ -1751,7 +1748,7 @@ public partial class Form1 : Form
         _remove.Symbol = onlyUnfinished ? VesperIcon.Close : VesperIcon.RemoveList;
         _remove.Enabled = onlyUnfinished || native.Any(s => s.State == JobState.Completed)
             || count > 0 && selected.All(r => r.Torrent is not null);
-        LayoutSelectionToolbar();
+        if (showSelected) LayoutSelectionToolbar();
     }
 
     // commands
