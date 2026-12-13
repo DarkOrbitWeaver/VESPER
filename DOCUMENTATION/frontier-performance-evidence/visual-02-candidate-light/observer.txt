@@ -1,0 +1,1 @@
+FRAME_OBSERVER eligibleBursts=0 capturedFrames=0 timedOut=False rejectedSamples=792

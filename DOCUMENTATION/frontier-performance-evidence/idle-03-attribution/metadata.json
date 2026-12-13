@@ -1,0 +1,86 @@
+﻿[
+    {
+        "name":  "warm-populated-1",
+        "mode":  "--idle-attribution-dark",
+        "seed":  "--seed-populated",
+        "sha256":  "B41CAB625293C6D2E99DCBE4F2067C53E2C33EA05C35E67217EFB8C0314407E4",
+        "utc":  "2026-12-13T01:23:04.7160735Z",
+        "freePhysicalKiB":  4023892,
+        "freeVirtualKiB":  5027840,
+        "cpuPercent":  [
+                           0
+                       ]
+    },
+    {
+        "name":  "release-populated-1",
+        "mode":  "--idle-attribution-release-dark",
+        "seed":  "--seed-populated",
+        "sha256":  "B41CAB625293C6D2E99DCBE4F2067C53E2C33EA05C35E67217EFB8C0314407E4",
+        "utc":  "2026-12-13T01:23:33.2603927Z",
+        "freePhysicalKiB":  4003956,
+        "freeVirtualKiB":  5014424,
+        "cpuPercent":  [
+                           2
+                       ]
+    },
+    {
+        "name":  "cold-populated",
+        "mode":  "--idle-attribution-cold-dark",
+        "seed":  "--seed-populated",
+        "sha256":  "B41CAB625293C6D2E99DCBE4F2067C53E2C33EA05C35E67217EFB8C0314407E4",
+        "utc":  "2026-12-13T01:24:00.7969117Z",
+        "freePhysicalKiB":  3983680,
+        "freeVirtualKiB":  5002160,
+        "cpuPercent":  [
+                           1
+                       ]
+    },
+    {
+        "name":  "cold-empty",
+        "mode":  "--idle-attribution-cold-dark",
+        "seed":  "--seed",
+        "sha256":  "B41CAB625293C6D2E99DCBE4F2067C53E2C33EA05C35E67217EFB8C0314407E4",
+        "utc":  "2026-12-13T01:24:27.8318075Z",
+        "freePhysicalKiB":  3858708,
+        "freeVirtualKiB":  4870264,
+        "cpuPercent":  [
+                           null
+                       ]
+    },
+    {
+        "name":  "warm-empty",
+        "mode":  "--idle-attribution-dark",
+        "seed":  "--seed",
+        "sha256":  "B41CAB625293C6D2E99DCBE4F2067C53E2C33EA05C35E67217EFB8C0314407E4",
+        "utc":  "2026-12-13T01:24:55.8263436Z",
+        "freePhysicalKiB":  3700252,
+        "freeVirtualKiB":  4701612,
+        "cpuPercent":  [
+                           2
+                       ]
+    },
+    {
+        "name":  "release-populated-2",
+        "mode":  "--idle-attribution-release-dark",
+        "seed":  "--seed-populated",
+        "sha256":  "B41CAB625293C6D2E99DCBE4F2067C53E2C33EA05C35E67217EFB8C0314407E4",
+        "utc":  "2026-12-13T01:25:24.2807562Z",
+        "freePhysicalKiB":  3892036,
+        "freeVirtualKiB":  4964460,
+        "cpuPercent":  [
+                           1
+                       ]
+    },
+    {
+        "name":  "warm-populated-2",
+        "mode":  "--idle-attribution-dark",
+        "seed":  "--seed-populated",
+        "sha256":  "B41CAB625293C6D2E99DCBE4F2067C53E2C33EA05C35E67217EFB8C0314407E4",
+        "utc":  "2026-12-13T01:25:52.7228976Z",
+        "freePhysicalKiB":  3230064,
+        "freeVirtualKiB":  4360668,
+        "cpuPercent":  [
+                           2
+                       ]
+    }
+]

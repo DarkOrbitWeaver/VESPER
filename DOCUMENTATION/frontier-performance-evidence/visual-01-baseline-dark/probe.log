@@ -1,0 +1,33 @@
+{"entryMs":13.145700000000001,"settingsMs":13.0605,"engineMs":46.5922,"constructionMs":77.4683,"shownMs":91.4002,"paintMs":107.2327,"readyMs":108.4958,"wallReadyMs":121.64150000000001,"privateBytes":16863232,"workingSetBytes":46104576}
+TRAY_SAMPLE phase=visible sample=0 pid=38556 visible=True elapsedMs=0 privateCommit=16687104 workingSet=45641728 privateWorkingSet=11235328 handles=348 gdi=53 user=49 cpuMs=0
+TRAY_SAMPLE phase=hidden sample=0 pid=38556 visible=False elapsedMs=0 privateCommit=15560704 workingSet=44486656 privateWorkingSet=10436608 handles=352 gdi=53 user=48 cpuMs=16
+TRAY_SAMPLE phase=hidden sample=1 pid=38556 visible=False elapsedMs=5005 privateCommit=15560704 workingSet=44498944 privateWorkingSet=10444800 handles=352 gdi=51 user=46 cpuMs=16
+TRAY_SAMPLE phase=hidden sample=2 pid=38556 visible=False elapsedMs=10019 privateCommit=15560704 workingSet=44498944 privateWorkingSet=10444800 handles=354 gdi=51 user=47 cpuMs=16
+TRAY_SAMPLE phase=hidden sample=3 pid=38556 visible=False elapsedMs=15027 privateCommit=15560704 workingSet=44507136 privateWorkingSet=10452992 handles=354 gdi=51 user=47 cpuMs=16
+TRAY_SAMPLE phase=hidden sample=4 pid=38556 visible=False elapsedMs=20036 privateCommit=15511552 workingSet=44515328 privateWorkingSet=10424320 handles=347 gdi=51 user=46 cpuMs=16
+TRAY_SAMPLE phase=hidden sample=5 pid=38556 visible=False elapsedMs=25049 privateCommit=15470592 workingSet=44511232 privateWorkingSet=10416128 handles=344 gdi=51 user=45 cpuMs=47
+TRAY_SAMPLE phase=hidden sample=6 pid=38556 visible=False elapsedMs=30061 privateCommit=15257600 workingSet=44507136 privateWorkingSet=10039296 handles=345 gdi=51 user=45 cpuMs=78
+TRAY_SAMPLE phase=hidden sample=7 pid=38556 visible=False elapsedMs=35077 privateCommit=15257600 workingSet=44515328 privateWorkingSet=10416128 handles=345 gdi=51 user=45 cpuMs=94
+TRAY_SAMPLE phase=hidden sample=8 pid=38556 visible=False elapsedMs=40084 privateCommit=15257600 workingSet=44515328 privateWorkingSet=10416128 handles=345 gdi=51 user=45 cpuMs=94
+TRAY_SAMPLE phase=hidden sample=9 pid=38556 visible=False elapsedMs=45090 privateCommit=15257600 workingSet=44523520 privateWorkingSet=10424320 handles=345 gdi=51 user=45 cpuMs=94
+TRAY_SAMPLE phase=hidden sample=10 pid=38556 visible=False elapsedMs=50099 privateCommit=15257600 workingSet=44523520 privateWorkingSet=10424320 handles=345 gdi=51 user=45 cpuMs=94
+TRAY_SAMPLE phase=hidden sample=11 pid=38556 visible=False elapsedMs=55110 privateCommit=15257600 workingSet=44527616 privateWorkingSet=10428416 handles=345 gdi=51 user=45 cpuMs=109
+TRAY_SAMPLE phase=hidden sample=12 pid=38556 visible=False elapsedMs=60119 privateCommit=15126528 workingSet=44462080 privateWorkingSet=10362880 handles=342 gdi=51 user=45 cpuMs=109
+TRAY_SAMPLE phase=hidden sample=13 pid=38556 visible=False elapsedMs=65125 privateCommit=15192064 workingSet=44470272 privateWorkingSet=10371072 handles=342 gdi=51 user=45 cpuMs=125
+TRAY_SAMPLE phase=hidden sample=14 pid=38556 visible=False elapsedMs=70142 privateCommit=15151104 workingSet=44449792 privateWorkingSet=10350592 handles=340 gdi=51 user=45 cpuMs=141
+TRAY_SAMPLE phase=hidden sample=15 pid=38556 visible=False elapsedMs=75149 privateCommit=15142912 workingSet=44449792 privateWorkingSet=9986048 handles=340 gdi=51 user=45 cpuMs=141
+TRAY_SAMPLE phase=hidden sample=16 pid=38556 visible=False elapsedMs=80154 privateCommit=15142912 workingSet=44445696 privateWorkingSet=9986048 handles=340 gdi=51 user=45 cpuMs=156
+TRAY_SAMPLE phase=hidden sample=17 pid=38556 visible=False elapsedMs=85166 privateCommit=15142912 workingSet=44457984 privateWorkingSet=9994240 handles=340 gdi=51 user=45 cpuMs=156
+TRAY_SAMPLE phase=hidden sample=18 pid=38556 visible=False elapsedMs=90171 privateCommit=15142912 workingSet=44457984 privateWorkingSet=9994240 handles=340 gdi=51 user=45 cpuMs=172
+TRAY_SAMPLE phase=hidden sample=19 pid=38556 visible=False elapsedMs=95179 privateCommit=15142912 workingSet=44462080 privateWorkingSet=9994240 handles=340 gdi=51 user=45 cpuMs=172
+TRAY_SAMPLE phase=hidden sample=20 pid=38556 visible=False elapsedMs=100188 privateCommit=15142912 workingSet=44466176 privateWorkingSet=10002432 handles=340 gdi=51 user=45 cpuMs=188
+TRAY_SAMPLE phase=hidden sample=21 pid=38556 visible=False elapsedMs=105205 privateCommit=15142912 workingSet=44466176 privateWorkingSet=10002432 handles=340 gdi=51 user=45 cpuMs=188
+TRAY_SAMPLE phase=hidden sample=22 pid=38556 visible=False elapsedMs=110225 privateCommit=15142912 workingSet=44474368 privateWorkingSet=10010624 handles=340 gdi=51 user=45 cpuMs=188
+TRAY_SAMPLE phase=hidden sample=23 pid=38556 visible=False elapsedMs=115273 privateCommit=15142912 workingSet=44048384 privateWorkingSet=9568256 handles=340 gdi=51 user=45 cpuMs=203
+TRAY_SAMPLE phase=hidden sample=24 pid=38556 visible=False elapsedMs=120290 privateCommit=15142912 workingSet=44060672 privateWorkingSet=9576448 handles=340 gdi=51 user=45 cpuMs=203
+TRAY_WAKE cycle=0 uiUpdateMs=23.15 bridgeReadyMs=23.61
+TRAY_WAKE cycle=1 uiUpdateMs=26.61 bridgeReadyMs=27.11
+TRAY_WAKE cycle=2 uiUpdateMs=22.98 bridgeReadyMs=23.42
+TRAY_WAKE cycle=3 uiUpdateMs=23.45 bridgeReadyMs=23.95
+TRAY_WAKE cycle=4 uiUpdateMs=25.98 bridgeReadyMs=26.53
+TRAY_SOAK verified=true

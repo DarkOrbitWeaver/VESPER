@@ -62,7 +62,11 @@ internal static class Program
                 File.WriteAllText(marker, count == 0 ? "VESPER startup fixture v1" : "VESPER startup fixture v1 populated");
                 return 0;
             }
-            if (command is not ("--measure" or "--measure-parallel" or "--soak" or "--tray-soak" or "--tray-soak-dark" or "--manual") || !File.Exists(marker))
+            bool visualTray = command is "--visual-tray" or "--visual-tray-dark";
+            bool attribution = command is "--idle-attribution-dark" or "--idle-attribution-release-dark" or "--idle-attribution-cold-dark";
+            bool coldHidden = command == "--idle-attribution-cold-dark";
+            bool releaseBuffer = command == "--idle-attribution-release-dark";
+            if ((!visualTray && !attribution && command is not ("--measure" or "--measure-parallel" or "--soak" or "--tray-soak" or "--tray-soak-dark" or "--manual")) || !File.Exists(marker))
                 throw new InvalidOperationException("Expected a seeded fixture.");
             int expectedCount = File.ReadAllText(marker) switch
             {
@@ -79,8 +83,9 @@ internal static class Program
             var preferences = SettingsStore.Load();
             if (SettingsStore.LoadWarning is not null) throw new InvalidOperationException(SettingsStore.LoadWarning);
             preferences.DefaultFolder = downloads;
-            bool traySoak = command is "--tray-soak" or "--tray-soak-dark";
-            if (command == "--tray-soak-dark") preferences.Theme = ThemeChoice.Dark;
+            bool traySoak = visualTray || attribution || command is "--tray-soak" or "--tray-soak-dark";
+            if (command.EndsWith("-dark", StringComparison.Ordinal)) preferences.Theme = ThemeChoice.Dark;
+            if (command == "--visual-tray") preferences.Theme = ThemeChoice.Light;
             preferences.CloseToTray = traySoak;
             preferences.WatchClipboard = false;
             VesperMessageBox.StartupPalette = UiKit.Palette(preferences);
@@ -103,7 +108,7 @@ internal static class Program
             bool parallel = command != "--measure";
             using var downloadEngine = parallel ? null : StartEngine();
             using var form = parallel
-                ? Form1.StartWithEngine(preferences, false, StartEngine, bridgeName: pipe)
+                ? Form1.StartWithEngine(preferences, coldHidden, StartEngine, bridgeName: pipe)
                 : new Form1(preferences, downloadEngine, false, bridgeName: pipe);
             if (soak)
             {
@@ -126,7 +131,7 @@ internal static class Program
             EventHandler? idle = null;
             idle = async (_, _) =>
             {
-                if (shownMs < 0 || !form.Visible || measured) return;
+                if (measured || (!coldHidden && (shownMs < 0 || !form.Visible))) return;
                 measured = true;
                 Application.Idle -= idle;
                 try
@@ -159,7 +164,7 @@ internal static class Program
                     {
                         // Unlike the historical off-screen soak, exercise actual
                         // close-to-tray and leave the bridge quiet between checks.
-                        await MeasureTrayAsync(form, process, pipe);
+                        await MeasureTrayAsync(form, process, pipe, visualTray, attribution, coldHidden, releaseBuffer);
                     }
                     result = 0;
                 }
@@ -178,7 +183,8 @@ internal static class Program
         catch (Exception ex) { Console.Error.WriteLine(ex); return 1; }
     }
 
-    private static async Task MeasureTrayAsync(Form1 form, Process process, string pipe)
+    private static async Task MeasureTrayAsync(Form1 form, Process process, string pipe,
+        bool visualTray, bool attribution, bool coldHidden, bool releaseBuffer)
     {
         void Sample(string phase, int sample, Stopwatch elapsed, TimeSpan cpu)
         {
@@ -189,20 +195,34 @@ internal static class Program
             };
             bool hasPrivateWorkingSet = K32GetProcessMemoryInfo(process.Handle, ref counters, counters.Size);
             string privateWorkingSet = hasPrivateWorkingSet ? counters.PrivateWorkingSetSize.ToString() : "unavailable";
+            if (attribution)
+            {
+                var gc = GC.GetGCMemoryInfo();
+                Console.WriteLine($"IDLE_ATTR phase={phase} sample={sample} managedEstimate={GC.GetTotalMemory(false)} gcCommittedAtLastCollection={gc.TotalCommittedBytes} gcHeapAtLastCollection={gc.HeapSizeBytes} gen0={GC.CollectionCount(0)} gen1={GC.CollectionCount(1)} gen2={GC.CollectionCount(2)}");
+            }
             Console.WriteLine($"TRAY_SAMPLE phase={phase} sample={sample} pid={process.Id} visible={form.Visible} elapsedMs={elapsed.Elapsed.TotalMilliseconds:F0} privateCommit={process.PrivateMemorySize64} workingSet={process.WorkingSet64} privateWorkingSet={privateWorkingSet} handles={process.HandleCount} gdi={GetGuiResources(process.Handle, 0)} user={GetGuiResources(process.Handle, 1)} cpuMs={(process.TotalProcessorTime - cpu).TotalMilliseconds:F0}");
         }
 
         var elapsed = Stopwatch.StartNew();
         TimeSpan cpu = process.TotalProcessorTime;
-        Sample("visible", 0, elapsed, cpu);
-        form.Close();
+        if (visualTray || (attribution && !coldHidden)) await Task.Delay(900);
+        Sample(coldHidden ? "cold-hidden" : "visible", 0, elapsed, cpu);
+        if (!coldHidden) form.Close();
         if (form.Visible || form.IsDisposed) throw new InvalidOperationException("Close-to-tray did not hide the live desktop.");
         await CheckBridgeAsync(pipe);
         elapsed.Restart();
         cpu = process.TotalProcessorTime;
-        for (int i = 0; i <= 24; i++)
+        int lastSample = visualTray ? 3 : 24;
+        for (int i = 0; i <= lastSample; i++)
         {
-            if (i != 0) await Task.Delay(TimeSpan.FromSeconds(5));
+            if (i != 0) await Task.Delay(TimeSpan.FromSeconds(visualTray || attribution ? 1 : 5));
+            if (attribution && i == 12 && releaseBuffer)
+            {
+                // This is a probe-only experiment: retire the shared GDI backing
+                // buffer while hidden, without forcing GC or trimming working set.
+                BufferedGraphicsManager.Current.Invalidate();
+                Console.WriteLine("IDLE_ATTR bufferInvalidated=true sample=12");
+            }
             if (form.Visible || form.IsDisposed) throw new InvalidOperationException("Desktop left the tray during measurement.");
             Sample("hidden", i, elapsed, cpu);
         }
@@ -218,9 +238,10 @@ internal static class Program
                 throw new InvalidOperationException("Tray wake failed.");
             await CheckBridgeAsync(pipe);
             Console.WriteLine($"TRAY_WAKE cycle={i} uiUpdateMs={update:F2} bridgeReadyMs={wake.Elapsed.TotalMilliseconds:F2}");
+            if (visualTray) await Task.Delay(900);
             form.Close();
             if (form.Visible || form.IsDisposed) throw new InvalidOperationException("Repeated close-to-tray failed.");
-            await Task.Delay(250);
+            await Task.Delay(visualTray ? 750 : 250);
         }
         Console.WriteLine("TRAY_SOAK verified=true");
     }

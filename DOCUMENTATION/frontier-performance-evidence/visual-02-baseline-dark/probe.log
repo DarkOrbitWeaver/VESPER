@@ -1,0 +1,12 @@
+{"entryMs":13.3336,"settingsMs":11.2999,"engineMs":44.9511,"constructionMs":88.8938,"shownMs":105.9721,"paintMs":121.5035,"readyMs":122.9021,"wallReadyMs":136.2357,"privateBytes":16924672,"workingSetBytes":46235648}
+TRAY_SAMPLE phase=visible sample=0 pid=36308 visible=True elapsedMs=900 privateCommit=16846848 workingSet=45772800 privateWorkingSet=11325440 handles=350 gdi=53 user=48 cpuMs=0
+TRAY_SAMPLE phase=hidden sample=0 pid=36308 visible=False elapsedMs=0 privateCommit=15577088 workingSet=44560384 privateWorkingSet=10104832 handles=352 gdi=53 user=47 cpuMs=0
+TRAY_SAMPLE phase=hidden sample=1 pid=36308 visible=False elapsedMs=1008 privateCommit=15577088 workingSet=44560384 privateWorkingSet=10104832 handles=352 gdi=51 user=46 cpuMs=0
+TRAY_SAMPLE phase=hidden sample=2 pid=36308 visible=False elapsedMs=2015 privateCommit=15577088 workingSet=44576768 privateWorkingSet=10121216 handles=352 gdi=51 user=46 cpuMs=0
+TRAY_SAMPLE phase=hidden sample=3 pid=36308 visible=False elapsedMs=3025 privateCommit=15577088 workingSet=44576768 privateWorkingSet=10121216 handles=352 gdi=51 user=46 cpuMs=0
+TRAY_WAKE cycle=0 uiUpdateMs=22.27 bridgeReadyMs=22.79
+TRAY_WAKE cycle=1 uiUpdateMs=23.81 bridgeReadyMs=24.23
+TRAY_WAKE cycle=2 uiUpdateMs=21.42 bridgeReadyMs=21.87
+TRAY_WAKE cycle=3 uiUpdateMs=22.01 bridgeReadyMs=22.44
+TRAY_WAKE cycle=4 uiUpdateMs=22.52 bridgeReadyMs=23.03
+TRAY_SOAK verified=true

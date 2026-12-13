@@ -1,0 +1,59 @@
+{"entryMs":13.077,"settingsMs":8.6986,"engineMs":41.4843,"constructionMs":56.547,"shownMs":72.7562,"paintMs":89.0068,"readyMs":90.0259,"wallReadyMs":103.10289999999999,"privateBytes":16855040,"workingSetBytes":48201728}
+IDLE_ATTR phase=visible sample=0 managedEstimate=3905080 gcCommittedAtLastCollection=0 gcHeapAtLastCollection=0 gen0=0 gen1=0 gen2=0
+TRAY_SAMPLE phase=visible sample=0 pid=24784 visible=True elapsedMs=904 privateCommit=16388096 workingSet=47763456 privateWorkingSet=11288576 handles=373 gdi=53 user=50 cpuMs=16
+IDLE_ATTR phase=hidden sample=0 managedEstimate=3965032 gcCommittedAtLastCollection=0 gcHeapAtLastCollection=0 gen0=0 gen1=0 gen2=0
+TRAY_SAMPLE phase=hidden sample=0 pid=24784 visible=False elapsedMs=0 privateCommit=15187968 workingSet=46649344 privateWorkingSet=10137600 handles=379 gdi=53 user=52 cpuMs=16
+IDLE_ATTR phase=hidden sample=1 managedEstimate=3972592 gcCommittedAtLastCollection=0 gcHeapAtLastCollection=0 gen0=0 gen1=0 gen2=0
+TRAY_SAMPLE phase=hidden sample=1 pid=24784 visible=False elapsedMs=1010 privateCommit=15183872 workingSet=46657536 privateWorkingSet=10145792 handles=379 gdi=51 user=49 cpuMs=31
+IDLE_ATTR phase=hidden sample=2 managedEstimate=3980816 gcCommittedAtLastCollection=0 gcHeapAtLastCollection=0 gen0=0 gen1=0 gen2=0
+TRAY_SAMPLE phase=hidden sample=2 pid=24784 visible=False elapsedMs=2020 privateCommit=15183872 workingSet=46665728 privateWorkingSet=10153984 handles=379 gdi=51 user=49 cpuMs=31
+IDLE_ATTR phase=hidden sample=3 managedEstimate=3980816 gcCommittedAtLastCollection=0 gcHeapAtLastCollection=0 gen0=0 gen1=0 gen2=0
+TRAY_SAMPLE phase=hidden sample=3 pid=24784 visible=False elapsedMs=3035 privateCommit=15183872 workingSet=46665728 privateWorkingSet=10153984 handles=379 gdi=51 user=49 cpuMs=31
+IDLE_ATTR phase=hidden sample=4 managedEstimate=3984616 gcCommittedAtLastCollection=0 gcHeapAtLastCollection=0 gen0=0 gen1=0 gen2=0
+TRAY_SAMPLE phase=hidden sample=4 pid=24784 visible=False elapsedMs=4046 privateCommit=15183872 workingSet=46665728 privateWorkingSet=10153984 handles=379 gdi=51 user=49 cpuMs=31
+IDLE_ATTR phase=hidden sample=5 managedEstimate=3992840 gcCommittedAtLastCollection=0 gcHeapAtLastCollection=0 gen0=0 gen1=0 gen2=0
+TRAY_SAMPLE phase=hidden sample=5 pid=24784 visible=False elapsedMs=5051 privateCommit=15249408 workingSet=46673920 privateWorkingSet=10162176 handles=379 gdi=51 user=49 cpuMs=47
+IDLE_ATTR phase=hidden sample=6 managedEstimate=3992840 gcCommittedAtLastCollection=0 gcHeapAtLastCollection=0 gen0=0 gen1=0 gen2=0
+TRAY_SAMPLE phase=hidden sample=6 pid=24784 visible=False elapsedMs=6060 privateCommit=15249408 workingSet=46686208 privateWorkingSet=10162176 handles=379 gdi=51 user=49 cpuMs=47
+IDLE_ATTR phase=hidden sample=7 managedEstimate=4001064 gcCommittedAtLastCollection=0 gcHeapAtLastCollection=0 gen0=0 gen1=0 gen2=0
+TRAY_SAMPLE phase=hidden sample=7 pid=24784 visible=False elapsedMs=7065 privateCommit=15249408 workingSet=46686208 privateWorkingSet=10174464 handles=379 gdi=51 user=49 cpuMs=62
+IDLE_ATTR phase=hidden sample=8 managedEstimate=4009288 gcCommittedAtLastCollection=0 gcHeapAtLastCollection=0 gen0=0 gen1=0 gen2=0
+TRAY_SAMPLE phase=hidden sample=8 pid=24784 visible=False elapsedMs=8075 privateCommit=15249408 workingSet=46694400 privateWorkingSet=10182656 handles=379 gdi=51 user=49 cpuMs=62
+IDLE_ATTR phase=hidden sample=9 managedEstimate=4009288 gcCommittedAtLastCollection=0 gcHeapAtLastCollection=0 gen0=0 gen1=0 gen2=0
+TRAY_SAMPLE phase=hidden sample=9 pid=24784 visible=False elapsedMs=9080 privateCommit=15249408 workingSet=46694400 privateWorkingSet=10182656 handles=379 gdi=51 user=49 cpuMs=78
+IDLE_ATTR phase=hidden sample=10 managedEstimate=4017512 gcCommittedAtLastCollection=0 gcHeapAtLastCollection=0 gen0=0 gen1=0 gen2=0
+TRAY_SAMPLE phase=hidden sample=10 pid=24784 visible=False elapsedMs=10098 privateCommit=15249408 workingSet=46702592 privateWorkingSet=10190848 handles=379 gdi=51 user=49 cpuMs=78
+IDLE_ATTR phase=hidden sample=11 managedEstimate=4017512 gcCommittedAtLastCollection=0 gcHeapAtLastCollection=0 gen0=0 gen1=0 gen2=0
+TRAY_SAMPLE phase=hidden sample=11 pid=24784 visible=False elapsedMs=11105 privateCommit=15249408 workingSet=46702592 privateWorkingSet=10190848 handles=379 gdi=51 user=49 cpuMs=78
+IDLE_ATTR phase=hidden sample=12 managedEstimate=4025736 gcCommittedAtLastCollection=0 gcHeapAtLastCollection=0 gen0=0 gen1=0 gen2=0
+TRAY_SAMPLE phase=hidden sample=12 pid=24784 visible=False elapsedMs=12120 privateCommit=15249408 workingSet=46710784 privateWorkingSet=10199040 handles=379 gdi=51 user=49 cpuMs=78
+IDLE_ATTR phase=hidden sample=13 managedEstimate=4033960 gcCommittedAtLastCollection=0 gcHeapAtLastCollection=0 gen0=0 gen1=0 gen2=0
+TRAY_SAMPLE phase=hidden sample=13 pid=24784 visible=False elapsedMs=13128 privateCommit=15249408 workingSet=46718976 privateWorkingSet=10207232 handles=379 gdi=51 user=49 cpuMs=94
+IDLE_ATTR phase=hidden sample=14 managedEstimate=4033960 gcCommittedAtLastCollection=0 gcHeapAtLastCollection=0 gen0=0 gen1=0 gen2=0
+TRAY_SAMPLE phase=hidden sample=14 pid=24784 visible=False elapsedMs=14143 privateCommit=15249408 workingSet=46718976 privateWorkingSet=10207232 handles=379 gdi=51 user=49 cpuMs=109
+IDLE_ATTR phase=hidden sample=15 managedEstimate=4042184 gcCommittedAtLastCollection=0 gcHeapAtLastCollection=0 gen0=0 gen1=0 gen2=0
+TRAY_SAMPLE phase=hidden sample=15 pid=24784 visible=False elapsedMs=15156 privateCommit=15249408 workingSet=46727168 privateWorkingSet=10215424 handles=379 gdi=51 user=49 cpuMs=125
+IDLE_ATTR phase=hidden sample=16 managedEstimate=4042184 gcCommittedAtLastCollection=0 gcHeapAtLastCollection=0 gen0=0 gen1=0 gen2=0
+TRAY_SAMPLE phase=hidden sample=16 pid=24784 visible=False elapsedMs=16161 privateCommit=15249408 workingSet=46727168 privateWorkingSet=10215424 handles=379 gdi=51 user=49 cpuMs=125
+IDLE_ATTR phase=hidden sample=17 managedEstimate=4050152 gcCommittedAtLastCollection=0 gcHeapAtLastCollection=0 gen0=0 gen1=0 gen2=0
+TRAY_SAMPLE phase=hidden sample=17 pid=24784 visible=False elapsedMs=17171 privateCommit=15249408 workingSet=46731264 privateWorkingSet=10219520 handles=379 gdi=51 user=49 cpuMs=125
+IDLE_ATTR phase=hidden sample=18 managedEstimate=4058376 gcCommittedAtLastCollection=0 gcHeapAtLastCollection=0 gen0=0 gen1=0 gen2=0
+TRAY_SAMPLE phase=hidden sample=18 pid=24784 visible=False elapsedMs=18180 privateCommit=15314944 workingSet=46739456 privateWorkingSet=10227712 handles=379 gdi=51 user=49 cpuMs=141
+IDLE_ATTR phase=hidden sample=19 managedEstimate=4058376 gcCommittedAtLastCollection=0 gcHeapAtLastCollection=0 gen0=0 gen1=0 gen2=0
+TRAY_SAMPLE phase=hidden sample=19 pid=24784 visible=False elapsedMs=19190 privateCommit=15314944 workingSet=46735360 privateWorkingSet=10227712 handles=379 gdi=51 user=49 cpuMs=156
+IDLE_ATTR phase=hidden sample=20 managedEstimate=4066600 gcCommittedAtLastCollection=0 gcHeapAtLastCollection=0 gen0=0 gen1=0 gen2=0
+TRAY_SAMPLE phase=hidden sample=20 pid=24784 visible=False elapsedMs=20201 privateCommit=15269888 workingSet=46755840 privateWorkingSet=10215424 handles=376 gdi=51 user=48 cpuMs=156
+IDLE_ATTR phase=hidden sample=21 managedEstimate=4066600 gcCommittedAtLastCollection=0 gcHeapAtLastCollection=0 gen0=0 gen1=0 gen2=0
+TRAY_SAMPLE phase=hidden sample=21 pid=24784 visible=False elapsedMs=21216 privateCommit=15269888 workingSet=46755840 privateWorkingSet=10215424 handles=376 gdi=51 user=48 cpuMs=156
+IDLE_ATTR phase=hidden sample=22 managedEstimate=4074824 gcCommittedAtLastCollection=0 gcHeapAtLastCollection=0 gen0=0 gen1=0 gen2=0
+TRAY_SAMPLE phase=hidden sample=22 pid=24784 visible=False elapsedMs=22231 privateCommit=15269888 workingSet=46764032 privateWorkingSet=10223616 handles=376 gdi=51 user=48 cpuMs=156
+IDLE_ATTR phase=hidden sample=23 managedEstimate=4074824 gcCommittedAtLastCollection=0 gcHeapAtLastCollection=0 gen0=0 gen1=0 gen2=0
+TRAY_SAMPLE phase=hidden sample=23 pid=24784 visible=False elapsedMs=23248 privateCommit=15269888 workingSet=46772224 privateWorkingSet=10223616 handles=376 gdi=51 user=48 cpuMs=156
+IDLE_ATTR phase=hidden sample=24 managedEstimate=4083048 gcCommittedAtLastCollection=0 gcHeapAtLastCollection=0 gen0=0 gen1=0 gen2=0
+TRAY_SAMPLE phase=hidden sample=24 pid=24784 visible=False elapsedMs=24260 privateCommit=15269888 workingSet=46772224 privateWorkingSet=10231808 handles=376 gdi=51 user=48 cpuMs=172
+TRAY_WAKE cycle=0 uiUpdateMs=25.14 bridgeReadyMs=26.28
+TRAY_WAKE cycle=1 uiUpdateMs=24.90 bridgeReadyMs=25.36
+TRAY_WAKE cycle=2 uiUpdateMs=23.93 bridgeReadyMs=24.46
+TRAY_WAKE cycle=3 uiUpdateMs=25.99 bridgeReadyMs=26.46
+TRAY_WAKE cycle=4 uiUpdateMs=24.44 bridgeReadyMs=24.92
+TRAY_SOAK verified=true
