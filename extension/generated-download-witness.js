@@ -52,13 +52,13 @@
     const hasDownload = anchor.hasAttribute('download');
     const name = anchor.getAttribute('download') || '';
 
-    if (!event.isTrusted && name && /^https?:\/\//i.test(anchor.href)
+    if (!event.isTrusted && (hasDownload || navigator.userActivation?.isActive && anchor.origin === location.origin) && /^https?:\/\//i.test(anchor.href)
         && !anchor.hasAttribute('ping') && !anchor.hasAttribute('attributionsrc')
         && (!anchor.target || anchor.target.toLowerCase() === '_self')
         && !anchor.rel?.toLowerCase().split(/\s+/).includes('noreferrer')) {
       try {
         const proposal = new CustomEvent('vesper-early-download-request', {
-          detail: JSON.stringify({ url: anchor.href, downloadName: name, referrerPolicy: anchor.referrerPolicy || '' }), cancelable: true
+          detail: JSON.stringify({ url: anchor.href, downloadName: hasDownload ? name : null, referrerPolicy: anchor.referrerPolicy || '' }), cancelable: true
         });
         if (!apply(dispatch, document, [proposal])) { intentAt = 0; event.preventDefault(); }
       } catch {}
@@ -137,8 +137,11 @@
   }
 
   apply(listen, window, ['click', event => {
-    if (event.isTrusted && navigator.userActivation?.isActive
-        && event.composedPath().some(node => node instanceof Element && node.matches('button,a,input[type=button],input[type=submit],[role=button]')))
+    if (!event.isTrusted) return;
+    intentAt = 0;
+    if (event.button === 0 && !event.ctrlKey && !event.altKey && !event.shiftKey && !event.metaKey
+        && navigator.userActivation?.isActive
+        && event.composedPath().some(node => node instanceof Element && node.matches('button,a,input[type=button],input[type=submit],[role=button],[role=link]')))
       intentAt = clock();
   }, true]);
 

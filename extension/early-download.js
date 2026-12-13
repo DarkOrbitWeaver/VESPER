@@ -69,15 +69,30 @@
       return from.href;
     } catch { return undefined; }
   }
+  function controlLabel(control) {
+    const refs = (control.getAttribute('aria-labelledby') || '').trim().split(/\s+/).filter(Boolean).slice(0, 8);
+    const referenced = refs.map(id => control.ownerDocument?.getElementById(id)?.textContent || '').join(' ').trim();
+    return (referenced || control.getAttribute('aria-label') || control.textContent
+      || control.value || control.getAttribute('title') || '').trim().replace(/\s+/g, ' ');
+  }
+  function explicitDownloadLabel(label) {
+    return label.length <= 120 && (downloadLabel.test(label)
+      || /^download\s+(?:[\w .()+-]+)\.(?:zip|7z|rar|tar\.gz|exe|msi|apk|pdf|csv|iso|dmg|deb|rpm|bin)$/i.test(label)
+      || /^(?:get|save|export)\s+(?:file|archive|attachment|document|report|installer|pdf|csv|zip)$/i.test(label));
+  }
+  function controlGesture(event) {
+    if (!event.isTrusted || event.button !== 0 || event.ctrlKey || event.altKey || event.shiftKey || event.metaKey) return null;
+    const control = event.composedPath().find(node => node?.matches?.('button,a,input[type=button],input[type=submit],[role=button],[role=link]'));
+    if (!control || control.disabled || control.getAttribute('aria-disabled') === 'true') return null;
+    return { explicit: explicitDownloadLabel(controlLabel(control)) };
+  }
   function clickCandidate(event, page) {
     if (!event.isTrusted || event.defaultPrevented || !event.cancelable || event.button !== 0
         || event.ctrlKey || event.altKey || event.shiftKey || event.metaKey) return null;
     const anchor = event.composedPath().find(node => node?.tagName === 'A');
     if (!anchor || anchor.hasAttribute('ping') || anchor.hasAttribute('onclick')
         || anchor.hasAttribute('attributionsrc')) return null;
-    const label = (anchor.getAttribute('aria-label') || anchor.textContent || '').trim().replace(/\s+/g, ' ');
-    const explicitIntent = label.length <= 120 && (downloadLabel.test(label)
-      || /^download\s+(?:[\w .()+-]+)\.(?:zip|7z|rar|tar\.gz|exe|msi|apk|pdf|csv|iso|dmg|deb|rpm|bin)$/i.test(label));
+    const explicitIntent = explicitDownloadLabel(controlLabel(anchor));
     const url = candidate(anchor.href, page, anchor.getAttribute('download'), explicitIntent);
     return url && { anchor, url, explicitIntent };
   }
@@ -92,5 +107,5 @@
           || url.origin === 'https://codeload.github.com' && /^\/[\w.-]+\/[\w.-]+\/(?:zip|tar\.gz)\/.+$/.test(url.pathname));
     } catch { return false; }
   }
-  globalThis.VesperEarlyDownload = Object.freeze({candidate, clickCandidate, strongDefaultClick, explicitName, signedDownload, concreteFile, referrer, probeEligible});
+  globalThis.VesperEarlyDownload = Object.freeze({candidate, clickCandidate, strongDefaultClick, explicitName, signedDownload, concreteFile, referrer, probeEligible, controlGesture});
 })();

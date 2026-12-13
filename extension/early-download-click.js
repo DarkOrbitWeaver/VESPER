@@ -3,20 +3,31 @@
 (() => {
   'use strict';
   if (chrome.extension?.inIncognitoContext) return;
-  let paused = true, pendingUrl = null, intentAt = 0;
+  let paused = true, pendingUrl = null, intentAt = 0, intentEvent = null, explicitControl = false;
+  let deferredBlockedUntil = 0;
+  const clearIntent = () => { intentAt = 0; intentEvent = null; explicitControl = false; };
   VesperBrowserPreferences.watchPause(state => {
     paused = state.paused;
-    if (paused) intentAt = 0;
+    if (paused) clearIntent();
   });
   const canIntercept = () => !paused && !!chrome.runtime.id;
   // A document worker can synthesize different bytes for the original click.
   // The extension worker's HEAD/GET is not evidence of that representation.
   const canReplayHttp = () => canIntercept() && !navigator.serviceWorker?.controller;
   window.addEventListener('click', event => {
-    if (canIntercept() && event.isTrusted && navigator.userActivation?.isActive
-        && event.composedPath().some(node => node?.matches?.('button,a,input[type=button],input[type=submit],[role=button]')))
-      intentAt = Date.now();
+    if (!event.isTrusted) return;
+    // Every intervening trusted click consumes the earlier gesture, including
+    // clicks that are not download controls. Never inherit a stale intent.
+    if (intentAt && explicitControl) deferredBlockedUntil = Math.max(deferredBlockedUntil, intentAt + 15_000);
+    clearIntent();
+    if (!canIntercept() || !navigator.userActivation?.isActive) return;
+    const control = VesperEarlyDownload.controlGesture(event);
+    if (!control) return;
+    intentAt = Date.now();
+    intentEvent = new WeakRef(event);
+    explicitControl = control.explicit;
   }, true);
+  window.addEventListener('pagehide', () => { clearIntent(); deferredBlockedUntil = 0; });
 
   function claimTorrent(event) {
     if (canIntercept() && event.isTrusted && !event.defaultPrevented && event.cancelable && event.button === 0
@@ -88,32 +99,44 @@
   document.addEventListener('vesper-early-download-request', event => {
     // Page-authored events are only proposals. Independently verify a recent,
     // one-shot trusted gesture and a supported download link.
-    if (!canReplayHttp() || !event.cancelable || !intentAt || Date.now() - intentAt > 15_000
+    if (!canReplayHttp() || document.querySelector('base[target]') || !event.cancelable || !intentAt || Date.now() - intentAt > 15_000
         || typeof event.detail !== 'string' || event.detail.length > 6000) return;
     let proposal;
     try { proposal = JSON.parse(event.detail); } catch { return; }
-    if (!proposal || typeof proposal.downloadName !== 'string' || !proposal.downloadName) return;
-    const url = VesperEarlyDownload.candidate(proposal.url, location.href, proposal.downloadName);
+    if (!proposal || !(proposal.downloadName === null || typeof proposal.downloadName === 'string')) return;
+    const unnamed = proposal.downloadName === '';
+    const navigation = proposal.downloadName === null;
+    // A detached synthetic anchor without a download attribute is not
+    // independently download intent. Only a positively labelled control
+    // whose original trusted event is still dispatching may propose it.
+    const synchronous = (intentEvent?.deref()?.eventPhase || 0) > 0;
+    if (navigation && !(synchronous && explicitControl)) return;
+    // Without the original dispatch, a positive, uncontested control is the
+    // minimum evidence. Two unresolved gestures cannot identify which file
+    // a delayed synthetic click belongs to, even if both labels say Download.
+    if (!synchronous && (!explicitControl || Date.now() <= deferredBlockedUntil)) return;
+    const url = VesperEarlyDownload.candidate(proposal.url, location.href, proposal.downloadName, navigation);
+    if ((unnamed || navigation) && (!url || new URL(url).origin !== location.origin)) return;
     if (!url || !VesperEarlyDownload.probeEligible(url)) return;
     if (pendingUrl) {
       if (pendingUrl === url) {
         event.preventDefault();
-        intentAt = 0;
+        clearIntent();
       }
       return;
     }
     const original = document.createElement('a');
     original.href = url;
-    original.download = proposal.downloadName;
+    if (!navigation) original.download = proposal.downloadName;
     if (typeof proposal.referrerPolicy === 'string') original.setAttribute('referrerpolicy', proposal.referrerPolicy.slice(0, 64));
     event.preventDefault();
-    start(url, original);
+    start(url, original, navigation, navigation);
   });
 
-  function start(url, original, explicitIntent = false) {
+  function start(url, original, explicitIntent = false, requireAttachment = false) {
     pendingUrl = url;
     const clickAt = intentAt || Date.now();
-    intentAt = 0;
+    clearIntent();
     const update = announce('Checking download…');
     void (async () => {
       try {
@@ -123,6 +146,7 @@
           || referrerPolicy.toLowerCase() === 'no-referrer';
         const reply = await chrome.runtime.sendMessage({type:'early-download', url, clickAt,
           downloadName:original.getAttribute('download'), explicitIntent, referrerPolicy:referrerPolicy.slice(0,64),
+          ...(requireAttachment ? { requireAttachment: true } : {}),
           ...(omitReferrer ? { omitReferrer: true } : {})});
         if (reply?.ok) {
           update(reply.browserOwned ? 'Downloading in Chrome'

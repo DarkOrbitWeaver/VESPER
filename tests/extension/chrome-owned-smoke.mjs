@@ -16,10 +16,14 @@ import { dirname, join, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
-const extension = join(root, 'extension');
+const baselineExtension = process.env.VESPER_CONTROL_BASELINE_EXTENSION;
+const extension = baselineExtension ? resolve(baselineExtension) : join(root, 'extension');
 const chromeExe = process.env.CHROME_PATH;
 const nativeHostTest = process.env.VESPER_NATIVE_HOST_TEST === '1';
 const captureRaceTest = process.env.VESPER_CAPTURE_RACE_TEST === '1';
+const directControlTest = process.env.VESPER_DIRECT_CONTROL_TEST === '1';
+const fenceLifecycleTest = process.env.VESPER_FENCE_LIFECYCLE_TEST === '1';
+const simulatedHostTest = captureRaceTest || directControlTest;
 const playerRaceTest = process.env.VESPER_PLAYER_RACE_TEST === '1';
 // Opt-in matched renderer workload; run independently of capture/native tests.
 const feedPerformanceTest = process.env.VESPER_FEED_PERFORMANCE_TEST === '1';
@@ -31,7 +35,7 @@ const nativeDownloadFolder = process.env.VESPER_TEST_DOWNLOAD_FOLDER
 const nativeDataDirectory = process.env.VESPER_TEST_DATA_DIRECTORY
   ? resolve(process.env.VESPER_TEST_DATA_DIRECTORY) : null;
 const expectedExtensionId = process.env.VESPER_EXPECTED_EXTENSION_ID;
-const profileRoot = nativeHostTest && process.env.VESPER_TEST_PROFILE_ROOT
+const profileRoot = (nativeHostTest || directControlTest || fenceLifecycleTest) && process.env.VESPER_TEST_PROFILE_ROOT
   ? resolve(process.env.VESPER_TEST_PROFILE_ROOT) : root;
 const manifest = JSON.parse(await readFile(join(extension, 'manifest.json'), 'utf8'));
 const digest = createHash('sha256').update(Buffer.from(manifest.key, 'base64')).digest('hex').slice(0, 32);
@@ -51,7 +55,7 @@ function installRaceBridge() {
       callback({ v: 2, id: message.id, ok: true });
       return;
     }
-    smoke.raceCalls.push({ type: message.type, operation: message.operation, id: message.id });
+    smoke.raceCalls.push({ type: message.type, operation: message.operation, id: message.id, url: message.items?.[0]?.originalUrl || message.items?.[0]?.url });
     const reply = fields => callback({ v: 2, id: message.id, ok: true, ...fields });
     if (message.type === 'capture-preflight')
       return reply({ data: { ready: true, siteRules: { neverCaptureHosts: [] } } });
@@ -97,8 +101,13 @@ class Connection {
     this.nextId = 0;
     this.pending = new Map();
     this.targetFailures = [];
+    this.lifecycleEvents = [];
     socket.addEventListener('message', event => {
       const message = JSON.parse(event.data);
+      if(fenceLifecycleTest && ['Runtime.executionContextCreated','ServiceWorker.workerVersionUpdated'].includes(message.method)){
+        this.lifecycleEvents.push(message);
+        if(this.lifecycleEvents.length>128)this.lifecycleEvents.shift();
+      }
       if (message.method === 'Target.targetCrashed' || message.method === 'Inspector.targetCrashed')
         this.targetFailures.push(message);
       const waiting = this.pending.get(message.id);
@@ -154,7 +163,8 @@ async function waitFor(fn, timeoutMs, reason) {
 }
 
 async function main() {
-  assert.ok(!(nativeHostTest && (captureRaceTest || playerRaceTest)), 'Run the simulated race and registered helper separately.');
+  assert.ok(!baselineExtension || directControlTest, 'Baseline override is only for isolated control qualification.');
+  assert.ok(!(nativeHostTest && (simulatedHostTest || playerRaceTest)), 'Run the simulated race and registered helper separately.');
   if (nativeHostTest) {
     assert.equal(process.platform, 'win32', 'Native host acceptance requires Windows.');
     assert.ok(nativeDownloadFolder, 'VESPER_TEST_DOWNLOAD_FOLDER must point to the disposable output folder.');
@@ -237,6 +247,19 @@ async function main() {
     if (request.url === '/page') {
       response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       response.end('<!doctype html><title>VESPER smoke fixture</title><body></body>');
+      return;
+    }
+    if (directControlTest && request.url === '/control/redirect') {
+      response.writeHead(302,{Location:'/control/redirect-final','Cache-Control':'no-store'}).end();
+      return;
+    }
+    if (directControlTest && /^\/control\/[a-z-]+(?:\.exe)?$/.test(request.url)) {
+      const inline = request.url.endsWith('/inline.exe') || request.url.endsWith('/background');
+      const body = inline ? Buffer.from('<!doctype html><title>Inline destination</title>') : bytes;
+      response.writeHead(200, { 'Content-Type': inline ? 'text/html' : 'application/octet-stream',
+        ...(!inline ? {'Content-Disposition':'attachment; filename="control-fixture.bin"'} : {}),
+        'Content-Length': body.length, 'ETag':'"control-fixture-v1"', 'Cache-Control':'no-store' });
+      response.end(request.method==='HEAD'?undefined:body);
       return;
     }
     if (captureRaceTest && request.url === '/single-post') {
@@ -818,7 +841,7 @@ async function main() {
 
     await waitFor(() => evaluate('Wait for extension APIs', 'typeof chrome !== "undefined" && !!chrome.storage?.sync && typeof playerOptions === "function"'),
       8000, 'The extension worker did not initialize its Chrome APIs.');
-    const messagingHook = captureRaceTest ? '(' + installRaceBridge.toString() + ')();' : nativeHostTest
+    const messagingHook = simulatedHostTest ? '(' + installRaceBridge.toString() + ')();' : nativeHostTest
       ? "const sendNative = chrome.runtime.sendNativeMessage.bind(chrome.runtime);"
         + "const wrapped = (host, message, callback) => { __ownershipSmoke.nativeCalls++;"
         + "const entry = { host, type: message?.type, operation: message?.operation, id: message?.id,"
@@ -836,7 +859,7 @@ async function main() {
         + "if (chrome.runtime.sendNativeMessage !== guard || chrome.runtime.connectNative !== undefined) throw new Error('Could not guard the installed native host');";
     await evaluate("Pause automatic capture", "(async () => { await browserPreferencesReady; await chrome.storage.local.set({ vesperPaused: true });"
       + "globalThis.__ownershipSmoke = { created: [], changed: [], nativeCalls: 0, nativeMessages: [] };"
-      + (captureRaceTest ? '' : 'chrome.runtime.connectNative = undefined;')
+      + (simulatedHostTest ? '' : 'chrome.runtime.connectNative = undefined;')
       + messagingHook
       + "chrome.downloads.onCreated.addListener(d => __ownershipSmoke.created.push("
       + "{ id:d.id, state:d.state, bytesReceived:d.bytesReceived, totalBytes:d.totalBytes, name:d.filename?.split(/[\\\\/]/).pop() }));"
@@ -860,6 +883,131 @@ async function main() {
     const tab = (await browser.send('Target.attachToTarget',
       { targetId: page, flatten: true })).sessionId;
     await browser.send('Page.enable', {}, tab);
+    if (fenceLifecycleTest) {
+      assert.ok(!nativeHostTest&&!captureRaceTest&&!directControlTest&&!playerRaceTest&&!feedPerformanceTest);
+      const pageUrl='http://127.0.0.1:'+port+'/page';
+      await browser.send('Runtime.enable',{},tab);
+      const navigate=async()=>{
+        browser.lifecycleEvents=[];
+        await browser.send('Page.navigate',{url:pageUrl},tab);
+        return waitFor(async()=>{
+          const candidates=browser.lifecycleEvents.filter(m=>m.sessionId===tab&&m.method==='Runtime.executionContextCreated'&&!m.params.context.auxData?.isDefault);
+          for(const m of candidates){
+            try{
+              const id=m.params.context.id;
+              const r=await browser.send('Runtime.evaluate',{expression:'typeof chrome==="object"&&chrome.runtime?.id',contextId:id,returnByValue:true},tab);
+              if(r.result.value===extensionId)return id;
+            }catch{}
+          }
+          return null;
+        },8000,'No actual extension isolated world');
+      };
+      let contextId=await navigate();
+      const message=async payload=>{
+        const r=await browser.send('Runtime.evaluate',{expression:'chrome.runtime.sendMessage('+JSON.stringify(payload)+')',contextId,awaitPromise:true,returnByValue:true},tab);
+        assert.ok(!r.exceptionDetails,JSON.stringify(r.exceptionDetails));return r.result.value;
+      };
+      const revoke=generation=>message({type:'media-generation-revoke',playerKey:'player-41',generation});
+      const stale=()=>message({type:'media-options',playerKey:'player-41',generation:9,pageUrl});
+      assert.ok((await Promise.all([revoke(8),revoke(10),revoke(7),revoke(9)])).every(x=>x.ok));
+      assert.equal((await stale()).code,'expired-selection');
+      const before=await evaluate('Read persisted fence','chrome.storage.session.get("vesperGenerationFences").then(x=>x.vesperGenerationFences)');
+      assert.equal(before.find(([key])=>JSON.parse(key)[3]==='player-41')[1].through,10);
+      const oldWorker=worker.targetId;
+      // Use a dedicated extension page DevTools session to stop the MV3
+      // service worker, then wake it through a real content-script message.
+      const extensionPage=(await browser.send('Target.createTarget',{url:'chrome-extension://'+extensionId+'/popup.html'})).targetId;
+      const extensionSession=(await browser.send('Target.attachToTarget',{targetId:extensionPage,flatten:true})).sessionId;
+      await browser.send('ServiceWorker.enable',{},extensionSession);
+      const version=await waitFor(()=>{
+        const rows=browser.lifecycleEvents.filter(m=>m.sessionId===extensionSession&&m.method==='ServiceWorker.workerVersionUpdated').flatMap(m=>m.params.versions||[]);
+        return rows.find(v=>v.scriptURL?.startsWith('chrome-extension://'+extensionId+'/')&&v.runningStatus==='running');
+      },4000,'No running extension service-worker version').catch(()=>null);
+      if(version)await browser.send('ServiceWorker.stopWorker',{versionId:version.versionId},extensionSession);
+      else await browser.send('Target.closeTarget',{targetId:oldWorker});
+      await waitFor(async()=>!(await browser.send('Target.getTargets')).targetInfos.some(t=>t.targetId===oldWorker),8000,'Original service worker did not stop');
+      assert.equal((await stale()).code,'expired-selection');
+      const restarted=await waitFor(async()=> (await browser.send('Target.getTargets')).targetInfos.find(t=>t.type==='service_worker'&&t.url.startsWith('chrome-extension://'+extensionId+'/')),8000,'Extension worker did not restart');
+      const restartedSession=(await browser.send('Target.attachToTarget',{targetId:restarted.targetId,flatten:true})).sessionId;
+      const sentinel=await browser.send('Runtime.evaluate',{expression:'typeof globalThis.__ownershipSmoke',returnByValue:true},restartedSession);
+      assert.equal(sentinel.result.value,'undefined','Old worker global survived restart');
+      const rows=async()=> (await browser.send('Runtime.evaluate',{expression:'chrome.storage.session.get("vesperGenerationFences").then(x=>x.vesperGenerationFences)',awaitPromise:true,returnByValue:true},restartedSession)).result.value;
+      assert.equal((await rows()).find(([key])=>JSON.parse(key)[3]==='player-41')[1].through,10);
+      assert.ok((await revoke(3)).ok);
+      assert.equal((await rows()).find(([key])=>JSON.parse(key)[3]==='player-41')[1].through,10);
+      assert.ok((await message({type:'media-generation-revoke',playerKey:'player-42',generation:1})).ok);
+      contextId=await navigate();
+      assert.ok((await revoke(1)).ok);
+      const after=await rows(),first=after.filter(([key])=>JSON.parse(key)[3]==='player-41');
+      assert.deepEqual(first.map(([,v])=>v.through).sort((a,b)=>a-b),[1,10]);
+      assert.equal(new Set(first.map(([key])=>JSON.parse(key)[2])).size,2);
+      process.stdout.write(JSON.stringify({ok:true,realWorkerRestart:true,staleRejectedBeforeAndAfter:true,reorderedFloor:10,documentIsolation:true,playerIsolation:after.some(([key,v])=>JSON.parse(key)[3]==='player-42'&&v.through===1),storageRows:after.length})+'\n');
+      return;
+    }
+    if (directControlTest) {
+      assert.ok(!nativeHostTest && !captureRaceTest && !playerRaceTest && !feedPerformanceTest);
+      await evaluate('Enable isolated control interception', 'chrome.storage.local.set({vesperPaused:false})');
+      const cases = [
+        {id:'named',name:'explicit.bin',label:'Download file',direct:true,baseline:true},
+        {id:'empty',name:'',label:'Download file',direct:true},
+        {id:'implicit.exe',name:null,label:'Download installer',direct:true},
+        {id:'extensionless',name:null,label:'Get file',aria:true,direct:true},
+        {id:'delayed',name:'',label:'Export report',delay:300,direct:true},
+        {id:'delayed-named',name:'report.bin',label:'Export report',delay:300,direct:true,baseline:true},
+        {id:'redirect',name:null,label:'Download file',direct:true},
+        {id:'inline.exe',name:null,label:'Download file',direct:false,probed:true},
+        {id:'background',name:null,label:'Open details',direct:false},
+        {id:'competing',name:'',label:'Download file',delay:700,competing:true,direct:false},
+        {id:'competing-named',name:'stale.bin',label:'Download file',delay:700,competing:true,direct:false,baseline:true},
+        {id:'competing-explicit',name:'',label:'Download file',delay:700,competing:true,secondLabel:'Download file',direct:false}
+      ];
+      const results=[];
+      const click=async xy=>{for(const type of ['mousePressed','mouseReleased'])await browser.send('Input.dispatchMouseEvent',{type,...xy,button:'left',clickCount:1},tab);};
+      for(const item of cases){
+        await browser.send('Page.navigate',{url:'http://127.0.0.1:'+port+'/page'},tab);
+        await waitFor(async()=> (await browser.send('Runtime.evaluate',{expression:"location.pathname==='/page'&&document.readyState==='complete'",returnByValue:true},tab)).result.value,5000,'Control page did not load');
+        await delay(350);
+        const before=await evaluate('Record ownership boundary','({created:__ownershipSmoke.created.length,accepts:__ownershipSmoke.raceCalls.filter(x=>x.operation==="accept").length})');
+        const requestStart=serverRequests.length;
+        const {result}=await browser.send('Runtime.evaluate',{returnByValue:true,expression:
+          '('+function(item){
+            const label=document.createElement('span');label.id='label';label.textContent=item.label;
+            const button=document.createElement(item.aria?'div':'button');
+            button.style='position:fixed;top:20px;left:20px;width:180px;height:50px;z-index:9999';
+            if(item.aria){button.setAttribute('role','button');button.setAttribute('aria-labelledby','label');}
+            button.append(label);
+            button.onclick=()=>{
+              const trigger=()=>{const a=document.createElement('a');a.href='/control/'+item.id;if(item.name!==null)a.download=item.name;a.click();};
+              if(item.delay)setTimeout(trigger,item.delay);else trigger();
+            };
+            const other=document.createElement('button');other.textContent=item.secondLabel||'Open settings';
+            other.style='position:fixed;top:100px;left:20px;width:180px;height:50px;z-index:9999';
+            document.body.append(button,other);
+            const center=x=>{const r=x.getBoundingClientRect();return {x:r.left+r.width/2,y:r.top+r.height/2};};
+            return {main:center(button),other:center(other)};
+          }.toString()+')('+JSON.stringify(item)+')'},tab);
+        await click(result.value.main);
+        if(item.competing){await delay(100);await click(result.value.other);}
+        const route='/control/'+item.id,expected=baselineExtension?!!item.baseline:item.direct;
+        if(expected){
+          await waitFor(async()=> (await evaluate('Wait for simulated acceptance','__ownershipSmoke.raceCalls.filter(x=>x.operation==="accept").length'))>before.accepts,10000,'No direct acceptance: '+item.id);
+          await delay(250);
+        }else{
+          await waitFor(()=>serverRequests.slice(requestStart).some(x=>x.path===route&&x.method==='GET'),10000,'Original browser action absent: '+item.id);
+          await delay(850);
+        }
+        const observed=await evaluate('Read control ownership','({created:__ownershipSmoke.created.length,accepts:__ownershipSmoke.raceCalls.filter(x=>x.operation==="accept").length,calls:__ownershipSmoke.raceCalls})');
+        const requests=serverRequests.slice(requestStart).filter(x=>x.path===route);
+        const direct=observed.created===before.created&&observed.accepts>before.accepts&&requests.some(x=>x.method==='HEAD')&&!requests.some(x=>x.pageRequest);
+        assert.equal(direct,expected,'Incorrect direct ownership: '+item.id+' '+JSON.stringify({before,observed,requests}));
+        if(!expected&&(!item.probed||baselineExtension))assert.equal(requests[0]?.method,'GET','Unselected navigation was probed: '+item.id);
+        if(expected)assert.equal(observed.accepts-before.accepts,1,'Duplicate acceptance: '+item.id);
+        if(item.id==='redirect'&&expected)assert.ok(serverRequests.slice(requestStart).some(x=>x.path==='/control/redirect-final'&&x.method==='HEAD'),'Final redirect was not verified');
+        results.push({id:item.id,direct,chromeStarts:observed.created-before.created,accepts:observed.accepts-before.accepts,requests});
+      }
+      process.stdout.write(JSON.stringify({ok:true,simulatedNative:true,baseline:!!baselineExtension,results})+'\n');
+      return;
+    }
     if (process.env.VESPER_CFT_GENERATED_ONLY === '1') {
       assert.ok(!nativeHostTest && !captureRaceTest && !playerRaceTest, 'Generated-file fallback uses permission-isolated Chrome.');
       await evaluate('Resume automatic capture', "chrome.storage.local.set({vesperPaused:false})");

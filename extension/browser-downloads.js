@@ -900,7 +900,7 @@ async function earlyDirectDownload(message, sender) {
       const vendorBinary = VesperEarlyDownload.concreteFile(url) && acceptsRanges && !!strongEtag
         && /^application\/(?:vnd\.|x-)[a-z0-9.+-]+$/i.test(mime || '')
         && !/(?:json|xml|html|javascript|ecmascript|php|script|x-www-form-urlencoded)(?:$|[.+-])/i.test(mime);
-      if (semanticOnly && !attachment || html && !namedHtml || !attachment && explicitName === null && !binary && !vendorBinary) return fallback('file-intent-unverified');
+      if ((semanticOnly || message.requireAttachment === true) && !attachment || html && !namedHtml || !attachment && explicitName === null && !binary && !vendorBinary) return fallback('file-intent-unverified');
       const validLength = Number.isSafeInteger(length) && length > 0;
       const verifiedStreamOrEmpty = attachment && !!strongEtag && (length === undefined || length === 0);
       if (!useGitHubArchive && !validLength && !verifiedStreamOrEmpty)

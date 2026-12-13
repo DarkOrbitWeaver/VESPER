@@ -854,12 +854,24 @@ const generationFencesReady = chrome.storage.session.get(generationFencesKey).th
     const [key,v]=row;
     if(typeof key==='string'&&key.length<=256&&Number.isSafeInteger(v?.through)&&v.through>=0
       &&Number.isFinite(v.expires)&&v.expires>Date.now()&&v.expires<=Date.now()+generationFenceLifetime)
-      generationFences.set(key,{through:v.through,expires:v.expires,private:false});
+      generationFences.set(key,{through:v.through,expires:v.expires,private:false,persisted:true});
   }
 }).catch(()=>{});
 function generationRevoked(message,sender){
   const key=generationFenceKey(message,sender),entry=key&&generationFences.get(key);
   return !!entry&&entry.expires>Date.now()&&message.generation<=entry.through;
+}
+function persistGenerationFence(entry){
+  if(entry.private||entry.persisted)return Promise.resolve(true);
+  if(entry.pending)return entry.pending;
+  const snapshot=[...generationFences].filter(([,v])=>!v.private).map(([k,{through,expires}])=>[k,{through,expires}]);
+  const write=generationFenceWrites.then(()=>chrome.storage.session.set({[generationFencesKey]:snapshot}));
+  generationFenceWrites=write.catch(()=>{});
+  // A repeated beacon must not acknowledge an in-memory floor before
+  // its durable write succeeds. A failed write remains retryable.
+  entry.pending=write.then(()=>{entry.persisted=true;return true;},()=>false)
+    .finally(()=>{entry.pending=null;});
+  return entry.pending;
 }
 async function recordGenerationFence(message,sender,revoke=false){
   await generationFencesReady;
@@ -867,17 +879,12 @@ async function recordGenerationFence(message,sender,revoke=false){
   if(!key)return !revoke;
   const through=message.generation-(revoke?0:1),now=Date.now();
   const old=generationFences.get(key);
-  if(old&&old.expires>now&&old.through>=through)return true;
+  if(old&&old.expires>now&&old.through>=through)return persistGenerationFence(old);
   for(const [k,v] of generationFences)if(v.expires<=now)generationFences.delete(k);
   if(!generationFences.has(key)&&generationFences.size>=512)return false;
-  generationFences.set(key,{through,expires:now+generationFenceLifetime,private:sender.tab.incognito===true});
-  if(!sender.tab.incognito){
-    const snapshot=[...generationFences].filter(([,v])=>!v.private).map(([k,{through,expires}])=>[k,{through,expires}]);
-    const write=generationFenceWrites.then(()=>chrome.storage.session.set({[generationFencesKey]:snapshot}));
-    generationFenceWrites=write.catch(()=>{});
-    try{await write;}catch{return false;}
-  }
-  return true;
+  const entry={through,expires:now+generationFenceLifetime,private:sender.tab.incognito===true,persisted:false};
+  generationFences.set(key,entry);
+  return persistGenerationFence(entry);
 }
 
 async function scopedFormatSession(token, message, sender) {

@@ -207,19 +207,6 @@ public class RankingModelTests
         finally { Directory.Delete(root, true); }
     }
 
-    [Fact]
-    public void SustainedStructuralMissesReduceEstablishedRouteConfidence()
-    {
-        var learner = new OnlineLearner();
-        var now = DateTimeOffset.UtcNow;
-        string[] routes = ["incumbent", "alternative"];
-        for (int i = 0; i < 30; i++) learner.RecordRouteOutcome("site.example", routes[0], true, now: now);
-        learner.RecordRouteOutcome("site.example", routes[0], false, now: now);
-        Assert.Equal(routes[0], learner.SelectBestRoute("site.example", routes, now));
-        for (int i = 0; i < 3; i++) learner.RecordRouteOutcome("site.example", routes[0], false, now: now);
-        Assert.Equal(routes[1], learner.SelectBestRoute("site.example", routes, now));
-    }
-
     private static string Mutate(Action<JsonObject> change)
     {
         var node = JsonNode.Parse(File.ReadAllText(ModelPath("active/source-association.json")))!.AsObject();

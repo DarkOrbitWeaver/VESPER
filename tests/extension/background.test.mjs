@@ -5493,6 +5493,34 @@ test('explicit same-origin named exports admit extensionless URLs and safe query
     }finally{app.stopWorker()}
   }
 });
+
+test('synthetic navigation requires attachment even for an otherwise replayable executable',async()=>{
+  const url='https://example.com/files/installer.exe';
+  for(const attachment of ['inline','attachment; filename="installer.exe"']){
+    const app=load({'browser-capture':started,'browser-transfer':transfer('active')},
+      {earlyFetch:async()=>earlyHeaders(url,{'Content-Type':'application/octet-stream','Content-Disposition':attachment})});
+    try{
+      const reply=await app.message({type:'early-download',url,explicitIntent:true,requireAttachment:true},earlySender);
+      assert.equal(reply.ok,attachment.startsWith('attachment'));
+      assert.equal(app.sent.filter(x=>x.type==='browser-capture').length,attachment.startsWith('attachment')?1:0);
+    }finally{app.stopWorker();}
+  }
+});
+
+test('trusted nested accessible control gesture has bounded explicit intent',()=>{
+  const app=load({});
+  try{
+    const gesture=app.evaluate('VesperEarlyDownload.controlGesture');
+    const control={matches:()=>true,getAttribute:n=>n==='aria-labelledby'?'download-label':null,
+      ownerDocument:{getElementById:()=>({textContent:'Export report'})},textContent:'',disabled:false};
+    const event={isTrusted:true,button:0,composedPath:()=>[{},control]};
+    assert.equal(gesture(event)?.explicit,true);
+    assert.equal(gesture({...event,ctrlKey:true}),null);
+    assert.equal(gesture({...event,isTrusted:false}),null);
+    assert.equal(gesture({...event,composedPath:()=>[{}]}),null);
+    assert.equal(gesture({...event,composedPath:()=>[{...control,disabled:true}]}),null);
+  }finally{app.stopWorker();}
+});
 test('explicit names cannot turn opaque tokens, HTML or unrelated origins into verified downloads',async()=>{
   for(const [url,name,mime] of [
     ['https://example.com/export?token=single-use','archive.zip','application/zip'],
@@ -7008,4 +7036,63 @@ test('newer player generation is not blocked by an older revocation and establis
     const stale=await app.message({...scope,type:'media-options',generation:scope.generation-1},sender);
     assert.equal(stale.code,'expired-selection');
   }finally{app.stopWorker();}
+});
+
+test('duplicate generation beacons wait for durable storage and failed writes are retried',async()=>{
+  const sessionData={}, app=load({}, {sessionData});
+  const sender={url:'https://video.example/watch',tab:{id:9},frameId:0,documentId:'doc'};
+  const revoke={type:'media-generation-revoke',playerKey:'player-1',generation:7};
+  try{
+    app.evaluate(`globalThis.originalFenceSet=chrome.storage.session.set;
+      globalThis.fenceGate=null;
+      chrome.storage.session.set=async v=>{
+        if(v.vesperGenerationFences)await new Promise((resolve,reject)=>{globalThis.fenceGate={resolve,reject}});
+        return originalFenceSet(v);
+      };`);
+    const first=app.message(revoke,sender);
+    await waitFor(()=>app.evaluate('!!fenceGate'));
+    let duplicateResolved=false;
+    const duplicate=app.message(revoke,sender).then(r=>{duplicateResolved=true;return r});
+    await new Promise(resolve=>setTimeout(resolve,20));
+    assert.equal(duplicateResolved,false);
+    app.evaluate('fenceGate.reject(new Error("simulated persistence failure"))');
+    assert.equal((await first).ok,false);
+    assert.equal((await duplicate).ok,false);
+    app.evaluate('chrome.storage.session.set=originalFenceSet');
+    assert.equal((await app.message(revoke,sender)).ok,true);
+    assert.equal(sessionData.vesperGenerationFences[0][1].through,7);
+    const restarted=load({}, {sessionData});
+    try{
+      assert.equal((await restarted.message({...revoke,type:'media-options'},sender)).code,'expired-selection');
+    }finally{restarted.stopWorker();}
+  }finally{app.stopWorker();}
+});
+
+test('revoked browser fallback cannot start a new download but can reconcile an already-started one',async()=>{
+  for(const startedFirst of [false,true]){
+    const sessionData={},downloadHistory=[];
+    const app=load({'media-options':{ok:false,code:'no-media'}},{sessionData,downloadHistory,localData:{vesperPaused:true}});
+    const current='https://www.youtube.com/shorts/bbbbbbbbbbb',playerUrl='https://video.example/current.mp4';
+    const sender={url:current,tab:{id:9},frameId:0,documentId:'current'};
+    const scope={pageUrl:current,playerPageUrl:current,playerUrl,playerKey:'player-1',generation:2,mediaChangedAt:Date.now()-1};
+    let restarted;
+    try{
+      await app.onMedia({url:playerUrl,documentId:'current',frameId:0,tabId:9,method:'GET',statusCode:200,type:'media',timeStamp:Date.now(),responseHeaders:[{name:'Content-Type',value:'video/mp4'}]});
+      const formats=await app.message({...scope,type:'media-options'},sender);
+      assert.ok(formats.ok&&formats.data.browserChoice,JSON.stringify(formats));
+      const select={...scope,type:'browser-media-select',browserChoice:formats.data.browserChoice};
+      if(startedFirst){
+        const both=await Promise.all([app.message(select,sender),app.message(select,sender)]);
+        assert.ok(both.every(r=>r.ok));
+      }
+      assert.equal((await app.message({...scope,type:'media-generation-revoke'},sender)).ok,true);
+      app.stopWorker();
+      restarted=load({}, {sessionData,downloadHistory,localData:{vesperPaused:true}});
+      const selected=await restarted.message(select,sender);
+      assert.equal(selected.ok,startedFirst);
+      if(!startedFirst)assert.equal(selected.code,'expired-selection');
+      assert.equal(app.actions.filter(a=>a==='chrome-start').length,startedFirst?1:0);
+      assert.equal(restarted.actions.filter(a=>a==='chrome-start').length,0);
+    }finally{app.stopWorker();restarted?.stopWorker();}
+  }
 });

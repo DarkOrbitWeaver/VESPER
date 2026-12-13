@@ -4,12 +4,13 @@
 // Usage: node qualify-adaptive-witness.mjs <chrome> <repo> <sandbox> <new-report>
 import {readFile,writeFile,mkdtemp,rm} from 'node:fs/promises';
 import {join} from 'node:path';
-import {spawn} from 'node:child_process';
+import {spawn,spawnSync} from 'node:child_process';
 import {once} from 'node:events';
 import {createHash} from 'node:crypto';
 import vm from 'node:vm';
-const [chrome,repo,sandbox,out,mode]=process.argv.slice(2);
-const pickerReset=mode==='--picker-reset',rangeMode=mode==='--range-witness';
+const [chrome,repo,sandbox,out,mode,ffmpeg]=process.argv.slice(2);
+const abrMode=mode==='--abr-continuity';
+const pickerReset=mode==='--picker-reset'||abrMode,rangeMode=mode==='--range-witness';
 if(!chrome||!repo||!sandbox||!out)throw Error('Missing explicit paths');
 const sha=x=>createHash('sha256').update(x).digest('hex');
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
@@ -54,6 +55,27 @@ const routes=new Map([
  [paths.a2,['video/mp4',blobs['av-2.m4s']]],[paths.a3,['video/mp4',blobs['av-3.m4s']]],
  [paths.b2,['video/mp4',blobs['av-2.m4s']]],[paths.b3,['video/mp4',blobs['av-3.m4s']]]
 ]);
+// Encode the same deterministic source independently at two resolutions, plus
+// unrelated content with the same timeline/encoder configuration. Never infer
+// semantic identity from these shared parameters.
+const abr={};
+if(abrMode){
+  if(!ffmpeg)throw Error('ABR mode requires explicit FFmpeg executable');
+  for(const [id,source,scale] of [['low','testsrc2=size=320x180:rate=24','160:90'],['high','testsrc2=size=320x180:rate=24','320:180'],['rival','smptebars=size=320x180:rate=24','320:180']]){
+    const p=spawnSync(ffmpeg,['-hide_banner','-loglevel','error','-f','lavfi','-i',source,'-t','4','-vf','scale='+scale,'-an','-c:v','libx264','-profile:v','baseline','-level:v','3.0','-pix_fmt','yuv420p','-g','24','-keyint_min','24','-sc_threshold','0','-bf','0','-threads','1','-movflags','empty_moov+default_base_moof+frag_keyframe','-f','mp4','pipe:1'],{maxBuffer:8*1024*1024,timeout:20000,windowsHide:true});
+    if(p.status!==0)throw Error('FFmpeg '+id+': '+String(p.stderr||p.error));
+    const bytes=p.stdout,starts=[];
+    for(let i=0;i+8<=bytes.length;){const n=bytes.readUInt32BE(i),type=bytes.toString('ascii',i+4,i+8);if(n<8||i+n>bytes.length)throw Error('Invalid generated box');if(type==='moof')starts.push(i);if(type==='mfra'){starts.push(i);break;}i+=n;}
+    if(starts.length!==5)throw Error('Expected four fragments and trailer: '+id);
+    const init=bytes.subarray(0,starts[0]),at=init.indexOf(Buffer.from('avcC'));
+    if(at<0)throw Error('Missing generated AVC config');
+    const prefix='/abr/'+id;
+    const pieces=[init,...starts.slice(0,-1).map((start,i)=>bytes.subarray(start,starts[i+1]))];
+    const urls=pieces.map((part,i)=>{const url=prefix+'/'+i+'.mp4';routes.set(url,['video/mp4',part]);return url;});
+    abr[id]={mime:'video/mp4; codecs="avc1.'+init.subarray(at+5,at+8).toString('hex')+'"',urls,hashes:pieces.map(sha),size:scale};
+  }
+  if(abr.low.hashes[1]===abr.high.hashes[1]||abr.high.hashes[1]===abr.rival.hashes[1])throw Error('Expected independently encoded media');
+}
 const extents=[];let offset=0;
 for(const data of Object.values(blobs)){extents.push({offset,length:data.length});offset+=data.length;}
 const rangeBody=Buffer.concat(Object.values(blobs)),rangePath='/r/whole.mp4';
@@ -164,7 +186,19 @@ try {
       const bytes=await response.arrayBuffer();if(bytes.byteLength!==e.length)throw Error('Extent mismatch');
       const updated=once(s.buffer,'updateend');s.buffer.appendBuffer(bytes);await updated;
     }
-    window.lab={open,append,play,evidence,reset,init,openRange,appendRange};
+    async function appendPath(id,path){const s=states.get(id),bytes=await(await fetch(path)).arrayBuffer();const done=once(s.buffer,'updateend');s.buffer.appendBuffer(bytes);await done;}
+    async function openRaw(id,type,initPath){
+      const v=document.getElementById(id),prior=states.get(id);
+      if(prior){v.pause();v.removeAttribute('src');v.load();URL.revokeObjectURL(prior.url);}
+      const ms=new MediaSource(),opened=once(ms,'sourceopen'),url=URL.createObjectURL(ms);
+      v.src=url;await opened;const buffer=ms.addSourceBuffer(type);
+      states.set(id,{v,ms,buffer,url});await appendPath(id,initPath);
+    }
+    async function trim(id,start,end){const s=states.get(id),done=once(s.buffer,'updateend');s.buffer.remove(start,end);await done;return s.buffer.buffered.length;}
+    async function seek(id,time){const {v}=states.get(id);const done=once(v,'seeked');v.currentTime=time;await done;return v.currentTime;}
+    function epoch(id){const {v}=states.get(id);v.removeAttribute('data-vesper-media-epoch');v.dispatchEvent(new Event('vesper-media-epoch-request',{bubbles:true,composed:true}));return Number(v.getAttribute('data-vesper-media-epoch'));}
+    function dimensions(id){const {v}=states.get(id);return [v.videoWidth,v.videoHeight];}
+    window.lab={open,append,play,evidence,reset,init,openRange,appendRange,appendPath,openRaw,trim,seek,epoch,dimensions};
     return true;
   };
   await ev('('+browserCode.toString()+')('+JSON.stringify(mime)+')');
@@ -190,8 +224,42 @@ try {
     const snap=async()=>ev('window.__pickerProbe.snapshot(document.querySelector("#a"))');
     const matches=async()=>ev('window.__pickerProbe.matches(document.querySelector("#a"),window.__oldState)');
     const openPicker=async()=>{await ev('VesperMediaPicker.openIntent({player:document.querySelector("#a"),reason:"context-picker"})');await sleep(120);return ev('window.__pickerProbe.panel()');};
-    const probeCurrent=async (panel,stage='discover',attempt=panel?.attempt)=>panel?ev('(()=>{let reply;for(const fn of window.__listeners)fn('+JSON.stringify({type:'vesper-probe-current',...panel,stage,attempt,witnesses:[sha(origin+paths.shared)],controlled:false})+',{id:chrome.runtime.id},r=>{reply=r});return reply?.ok??null})()'):null;
-    for(const kind of ['remove','changeType']){
+    const probeCurrent=async (panel,stage='discover',attempt=panel?.attempt)=>panel?ev('(()=>{let reply;for(const fn of window.__listeners)fn('+JSON.stringify({type:'vesper-probe-current',...panel,stage,attempt,witnesses:[sha(origin+(abrMode?abr.low.urls[1]:paths.shared))],controlled:false})+',{id:chrome.runtime.id},r=>{reply=r});return reply?.ok??null})()'):null;
+    if(abrMode){
+      report.notes='Independent FFmpeg encodings of deterministic authored source and unrelated bars; real Chromium decode and production witness/content. Native responses stubbed; no semantic identity inferred.';
+      report.encodings=abr;
+      const low=abr.low,high=abr.high,rival=abr.rival;
+      const epoch=id=>call('epoch',id);
+      const append=(id,rep,n)=>call('appendPath',id,rep.urls[n]);
+      await call('openRaw','a',low.mime,low.urls[0]);
+      await append('a',low,1);await append('a',low,2);
+      const played=await call('play','a'),before=await epoch('a');
+      await ev('window.__oldState=window.__pickerProbe.snapshot(document.querySelector("#a"));true');
+      const panel=await openPicker();
+      await append('a',low,3);
+      const seeked=await call('seek','a',1.25);
+      await append('a',low,0);
+      const same=await matches(),probe=await probeCurrent(panel);
+      assert('continuous append, seek and retained identical initialization preserve picker',played.progressed&&Math.abs(seeked-1.25)<.1&&await epoch('a')===before&&same&&probe===true,{played,seeked,before,after:await epoch('a'),panel,same,probe});
+      await call('openRaw','b',high.mime,high.urls[0]);await append('b',high,1);await append('b',high,2);
+      const bPlayed=await call('play','b'),bEpoch=await epoch('b');
+      await append('a',high,0);await append('a',high,4);
+      await call('seek','a',3.1);const switched=await call('play','a'),size=await call('dimensions','a');
+      const after=await epoch('a'),stale=await probeCurrent(panel);
+      assert('genuine resolution switch decodes but invalidates stale picker conservatively',switched.progressed&&size[0]===320&&after>before&&stale===false&&!await matches(),{switched,size,before,after,stale});
+      assert('independent concurrent player unaffected',bPlayed.progressed&&await epoch('b')===bEpoch,{bPlayed,bEpoch});
+      await call('openRaw','a',high.mime,high.urls[0]);await append('a',high,1);await append('a',high,2);await append('a',high,3);
+      const old=await epoch('a');await call('trim','a',0,1);const trimmed=await epoch('a');
+      assert('partial trim alone preserves continuity',old===trimmed,{old,trimmed});
+      await append('a',high,0);const repeated=await epoch('a');
+      assert('identical initialization after retained bytes lost is conservatively invalidated',repeated>trimmed,{trimmed,repeated});
+      await call('openRaw','a',high.mime,high.urls[0]);await append('a',high,1);await append('a',high,2);
+      const oldRival=await epoch('a');await call('trim','a',0,1);await append('a',rival,0);await append('a',rival,3);
+      await call('seek','a',2.1);const rivalPlayed=await call('play','a'),rivalEpoch=await epoch('a');
+      assert('unrelated same-configuration program after retention loss cannot preserve stale continuity',rivalPlayed.progressed&&rivalEpoch>oldRival,{oldRival,rivalEpoch,rivalPlayed,identicalInit:high.hashes[0]===rival.hashes[0]});
+      const oldReset=await epoch('a');await call('reset','a','remove');await append('a',low,0);await append('a',low,1);
+      assert('complete reset invalidates continuity',await epoch('a')>oldReset,{oldReset,after:await epoch('a')});
+    }else for(const kind of ['remove','changeType']){
       await call('open','a','/a/index.m3u8');await call('append','a',0);await call('play','a');await sleep(100);
       const before=await snap();
       await ev('window.__oldState=window.__pickerProbe.snapshot(document.querySelector("#a"));true');
