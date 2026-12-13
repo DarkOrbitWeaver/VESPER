@@ -74,6 +74,25 @@ internal static class VesperWindowChrome
     [DllImport("dwmapi.dll")]
     private static extern int DwmSetWindowAttribute(IntPtr handle, int attribute, ref int value, int size);
 
+    // Diagnostic: turn off DWM transitions for this HWND only. Keep the
+    // existing paint path unchanged so the tray reveal can be compared fairly.
+    // This attribute is set-only; the HRESULT reports whether DWM accepted it.
+    internal static bool TryDisableTrayTransitions(Form window)
+    {
+        if (!OperatingSystem.IsWindowsVersionAtLeast(10) || !window.IsHandleCreated) return false;
+        try
+        {
+            const int DWMWA_TRANSITIONS_FORCEDISABLED = 3;
+            int disabled = 1;
+            int result = DwmSetWindowAttribute(window.Handle, DWMWA_TRANSITIONS_FORCEDISABLED, ref disabled, sizeof(int));
+            if (result < 0)
+                System.Diagnostics.Trace.WriteLine($"VESPER tray transition diagnostic HRESULT=0x{result:X8}");
+            return result >= 0;
+        }
+        catch (DllNotFoundException) { return false; }
+        catch (EntryPointNotFoundException) { return false; }
+    }
+
     public static void Apply(Form window, VesperPalette palette)
     {
         if (!OperatingSystem.IsWindowsVersionAtLeast(10) || !window.IsHandleCreated) return;

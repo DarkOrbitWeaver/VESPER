@@ -306,6 +306,29 @@ public sealed class DownloadGridTests
     private static extern int GetWindowLong(IntPtr hwnd, int index);
 
     [Fact]
+    public void DwmTransitionDiagnosticAcceptsCreatedWindowAndPreservesVisibility()
+    {
+        RunOnSta(() =>
+        {
+            using var form = new Form1(new VesperPreferences { Theme = ThemeChoice.Dark }, null, false);
+            Assert.False(form.Visible);
+            form.ShowFromTray();
+            Assert.True(form.Visible);
+            IntPtr hwnd = form.Handle;
+            Assert.True(VesperWindowChrome.TryDisableTrayTransitions(form));
+            Assert.True(form.Visible);
+            form.Hide();
+            Assert.False(form.Visible);
+            Assert.True(VesperWindowChrome.TryDisableTrayTransitions(form));
+            form.ShowFromTray();
+            Assert.True(form.Visible);
+            Assert.Equal(hwnd, form.Handle);
+            Assert.Equal(FormWindowState.Normal, form.WindowState);
+            form.Hide();
+        });
+    }
+
+    [Fact]
     public void NativeCompositionIsScopedToArtworkAndSurvivesTrayWake()
     {
         RunOnSta(() =>

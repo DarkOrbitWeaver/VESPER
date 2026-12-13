@@ -933,6 +933,8 @@ public partial class Form1 : Form
         _restoringPresentation = true;
         try
         {
+            // Apply to the existing hidden HWND before Show starts its transition.
+            if (!Visible) VesperWindowChrome.TryDisableTrayTransitions(this);
             SetPresentationSuspended(false);
             PrepareDecorativeSurfaces();
             Show();
@@ -950,7 +952,12 @@ public partial class Form1 : Form
         if (_engine is not null && !_exiting && e.CloseReason == CloseReason.UserClosing)
         {
             e.Cancel = true;
-            if (_prefs.CloseToTray) Hide();
+            if (_prefs.CloseToTray)
+            {
+                // The hide animation must use the same policy as the subsequent show.
+                VesperWindowChrome.TryDisableTrayTransitions(this);
+                Hide();
+            }
             else ExitApplication();
             return;
         }
