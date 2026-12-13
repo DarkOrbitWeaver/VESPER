@@ -1,0 +1,1 @@
+FRONTIER workload=fast grouped=False elapsedMs=420.43 cpuMs=406.25 peakPrivate=12554240 peakWorkingSet=28667904 peakJobs=2 peakConnections=2 sharedSamples=3 bothProgressSamples=3 maxBodyToCompleteMs=151.19 groups=0 groupedRows=0 peakServerResponses=2 requests=6 wireBodyBytes=100663296 verified=6

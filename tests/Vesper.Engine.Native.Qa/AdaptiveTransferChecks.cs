@@ -251,6 +251,208 @@ internal static class AdaptiveTransferChecks
         finally { Directory.Delete(root, true); }
     }
 
+    // Frontier experiment: desktop-default scheduling and integrity checks.
+    // The only experimental variable is the existing grouped-checkpoint flag.
+    internal static async Task RunFrontierBatchAsync(string workload, bool grouped)
+    {
+        const int count = 6;
+        const long length = 16L * MiB;
+        string expected = ExpectedHash(length);
+        string root = Directory.CreateTempSubdirectory("vesper-frontier-batch-").FullName;
+        try
+        {
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(90));
+            using var fixture = await FixtureProcess.StartAsync(deadline.Token, batch: true);
+            string output = Path.Combine(root, "downloads");
+            Directory.CreateDirectory(output);
+            var firstBody = new System.Collections.Concurrent.ConcurrentDictionary<Guid, long>();
+            var completed = new System.Collections.Concurrent.ConcurrentDictionary<Guid, long>();
+            var options = new EngineOptions
+            {
+                DataDirectory = Path.Combine(root, "data"), DefaultFolder = output,
+                AllowPrivateNetworks = true, Proxy = ProxyMode.Direct,
+                MaxConnectionsPerJob = ConnectionAdvisor.AutomaticJobLimit(3),
+                MaxConnectionsPerHost = ConnectionAdvisor.DesktopHostLimit,
+                MaxConcurrentJobs = 3, MaxJobsPerHost = 2,
+                EnableEarlyRangeRamp = true, EnableGroupedCheckpoints = grouped,
+                FirstBodyRead = (id, ticks) => firstBody.TryAdd(id, ticks)
+            };
+            var ids = new List<Guid>(count);
+            using var process = Process.GetCurrentProcess();
+            using (var engine = DownloadEngine.Start(options))
+            {
+                engine.JobChanged += snapshot =>
+                {
+                    if (snapshot.State == JobState.Completed)
+                        completed.TryAdd(snapshot.Id, Stopwatch.GetTimestamp());
+                };
+                process.Refresh();
+                long peakPrivate = process.PrivateMemorySize64, peakWs = process.WorkingSet64;
+                TimeSpan initialCpu = process.TotalProcessorTime;
+                long start = Stopwatch.GetTimestamp();
+                for (int i = 0; i < count; i++)
+                {
+                    var added = engine.Add(new AddRequest(
+                        new Uri(new Uri(fixture.Url), $"/frontier-{workload}-{i}.bin").AbsoluteUri,
+                        FileName: $"fixture-{i}.bin", ExpectedSha256: expected));
+                    if (!added.Ok) throw new InvalidOperationException(added.Message);
+                    ids.Add(added.JobId);
+                }
+
+                int peakConnections = 0, peakJobs = 0, sharedSamples = 0, bothProgressSamples = 0;
+                var previous = new Dictionary<Guid, long>();
+                while (true)
+                {
+                    var jobs = ids.Select(id => engine.Snapshot(id) ?? throw new InvalidOperationException("Missing job.")).ToArray();
+                    if (jobs.Any(j => JobStates.NeedsUser(j.State)))
+                        throw new InvalidOperationException(string.Join("; ", jobs.Where(j => JobStates.NeedsUser(j.State)).Select(j => $"{j.State}: {j.Message}")));
+                    if (jobs.All(j => j.State == JobState.Completed) && completed.Count == count) break;
+                    var active = jobs.Where(j => j.Connections > 0).ToArray();
+                    peakJobs = Math.Max(peakJobs, active.Length);
+                    peakConnections = Math.Max(peakConnections, active.Sum(j => j.Connections));
+                    if (active.Length == 2 && active.All(j => previous.ContainsKey(j.Id)))
+                    {
+                        sharedSamples++;
+                        if (active.All(j => j.ProgressBytes > previous[j.Id])) bothProgressSamples++;
+                    }
+                    foreach (var j in jobs) previous[j.Id] = j.ProgressBytes;
+                    process.Refresh();
+                    peakPrivate = Math.Max(peakPrivate, process.PrivateMemorySize64);
+                    peakWs = Math.Max(peakWs, process.WorkingSet64);
+                    await Task.Delay(25, deadline.Token);
+                }
+                double wall = Stopwatch.GetElapsedTime(start, completed.Values.Max()).TotalMilliseconds;
+                double cpu = (process.TotalProcessorTime - initialCpu).TotalMilliseconds;
+                if (peakJobs > options.MaxJobsPerHost || peakConnections > options.MaxConnectionsPerHost)
+                    throw new InvalidOperationException("Sampled host limit exceeded.");
+                if (engine.HttpBuffers.ActiveBytes != 0 || engine.HttpBuffers.CachedBytes > HttpTransferBuffers.IdleCachedBytes)
+                    throw new InvalidOperationException("HTTP buffers not released.");
+                foreach (Guid id in ids)
+                {
+                    var job = engine.Snapshot(id)!;
+                    using var file = File.OpenRead(job.FinalPath!);
+                    if (file.Length != length || !job.Sha256Verified || Convert.ToHexString(SHA256.HashData(file)) != expected)
+                        throw new InvalidOperationException("Frontier batch hash mismatch.");
+                }
+                if (firstBody.Count != count || completed.Count != count)
+                    throw new InvalidOperationException("Incomplete timing evidence.");
+                var usage = engine.Checkpoints?.GroupUsage ?? (0L, 0L);
+                string stats = await fixture.StopAsync(deadline.Token);
+                double maxService = ids.Max(id => Stopwatch.GetElapsedTime(firstBody[id], completed[id]).TotalMilliseconds);
+                Console.WriteLine($"FRONTIER workload={workload} grouped={grouped} elapsedMs={wall:F2} cpuMs={cpu:F2} peakPrivate={peakPrivate} peakWorkingSet={peakWs} peakJobs={peakJobs} peakConnections={peakConnections} sharedSamples={sharedSamples} bothProgressSamples={bothProgressSamples} maxBodyToCompleteMs={maxService:F2} groups={usage.Item1} groupedRows={usage.Item2} {stats} verified={count}");
+            }
+            using (var reopened = DownloadEngine.Start(options))
+                if (ids.Any(id => reopened.Snapshot(id)?.State != JobState.Completed))
+                    throw new InvalidOperationException("Frontier batch completion was not durable.");
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    // Late-arriving same-origin workload: compare the desktop's automatic
+    // ceiling to a conservative cap. Both retain adaptive ramp and hard limits.
+    internal static async Task RunFrontierFairnessAsync(bool conservative)
+    {
+        const long firstLength = 64L * MiB, secondLength = 16L * MiB;
+        string firstHash = ExpectedHash(firstLength), secondHash = ExpectedHash(secondLength);
+        string root = Directory.CreateTempSubdirectory("vesper-frontier-fairness-").FullName;
+        try
+        {
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(90));
+            using var fixture = await FixtureProcess.StartAsync(deadline.Token, batch: true);
+            string output = Path.Combine(root, "downloads");
+            Directory.CreateDirectory(output);
+            var firstBody = new System.Collections.Concurrent.ConcurrentDictionary<Guid, long>();
+            var completed = new System.Collections.Concurrent.ConcurrentDictionary<Guid, long>();
+            var options = new EngineOptions
+            {
+                DataDirectory = Path.Combine(root, "data"), DefaultFolder = output,
+                AllowPrivateNetworks = true, Proxy = ProxyMode.Direct,
+                MaxConnectionsPerJob = conservative ? 4 : ConnectionAdvisor.AutomaticJobLimit(3),
+                MaxConnectionsPerHost = ConnectionAdvisor.DesktopHostLimit,
+                MaxConcurrentJobs = 3, MaxJobsPerHost = 2, EnableEarlyRangeRamp = true,
+                FirstBodyRead = (id, ticks) => firstBody.TryAdd(id, ticks)
+            };
+            using var process = Process.GetCurrentProcess();
+            using (var engine = DownloadEngine.Start(options))
+            {
+                engine.JobChanged += job =>
+                {
+                    if (job.State == JobState.Completed)
+                        completed.TryAdd(job.Id, Stopwatch.GetTimestamp());
+                };
+                process.Refresh();
+                long peakPrivate = process.PrivateMemorySize64, peakWs = process.WorkingSet64;
+                TimeSpan initialCpu = process.TotalProcessorTime;
+                long start = Stopwatch.GetTimestamp();
+                Guid Add(string route, string name, string digest)
+                {
+                    var result = engine.Add(new AddRequest(new Uri(new Uri(fixture.Url), route).AbsoluteUri,
+                        FileName: name, ExpectedSha256: digest));
+                    if (!result.Ok) throw new InvalidOperationException(result.Message);
+                    return result.JobId;
+                }
+                Guid first = Add("/frontier-paced-large-0.bin", "first.bin", firstHash);
+                // Fixed arrival time, not a worker-count-dependent trigger:
+                // admission is identical across configurations.
+                await Task.Delay(1000, deadline.Token);
+                var beforeSecond = engine.Snapshot(first) ?? throw new InvalidOperationException("Missing first job.");
+                long secondSubmitted = Stopwatch.GetTimestamp();
+                Guid second = Add("/frontier-paced-1.bin", "second.bin", secondHash);
+                int peakFirst = beforeSecond.Connections, peakSecond = 0, peakTotal = peakFirst;
+                int shared = 0, bothProgress = 0;
+                long previousA = beforeSecond.ProgressBytes, previousB = 0;
+                long sharedBytesA = 0, sharedBytesB = 0;
+                bool wasShared = false;
+                while (true)
+                {
+                    var a = engine.Snapshot(first) ?? throw new InvalidOperationException("Missing first job.");
+                    var b = engine.Snapshot(second) ?? throw new InvalidOperationException("Missing second job.");
+                    if (JobStates.NeedsUser(a.State) || JobStates.NeedsUser(b.State))
+                        throw new InvalidOperationException($"{a.State}: {a.Message}; {b.State}: {b.Message}");
+                    if (a.State == JobState.Completed && b.State == JobState.Completed && completed.Count == 2) break;
+                    peakFirst = Math.Max(peakFirst, a.Connections);
+                    peakSecond = Math.Max(peakSecond, b.Connections);
+                    peakTotal = Math.Max(peakTotal, a.Connections + b.Connections);
+                    bool isShared = a.Connections > 0 && b.Connections > 0
+                        && firstBody.ContainsKey(first) && firstBody.ContainsKey(second);
+                    if (isShared && wasShared)
+                    {
+                        long deltaA = Math.Max(0, a.ProgressBytes - previousA);
+                        long deltaB = Math.Max(0, b.ProgressBytes - previousB);
+                        shared++;
+                        if (deltaA > 0 && deltaB > 0) bothProgress++;
+                        sharedBytesA += deltaA; sharedBytesB += deltaB;
+                    }
+                    previousA = a.ProgressBytes; previousB = b.ProgressBytes; wasShared = isShared;
+                    process.Refresh();
+                    peakPrivate = Math.Max(peakPrivate, process.PrivateMemorySize64);
+                    peakWs = Math.Max(peakWs, process.WorkingSet64);
+                    await Task.Delay(50, deadline.Token);
+                }
+                double wall = Stopwatch.GetElapsedTime(start, completed.Values.Max()).TotalMilliseconds;
+                double cpu = (process.TotalProcessorTime - initialCpu).TotalMilliseconds;
+                if (peakTotal > options.MaxConnectionsPerHost || peakFirst > options.MaxConnectionsPerJob
+                    || peakSecond > options.MaxConnectionsPerJob)
+                    throw new InvalidOperationException("Sampled connection ceiling exceeded.");
+                if (engine.HttpBuffers.ActiveBytes != 0 || engine.HttpBuffers.CachedBytes > HttpTransferBuffers.IdleCachedBytes)
+                    throw new InvalidOperationException("HTTP buffers not released.");
+                foreach (var (id, length, digest) in new[] { (first, firstLength, firstHash), (second, secondLength, secondHash) })
+                {
+                    var job = engine.Snapshot(id)!;
+                    using var file = File.OpenRead(job.FinalPath!);
+                    if (file.Length != length || !job.Sha256Verified || Convert.ToHexString(SHA256.HashData(file)) != digest)
+                        throw new InvalidOperationException("Fairness fixture hash mismatch.");
+                }
+                string stats = await fixture.StopAsync(deadline.Token);
+                Console.WriteLine($"FAIRNESS conservative={conservative} limit={options.MaxConnectionsPerJob} elapsedMs={wall:F2} cpuMs={cpu:F2} arrivalMs={Stopwatch.GetElapsedTime(start, secondSubmitted).TotalMilliseconds:F2} beforeSecondConnections={beforeSecond.Connections} beforeSecondBytes={beforeSecond.ProgressBytes} lateFirstBodyMs={Stopwatch.GetElapsedTime(secondSubmitted, firstBody[second]).TotalMilliseconds:F2} lateCompleteMs={Stopwatch.GetElapsedTime(secondSubmitted, completed[second]).TotalMilliseconds:F2} peakFirst={peakFirst} peakSecond={peakSecond} peakTotal={peakTotal} sharedSamples={shared} bothProgressSamples={bothProgress} sharedBytesFirst={sharedBytesA} sharedBytesSecond={sharedBytesB} peakPrivate={peakPrivate} peakWorkingSet={peakWs} {stats} verified=2");
+            }
+            using var reopened = DownloadEngine.Start(options);
+            if (reopened.Snapshots().Count != 2 || reopened.Snapshots().Any(j => j.State != JobState.Completed || !j.Sha256Verified))
+                throw new InvalidOperationException("Fairness completion not durable.");
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
     // Keep the same native process alive through many engine/fixture lifetimes.
     // Do not force GC: retain the observed process high-water and idle behavior.
     internal static async Task StressSoakAsync(int rounds)
@@ -452,9 +654,11 @@ internal static class AdaptiveTransferChecks
                     bool fast = !_batch && request.Contains("/fast.bin", StringComparison.Ordinal);
                     long length = !_batch ? (shortPaced || fast ? 32L * MiB : Length)
                         : request.Contains("/small-", StringComparison.Ordinal) ? MiB
-                        : (request.Contains("/large-", StringComparison.Ordinal) ? 64L : 16L) * MiB;
+                        : (request.Contains("/large-", StringComparison.Ordinal) || request.Contains("/frontier-paced-large-", StringComparison.Ordinal) ? 64L : 16L) * MiB;
                     long start = 0, end = length - 1;
                     bool ranged = false;
+                    bool frontierPaced = _batch && request.Contains("/frontier-paced-", StringComparison.Ordinal);
+                    bool frontierNoRange = _batch && request.Contains("/frontier-norange-", StringComparison.Ordinal);
                     while (await reader.ReadLineAsync(ct) is { Length: > 0 } header)
                     {
                         if (!header.StartsWith("Range: bytes=", StringComparison.OrdinalIgnoreCase)) continue;
@@ -464,10 +668,13 @@ internal static class AdaptiveTransferChecks
                         if (start < 0 || start > end) throw new InvalidDataException("Invalid range bounds.");
                         ranged = true;
                     }
+                    if (frontierNoRange) { start = 0; end = length - 1; ranged = false; }
+                    if (frontierPaced) await Task.Delay(60, ct);
                     if (!_batch && !fast) await Task.Delay(shortPaced ? 150 : 80, ct);
                     string headers = $"HTTP/1.1 {(ranged ? "206 Partial Content" : "200 OK")}\r\n" +
                         $"Content-Length: {end - start + 1}\r\nContent-Type: application/octet-stream\r\n" +
-                        "Accept-Ranges: bytes\r\nETag: \"adaptive-fixture\"\r\nConnection: close\r\n" +
+                        (frontierNoRange ? "Accept-Ranges: none\r\n" : "Accept-Ranges: bytes\r\n") +
+                        "ETag: \"adaptive-fixture\"\r\nConnection: close\r\n" +
                         (ranged ? $"Content-Range: bytes {start}-{end}/{length}\r\n" : "") + "\r\n";
                     await stream.WriteAsync(Encoding.ASCII.GetBytes(headers), ct);
                     if (request.StartsWith("HEAD ", StringComparison.Ordinal)) return;
@@ -486,6 +693,7 @@ internal static class AdaptiveTransferChecks
                         await stream.WriteAsync(payload.AsMemory(from, size), ct);
                         Interlocked.Add(ref _bytes, size);
                         offset += size;
+                        if (frontierPaced) await Task.Delay(5, ct);
                         if (!_batch && !fast) await Task.Delay(8, ct);
                     }
                 }

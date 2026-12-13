@@ -67,6 +67,20 @@ if (args[0] == "--serve-batch")
     await AdaptiveTransferChecks.ServeFixtureAsync(batch: true);
     return;
 }
+if (args[0] is "--frontier-fairness" or "--frontier-fairness-cap4")
+{
+    await AdaptiveTransferChecks.RunFrontierFairnessAsync(args[0].EndsWith("-cap4", StringComparison.Ordinal));
+    return;
+}
+if (args[0] is "--frontier-fast" or "--frontier-fast-grouped"
+    or "--frontier-paced" or "--frontier-paced-grouped"
+    or "--frontier-norange" or "--frontier-norange-grouped")
+{
+    string workload = args[0].Contains("-paced", StringComparison.Ordinal) ? "paced"
+        : args[0].Contains("-norange", StringComparison.Ordinal) ? "norange" : "fast";
+    await AdaptiveTransferChecks.RunFrontierBatchAsync(workload, args[0].EndsWith("-grouped", StringComparison.Ordinal));
+    return;
+}
 if (args[0] is "--profile-batch" or "--profile-batch-grouped" or "--profile-batch-large" or "--profile-batch-large-grouped"
     or "--profile-small")
 {

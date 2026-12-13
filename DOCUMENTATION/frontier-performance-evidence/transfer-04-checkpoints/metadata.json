@@ -1,0 +1,362 @@
+﻿[
+    {
+        "name":  "fast-1-control",
+        "workload":  "fast",
+        "pair":  1,
+        "variant":  "control",
+        "trace":  false,
+        "sha256":  "E37FD5EF9E73D8403ED3F6B9E3C37C0702415F04FE1DD78FBA3ACFA48C6DF0F9",
+        "utc":  "2026-12-13T09:57:22.1396769Z",
+        "freePhysicalKiB":  1861192,
+        "freeVirtualKiB":  5606480,
+        "cpuPercent":  [
+                           16
+                       ],
+        "result":  "FRONTIER workload=fast grouped=False elapsedMs=431.35 cpuMs=437.50 peakPrivate=13217792 peakWorkingSet=29495296 peakJobs=2 peakConnections=2 sharedSamples=5 bothProgressSamples=5 maxBodyToCompleteMs=142.12 groups=0 groupedRows=0 peakServerResponses=2 requests=6 wireBodyBytes=100663296 verified=6"
+    },
+    {
+        "name":  "fast-1-grouped",
+        "workload":  "fast",
+        "pair":  1,
+        "variant":  "grouped",
+        "trace":  false,
+        "sha256":  "E37FD5EF9E73D8403ED3F6B9E3C37C0702415F04FE1DD78FBA3ACFA48C6DF0F9",
+        "utc":  "2026-12-13T09:57:23.9515904Z",
+        "freePhysicalKiB":  1870428,
+        "freeVirtualKiB":  5622396,
+        "cpuPercent":  [
+                           20
+                       ],
+        "result":  "FRONTIER workload=fast grouped=True elapsedMs=410.75 cpuMs=515.62 peakPrivate=12636160 peakWorkingSet=28770304 peakJobs=2 peakConnections=2 sharedSamples=5 bothProgressSamples=5 maxBodyToCompleteMs=141.29 groups=0 groupedRows=0 peakServerResponses=2 requests=6 wireBodyBytes=100663296 verified=6"
+    },
+    {
+        "name":  "fast-2-grouped",
+        "workload":  "fast",
+        "pair":  2,
+        "variant":  "grouped",
+        "trace":  false,
+        "sha256":  "E37FD5EF9E73D8403ED3F6B9E3C37C0702415F04FE1DD78FBA3ACFA48C6DF0F9",
+        "utc":  "2026-12-13T09:57:25.7365623Z",
+        "freePhysicalKiB":  1867628,
+        "freeVirtualKiB":  5617232,
+        "cpuPercent":  [
+                           20
+                       ],
+        "result":  "FRONTIER workload=fast grouped=True elapsedMs=466.44 cpuMs=500.00 peakPrivate=12619776 peakWorkingSet=28758016 peakJobs=2 peakConnections=2 sharedSamples=5 bothProgressSamples=5 maxBodyToCompleteMs=160.30 groups=0 groupedRows=0 peakServerResponses=2 requests=6 wireBodyBytes=100663296 verified=6"
+    },
+    {
+        "name":  "fast-2-control",
+        "workload":  "fast",
+        "pair":  2,
+        "variant":  "control",
+        "trace":  false,
+        "sha256":  "E37FD5EF9E73D8403ED3F6B9E3C37C0702415F04FE1DD78FBA3ACFA48C6DF0F9",
+        "utc":  "2026-12-13T09:57:27.4843000Z",
+        "freePhysicalKiB":  1836844,
+        "freeVirtualKiB":  5582468,
+        "cpuPercent":  [
+                           13
+                       ],
+        "result":  "FRONTIER workload=fast grouped=False elapsedMs=420.43 cpuMs=406.25 peakPrivate=12554240 peakWorkingSet=28667904 peakJobs=2 peakConnections=2 sharedSamples=3 bothProgressSamples=3 maxBodyToCompleteMs=151.19 groups=0 groupedRows=0 peakServerResponses=2 requests=6 wireBodyBytes=100663296 verified=6"
+    },
+    {
+        "name":  "fast-3-control",
+        "workload":  "fast",
+        "pair":  3,
+        "variant":  "control",
+        "trace":  false,
+        "sha256":  "E37FD5EF9E73D8403ED3F6B9E3C37C0702415F04FE1DD78FBA3ACFA48C6DF0F9",
+        "utc":  "2026-12-13T09:57:29.1902282Z",
+        "freePhysicalKiB":  1833916,
+        "freeVirtualKiB":  5591844,
+        "cpuPercent":  [
+                           13
+                       ],
+        "result":  "FRONTIER workload=fast grouped=False elapsedMs=377.50 cpuMs=281.25 peakPrivate=12505088 peakWorkingSet=28528640 peakJobs=2 peakConnections=2 sharedSamples=4 bothProgressSamples=4 maxBodyToCompleteMs=128.80 groups=0 groupedRows=0 peakServerResponses=2 requests=6 wireBodyBytes=100663296 verified=6"
+    },
+    {
+        "name":  "fast-3-grouped",
+        "workload":  "fast",
+        "pair":  3,
+        "variant":  "grouped",
+        "trace":  false,
+        "sha256":  "E37FD5EF9E73D8403ED3F6B9E3C37C0702415F04FE1DD78FBA3ACFA48C6DF0F9",
+        "utc":  "2026-12-13T09:57:30.9291648Z",
+        "freePhysicalKiB":  1799084,
+        "freeVirtualKiB":  5551164,
+        "cpuPercent":  [
+                           30
+                       ],
+        "result":  "FRONTIER workload=fast grouped=True elapsedMs=387.58 cpuMs=484.38 peakPrivate=12726272 peakWorkingSet=28737536 peakJobs=2 peakConnections=2 sharedSamples=4 bothProgressSamples=3 maxBodyToCompleteMs=139.61 groups=0 groupedRows=0 peakServerResponses=2 requests=6 wireBodyBytes=100663296 verified=6"
+    },
+    {
+        "name":  "fast-4-grouped",
+        "workload":  "fast",
+        "pair":  4,
+        "variant":  "grouped",
+        "trace":  true,
+        "sha256":  "E37FD5EF9E73D8403ED3F6B9E3C37C0702415F04FE1DD78FBA3ACFA48C6DF0F9",
+        "utc":  "2026-12-13T09:57:32.6290823Z",
+        "freePhysicalKiB":  1971632,
+        "freeVirtualKiB":  5705508,
+        "cpuPercent":  [
+                           13
+                       ],
+        "result":  "FRONTIER workload=fast grouped=True elapsedMs=381.93 cpuMs=500.00 peakPrivate=12771328 peakWorkingSet=28827648 peakJobs=2 peakConnections=2 sharedSamples=3 bothProgressSamples=3 maxBodyToCompleteMs=147.89 groups=0 groupedRows=0 peakServerResponses=2 requests=6 wireBodyBytes=100663296 verified=6"
+    },
+    {
+        "name":  "fast-4-control",
+        "workload":  "fast",
+        "pair":  4,
+        "variant":  "control",
+        "trace":  true,
+        "sha256":  "E37FD5EF9E73D8403ED3F6B9E3C37C0702415F04FE1DD78FBA3ACFA48C6DF0F9",
+        "utc":  "2026-12-13T09:57:34.3563995Z",
+        "freePhysicalKiB":  1943496,
+        "freeVirtualKiB":  5676372,
+        "cpuPercent":  [
+                           13
+                       ],
+        "result":  "FRONTIER workload=fast grouped=False elapsedMs=364.64 cpuMs=468.75 peakPrivate=13033472 peakWorkingSet=28909568 peakJobs=2 peakConnections=2 sharedSamples=2 bothProgressSamples=2 maxBodyToCompleteMs=114.79 groups=0 groupedRows=0 peakServerResponses=2 requests=6 wireBodyBytes=100663296 verified=6"
+    },
+    {
+        "name":  "paced-1-control",
+        "workload":  "paced",
+        "pair":  1,
+        "variant":  "control",
+        "trace":  false,
+        "sha256":  "E37FD5EF9E73D8403ED3F6B9E3C37C0702415F04FE1DD78FBA3ACFA48C6DF0F9",
+        "utc":  "2026-12-13T09:57:48.2721639Z",
+        "freePhysicalKiB":  1942872,
+        "freeVirtualKiB":  5673580,
+        "cpuPercent":  [
+                           21
+                       ],
+        "result":  "FRONTIER workload=paced grouped=False elapsedMs=12554.31 cpuMs=1921.88 peakPrivate=16211968 peakWorkingSet=32296960 peakJobs=2 peakConnections=2 sharedSamples=381 bothProgressSamples=381 maxBodyToCompleteMs=4174.30 groups=0 groupedRows=0 peakServerResponses=2 requests=6 wireBodyBytes=100663296 verified=6"
+    },
+    {
+        "name":  "paced-1-grouped",
+        "workload":  "paced",
+        "pair":  1,
+        "variant":  "grouped",
+        "trace":  false,
+        "sha256":  "E37FD5EF9E73D8403ED3F6B9E3C37C0702415F04FE1DD78FBA3ACFA48C6DF0F9",
+        "utc":  "2026-12-13T09:58:01.0315721Z",
+        "freePhysicalKiB":  1959408,
+        "freeVirtualKiB":  5645752,
+        "cpuPercent":  [
+                           23
+                       ],
+        "result":  "FRONTIER workload=paced grouped=True elapsedMs=11411.87 cpuMs=1140.62 peakPrivate=16265216 peakWorkingSet=31965184 peakJobs=2 peakConnections=2 sharedSamples=343 bothProgressSamples=343 maxBodyToCompleteMs=4050.97 groups=0 groupedRows=0 peakServerResponses=2 requests=6 wireBodyBytes=100663296 verified=6"
+    },
+    {
+        "name":  "paced-2-grouped",
+        "workload":  "paced",
+        "pair":  2,
+        "variant":  "grouped",
+        "trace":  false,
+        "sha256":  "E37FD5EF9E73D8403ED3F6B9E3C37C0702415F04FE1DD78FBA3ACFA48C6DF0F9",
+        "utc":  "2026-12-13T09:58:15.0710300Z",
+        "freePhysicalKiB":  2479420,
+        "freeVirtualKiB":  5637948,
+        "cpuPercent":  [
+                           8
+                       ],
+        "result":  "FRONTIER workload=paced grouped=True elapsedMs=12543.85 cpuMs=1546.88 peakPrivate=16510976 peakWorkingSet=32489472 peakJobs=2 peakConnections=2 sharedSamples=382 bothProgressSamples=382 maxBodyToCompleteMs=4164.19 groups=0 groupedRows=0 peakServerResponses=2 requests=6 wireBodyBytes=100663296 verified=6"
+    },
+    {
+        "name":  "paced-2-control",
+        "workload":  "paced",
+        "pair":  2,
+        "variant":  "control",
+        "trace":  false,
+        "sha256":  "E37FD5EF9E73D8403ED3F6B9E3C37C0702415F04FE1DD78FBA3ACFA48C6DF0F9",
+        "utc":  "2026-12-13T09:58:27.4363572Z",
+        "freePhysicalKiB":  1182516,
+        "freeVirtualKiB":  1862880,
+        "cpuPercent":  [
+                           20
+                       ],
+        "result":  "FRONTIER workload=paced grouped=False elapsedMs=10989.00 cpuMs=2281.25 peakPrivate=16142336 peakWorkingSet=32149504 peakJobs=2 peakConnections=2 sharedSamples=331 bothProgressSamples=330 maxBodyToCompleteMs=4015.92 groups=0 groupedRows=0 peakServerResponses=2 requests=6 wireBodyBytes=100663296 verified=6"
+    },
+    {
+        "name":  "paced-3-control",
+        "workload":  "paced",
+        "pair":  3,
+        "variant":  "control",
+        "trace":  false,
+        "sha256":  "E37FD5EF9E73D8403ED3F6B9E3C37C0702415F04FE1DD78FBA3ACFA48C6DF0F9",
+        "utc":  "2026-12-13T09:58:39.6062987Z",
+        "freePhysicalKiB":  1290820,
+        "freeVirtualKiB":  1739176,
+        "cpuPercent":  [
+                           14
+                       ],
+        "result":  "FRONTIER workload=paced grouped=False elapsedMs=10849.41 cpuMs=2171.88 peakPrivate=15306752 peakWorkingSet=31453184 peakJobs=2 peakConnections=2 sharedSamples=318 bothProgressSamples=318 maxBodyToCompleteMs=3922.24 groups=0 groupedRows=0 peakServerResponses=2 requests=6 wireBodyBytes=100663296 verified=6"
+    },
+    {
+        "name":  "paced-3-grouped",
+        "workload":  "paced",
+        "pair":  3,
+        "variant":  "grouped",
+        "trace":  false,
+        "sha256":  "E37FD5EF9E73D8403ED3F6B9E3C37C0702415F04FE1DD78FBA3ACFA48C6DF0F9",
+        "utc":  "2026-12-13T09:58:50.9522543Z",
+        "freePhysicalKiB":  4217940,
+        "freeVirtualKiB":  7942236,
+        "cpuPercent":  [
+                           0
+                       ],
+        "result":  "FRONTIER workload=paced grouped=True elapsedMs=10026.58 cpuMs=1156.25 peakPrivate=16015360 peakWorkingSet=31985664 peakJobs=2 peakConnections=2 sharedSamples=293 bothProgressSamples=293 maxBodyToCompleteMs=3480.52 groups=0 groupedRows=0 peakServerResponses=2 requests=6 wireBodyBytes=100663296 verified=6"
+    },
+    {
+        "name":  "paced-4-grouped",
+        "workload":  "paced",
+        "pair":  4,
+        "variant":  "grouped",
+        "trace":  true,
+        "sha256":  "E37FD5EF9E73D8403ED3F6B9E3C37C0702415F04FE1DD78FBA3ACFA48C6DF0F9",
+        "utc":  "2026-12-13T09:59:02.2301278Z",
+        "freePhysicalKiB":  4233140,
+        "freeVirtualKiB":  7996872,
+        "cpuPercent":  [
+                           0
+                       ],
+        "result":  "FRONTIER workload=paced grouped=True elapsedMs=9955.47 cpuMs=1234.38 peakPrivate=15691776 peakWorkingSet=31825920 peakJobs=2 peakConnections=2 sharedSamples=282 bothProgressSamples=282 maxBodyToCompleteMs=3306.39 groups=0 groupedRows=0 peakServerResponses=2 requests=6 wireBodyBytes=100663296 verified=6"
+    },
+    {
+        "name":  "paced-4-control",
+        "workload":  "paced",
+        "pair":  4,
+        "variant":  "control",
+        "trace":  true,
+        "sha256":  "E37FD5EF9E73D8403ED3F6B9E3C37C0702415F04FE1DD78FBA3ACFA48C6DF0F9",
+        "utc":  "2026-12-13T09:59:13.7256780Z",
+        "freePhysicalKiB":  4227236,
+        "freeVirtualKiB":  8008968,
+        "cpuPercent":  [
+                           2
+                       ],
+        "result":  "FRONTIER workload=paced grouped=False elapsedMs=10157.28 cpuMs=1078.12 peakPrivate=15499264 peakWorkingSet=31682560 peakJobs=2 peakConnections=2 sharedSamples=285 bothProgressSamples=285 maxBodyToCompleteMs=3311.60 groups=0 groupedRows=0 peakServerResponses=2 requests=6 wireBodyBytes=100663296 verified=6"
+    },
+    {
+        "name":  "norange-1-control",
+        "workload":  "norange",
+        "pair":  1,
+        "variant":  "control",
+        "trace":  false,
+        "sha256":  "E37FD5EF9E73D8403ED3F6B9E3C37C0702415F04FE1DD78FBA3ACFA48C6DF0F9",
+        "utc":  "2026-12-13T09:59:15.3431747Z",
+        "freePhysicalKiB":  4226344,
+        "freeVirtualKiB":  7999664,
+        "cpuPercent":  [
+                           5
+                       ],
+        "result":  "FRONTIER workload=norange grouped=False elapsedMs=330.93 cpuMs=328.12 peakPrivate=12496896 peakWorkingSet=28545024 peakJobs=0 peakConnections=0 sharedSamples=0 bothProgressSamples=0 maxBodyToCompleteMs=98.49 groups=0 groupedRows=0 peakServerResponses=2 requests=6 wireBodyBytes=100663296 verified=6"
+    },
+    {
+        "name":  "norange-1-grouped",
+        "workload":  "norange",
+        "pair":  1,
+        "variant":  "grouped",
+        "trace":  false,
+        "sha256":  "E37FD5EF9E73D8403ED3F6B9E3C37C0702415F04FE1DD78FBA3ACFA48C6DF0F9",
+        "utc":  "2026-12-13T09:59:16.9927309Z",
+        "freePhysicalKiB":  4222136,
+        "freeVirtualKiB":  8008260,
+        "cpuPercent":  [
+                           7
+                       ],
+        "result":  "FRONTIER workload=norange grouped=True elapsedMs=353.51 cpuMs=390.62 peakPrivate=12484608 peakWorkingSet=28499968 peakJobs=0 peakConnections=0 sharedSamples=0 bothProgressSamples=0 maxBodyToCompleteMs=105.93 groups=0 groupedRows=0 peakServerResponses=2 requests=6 wireBodyBytes=100663296 verified=6"
+    },
+    {
+        "name":  "norange-2-grouped",
+        "workload":  "norange",
+        "pair":  2,
+        "variant":  "grouped",
+        "trace":  false,
+        "sha256":  "E37FD5EF9E73D8403ED3F6B9E3C37C0702415F04FE1DD78FBA3ACFA48C6DF0F9",
+        "utc":  "2026-12-13T09:59:18.6425848Z",
+        "freePhysicalKiB":  4209188,
+        "freeVirtualKiB":  7981108,
+        "cpuPercent":  [
+                           9
+                       ],
+        "result":  "FRONTIER workload=norange grouped=True elapsedMs=351.88 cpuMs=453.12 peakPrivate=12558336 peakWorkingSet=28622848 peakJobs=0 peakConnections=0 sharedSamples=0 bothProgressSamples=0 maxBodyToCompleteMs=122.05 groups=0 groupedRows=0 peakServerResponses=2 requests=6 wireBodyBytes=100663296 verified=6"
+    },
+    {
+        "name":  "norange-2-control",
+        "workload":  "norange",
+        "pair":  2,
+        "variant":  "control",
+        "trace":  false,
+        "sha256":  "E37FD5EF9E73D8403ED3F6B9E3C37C0702415F04FE1DD78FBA3ACFA48C6DF0F9",
+        "utc":  "2026-12-13T09:59:20.3551783Z",
+        "freePhysicalKiB":  4208708,
+        "freeVirtualKiB":  7982328,
+        "cpuPercent":  [
+                           7
+                       ],
+        "result":  "FRONTIER workload=norange grouped=False elapsedMs=387.76 cpuMs=250.00 peakPrivate=12554240 peakWorkingSet=28745728 peakJobs=0 peakConnections=0 sharedSamples=0 bothProgressSamples=0 maxBodyToCompleteMs=140.25 groups=0 groupedRows=0 peakServerResponses=2 requests=6 wireBodyBytes=100663296 verified=6"
+    },
+    {
+        "name":  "norange-3-control",
+        "workload":  "norange",
+        "pair":  3,
+        "variant":  "control",
+        "trace":  false,
+        "sha256":  "E37FD5EF9E73D8403ED3F6B9E3C37C0702415F04FE1DD78FBA3ACFA48C6DF0F9",
+        "utc":  "2026-12-13T09:59:22.0058409Z",
+        "freePhysicalKiB":  4220764,
+        "freeVirtualKiB":  7997084,
+        "cpuPercent":  [
+                           4
+                       ],
+        "result":  "FRONTIER workload=norange grouped=False elapsedMs=361.43 cpuMs=390.62 peakPrivate=12488704 peakWorkingSet=28512256 peakJobs=0 peakConnections=0 sharedSamples=0 bothProgressSamples=0 maxBodyToCompleteMs=132.13 groups=0 groupedRows=0 peakServerResponses=2 requests=6 wireBodyBytes=100663296 verified=6"
+    },
+    {
+        "name":  "norange-3-grouped",
+        "workload":  "norange",
+        "pair":  3,
+        "variant":  "grouped",
+        "trace":  false,
+        "sha256":  "E37FD5EF9E73D8403ED3F6B9E3C37C0702415F04FE1DD78FBA3ACFA48C6DF0F9",
+        "utc":  "2026-12-13T09:59:23.7757326Z",
+        "freePhysicalKiB":  4219392,
+        "freeVirtualKiB":  7993284,
+        "cpuPercent":  [
+                           1
+                       ],
+        "result":  "FRONTIER workload=norange grouped=True elapsedMs=446.35 cpuMs=546.88 peakPrivate=12566528 peakWorkingSet=28651520 peakJobs=0 peakConnections=0 sharedSamples=0 bothProgressSamples=0 maxBodyToCompleteMs=144.77 groups=0 groupedRows=0 peakServerResponses=2 requests=6 wireBodyBytes=100663296 verified=6"
+    },
+    {
+        "name":  "norange-4-grouped",
+        "workload":  "norange",
+        "pair":  4,
+        "variant":  "grouped",
+        "trace":  true,
+        "sha256":  "E37FD5EF9E73D8403ED3F6B9E3C37C0702415F04FE1DD78FBA3ACFA48C6DF0F9",
+        "utc":  "2026-12-13T09:59:25.4027966Z",
+        "freePhysicalKiB":  4227880,
+        "freeVirtualKiB":  8005000,
+        "cpuPercent":  [
+                           2
+                       ],
+        "result":  "FRONTIER workload=norange grouped=True elapsedMs=327.33 cpuMs=390.62 peakPrivate=12656640 peakWorkingSet=28786688 peakJobs=0 peakConnections=0 sharedSamples=0 bothProgressSamples=0 maxBodyToCompleteMs=95.55 groups=0 groupedRows=0 peakServerResponses=2 requests=6 wireBodyBytes=100663296 verified=6"
+    },
+    {
+        "name":  "norange-4-control",
+        "workload":  "norange",
+        "pair":  4,
+        "variant":  "control",
+        "trace":  true,
+        "sha256":  "E37FD5EF9E73D8403ED3F6B9E3C37C0702415F04FE1DD78FBA3ACFA48C6DF0F9",
+        "utc":  "2026-12-13T09:59:27.2829672Z",
+        "freePhysicalKiB":  4237256,
+        "freeVirtualKiB":  8011296,
+        "cpuPercent":  [
+                           13
+                       ],
+        "result":  "FRONTIER workload=norange grouped=False elapsedMs=568.56 cpuMs=515.62 peakPrivate=12750848 peakWorkingSet=28823552 peakJobs=0 peakConnections=0 sharedSamples=0 bothProgressSamples=0 maxBodyToCompleteMs=310.35 groups=0 groupedRows=0 peakServerResponses=2 requests=6 wireBodyBytes=100663296 verified=6"
+    }
+]
