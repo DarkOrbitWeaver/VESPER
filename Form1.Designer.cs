@@ -38,7 +38,7 @@ partial class Form1
     private void InitializeComponent()
     {
         components = new System.ComponentModel.Container();
-        _mast = new VesperPanel();
+        _mast = new VesperCompositedPanel();
         _brandIcon = new VesperSurfacePicture();
         _brandText = new VesperSurfaceLabel();
         _brandCaption = new VesperSurfaceLabel();
@@ -56,7 +56,7 @@ partial class Form1
         _resume = new VesperButton();
         _remove = new VesperButton();
         _clear = new VesperButton();
-        _footer = new VesperPanel();
+        _footer = new VesperCompositedPanel();
         _footerLabel = new VesperSurfaceLabel();
         _grid = new DownloadGrid(_colors, _prefs.Density);
         _mast.SuspendLayout();

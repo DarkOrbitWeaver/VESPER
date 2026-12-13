@@ -302,6 +302,37 @@ public sealed class DownloadGridTests
         });
     }
 
+    [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "GetWindowLongW")]
+    private static extern int GetWindowLong(IntPtr hwnd, int index);
+
+    [Fact]
+    public void NativeCompositionIsScopedToArtworkAndSurvivesTrayWake()
+    {
+        RunOnSta(() =>
+        {
+            const int GWL_EXSTYLE = -20, WS_EX_COMPOSITED = 0x02000000;
+            using var form = new Form1(new VesperPreferences { Theme = ThemeChoice.Dark, Botanical = true }, null, false);
+            T Field<T>(string name) where T : Control => (T)typeof(Form1)
+                .GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(form)!;
+            bool Composited(Control control) => (GetWindowLong(control.Handle, GWL_EXSTYLE) & WS_EX_COMPOSITED) != 0;
+            form.ShowFromTray();
+            for (int i = 0; i < 3; i++)
+            {
+                Assert.True(Composited(Field<VesperPanel>("_mast")));
+                Assert.True(Composited(Field<VesperPanel>("_footer")));
+                Assert.False(Composited(form));
+                Assert.False(Composited(Field<DownloadGrid>("_grid")));
+                Assert.False(Composited(Field<Panel>("_toolbar")));
+                form.Hide();
+                form.SetPresentationSuspended(true);
+                form.ShowFromTray();
+            }
+            using var ordinaryPanel = new VesperPanel();
+            Assert.False(Composited(ordinaryPanel));
+            form.Hide();
+        });
+    }
+
     [Fact]
     public void CachedDecorationIsOpaqueAndChildSamplesTheSamePixels()
     {
