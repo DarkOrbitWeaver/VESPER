@@ -208,6 +208,8 @@ public partial class Form1 : Form
 
     private readonly bool _startHidden;
     private bool _presentationSuspended;
+    private bool _restoringPresentation;
+    private Rectangle _mastArtworkArea;
     private BotanicalArt? _botanicalArt;
     private bool _allowVisible;
     private bool _exiting;
@@ -268,7 +270,7 @@ public partial class Form1 : Form
             if (previousState != WindowState)
             {
                 _browserHandler?.WakeBrowserActivity();
-                if (_engine is not null) SetPresentationSuspended(!Visible || WindowState == FormWindowState.Minimized);
+                if (_engine is not null && !_restoringPresentation) SetPresentationSuspended(!Visible || WindowState == FormWindowState.Minimized);
             }
             previousState = WindowState;
         };
@@ -276,7 +278,7 @@ public partial class Form1 : Form
         {
             RememberNoticeMonitor();
             _browserHandler?.WakeBrowserActivity();
-            if (_engine is not null) SetPresentationSuspended(!Visible || WindowState == FormWindowState.Minimized);
+            if (_engine is not null && !_restoringPresentation) SetPresentationSuspended(!Visible || WindowState == FormWindowState.Minimized);
         };
         HandleCreated += (_, _) =>
         {
@@ -928,10 +930,16 @@ public partial class Form1 : Form
         // Restore the presentation while still hidden/minimized. Showing
         // first lets the compositor expose a frame with retired artwork or
         // an unreconciled grid while VisibleChanged resumes presentation.
-        SetPresentationSuspended(false);
-        Show();
-        if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
-        Activate();
+        _restoringPresentation = true;
+        try
+        {
+            SetPresentationSuspended(false);
+            PrepareDecorativeSurfaces();
+            Show();
+            if (WindowState == FormWindowState.Minimized) WindowState = FormWindowState.Normal;
+            Activate();
+        }
+        finally { _restoringPresentation = false; }
     }
 
     private bool HasActiveDownloads() => _hasActiveDownloads() || HasActiveTorrents();
@@ -1338,7 +1346,13 @@ public partial class Form1 : Form
         int brandX = _botanicalArt is null ? edge : _brandIcon.Right + UiKit.Scale(this, 9);
         _brandText.Location = new Point(brandX, UiKit.Scale(this, 12));
         _brandCaption.Location = new Point(brandX + UiKit.Scale(this, 1), UiKit.Scale(this, 49));
-        _mast.Invalidate(true);
+        Rectangle area = MastArtworkArea();
+        if (area != _mastArtworkArea)
+        {
+            _mastArtworkArea = area;
+            _mast.InvalidateDecoration();
+        }
+        else _mast.Invalidate(true);
     }
 
     private void LayoutToolbar()
@@ -1382,16 +1396,27 @@ public partial class Form1 : Form
             top, clearWidth, height);
     }
 
+    private Rectangle MastArtworkArea()
+    {
+        int left = Math.Max(_brandText.Right, _brandCaption.Right) + UiKit.Scale(this, 16);
+        int right = _add.Left - UiKit.Scale(this, 20);
+        int width = Math.Clamp(right - left, 0, UiKit.Scale(this, 280));
+        int inset = UiKit.Scale(this, 3);
+        return new Rectangle(right - width, inset, width, Math.Max(0, _mast.Height - 2 * inset));
+    }
+
+    private void PrepareDecorativeSurfaces()
+    {
+        if (_botanicalArt is null) return;
+        _mast.PrepareDecoration();
+        _footer.PrepareDecoration();
+    }
+
     private void PaintMast(Graphics graphics, Rectangle clip)
     {
         if (_botanicalArt is { } art)
         {
-            int left = Math.Max(_brandText.Right, _brandCaption.Right) + UiKit.Scale(this, 16);
-            int right = _add.Left - UiKit.Scale(this, 20);
-            int width = Math.Clamp(right - left, 0, UiKit.Scale(this, 280));
-            int inset = UiKit.Scale(this, 3);
-            art.PaintHeader(graphics, _mast.ClientRectangle, clip,
-                new Rectangle(right - width, inset, width, Math.Max(0, _mast.Height - 2 * inset)), dialog: false);
+            art.PaintHeader(graphics, _mast.ClientRectangle, clip, MastArtworkArea(), dialog: false);
             return;
         }
         using var border = new Pen(_colors.Divider);
@@ -1414,14 +1439,15 @@ public partial class Form1 : Form
             _lastDiskProbeUtc = DateTime.MinValue;
             InvalidateSortedFilterItems();
             _grid.SetPresentationSuspended(true);
-            _brandIcon.Image = null;
-            _botanicalArt?.Dispose();
-            _botanicalArt = null;
+            // Retain small static artwork and its opaque surfaces across tray
+            // cycles. Gallery posters and other heavy resources still retire.
         }
         else
         {
-            // Reconcile current rows before restarting gallery requests.
-            ApplyAppearance();
+            // A cold hidden launch still needs its first artwork acquisition.
+            // An ordinary tray wake must not reapply the entire appearance.
+            if (UiKit.Palette(_prefs) != _colors || (_colors.Botanical && _botanicalArt is null))
+                ApplyAppearance();
             RefreshList();
             _grid.SetPresentationSuspended(false);
         }
@@ -1432,7 +1458,10 @@ public partial class Form1 : Form
         _colors = UiKit.Palette(_prefs);
         VesperWindowChrome.ApplyNativeColors(_colors);
         foreach (VesperNotice notice in _notices) notice.ApplyPalette(_colors);
-        if (_colors.Botanical && !_presentationSuspended) _botanicalArt ??= BotanicalArt.Acquire(_colors);
+        if (_colors.Botanical)
+        {
+            if (!_presentationSuspended) _botanicalArt ??= BotanicalArt.Acquire(_colors);
+        }
         else
         {
             _brandIcon.Image = null;
@@ -1441,6 +1470,7 @@ public partial class Form1 : Form
         }
         _brandIcon.Image = _botanicalArt?.Butterfly;
         _brandIcon.Visible = _brandIcon.Image is not null;
+        _mast.CacheDecoration = _footer.CacheDecoration = _botanicalArt is not null;
         VesperWindowChrome.Apply(this, _colors);
         BackColor = _colors.Back;
         ForeColor = _colors.Text;
@@ -1468,8 +1498,10 @@ public partial class Form1 : Form
         RefreshMenuStyle();
         ApplyTrayAppearance();
         LayoutMast();
+        _mast.InvalidateDecoration();
+        _footer.InvalidateDecoration();
+        if (!_presentationSuspended && Visible) PrepareDecorativeSurfaces();
         _searchFrame.Invalidate();
-        _footer.Invalidate(true);
         UpdateFooter();
     }
 

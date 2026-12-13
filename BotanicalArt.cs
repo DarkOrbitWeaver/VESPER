@@ -8,8 +8,9 @@ namespace VESPER;
 // on demand and release them when the last Botanical window closes or switches to plain.
 internal sealed class BotanicalArt : IDisposable
 {
-    private static Artwork? _shared;
-    private static int _users;
+    // GDI+ images are shared only between windows on the same UI thread.
+    [ThreadStatic] private static Artwork? _shared;
+    [ThreadStatic] private static int _users;
     private readonly Artwork _art;
     private bool _disposed;
 

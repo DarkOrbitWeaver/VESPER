@@ -249,6 +249,89 @@ public sealed class DownloadGridTests
         });
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void BotanicalSurfacesAndSourceArtSurviveTrayWake(bool dark)
+    {
+        RunOnSta(() =>
+        {
+            var prefs = new VesperPreferences { Theme = dark ? ThemeChoice.Dark : ThemeChoice.Light, Botanical = true };
+            using var form = new Form1(prefs, null, startHidden: false);
+            T Field<T>(string name) where T : class => (T)typeof(Form1)
+                .GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(form)!;
+            var mast = Field<VesperPanel>("_mast");
+            var footer = Field<VesperPanel>("_footer");
+            var icon = Field<PictureBox>("_brandIcon");
+            var art = Field<BotanicalArt>("_botanicalArt");
+            var source = icon.Image;
+            var top = Assert.IsType<Bitmap>(mast.PrepareDecoration());
+            var bottom = Assert.IsType<Bitmap>(footer.PrepareDecoration());
+            Assert.NotNull(source);
+            Assert.Equal(255, top.GetPixel(0, 0).A);
+            Assert.Equal(255, bottom.GetPixel(0, 0).A);
+            form.ShowFromTray();
+            top = Assert.IsType<Bitmap>(mast.PrepareDecoration());
+            bottom = Assert.IsType<Bitmap>(footer.PrepareDecoration());
+            for (int i = 0; i < 3; i++)
+            {
+                form.Hide();
+                form.SetPresentationSuspended(true);
+                Assert.Same(art, Field<BotanicalArt>("_botanicalArt"));
+                Assert.Same(source, icon.Image);
+                Assert.Same(top, mast.PrepareDecoration());
+                Assert.Same(bottom, footer.PrepareDecoration());
+                form.ShowFromTray();
+                Assert.Same(top, mast.PrepareDecoration());
+                Assert.Same(bottom, footer.PrepareDecoration());
+            }
+            prefs.Theme = dark ? ThemeChoice.Light : ThemeChoice.Dark;
+            form.RefreshPreviewAppearance();
+            Assert.NotSame(top, mast.PrepareDecoration());
+            Assert.NotSame(bottom, footer.PrepareDecoration());
+            Assert.Same(source, icon.Image);
+            var current = footer.PrepareDecoration();
+            form.Width += 60;
+            Assert.NotSame(current, footer.PrepareDecoration());
+            prefs.Botanical = false;
+            form.RefreshPreviewAppearance();
+            Assert.Null(icon.Image);
+            Assert.Null(mast.PrepareDecoration());
+            Assert.Null(footer.PrepareDecoration());
+            form.Hide();
+        });
+    }
+
+    [Fact]
+    public void CachedDecorationIsOpaqueAndChildSamplesTheSamePixels()
+    {
+        RunOnSta(() =>
+        {
+            using var panel = new VesperPanel { Size = new Size(100, 50), BackColor = Color.FromArgb(30, 40, 50), CacheDecoration = true };
+            using var child = new VesperSurfaceLabel { Location = new Point(10, 7), Size = new Size(25, 20), AutoSize = false };
+            panel.Controls.Add(child);
+            int draws = 0;
+            panel.Decoration = (g, _) =>
+            {
+                draws++;
+                using var brush = new SolidBrush(Color.FromArgb(128, 180, 200, 240));
+                g.FillRectangle(brush, 12, 9, 20, 12);
+            };
+            var cached = Assert.IsType<Bitmap>(panel.PrepareDecoration());
+            Assert.Equal(1, draws);
+            using var sample = new Bitmap(child.Width, child.Height);
+            using (var g = Graphics.FromImage(sample))
+                VesperPanel.PaintBackdrop(child, new PaintEventArgs(g, child.ClientRectangle));
+            Assert.Equal(1, draws);
+            for (int y = 0; y < sample.Height; y++)
+                for (int x = 0; x < sample.Width; x++)
+                    Assert.Equal(cached.GetPixel(x + child.Left, y + child.Top).ToArgb(), sample.GetPixel(x, y).ToArgb());
+            panel.InvalidateDecoration();
+            Assert.NotSame(cached, panel.PrepareDecoration());
+            Assert.Equal(2, draws);
+        });
+    }
+
     [Fact]
     public void EverythingShowsTheEmptyStateWhenOnlyHiddenMissingFilesRemain()
     {
