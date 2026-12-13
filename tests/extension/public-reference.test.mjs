@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import {readFileSync} from 'node:fs';
-import {validateManifest,referenceLabel,sourceObservation,playerIntentLabel,controlledSpecs} from '../../tools/intelligence/collect-public-reference.mjs';
+import {validateManifest,referenceLabel,sourceObservation,playerIntentLabel,controlledSpecs,publicRequestPolicy,createReferenceBudget} from '../../tools/intelligence/collect-public-reference.mjs';
 
 const url='https://cdn.example.org/video.mp4', other='https://cdn.example.org/other.mp4';
 const spec={group:'public-family',split:'train',programId:'program-one',page:url};
@@ -75,4 +75,68 @@ test('scripted competing playback does not establish natural player intent',()=>
   assert.equal(playerIntentLabel(ref,[player,rival],[player,rival]).chosen,null);
   assert.equal(playerIntentLabel(ref,[player,rival],[player]).status,'requires-independent-intent-review');
   assert.equal(playerIntentLabel({status:'probe-only'},[player],[player]).chosen,null);
+});
+
+
+test('bounded public references admit only first-party static assets and explicitly reviewed media',()=>{
+  const [scope]=validateManifest([{...spec,page:'https://cdn.example.org/gallery',expected:url,competitors:[other],allowedMedia:['https://cdn.example.org/third.mp4']}]);
+  const req=(url,method='GET')=>({url,method});
+  assert.deepEqual(publicRequestPolicy(scope,req(scope.page),'Document'),{allow:true,media:false});
+  assert.deepEqual(publicRequestPolicy(scope,req(url),'Media'),{allow:true,media:true});
+  assert.deepEqual(publicRequestPolicy(scope,req('https://cdn.example.org/third.mp4'),'XHR'),{allow:true,media:true});
+  assert.deepEqual(publicRequestPolicy(scope,req('https://cdn.example.org/unreviewed.mp4'),'XHR'),{allow:false,media:true});
+  for(const [url,type,method] of [['https://tracker.example.net/script.js','Script','GET'],['https://cdn.example.org/collect','XHR','GET'],[scope.page,'Document','POST'],['https://cdn.example.org/next','Document','GET']])
+    assert.equal(publicRequestPolicy(scope,req(url,method),type).allow,false);
+  assert.equal(publicRequestPolicy(scope,req('https://cdn.example.org/style.css?v=1'),'Stylesheet').allow,true);
+  assert.throws(()=>validateManifest([{...spec,allowedMedia:['https://cdn.example.org/file.mp4?token=x']}]),/Invalid additional/);
+  assert.throws(()=>validateManifest([{...spec,allowedMedia:[other]},{...spec,group:'other-family',programId:'program-two',page:other,split:'holdout'}]),/Resource crosses partitions/);
+});
+
+test('bounded budget fails closed after request or byte limit and records blocked media separately',()=>{
+  const budget=createReferenceBudget({maxBytes:10,maxRequests:3});
+  assert.equal(budget.admit({allow:true,media:false}),true);
+  assert.equal(budget.admit({allow:false,media:true}),false);
+  assert.equal(budget.admit({allow:true,media:true}),true);
+  assert.equal(budget.receive(7),false);
+  assert.equal(budget.receive(4),true);
+  assert.equal(budget.admit({allow:true,media:true}),false);
+  assert.deepEqual(budget.snapshot(),{requests:4,receivedBytes:11,blocked:2,blockedMedia:2,exceeded:'byte-limit',maxBytes:10,maxRequests:3});
+  const requests=createReferenceBudget({maxBytes:100,maxRequests:1});
+  assert.equal(requests.admit({allow:true}),true);
+  assert.equal(requests.admit({allow:true}),false);
+  assert.equal(requests.snapshot().exceeded,'request-limit');
+  const time=createReferenceBudget(); time.expire(); assert.equal(time.admit({allow:true}),false);
+  assert.equal(time.snapshot().exceeded,'time-limit');
+});
+
+test('independent negative source requires a proven distinct competitor in the same frame and execution',()=>{
+  const actual={...player,frame:'top',execution:'exec'};
+  const rival={id:'rival',src:other,frame:'top',execution:'exec'};
+  const responses=[{...response,frame:'top',execution:'exec'},{url:other,kind:'direct',status:206,frame:'top',execution:'exec'}];
+  const ref=referenceLabel(normalized,[actual],responses);
+  const proof={resource:other,playerId:rival.id,frame:'top',execution:'exec'};
+  const [reviewed]=validateManifest([{...spec,competitors:[other]}]);
+  const observed=sourceObservation(runtime,reviewed,[actual,rival],responses,ref,actual.id,[proof]);
+  assert.equal(sourceObservation(runtime,normalized,[actual,rival],responses,ref,actual.id,[proof]).verifiedNegativeIds.length,0);
+  assert.equal(observed.established,true);
+  assert.equal(observed.verifiedNegativeIds.length,1);
+  assert.notEqual(observed.verifiedNegativeIds[0],observed.chosen);
+  for(const invalid of [{...proof,playerId:actual.id},{...proof,frame:'child'},{...proof,execution:'other'}])
+    assert.equal(sourceObservation(runtime,reviewed,[actual,rival],responses,ref,actual.id,[invalid]).verifiedNegativeIds.length,0);
+  assert.equal(sourceObservation(runtime,reviewed,[actual,rival],responses,{status:'probe-only'},actual.id,[proof]).verifiedNegativeIds.length,0);
+});
+
+ test('only explicitly reviewed same-origin WebVTT tracks are auxiliary, not rival video resources',()=>{
+  const track='https://cdn.example.org/approved.vtt';
+  const [scope]=validateManifest([{...spec,allowedTextTracks:[track]}]);
+  assert.deepEqual(publicRequestPolicy(scope,{url:track,method:'GET'},'Media'),{allow:true,media:false});
+  assert.deepEqual(publicRequestPolicy(scope,{url:'https://cdn.example.org/unreviewed.vtt',method:'GET'},'Media'),{allow:false,media:true});
+  for(const bad of ['https://other.example.org/track.vtt','https://cdn.example.org/track.mp4','https://cdn.example.org/track.vtt?token=x'])assert.throws(()=>validateManifest([{...spec,allowedTextTracks:[bad]}]),/Invalid public caption/);
+});
+
+test('bounded collection can explicitly review four rivals without enlarging the default campaign',()=>{
+  const rivals=Array.from({length:4},(_,i)=>'https://cdn.example.org/rival'+i+'.mp4');
+  assert.throws(()=>validateManifest([{...spec,competitors:rivals}]),/Invalid competing/);
+  assert.equal(validateManifest([{...spec,competitors:rivals}],{bounded:true})[0].competitors.length,4);
+  assert.throws(()=>validateManifest([{...spec,competitors:[...rivals,'https://cdn.example.org/fifth.mp4']}],{bounded:true}),/Invalid competing/);
 });

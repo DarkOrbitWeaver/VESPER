@@ -6,13 +6,14 @@
 // Usage: node tools/intelligence/collect-public-reference.mjs chrome.exe output.json [manifest.json]
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, dirname } from 'node:path';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import vm from 'node:vm';
 import { evaluate, validateCases, reviewCoverage } from '../../scripts/train-intelligence.mjs';
+import { buildSourceChallenge } from './source-reference-challenge.mjs';
 
 const sha = text => createHash('sha256').update(text).digest('hex');
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -40,7 +41,7 @@ export const defaults = [
   {group:'w3c-samples',split:'holdout',programId:'w3c-sintel',page:'https://media.w3.org/2010/05/sintel/trailer.mp4'}
 ];
 
-export function validateManifest(input) {
+export function validateManifest(input, { bounded=false } = {}) {
   if (!Array.isArray(input) || !input.length || input.length > 512) throw Error('Invalid manifest size');
   const ids = new Set(), groups = new Map(), expectedUrls = new Set(), resourceSplits = new Map();
   return input.map(row => {
@@ -56,18 +57,65 @@ export function validateManifest(input) {
     if (expected && expectedUrls.has(expected)) throw Error('Duplicate expected resource');
     if (expected) expectedUrls.add(expected);
     const competitors = row.competitors === undefined ? [] : row.competitors;
-    if (!Array.isArray(competitors) || competitors.length > 2 || (competitors.length && !expected)
+    if (!Array.isArray(competitors) || competitors.length > (bounded?4:2) || (competitors.length && !expected)
         || competitors.some(v=>!publicUrl(v))) throw Error('Invalid competing resources');
     const urls = competitors.map(publicUrl);
     if (new Set(urls).size !== urls.length || urls.includes(expected)) throw Error('Duplicate competing resource');
-    for (const resource of [expected,...urls].filter(Boolean)) {
+    const additional = row.allowedMedia === undefined ? [] : row.allowedMedia;
+    if (!Array.isArray(additional) || additional.length > 16 || additional.some(v=>!publicUrl(v)))
+      throw Error('Invalid additional public media resources');
+    const allowedMedia = [...new Set(additional.map(publicUrl))];
+    const tracks=row.allowedTextTracks===undefined?[]:row.allowedTextTracks;
+    if(!Array.isArray(tracks)||tracks.length>16||tracks.some(v=>!publicUrl(v)||!new URL(v).pathname.toLowerCase().endsWith('.vtt')||new URL(v).origin!==new URL(row.page).origin))
+      throw Error('Invalid public caption resources');
+    const allowedTextTracks=[...new Set(tracks.map(publicUrl))];
+    for (const resource of [expected,...urls,...allowedMedia].filter(Boolean)) {
       if (resourceSplits.has(resource) && resourceSplits.get(resource)!==row.split)
         throw Error('Resource crosses partitions');
       resourceSplits.set(resource,row.split);
     }
     return {programId:id, group, split:row.split, page:publicUrl(row.page), expected,
-      competitors:urls,probeOnly:row.probeOnly === true};
+      competitors:urls,allowedMedia,allowedTextTracks,probeOnly:row.probeOnly === true};
   });
+}
+
+// The optional bounded pilot observes real publisher markup but restricts
+// network access to declared public media and first-party page assets. If
+// an unreviewed media request is blocked, do not certify that observation.
+export function publicRequestPolicy(spec, request, type) {
+  let url;
+  try { url = new URL(request.url); } catch { return {allow:false,media:type==='Media'}; }
+  const media = type==='Media' || /\.(?:mp4|m4v|mov|webm|ogv|ogg|mp3|m4a|aac|wav|m3u8|mpd|m4s|ts)$/i.test(url.pathname);
+  if (request.method!=='GET' || url.protocol!=='https:' || url.username || url.password)
+    return {allow:false,media};
+  if(spec.allowedTextTracks?.includes(url.href))return {allow:true,media:false};
+  const approved=[spec.expected,...spec.competitors||[],...spec.allowedMedia||[]].filter(Boolean);
+  if (approved.includes(url.href)) return {allow:true,media:true};
+  if (media) return {allow:false,media:true};
+  if (url.origin!==new URL(spec.page).origin) return {allow:false,media:false};
+  if (type==='Document') return {allow:url.href===spec.page,media:false};
+  return {allow:['Script','Stylesheet','Image','Font','Manifest'].includes(type),media:false};
+}
+
+export function createReferenceBudget({maxBytes=24*1024*1024,maxRequests=180}={}) {
+  if (!Number.isSafeInteger(maxBytes)||maxBytes<=0||!Number.isSafeInteger(maxRequests)||maxRequests<=0)
+    throw Error('Invalid reference budget');
+  const counters={requests:0,receivedBytes:0,blocked:0,blockedMedia:0,exceeded:null};
+  return {
+    admit(policy) {
+      counters.requests++;
+      if(counters.requests>maxRequests)counters.exceeded??='request-limit';
+      if(!policy.allow||counters.exceeded){counters.blocked++;if(policy.media)counters.blockedMedia++;return false;}
+      return true;
+    },
+    receive(bytes) {
+      if(Number.isFinite(bytes)&&bytes>0)counters.receivedBytes+=bytes;
+      if(counters.receivedBytes>maxBytes)counters.exceeded??='byte-limit';
+      return !!counters.exceeded;
+    },
+    expire(){counters.exceeded??='time-limit';},
+    snapshot(){return {...counters,maxBytes,maxRequests};}
+  };
 }
 
 // A separate controlled stratum uses actual public media bytes and browser
@@ -129,7 +177,7 @@ export function playerIntentLabel(reference, observed, visible) {
   return {status:'verified',chosen:reference.playerId};
 }
 
-export function sourceObservation(runtime, spec, playback, responses, reference, selectedPlayerId) {
+export function sourceObservation(runtime, spec, playback, responses, reference, selectedPlayerId, verifiedCompetitors = [], beforeVerification = null) {
   const selected = selectedPlayerId ? playback.filter(p=>p.id===selectedPlayerId) : playback;
   const player = selected.length === 1 ? selected[0] : null;
   if (!player || !player.ready || !publicUrl(player.src) || responses.length > 32) return null;
@@ -149,16 +197,27 @@ export function sourceObservation(runtime, spec, playback, responses, reference,
   // The reference joins only after observations are constructed. It never
   // selects candidates, changes features, or overrides an abstention.
   const chosen=reference.status==='verified' && reference.playerId===player.id ? admitted.find(row=>candidates[row.index].url===reference.resource)?.features.id : null;
-  return {candidates:rows,chosen:chosen??null,established:!!chosen};
+  const verifiedNegativeIds=chosen?admitted.filter(row=>{
+    const item=candidates[row.index];
+    return item?.url!==reference.resource && spec.competitors?.includes(item?.url) && item?.kind==='direct' && !item.fromServiceWorker
+      && verifiedCompetitors.some(rival=>rival.resource===item.url&&rival.playerId!==player.id
+        && rival.frame===player.frame&&rival.execution===player.execution);
+  }).map(row=>row.features.id):[];
+  const sourceChallenge=chosen&&beforeVerification?buildSourceChallenge({
+    candidateRows:admitted.map(row=>({id:row.features.id,url:candidates[row.index].url,
+      kind:candidates[row.index].kind,fromServiceWorker:candidates[row.index].fromServiceWorker===true})),
+    spec,reference,chosen,verifiedNegativeIds,verifiedRivals:verifiedCompetitors,before:beforeVerification,after:playback
+  }):null;
+  return {candidates:rows,chosen:chosen??null,established:!!chosen,verifiedNegativeIds,...(sourceChallenge?{sourceChallenge}:{})};
 }
 
-async function run(chrome,output,manifest,controlled=false) {
-  const specs=controlled?controlledSpecs(manifest):validateManifest(manifest);
+async function run(chrome,output,manifest,controlled=false,bounded=false) {
+  const specs=controlled?controlledSpecs(manifest):validateManifest(manifest,{bounded});
   if(!specs.length)throw Error('No eligible reference cases');
   const runtime=await loadRuntime();
-  const root=await mkdtemp(join(tmpdir(),'vesper-public-reference-'));
+  const root=await mkdtemp(join(bounded?dirname(output):tmpdir(),'vesper-public-reference-'));
   const corpus={player:{train:[],validation:[],holdout:[]},source:{train:[],validation:[],holdout:[]}};
-  const observations=[],labels=[],decisions=[],failures=[];
+  const observations=[],labels=[],decisions=[],failures=[],networkBudgets=[];
   let proc,socket,serial=0,current=null;
   const pending=new Map();
   function send(method,params={},sessionId){
@@ -167,9 +226,12 @@ async function run(chrome,output,manifest,controlled=false) {
       pending.set(id,{resolve,reject,timer,method});socket.send(JSON.stringify({id,method,params,...(sessionId?{sessionId}:{})}));
     });
   }
-  async function until(fn,ms){const deadline=Date.now()+ms;while(Date.now()<deadline){try{const v=await fn();if(v)return v;}catch{}await sleep(100)}throw Error('deadline')}
+  async function until(fn,ms){const deadline=Date.now()+ms;while(Date.now()<deadline){if(current?.budget?.snapshot().exceeded)throw Error('reference budget exceeded');try{const v=await fn();if(v)return v;}catch{}await sleep(100)}throw Error('deadline')}
+  const stopBudget = state => { if(state.stopping)return; state.stopping=true; void send('Target.closeTarget',{targetId:state.target}).catch(()=>{}); };
+  const attachBudget = async (state,session) => { if(state.budget)await send('Fetch.enable',{patterns:[{urlPattern:'*',requestStage:'Request'}]},session); };
   try {
     proc=spawn(chrome,['--headless=new','--no-first-run','--no-default-browser-check','--disable-background-networking',
+      ...(bounded?['--disable-component-update','--disable-sync','--disable-default-apps','--disable-extensions']:[]),
       '--mute-audio','--autoplay-policy=no-user-gesture-required','--window-size=1120,800','--user-data-dir='+root,
       '--remote-debugging-port=0','about:blank'],{stdio:'ignore',windowsHide:true});
     const [port,path]=(await until(async()=>(await readFile(join(root,'DevToolsActivePort'),'utf8')).trim(),15000)).split(/\r?\n/);
@@ -179,18 +241,44 @@ async function run(chrome,output,manifest,controlled=false) {
       const m=JSON.parse(event.data),p=pending.get(m.id);
       if(p){pending.delete(m.id);clearTimeout(p.timer);m.error?p.reject(Error('CDP '+p.method+' failed ('+Number(m.error.code)+')')):p.resolve(m.result||{});return;}
       if(!current||!current.sessions.has(m.sessionId))return;
+      if(m.method==='Fetch.requestPaused' && current.budget) {
+        const state=current, {requestId,request,resourceType}=m.params;
+        const policy=publicRequestPolicy(state.spec,request,resourceType);
+        const allowed=state.budget.admit(policy);
+        if(!allowed&&policy.media&&state.blockedMedia.length<16){
+          let url;try{url=new URL(request.url);}catch{}
+          state.blockedMedia.push({urlSha256:sha(request.url),resourceType,extension:url?.pathname.match(/\.[a-z0-9]{1,8}$/i)?.[0]||null,sameOrigin:url?.origin===new URL(state.spec.page).origin});
+        }
+        void send(allowed?'Fetch.continueRequest':'Fetch.failRequest',allowed?{requestId}:{requestId,errorReason:'BlockedByClient'},m.sessionId)
+          .catch(()=>{if(current===state&&!state.stopping)state.incomplete=true;});
+        if(state.budget.snapshot().exceeded)stopBudget(state);
+        return;
+      }
+      if(m.method==='Network.webSocketCreated' && current.budget) {
+        current.incomplete=true;stopBudget(current);return;
+      }
+      if(m.method==='Network.dataReceived' && current.budget) {
+        const {dataLength,encodedDataLength}=m.params;
+        if(current.budget.receive(Math.max(Number(dataLength)||0,Number(encodedDataLength)||0)))stopBudget(current);
+        return;
+      }
       if(m.method==='Target.attachedToTarget'){
         const state=current, child=m.params.sessionId, kind=m.params.targetInfo.type;
-        if(state.sessions.size>=16||state.attachments.length>=16){state.overflow=true;return;}
-        if(!['iframe','worker','service_worker','shared_worker'].includes(kind))return;
+        if(state.sessions.size>=16||state.attachments.length>=16){state.overflow=true;if(state.budget)stopBudget(state);return;}
+        if(!['iframe','worker','service_worker','shared_worker'].includes(kind)){
+          if(state.budget){state.incomplete=true;stopBudget(state);}
+          return;
+        }
         state.sessions.set(child,kind);
         state.attachments.push((async()=>{
           try{
             await send('Network.enable',{},child);
+            await attachBudget(state,child);
             // Observe child targets; never evaluate or rewrite a worker.
             if(kind==='iframe')await send('Page.enable',{},child);
-            await send('Target.setAutoAttach',{autoAttach:true,waitForDebuggerOnStart:false,flatten:true},child);
-          }catch{state.incomplete=true;}
+            await send('Target.setAutoAttach',{autoAttach:true,waitForDebuggerOnStart:!!state.budget,flatten:true},child);
+            if(state.budget)await send('Runtime.runIfWaitingForDebugger',{},child);
+          }catch{state.incomplete=true;if(state.budget)stopBudget(state);}
         })());
         return;
       }
@@ -213,7 +301,7 @@ async function run(chrome,output,manifest,controlled=false) {
     // A separate browser context per program prevents cross-case cookies and
     // cache reuse. No persistent personal account or extension is loaded.
     for(const spec of specs){
-      let context,target,stage='create-context';
+      let context,target,budgetTimer,stage='create-context';
       const caseId=sha('case:'+spec.programId).slice(0,24),sessionId=sha('session:'+spec.programId).slice(0,24);
       const common={group:spec.group,programId:spec.programId,caseId,sessionId};
       try{
@@ -223,10 +311,14 @@ async function run(chrome,output,manifest,controlled=false) {
         target=(await send('Target.createTarget',{url:'about:blank',browserContextId:context})).targetId;
         stage='attach';
         const session=(await send('Target.attachToTarget',{targetId:target,flatten:true})).sessionId;
-        current={session,sessions:new Map([[session,'page']]),attachments:[],responses:new Map(),overflow:false,incomplete:false};
+        current={session,target,spec,sessions:new Map([[session,'page']]),attachments:[],responses:new Map(),overflow:false,incomplete:false,
+          budget:bounded?createReferenceBudget():null,blockedMedia:[],stopping:false};
+        const state=current;
+        if(bounded)budgetTimer=setTimeout(()=>{state.budget.expire();stopBudget(state);},40000);
         await send('Network.enable',{},session);
         await send('Page.enable',{},session);
-        await send('Target.setAutoAttach',{autoAttach:true,waitForDebuggerOnStart:false,flatten:true},session);
+        await attachBudget(state,session);
+        await send('Target.setAutoAttach',{autoAttach:true,waitForDebuggerOnStart:bounded,flatten:true},session);
         stage='navigate';
         if(spec.controlled){
           const tree=await send('Page.getFrameTree',{},session);
@@ -241,7 +333,7 @@ async function run(chrome,output,manifest,controlled=false) {
           return [...document.querySelectorAll('video,audio')].slice(0,33).map(v=>{
             if(!state.ids.has(v))state.ids.set(v,++state.next);
             const b=v.getBoundingClientRect(),w=Math.max(0,Math.min(innerWidth,b.right)-Math.max(0,b.left)),h=Math.max(0,Math.min(innerHeight,b.bottom)-Math.max(0,b.top));
-            return {id:state.ids.get(v),src:v.currentSrc,declaredUrl:v.getAttribute('src')?v.src:'',declaredUrls:[...v.querySelectorAll('source[src]')].slice(0,8).map(s=>s.src),area:w*h,visibleFraction:b.width*b.height>0?w*h/(b.width*b.height):0,
+            return {id:state.ids.get(v),src:v.currentSrc,declaredUrl:v.getAttribute('src')?v.src:'',declaredUrls:[...v.querySelectorAll('source[src]')].slice(0,16).map(s=>s.src),sourceListComplete:v.querySelectorAll('source[src]').length<=16,area:w*h,visibleFraction:b.width*b.height>0?w*h/(b.width*b.height):0,
               centerDistance:Math.min(1,Math.hypot(b.left+b.width/2-innerWidth/2,b.top+b.height/2-innerHeight/2)/Math.hypot(innerWidth/2,innerHeight/2)),
               ready:v.readyState>=1,played:false,position:v.currentTime,seeking:v.seeking,playing:!v.paused&&!v.ended,progressed:v.currentTime>1,
               controls:v.controls,muted:v.muted,incidentalLoop:v.defaultMuted&&v.autoplay&&v.loop&&!v.controls,
@@ -293,13 +385,15 @@ async function run(chrome,output,manifest,controlled=false) {
         }
         // Collect competing traffic from predeclared public examples only,
         // without altering page markup or fabricating network observations.
+        const verifiedCompetitors=[];
         for(const url of spec.competitors){
           const candidates=playback.filter(v=>matchesUrl(v,url));
           if(candidates.length!==1)continue;
           const candidate=candidates[0];
           try{
             await playDeclared(candidate,url);
-            await until(async()=>{const p=await readPlayback();return p.some(v=>v.id===candidate.id&&v.src===url&&v.ready&&v.position-candidate.position>0.1)?p:null},5000);
+            const rival=await until(async()=>{const p=await readPlayback();return p.find(v=>v.id===candidate.id&&v.src===url&&v.ready&&!v.seeking&&v.position-candidate.position>0.1)},5000);
+            verifiedCompetitors.push({resource:url,playerId:rival.id,frame:rival.frame,execution:rival.execution});
           }catch{}
           const elementId=Number(candidate.id.split('-').at(-1));
           try{await send('Runtime.evaluate',{expression:"(()=>{const v=[...document.querySelectorAll('video,audio')].find(v=>globalThis.__vesperReference?.ids.get(v)==="+elementId+");if(v)v.pause()})()",contextId:candidate.contextId},candidate.execution);}catch{}
@@ -322,14 +416,21 @@ async function run(chrome,output,manifest,controlled=false) {
         }
         stage='label';
         const responses=[...current.responses.values()];
-        const ref=current.overflow||playback.length>32?{status:'observation-overflow'}:current.incomplete?{status:'observer-incomplete'}:referenceLabel(spec,playback,responses);
+        const budget=current.budget?.snapshot();
+        const ref=budget?.exceeded?{status:'budget-exceeded'}:budget?.blockedMedia?{status:'unreviewed-media-blocked'}:
+          current.overflow||playback.length>32?{status:'observation-overflow'}:current.incomplete?{status:'observer-incomplete'}:referenceLabel(spec,playback,responses);
         // Nested viewport geometry is not top-level visibility; do not train player intent from it.
         // Do not train a competing-player ranker on the gesture used to establish its reference.
         const playerFeatures=beforeVerification.length>1&&!spec.controlled?beforeVerification:playback;
         const playerRows=playerFeatures.filter(p=>p.area>0&&p.frame===frame&&p.execution===session)
-          .map(({src,declaredUrl,declaredUrls,played,frame,execution,contextId,position,seeking,...row})=>row);
-        const source=sourceObservation(runtime,spec,playback,responses,ref,targetPlayer?.id);
+          .map(({src,declaredUrl,declaredUrls,sourceListComplete,played,frame,execution,contextId,position,seeking,...row})=>row);
+        const provenRivals=verifiedCompetitors.filter(rival=>responses.some(item=>item.url===rival.resource&&item.frame===rival.frame
+          &&item.execution===rival.execution&&item.kind==='direct'&&!item.fromServiceWorker));
+        const source=sourceObservation(runtime,spec,playback,responses,ref,targetPlayer?.id,provenRivals,bounded?beforeVerification:null);
+        const competingSourceComplete=!!source?.established&&source.verifiedNegativeIds.length>=1
+          && source.candidates.length===source.verifiedNegativeIds.length+1;
         observations.push({...common,split:spec.split,players:playerRows,sourceCandidates:source?.candidates||[],
+          ...(bounded?{verifiedRivals:provenRivals.map(r=>({resourceSha256:sha(r.resource),playerId:r.playerId})),verifiedNegativeIds:source?.verifiedNegativeIds||[],competingSourceComplete,...(source?.sourceChallenge?{sourceChallenge:source.sourceChallenge}:{})}:{}),
           mediaResponses:responses.length,overflow:current.overflow||playback.length>32,
           contexts:[...current.sessions.values()],frameCount:new Set(playback.map(p=>p.frame)).size,incomplete:current.incomplete});
         const intent=spec.controlled&&ref.status==='verified'&&playerRows.length>=2&&playerRows.some(row=>row.id===ref.playerId)
@@ -340,7 +441,7 @@ async function run(chrome,output,manifest,controlled=false) {
             &&playerFeatures.every(p=>p.frame===frame&&p.execution===session)
             &&playerFeatures.some(p=>p.id===ref.playerId&&matchesUrl(p,ref.resource)))
           corpus.player[spec.split].push({...common,label,chosen:intent.chosen,candidates:playerRows});
-        if(source?.established&&(!spec.controlled||source.candidates.length>=2))
+        if(source?.established&&(!spec.controlled||source.candidates.length>=2)&&(!bounded||competingSourceComplete))
           corpus.source[spec.split].push({...common,label,chosen:source.chosen,candidates:source.candidates});
         const summarize=rank=>({selected:rank.selected,decisive:rank.decisive,confidence:rank.confidence,reason:rank.reason});
         decisions.push({caseId,player:summarize(runtime.VesperInference.rankPlayers(playerRows)),
@@ -348,10 +449,12 @@ async function run(chrome,output,manifest,controlled=false) {
         console.log(JSON.stringify({program:spec.programId,status:ref.status,players:playback.length,resources:responses.length}));
       }catch(e){
         // Do not persist CDP errors that may contain URLs or private values.
-        const reason=/^CDP (?:[A-Za-z]+\.[A-Za-z]+ failed \(-?\d+\)|deadline)$/.test(e.message)?e.message:'observer-error';
+        const reason=current?.budget?.snapshot().exceeded||(/^CDP (?:[A-Za-z]+\.[A-Za-z]+ failed \(-?\d+\)|deadline)$/.test(e.message)?e.message:'observer-error');
         failures.push({...common,status:'collection-failed',stage,reason});
         console.log(JSON.stringify({program:spec.programId,status:'collection-failed',stage,reason}));
       }finally{
+        clearTimeout(budgetTimer);
+        if(current?.budget)networkBudgets.push({...common,...current.budget.snapshot(),blockedMediaDetails:current.blockedMedia});
         current=null;
         if(target)try{await send('Target.closeTarget',{targetId:target})}catch{}
         if(context)try{await send('Target.disposeBrowserContext',{browserContextId:context})}catch{}
@@ -368,11 +471,12 @@ async function run(chrome,output,manifest,controlled=false) {
     }
     const result={format:controlled?'vesper.controlled-reference/1':'vesper.public-reference/1',browser,manifestSha256:sha(JSON.stringify(specs)),
       provenance:controlled?'controlled training-only browser playback; never independent evaluation':
+        bounded?'publisher-hosted predeclared direct playback with constrained first-party traffic; not natural intent or representative social/worker corpus':
         'independent predeclared public direct playback reference; not a representative social/worker corpus',
       featureSchemaSha256:sha(await readFile(new URL('../../extension/vesper-inference.js',import.meta.url))),
       graphSha256:sha(await readFile(new URL('../../extension/vesper-evidence-graph.js',import.meta.url))),
       shippedModelSha256:sha(await readFile(new URL('../../extension/vesper-model.js',import.meta.url))),
-      observations,labels,decisions,failures,coverage,metrics,...corpus};
+      observations,labels,decisions,failures,coverage,metrics,...(bounded?{networkBudgets,bounded:true}:{}),...corpus};
     await writeFile(output,JSON.stringify(result,null,2)+'\n',{flag:'wx'});
     console.log(JSON.stringify({verified:labels.filter(l=>l.status==='verified').length,attempted:specs.length,coverage,failures:failures.length}));
   }finally{
@@ -384,6 +488,6 @@ async function run(chrome,output,manifest,controlled=false) {
 if(process.argv[1]&&import.meta.url===pathToFileURL(process.argv[1]).href){
   const [chrome,output,manifestPath,mode]=process.argv.slice(2);
   if(!chrome||!output)throw Error('Specify isolated Chrome executable and new output JSON');
-  if(mode&&mode!=='--controlled')throw Error('Unknown reference mode');
-  await run(chrome,output,manifestPath?JSON.parse(await readFile(manifestPath,'utf8')):defaults,mode==='--controlled');
+  if(mode&&!['--controlled','--bounded'].includes(mode))throw Error('Unknown reference mode');
+  await run(chrome,output,manifestPath?JSON.parse(await readFile(manifestPath,'utf8')):defaults,mode==='--controlled',mode==='--bounded');
 }

@@ -8,6 +8,7 @@
   const { signal } = lifetime;
   const MIN_WIDTH = 220, MIN_HEIGHT = 120, FLY_SIZE = 44, FULLSCREEN_IDLE = 2300, ENDED_PLAYER_TTL = 10 * 60_000;
   const PREVIEW_EXIT_GRACE = 900, PREVIEW_MAX_LATCH = 2200;
+  const LINKED_PREVIEW_EXIT_GRACE = 600, LINKED_PREVIEW_MAX_LATCH = 1200;
   const PLAYER_LAYOUT_GRACE = 180;
   let video = null;            // the player the butterfly is attached to
   let host = null, root = null, button = null, panel = null, receipt = null;
@@ -220,6 +221,20 @@
       || [...player.querySelectorAll(':scope > source[src]')].some(child => VesperPlayerSource.http(child.src)?.href === selected));
   }
 
+  // Read only the structural-reset marker for object-backed playback. The page
+  // can never gain authority from this marker; a change only invalidates old work.
+  function playerMediaEpoch(player) {
+    if (!player || player.mediaKeys || workerMediaSource(player)
+        || !(player.srcObject || /^blob:https?:/i.test(playerSource(player)))) return null;
+    const attribute = 'data-vesper-media-epoch';
+    try {
+      player.removeAttribute(attribute);
+      player.dispatchEvent(new Event('vesper-media-epoch-request', { bubbles: true, composed: true }));
+      const value = player.getAttribute(attribute);
+      return typeof value === 'string' && /^\d{1,16}$/.test(value) && Number.isSafeInteger(Number(value)) ? Number(value) : null;
+    } catch { return null; } finally { try { player.removeAttribute(attribute); } catch {} }
+  }
+
   // Revalidate live identity before acting on a cached picker. Media events
   // and mutation observers may not yet have observed a recycled feed card.
   function pickerPlayerState(player) {
@@ -227,6 +242,7 @@
       identity: VesperPlayerSource.identity(pageForPlayer(player)),
       current: playerSource(player),
       srcObject: player.srcObject || null,
+      mediaEpoch: playerMediaEpoch(player),
       assigned: player.src || '',
       alternatives: [...player.querySelectorAll(':scope > source[src]')].slice(0, 12).map(el => el.src)
     };
@@ -258,7 +274,8 @@
     if (!player?.isConnected || !before || player.mediaKeys || protectedVideos.has(player)) return false;
     const now = pickerPlayerState(player);
     return before.identity === now.identity && before.current === now.current
-      && before.srcObject === now.srcObject && before.assigned === now.assigned
+      && before.srcObject === now.srcObject && (before.mediaEpoch ?? null) === now.mediaEpoch
+      && before.assigned === now.assigned
       && before.alternatives.length === now.alternatives.length
       && before.alternatives.every((src, i) => src === now.alternatives[i])
       && matchesWorkerDeclaration(media);
@@ -276,7 +293,8 @@
       return false;
     }
     if (pageMatches && previewMatches && (panelMedia.preview
-      ? watchPreviewCurrent(panelMedia.preview) && !panelMedia.player.mediaKeys && !protectedVideos.has(panelMedia.player)
+      ? watchPreviewCurrent(panelMedia.preview, true) && watchPreviewInView(panelMedia.preview)
+        && !panelMedia.player.mediaKeys && !protectedVideos.has(panelMedia.player)
       : sourceMatches && matchesPickerPlayer(panelMedia))) return true;
     retainedPickerDraft = null;
     closePanel();
@@ -474,7 +492,7 @@
         const area = el => { const r = el.getBoundingClientRect(); return r.width * r.height * (el.paused ? 1 : 1.15); };
         return area(b) - area(a);
       });
-      return { page, player: visibleVideos[0], card, links };
+      return { page, player: visibleVideos[0], card, links, playerCount: visibleVideos.length };
     }
     return null;
   }
@@ -508,10 +526,12 @@
       const { page, player, card, links } = context;
       const here = VesperPlayerSource.http(pageAddress());
       const watch = VesperPlayerSource.http(page);
-      if (here?.pathname === '/' && /(?:^|\.)youtube\.com$/.test(here.hostname) && watch?.pathname === '/watch'
-          && VesperPlayerSource.identity(page)?.startsWith('youtube:')) {
-        const watchLink = links.findLast(link => link.element?.isConnected && VesperPlayerSource.http(link.href)?.href === page)?.element;
-        if (watchLink) return { player, page, card, watchLink, key: page };
+      if (here && /(?:^|\.)youtube\.com$/.test(here.hostname) && watch?.pathname === '/watch'
+          && VesperPlayerSource.identity(page)?.startsWith('youtube:')
+          && !VesperPlayerSource.identity(here.href)?.startsWith('youtube:')
+          && context.playerCount === 1) {
+        const linked = linkedPreviewCard({ player, page, card, links });
+        if (linked) return linked;
       }
       const src = playerSource(player) || (activePreview?.player === player ? activePreview.binding?.src : '') || '';
       const key = `${VesperPlayerSource.identity(page)}|${page}|${src}|${playback.get(player)?.generation || 0}`;
@@ -520,10 +540,64 @@
     return null;
   }
 
-  function watchPreviewCurrent(preview) {
-    return !!preview?.watchLink?.isConnected && preview.card.isConnected
-      && containsPlayer(preview.card, preview.watchLink)
-      && VesperPlayerSource.http(preview.watchLink.href)?.href === preview.page;
+  // Preserve the smallest verified card unless a nearby parent independently
+  // contains a second permalink for the same program (e.g. its title link).
+  // Never widen into a competing card or the feed shell.
+  function competingCardPlayer(card, player) {
+    return [...(card.querySelectorAll?.('video') || [])].some(other => other !== player
+      && other.isConnected && visiblePlayer(other, 88, 64));
+  }
+
+  function linkedPreviewCard({ player, page, card, links }) {
+    if (competingCardPlayer(card, player)) return null;
+    let watchLink = links.findLast(link => link.element?.isConnected
+      && VesperPlayerSource.http(link.href)?.href === page)?.element;
+    if (!watchLink) return null;
+    const identity = VesperPlayerSource.identity(page);
+    const bounds = card.getBoundingClientRect?.();
+    const budget = { remaining: 512 };
+    for (let outer = composedParent(card), depth = 0; outer && depth < 4
+        && outer !== document.body && outer !== document.documentElement; outer = composedParent(outer), depth++) {
+      const rect = outer.getBoundingClientRect?.();
+      if (!bounds || !rect || rect.width > bounds.width * 2 || rect.height > bounds.height * 3) break;
+      if (competingCardPlayer(outer, player)) break;
+      const more = cardLinks(outer, budget);
+      if (!more || VesperPlayerSource.identity(VesperPlayerSource.cardPage(more, location.origin)) !== identity) break;
+      const independent = more.findLast(link => link.element?.isConnected && !containsPlayer(card, link.element)
+        && VesperPlayerSource.http(link.href)?.pathname === '/watch'
+        && VesperPlayerSource.identity(link.href) === identity);
+      if (independent) {
+        card = outer;
+        watchLink = independent.element;
+        page = VesperPlayerSource.http(independent.href).href;
+      }
+    }
+    return { player, page, card, watchLink, key: page };
+  }
+
+  function watchPreviewCurrent(preview, verifyLinks = false) {
+    if (!preview?.watchLink || !preview.card?.isConnected) return false;
+    const link = preview.watchLink;
+    const present = link.isConnected && containsPlayer(preview.card, link);
+    // A changed connected link is a recycled identity, never a recovery hint.
+    if (present && VesperPlayerSource.http(link.href)?.href !== preview.page) return false;
+    if (present && !verifyLinks) return true;
+    if (competingCardPlayer(preview.card, preview.player)) return false;
+    const links = cardLinks(preview.card, { remaining: 768 });
+    if (!links || VesperPlayerSource.identity(VesperPlayerSource.cardPage(links, location.origin))
+        !== VesperPlayerSource.identity(preview.page)) return false;
+    if (present) return true;
+    // A framework may replace the link node without changing its identity.
+    const replacement = links.findLast(item => item.element?.isConnected
+      && VesperPlayerSource.http(item.href)?.href === preview.page)?.element;
+    if (!replacement) return false;
+    preview.watchLink = replacement;
+    return true;
+  }
+
+  function watchPreviewInView(preview) {
+    return watchPreviewCurrent(preview) && !!clippedPlayerRect(preview.card.getBoundingClientRect())
+      && renderedPlayerBox(preview.card);
   }
 
   function activatePreview(preview) {
@@ -533,6 +607,8 @@
     if (!preview.watchLink && preview.player === video && video.readyState >= 1 && !previewMissing()) return false;
     if (activePreview && activePreview.key !== preview.key || panelMedia && panelMedia.targetKey !== preview.key)
       retainedPickerDraft = null;
+    clearTimeout(previewExitTimer);
+    previewExitTimer = previewRemovedAt = 0;
     activePreview = preview;
     consider(preview.player);
     if (panelMedia && panelMedia.targetKey !== preview.key) closePanel();
@@ -729,7 +805,11 @@
     // larger or newly autoplaying neighbour until the picker closes.
     // Source-generation and navigation handlers still invalidate stale media.
     if (panelMedia && (panelMedia.preview || !panelMedia.player?.isConnected)) isCurrentRequest(panelRequest);
-    if (activePreview?.watchLink && !watchPreviewCurrent(activePreview)) activePreview = null;
+    if (activePreview?.watchLink && (!watchPreviewCurrent(activePreview, previewMissing())
+        || previewMissing() && !watchPreviewInView(activePreview))) {
+      if (video === activePreview.player) { losePlayer(); return; }
+      activePreview = null;
+    }
     if (panelMedia && video === panelMedia.player) {
       place(continuous);
       if (panelMedia) return;
@@ -979,7 +1059,7 @@
         : !panelMedia.src || panelMedia.src === src);
   }
 
-  function consider(el) {
+  function consider(el, checkEpoch = false) {
     if (!alive() || !(el instanceof HTMLMediaElement)) return;
     const src = playerSource(el);
     if (!observed.has(el)) {
@@ -1003,13 +1083,19 @@
       mediaUrl: src, stableId: VesperPlayerSource.identity(page) || '', duration: el.duration });
     const previous = playback.get(el) || (isCurrentEndedPlayer(el) ? endedPlayer.binding : null);
     const samePage = previous?.page === page || previous && VesperPlayerSource.identity(previous.page) === VesperPlayerSource.identity(page);
-    if (el.readyState >= 1 && (previous?.src !== src || previous?.srcObject !== el.srcObject || !samePage)
+    // Only explicit lookup boundaries query the page bridge; ordinary playback
+    // observation does not add a per-frame or per-timeupdate DOM roundtrip.
+    const mediaEpoch = checkEpoch ? pickerPlayerState(el).mediaEpoch : undefined;
+    const epochChanged = checkEpoch && previous?.mediaEpoch !== undefined && previous.mediaEpoch !== mediaEpoch;
+    if (checkEpoch && previous && previous.mediaEpoch === undefined) previous.mediaEpoch = mediaEpoch;
+    if ((el.readyState >= 1 || epochChanged) && (epochChanged || previous?.src !== src || previous?.srcObject !== el.srcObject || !samePage)
         && !(isCurrentEndedPlayer(el) && !src)) {
-      const adoptInitial = canAdoptInitialBinding(el, previous, src, page);
-      const recoverDiscovery = !adoptInitial && panelMedia?.phase === 'discover' && !panelMedia.recovery
+      const adoptInitial = !epochChanged && canAdoptInitialBinding(el, previous, src, page);
+      const recoverDiscovery = !epochChanged && !adoptInitial && panelMedia?.phase === 'discover' && !panelMedia.recovery
         && sameRecoveryTarget(panelMedia, el, src, page);
       const changedAt = Date.now();
-      const binding = { src, srcObject: el.srcObject, page, generation: ++generation, changedAt };
+      const binding = { src, srcObject: el.srcObject, page, generation: ++generation, changedAt,
+        ...(checkEpoch ? { mediaEpoch } : {}) };
       playback.set(el, binding);
       if (endedPlayer?.player === el && binding.generation !== endedPlayer.binding.generation) {
         endedPlayer = null;
@@ -1697,6 +1783,13 @@
     closePanel();
     resize.disconnect();
     video = el;
+    if (activePreview?.player !== el) activePreview = null;
+    // A preview can start under a stationary cursor before the overlay's
+    // pointer listener exists. Bind its card while the player is still alive.
+    if (!activePreview && el.tagName === 'VIDEO' && el.matches?.(':hover') && !fullscreenTarget()) {
+      const preview = cardPreview(el);
+      if (preview?.watchLink && preview.player === el) activePreview = preview;
+    }
     if (!host) {
       try { build(chrome.runtime.getURL('icons/vesper-companion-atlas.png')); }
       catch (error) { if (!VesperTheme.contextGone(error)) throw error; retire(); return; }
@@ -1769,6 +1862,7 @@
     if (!video) { if (host) detach(); return; }
     if (host?.isConnected === false) mount();
     const fullscreen = fullscreenTarget();
+    if (activePreview?.watchLink && previewMissing() && !watchPreviewInView(activePreview)) return losePlayer();
     const held = holdMissingPreview();
     // Keep the current perch through a brief layout transition while the player is still on screen.
     const rect = !held && video.isConnected && (
@@ -1791,6 +1885,20 @@
     button.disabled = false;
     if (held || (!rect && !switching && !fullscreen && !fullscreenPlayer
         && !VesperPlayerSource.isSocialFeedSite(pageAddress()) && holdPlayerLayout())) {
+      // A detached inline video cannot supply geometry. Follow the verified
+      // card, never leave a clickable perch above a different scrolled card.
+      if (held && activePreview?.watchLink && activePreview.perchOffset) {
+        const bounds = activePreview.card.getBoundingClientRect();
+        const { x: dx, y: dy } = activePreview.perchOffset;
+        const x = bounds.left + dx, y = bounds.top + dy;
+        if (x < 0 || y < 0 || x + FLY_SIZE > innerWidth || y + FLY_SIZE > innerHeight
+            || dx < -FLY_SIZE || dy < -FLY_SIZE || x >= bounds.right || y >= bounds.bottom)
+          return losePlayer();
+        if (x !== perch.x || y !== perch.y) {
+          perch = { ...perch, x, y };
+          companion.setPerch(x, y, perch.faceLeft, false, { continuous: true, immediate: true });
+        }
+      }
       button.hidden = false;
     } else if (!video.isConnected) {
       if (!perch || !panelMedia || !panel?.classList.contains('show')) return losePlayer();
@@ -1819,6 +1927,10 @@
         updateFlyVisibility();
         closePanel();
         return;
+      }
+      if (activePreview?.watchLink && activePreview.player === video && !fullscreenPlayer) {
+        const bounds = activePreview.card.getBoundingClientRect();
+        activePreview.perchOffset = { x: perch.x - bounds.left, y: perch.y - bounds.top };
       }
       companion.setPerch(perch.x, perch.y, perch.faceLeft, fullscreenPlayer, { continuous, immediate: switching || !!drag?.moved });
     }
@@ -2174,6 +2286,20 @@
       const preview = activePreview?.player.isConnected && watchPreviewCurrent(activePreview) && containsPlayer(activePreview.card, e.target)
         ? activePreview : cardPreview(e.target);
       if (activatePreview(preview)) selectPlayer();
+      else if (!preview && activePreview?.watchLink && !containsPlayer(activePreview.card, e.target)
+          && !pointerOnButterfly()) {
+        // A new card may not have created a video yet. Its own distinct
+        // permalink is enough to revoke the old interaction, not to acquire.
+        const next = cardContext(e.target, false);
+        if (next && VesperPlayerSource.identity(next.page) !== VesperPlayerSource.identity(activePreview.page)) {
+          losePlayer();
+          return;
+        }
+        if (!previewMissing() && !previewLatched()) {
+          activePreview = null;
+          selectPlayer();
+        }
+      }
       else if (!preview && activePreview && !previewMissing() && !previewLatched()) {
         activePreview = null;
         selectPlayer();
@@ -2211,8 +2337,7 @@
   function holdMissingPreview() {
     if (document.fullscreenElement || !perch || !previewMissing()) return false;
     if (activePreview?.watchLink) {
-      if (!watchPreviewCurrent(activePreview) || !clippedPlayerRect(activePreview.card.getBoundingClientRect())
-          || !renderedPlayerBox(activePreview.card)) return false;
+      if (!watchPreviewInView(activePreview)) return false;
       const target = pointer && document.elementFromPoint(pointer.x, pointer.y);
       if (panelMedia?.preview || pointerOnButterfly() || target && containsPlayer(activePreview.card, target)) {
         clearTimeout(previewExitTimer);
@@ -2226,15 +2351,22 @@
       previewPointerDistance = butterflyDistance();
     }
     if (!previewExitTimer) {
-      const player = video;
+      const player = video, key = activePreview?.key, card = activePreview?.card;
       const elapsed = Date.now() - previewRemovedAt;
       // A site ends its hover preview the moment the pointer leaves the thumbnail for the butterfly.
       // While the pointer rests on the butterfly it stays, however long the user takes to click.
-      const delay = pointerOnButterfly() ? PREVIEW_EXIT_GRACE
-        : Math.min(PREVIEW_EXIT_GRACE, Math.max(0, PREVIEW_MAX_LATCH - elapsed));
+      const linked = !!activePreview?.watchLink;
+      const grace = linked ? LINKED_PREVIEW_EXIT_GRACE : PREVIEW_EXIT_GRACE;
+      const limit = linked ? LINKED_PREVIEW_MAX_LATCH : PREVIEW_MAX_LATCH;
+      const delay = pointerOnButterfly() ? grace : Math.min(grace, Math.max(0, limit - elapsed));
       previewExitTimer = setTimeout(() => {
         previewExitTimer = 0;
         if (video !== player || !previewMissing()) { previewRemovedAt = 0; return; }
+        if (activePreview?.key !== key || activePreview?.card !== card) {
+          previewRemovedAt = 0;
+          holdMissingPreview();
+          return;
+        }
         if (panelMedia) return;
         const distance = butterflyDistance();
         const approaching = distance < previewPointerDistance - 6;
@@ -2244,7 +2376,7 @@
           return;
         }
         // Near the butterfly, or still heading for it: wait, but not forever.
-        if ((previewLatched() || approaching) && Date.now() - previewRemovedAt < PREVIEW_MAX_LATCH) {
+        if ((previewLatched() || approaching) && Date.now() - previewRemovedAt < limit) {
           holdMissingPreview();
           return;
         }
@@ -2435,10 +2567,9 @@
       void reportMediaFailure('player', 'player-missing', { player: video, started, attempt, caseId: newCaseId }, { refresh, quick });
       return;
     }
-    if (activePreview?.watchLink && !watchPreviewCurrent(activePreview)) {
+    if (activePreview?.watchLink && (!watchPreviewCurrent(activePreview, true) || !watchPreviewInView(activePreview))) {
       void reportMediaFailure('player', 'source-changed', { player: video, started, attempt, caseId: newCaseId }, { preview: true, refresh, quick });
-      activePreview = null;
-      selectPlayer();
+      losePlayer();
       return;
     }
     // A new click also renews the bounded script-response watcher after MV3
@@ -2447,14 +2578,14 @@
     dismissReceipt();
     receipt.textContent = '';
     const player = video;
-    const watchPreview = activePreview?.player === player && watchPreviewCurrent(activePreview) ? activePreview : null;
+    const watchPreview = activePreview?.player === player && watchPreviewCurrent(activePreview, true) ? activePreview : null;
     cancelPrefetch(false);
     // Give the explicit picker target short-lived retention priority.
     if (!watchPreview && !player.mediaKeys && !protectedVideos.has(player))
       try { player.dispatchEvent(new Event('vesper-retention-focus',{bubbles:true,composed:true})); } catch {}
     // The first click can arrive before the observer has bound a loaded player.
     // Establish the current generation synchronously before opening the picker.
-    if (player?.isConnected && player.readyState >= 1 && !activeBrowserCopy && !watchPreview) consider(player);
+    if (player?.isConnected && (player.readyState >= 1 || playback.has(player)) && !activeBrowserCopy && !watchPreview) consider(player, true);
     const request = ++panelRequest;
     // Reopening the butterfly must not start a second copy of the same Blob.
     if (activeBrowserCopy && activeBrowserCopy.player === player) {
@@ -2492,7 +2623,8 @@
     updateFlyVisibility();
     const isPreview = !!preview;
     const onPlayerPage = current && !isPreview && identity === panelMedia.documentIdentity;
-    const title = titleForPlayer(player, targetPage, onPlayerPage);
+    const title = watchPreview ? watchPreview.watchLink.textContent?.trim().slice(0, 300) || 'This video'
+      : titleForPlayer(player, targetPage, onPlayerPage);
     // A feed's page-wide Open Graph image often belongs to the site rather than this player.
     const playerPageIsSpecific = identity && !/^https?:/.test(identity);
     const dynamicMeta = /(?:^|\.)(?:instagram\.com|facebook\.com)$/i.test(location.hostname || '');
@@ -3846,6 +3978,10 @@
         globalThis.VesperSmartSelect.open();
         return true;
       } else return false;
+    }
+    if (preview?.watchLink && preview.player === target && (!watchPreviewCurrent(preview, true) || !watchPreviewInView(preview))) {
+      if (video === target) losePlayer();
+      return false;
     }
     if (!target || (!target.isConnected && preview?.player !== target)
         || target.mediaKeys || protectedVideos.has(target) || advertisementContext(target)) return false;
