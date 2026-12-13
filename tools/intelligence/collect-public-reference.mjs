@@ -13,6 +13,7 @@ import { createHash } from 'node:crypto';
 import { pathToFileURL } from 'node:url';
 import vm from 'node:vm';
 import { evaluate, validateCases, reviewCoverage } from '../../scripts/train-intelligence.mjs';
+import { buildSourceChallenge } from './source-reference-challenge.mjs';
 
 const sha = text => createHash('sha256').update(text).digest('hex');
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
@@ -176,7 +177,7 @@ export function playerIntentLabel(reference, observed, visible) {
   return {status:'verified',chosen:reference.playerId};
 }
 
-export function sourceObservation(runtime, spec, playback, responses, reference, selectedPlayerId, verifiedCompetitors = []) {
+export function sourceObservation(runtime, spec, playback, responses, reference, selectedPlayerId, verifiedCompetitors = [], beforeVerification = null) {
   const selected = selectedPlayerId ? playback.filter(p=>p.id===selectedPlayerId) : playback;
   const player = selected.length === 1 ? selected[0] : null;
   if (!player || !player.ready || !publicUrl(player.src) || responses.length > 32) return null;
@@ -202,7 +203,12 @@ export function sourceObservation(runtime, spec, playback, responses, reference,
       && verifiedCompetitors.some(rival=>rival.resource===item.url&&rival.playerId!==player.id
         && rival.frame===player.frame&&rival.execution===player.execution);
   }).map(row=>row.features.id):[];
-  return {candidates:rows,chosen:chosen??null,established:!!chosen,verifiedNegativeIds};
+  const sourceChallenge=chosen&&beforeVerification?buildSourceChallenge({
+    candidateRows:admitted.map(row=>({id:row.features.id,url:candidates[row.index].url,
+      kind:candidates[row.index].kind,fromServiceWorker:candidates[row.index].fromServiceWorker===true})),
+    spec,reference,chosen,verifiedNegativeIds,verifiedRivals:verifiedCompetitors,before:beforeVerification,after:playback
+  }):null;
+  return {candidates:rows,chosen:chosen??null,established:!!chosen,verifiedNegativeIds,...(sourceChallenge?{sourceChallenge}:{})};
 }
 
 async function run(chrome,output,manifest,controlled=false,bounded=false) {
@@ -327,7 +333,7 @@ async function run(chrome,output,manifest,controlled=false,bounded=false) {
           return [...document.querySelectorAll('video,audio')].slice(0,33).map(v=>{
             if(!state.ids.has(v))state.ids.set(v,++state.next);
             const b=v.getBoundingClientRect(),w=Math.max(0,Math.min(innerWidth,b.right)-Math.max(0,b.left)),h=Math.max(0,Math.min(innerHeight,b.bottom)-Math.max(0,b.top));
-            return {id:state.ids.get(v),src:v.currentSrc,declaredUrl:v.getAttribute('src')?v.src:'',declaredUrls:[...v.querySelectorAll('source[src]')].slice(0,8).map(s=>s.src),area:w*h,visibleFraction:b.width*b.height>0?w*h/(b.width*b.height):0,
+            return {id:state.ids.get(v),src:v.currentSrc,declaredUrl:v.getAttribute('src')?v.src:'',declaredUrls:[...v.querySelectorAll('source[src]')].slice(0,16).map(s=>s.src),sourceListComplete:v.querySelectorAll('source[src]').length<=16,area:w*h,visibleFraction:b.width*b.height>0?w*h/(b.width*b.height):0,
               centerDistance:Math.min(1,Math.hypot(b.left+b.width/2-innerWidth/2,b.top+b.height/2-innerHeight/2)/Math.hypot(innerWidth/2,innerHeight/2)),
               ready:v.readyState>=1,played:false,position:v.currentTime,seeking:v.seeking,playing:!v.paused&&!v.ended,progressed:v.currentTime>1,
               controls:v.controls,muted:v.muted,incidentalLoop:v.defaultMuted&&v.autoplay&&v.loop&&!v.controls,
@@ -417,14 +423,14 @@ async function run(chrome,output,manifest,controlled=false,bounded=false) {
         // Do not train a competing-player ranker on the gesture used to establish its reference.
         const playerFeatures=beforeVerification.length>1&&!spec.controlled?beforeVerification:playback;
         const playerRows=playerFeatures.filter(p=>p.area>0&&p.frame===frame&&p.execution===session)
-          .map(({src,declaredUrl,declaredUrls,played,frame,execution,contextId,position,seeking,...row})=>row);
+          .map(({src,declaredUrl,declaredUrls,sourceListComplete,played,frame,execution,contextId,position,seeking,...row})=>row);
         const provenRivals=verifiedCompetitors.filter(rival=>responses.some(item=>item.url===rival.resource&&item.frame===rival.frame
           &&item.execution===rival.execution&&item.kind==='direct'&&!item.fromServiceWorker));
-        const source=sourceObservation(runtime,spec,playback,responses,ref,targetPlayer?.id,provenRivals);
+        const source=sourceObservation(runtime,spec,playback,responses,ref,targetPlayer?.id,provenRivals,bounded?beforeVerification:null);
         const competingSourceComplete=!!source?.established&&source.verifiedNegativeIds.length>=1
           && source.candidates.length===source.verifiedNegativeIds.length+1;
         observations.push({...common,split:spec.split,players:playerRows,sourceCandidates:source?.candidates||[],
-          ...(bounded?{verifiedRivals:provenRivals.map(r=>({resourceSha256:sha(r.resource),playerId:r.playerId})),verifiedNegativeIds:source?.verifiedNegativeIds||[],competingSourceComplete}:{}),
+          ...(bounded?{verifiedRivals:provenRivals.map(r=>({resourceSha256:sha(r.resource),playerId:r.playerId})),verifiedNegativeIds:source?.verifiedNegativeIds||[],competingSourceComplete,...(source?.sourceChallenge?{sourceChallenge:source.sourceChallenge}:{})}:{}),
           mediaResponses:responses.length,overflow:current.overflow||playback.length>32,
           contexts:[...current.sessions.values()],frameCount:new Set(playback.map(p=>p.frame)).size,incomplete:current.incomplete});
         const intent=spec.controlled&&ref.status==='verified'&&playerRows.length>=2&&playerRows.some(row=>row.id===ref.playerId)
