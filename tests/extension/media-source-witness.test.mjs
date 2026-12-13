@@ -1161,3 +1161,30 @@ test('non-identical initialization invalidates continuity but no retained-media 
   assert.equal(epoch(),'1');
   assert.equal(b.provenance(a.el).tracks[0].bufferedComplete,false);
 });
+
+
+test('exact HTTP byte extents get distinct append witnesses; partial and copied bytes do not',async()=>{
+  const b=setup(),a=b.player(),address='https://cdn.test/one.mp4?sig=exact';
+  b.context.TextEncoder=TextEncoder;
+  b.context.crypto={subtle:{digest:(_algorithm,input)=>webcrypto.subtle.digest('SHA-256',input)}};
+  const load=async(start,seed,status=206)=>{
+    const bytes=fragment(seed),response=new b.FetchResponse(address,'video/mp4',bytes.buffer);
+    response.status=status;
+    response.headers={get:name=>({'content-type':'video/mp4','content-range':'bytes '+start+'-'+(start+bytes.length-1)+'/4096','content-length':String(bytes.length)})[name]||null};
+    await response.arrayBuffer();return bytes;
+  };
+  const first=await load(0,1),second=await load(264,2);
+  a.buffer.appendBuffer(first);a.buffer.appendBuffer(second);
+  const digest=async start=>Buffer.from(await webcrypto.subtle.digest('SHA-256',new TextEncoder().encode('vesper-range-v1\n'+address+'\n'+start+'\n264'))).toString('hex');
+  const wanted=[await digest(0),await digest(264)].sort();
+  for(let i=0;i<30&&!b.request(a.el).some(row=>row.rangeFingerprint===wanted[1]);i++)await new Promise(resolve=>setTimeout(resolve,5));
+  assert.deepEqual(b.request(a.el).map(row=>row.rangeFingerprint).filter(Boolean).sort(),wanted);
+  const partial=b.player(),third=await load(528,3);
+  partial.buffer.appendBuffer(third.subarray(8));
+  const copied=b.player();
+  copied.buffer.appendBuffer(third.slice());
+  const fake=b.player(),fourth=await load(792,4,200);
+  fake.buffer.appendBuffer(fourth);
+  await new Promise(resolve=>setTimeout(resolve,15));
+  for(const player of [partial,copied,fake])assert.equal(b.request(player.el).some(row=>row.rangeFingerprint),false);
+});

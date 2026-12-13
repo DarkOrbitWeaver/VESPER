@@ -957,7 +957,8 @@
       const payloadFingerprints = [...new Set(tracks.flatMap(track=>Array.isArray(track?.payloadFingerprints)
         ? track.payloadFingerprints.slice(0,4) : []).filter(value=>typeof value==='string' && /^[a-f0-9]{64}$/.test(value)))];
       const cutoff = Math.max(now - 120_000, binding.changedAt - 2000);
-      const recent = [...new Set(valid.filter(item=>item.seen>=cutoff).sort((a,b)=>b.seen-a.seen).map(item=>item.fingerprint)
+      const recent = [...new Set(valid.filter(item=>item.seen>=cutoff).sort((a,b)=>b.seen-a.seen)
+        .map(item=>item.rangeObserved===true ? item.rangeFingerprint : item.fingerprint)
         .filter(value=>typeof value==='string' && /^[a-f0-9]{64}$/.test(value)))].slice(0,12);
       const partial = [...new Set(valid.filter(item => item.fragmentOnly === true).map(item => item.fingerprint)
         .filter(value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value)))];
@@ -4044,7 +4045,10 @@
   chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     if (sender?.id !== chrome.runtime.id) return false;
     if (message?.type === 'vesper-probe-current') {
-      const same = panelMedia && message.attempt && panelMedia.attempt === message.attempt
+      const expectedAttempt = message.stage === 'source' ? panelMedia?.sourceAttempt
+        : message.stage === 'submit' ? panelMedia?.submitAttempt
+        : !message.stage || message.stage === 'discover' ? panelMedia?.attempt : null;
+      const same = panelMedia && message.attempt && expectedAttempt === message.attempt
         && panelMedia.playerKey === message.playerKey && panelMedia.generation === message.generation
         && isCurrentRequest(panelRequest) && !document.hidden
         && serviceWorkerPlayback(panelMedia.player) === (message.controlled === true)

@@ -9,7 +9,7 @@ namespace Vesper.Intelligence.Tests;
 
 public class RankingModelTests
 {
-    private static string ModelPath(string relative) => Path.Combine(AppContext.BaseDirectory, "models", relative);
+    private static string ModelPath(string relative) => Path.Combine(AppContext.BaseDirectory, "models", relative.Replace('/', Path.DirectorySeparatorChar));
 
     public static IEnumerable<object[]> Artifacts() =>
         Directory.EnumerateFiles(Path.Combine(AppContext.BaseDirectory, "models"), "*.json", SearchOption.AllDirectories)
@@ -186,6 +186,38 @@ public class RankingModelTests
             Assert.InRange(alpha + beta, 31.99, 32.000001);
         }
         finally { if (Directory.Exists(root)) Directory.Delete(root, true); }
+    }
+
+    [Fact]
+    public void IdleThroughputRetainsPhysicalRateAndLosesConfidence()
+    {
+        string root = Directory.CreateTempSubdirectory("vesper-rate-confidence-").FullName;
+        try
+        {
+            string path = Path.Combine(root, "health.json");
+            var learner = new OnlineLearner(path);
+            var now = DateTimeOffset.UtcNow;
+            learner.RecordRouteOutcome("site.example", "route", true, 10_000_000, now);
+            learner.RecordRouteOutcome("site.example", "route", false, now: now.AddDays(14));
+            using var saved = JsonDocument.Parse(File.ReadAllText(path));
+            var arm = saved.RootElement.GetProperty("Arms").EnumerateObject().Single().Value;
+            Assert.Equal(10_000_000, arm.GetProperty("AvgThroughputBps").GetDouble());
+            Assert.Equal(0.25, arm.GetProperty("ThroughputWeight").GetDouble(), 6);
+        }
+        finally { Directory.Delete(root, true); }
+    }
+
+    [Fact]
+    public void SustainedStructuralMissesReduceEstablishedRouteConfidence()
+    {
+        var learner = new OnlineLearner();
+        var now = DateTimeOffset.UtcNow;
+        string[] routes = ["incumbent", "alternative"];
+        for (int i = 0; i < 30; i++) learner.RecordRouteOutcome("site.example", routes[0], true, now: now);
+        learner.RecordRouteOutcome("site.example", routes[0], false, now: now);
+        Assert.Equal(routes[0], learner.SelectBestRoute("site.example", routes, now));
+        for (int i = 0; i < 3; i++) learner.RecordRouteOutcome("site.example", routes[0], false, now: now);
+        Assert.Equal(routes[1], learner.SelectBestRoute("site.example", routes, now));
     }
 
     private static string Mutate(Action<JsonObject> change)

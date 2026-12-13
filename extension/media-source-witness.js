@@ -315,6 +315,36 @@
     } catch { pendingDigests--; }
   }
 
+
+  // Only a complete 206 body with an independently visible Content-Range can
+  // establish an exact range witness. Request hints and copied samples cannot.
+  function confirmedHttpRange(descriptor, status, encoding) {
+    const range=descriptor?.slice;
+    if (status!==206 || !range || range.mode!=='http-range' || range.start<0
+        || !Number.isSafeInteger(range.total) || range.total<=range.end
+        || encoding && String(encoding).toLowerCase()!=='identity') return null;
+    const length=range.end-range.start+1;
+    return Number.isSafeInteger(length) && length>0 ? {start:range.start,end:range.end} : null;
+  }
+
+  function appendRangeWitness(prov, exact, bytes, inspected, item) {
+    const range=prov?.httpRange;
+    if (prov!==exact || !range || !prov.sample || !inspected?.hasMedia || inspected.hasInit
+        || inspected.container==='unknown' || prov.slice?.start!==range.start || prov.slice?.end!==range.end
+        || bytes.byteOffset!==prov.start || bytes.byteLength!==prov.end-prov.start
+        || bytes.byteLength!==range.end-range.start+1) return null;
+    const key='vesper-range-v1\n'+prov.address+'\n'+range.start+'\n'+bytes.byteLength;
+    if (pendingDigests<24 && typeof TextEncoder==='function' && globalThis.crypto?.subtle) {
+      pendingDigests++;
+      try {
+        globalThis.crypto.subtle.digest('SHA-256',new TextEncoder().encode(key))
+          .then(buf=>{item.rangeFingerprint=Array.from(new Uint8Array(buf),b=>b.toString(16).padStart(2,'0')).join('');},()=>{})
+          .finally(()=>{pendingDigests--;});
+      }catch{pendingDigests--;}
+    }
+    return key;
+  }
+
   function inspectMediaBytes(input) {
     try {
       const bytes = ArrayBuffer.isView(input)
@@ -599,6 +629,7 @@
             );
             if (desc) {
               desc.completeResponse = this.status === 200 && !desc.slice;
+              desc.httpRange = confirmedHttpRange(desc,this.status,this.headers?.get('content-encoding'));
               promise.then(buf => ArrayBuffer.isView(buf)
                 ? rememberBuffer(buf.buffer, desc, buf) : rememberBuffer(buf, desc), () => {});
             }
@@ -818,6 +849,7 @@
                     );
                     if (desc) {
                       desc.completeResponse = this.status === 200 && !desc.slice;
+                      desc.httpRange = confirmedHttpRange(desc,this.status,headers.get('content-encoding'));
                       rememberBuffer(val, desc, undefined, meta.completedAt);
                     }
                   }
@@ -1373,8 +1405,11 @@
 
         if (prov && now() - prov.at <= TTL) {
           const seenAt = now();
-          track.paths.delete(prov.address);
-          track.paths.set(prov.address, { evidence: prov, seen: seenAt });
+          const item={evidence:prov,seen:seenAt};
+          item.rangeKey=appendRangeWitness(prov,exact,rawBytes,inspected,item);
+          const key=item.rangeKey || prov.address;
+          track.paths.delete(key);
+          track.paths.set(key,item);
           while (track.paths.size > MAX_URLS_PER_TRACK) track.paths.delete(track.paths.keys().next().value);
         }
       } catch {}
@@ -1544,8 +1579,9 @@
       const collect = entries => {
         for (const item of entries) {
           if (at - item.seen > TTL || at - item.evidence.at > TTL) continue;
-          const previous = observed.get(item.evidence.address);
-          if (!previous || previous.seen <= item.seen) observed.set(item.evidence.address, item);
+          const key=item.rangeKey || item.evidence.address;
+          const previous = observed.get(key);
+          if (!previous || previous.seen <= item.seen) observed.set(key, item);
         }
       };
       if (msState) {
@@ -1554,11 +1590,13 @@
       const paths = [...observed.values()]
         .sort((a, b) => a.seen - b.seen)
         .slice(-24)
-        .map(({ evidence, seen }) => ({
+        .map(({ evidence, seen, rangeFingerprint }) => ({
           path: evidence.path,
           seen,
           ...(evidence.canonicalUrl ? { canonicalUrl: evidence.canonicalUrl } : {}),
           ...(evidence.fragmentOnly ? { fragmentOnly: true } : {}),
+          ...(evidence.slice?.mode==='http-range'||evidence.slice?.mode==='request-range'?{rangeObserved:true}:{}),
+          ...(rangeFingerprint?{rangeFingerprint}:{}),
           ...(evidence.fingerprint ? { fingerprint: evidence.fingerprint } : {}),
           ...(evidence.sampleOnly && evidence.sampleRecord?.fingerprint
             ? { sampleFingerprint: evidence.sampleRecord.fingerprint } : {})

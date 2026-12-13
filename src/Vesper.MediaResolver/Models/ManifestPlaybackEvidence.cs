@@ -1,20 +1,20 @@
+using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 
 namespace Vesper.MediaResolver.Models;
 
-/// <summary>Cross-checks player-observed URL digests against parsed media segments.
-/// A match is a membership observation, never proof of byte identity or authority to download.</summary>
+/// <summary>Cross-checks exact player-observed URL or byte-range digests against media segments.
+/// Membership is never proof of byte identity or authority to download.</summary>
 public static class ManifestPlaybackEvidence
 {
     public const int MaxWitnesses = 24;
     private const int MaxInspectedAddresses = 32_768;
+    private const long MaxSafeJsInteger = 9_007_199_254_740_991;
 
     public static int CountMatches(IEnumerable<MediaRepresentation> representations,
         IReadOnlyList<string>? witnesses, CancellationToken ct = default) => MatchingWitnesses(representations, witnesses, ct).Count;
 
-    // Only echo digests the caller supplied. A count alone cannot recheck the
-    // same relationship after the player's rolling witness window moves.
     public static IReadOnlyList<string> MatchingWitnesses(IEnumerable<MediaRepresentation> representations,
         IReadOnlyList<string>? witnesses, CancellationToken ct = default)
     {
@@ -25,36 +25,62 @@ public static class ManifestPlaybackEvidence
         int inspected = 0;
         foreach (var representation in representations)
         {
-            // Initialization segments, manifests and encryption keys can be shared
-            // by different assets. Only actual media segment addresses count.
             if (representation.Protocol is not (StreamProtocol.Hls or StreamProtocol.Dash)) continue;
-            IEnumerable<Uri> addresses = (representation.Segments?.Segments.Select(segment => segment.Url)
-                ?? Enumerable.Empty<Uri>()).Concat(representation.PlaybackEvidenceUrls);
-            foreach (Uri address in addresses)
+            var plan = representation.Segments;
+            foreach (var segment in plan?.Segments ?? [])
             {
                 if (++inspected > MaxInspectedAddresses) return matched;
                 ct.ThrowIfCancellationRequested();
-                if (!address.IsAbsoluteUri || address.Scheme is not ("http" or "https")
-                    || address.UserInfo.Length != 0 || address.AbsoluteUri.Length > 4096) continue;
-                string exact = address.AbsoluteUri.Split('#', 2)[0];
-                string digest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(exact)));
-                if (remaining.Remove(digest)) matched.Add(digest.ToLowerInvariant());
+                if (!DistinctFromInitialization(segment, plan!)) continue;
+                Match(segment.Url, segment.Range);
+                if (remaining.Count == 0) return matched;
+            }
+            // Sampled variant addresses remain ranking hints, not complete proof.
+            foreach (Uri address in representation.PlaybackEvidenceUrls)
+            {
+                if (++inspected > MaxInspectedAddresses) return matched;
+                ct.ThrowIfCancellationRequested();
+                if (plan?.InitializationUrl == address) continue;
+                Match(address, null);
                 if (remaining.Count == 0) return matched;
             }
         }
         return matched;
+
+        void Match(Uri address, ByteRange? range)
+        {
+            if (!ValidAddress(address) || range is { } extent && !ValidRange(extent)) return;
+            string exact = address.AbsoluteUri.Split('#', 2)[0];
+            string input = range is { } r
+                ? "vesper-range-v1\n" + exact + "\n" + r.Offset.ToString(CultureInfo.InvariantCulture)
+                    + "\n" + r.Length.ToString(CultureInfo.InvariantCulture)
+                : exact;
+            string digest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(input)));
+            if (remaining.Remove(digest)) matched.Add(digest.ToLowerInvariant());
+        }
     }
 
-    // A negative membership check is useful only when the complete selected
-    // representation was enumerated. A shared address with different byte
-    // ranges, a sampled master, or a sibling representation is inconclusive.
+    // Do not let incomplete, discontinuous or sibling catalogues certify
+    // uniqueness. An exact range can distinguish media from a shared init URL.
     public static bool IsWholeSegmentCatalogue(IReadOnlyList<MediaRepresentation> representations) =>
         representations is [var rep] && rep.Protocol is (StreamProtocol.Hls or StreamProtocol.Dash)
         && rep.Segments is { HasDiscontinuities: false, Segments.Count: > 0 and <= MaxInspectedAddresses } plan
         && rep.PlaybackEvidenceUrls.Count == 0
-        && plan.Segments.All(s => s.Range is null && s.Url.IsAbsoluteUri && s.Url.Scheme is ("http" or "https")
-            && s.Url.UserInfo.Length == 0 && s.Url.Fragment.Length == 0 && s.Url.AbsoluteUri.Length <= 4096
-            && s.Url != plan.InitializationUrl);
+        && plan.Segments.All(s => ValidAddress(s.Url) && s.Url.Fragment.Length == 0
+            && (s.Range is not { } range || ValidRange(range))
+            && DistinctFromInitialization(s, plan));
+
+    private static bool ValidAddress(Uri address) => address.IsAbsoluteUri && address.Scheme is ("http" or "https")
+        && address.UserInfo.Length == 0 && address.AbsoluteUri.Length <= 4096;
+
+    private static bool ValidRange(ByteRange range) => range.Offset >= 0 && range.Length > 0
+        && range.Offset <= MaxSafeJsInteger && range.Length <= MaxSafeJsInteger
+        && range.Offset <= MaxSafeJsInteger - range.Length + 1;
+
+    private static bool DistinctFromInitialization(MediaSegment segment, SegmentPlan plan) =>
+        segment.Url != plan.InitializationUrl
+        || segment.Range is { } media && plan.InitializationRange is { } init
+            && ValidRange(media) && ValidRange(init) && (media.End < init.Offset || init.End < media.Offset);
 
     private static bool IsFingerprint(string value) => value is { Length: 64 } && value.All(char.IsAsciiHexDigit);
 }

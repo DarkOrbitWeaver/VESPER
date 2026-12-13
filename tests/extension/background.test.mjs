@@ -6822,3 +6822,107 @@ test('crash before pause commit preserves concurrent user pause without resuming
     } finally { app.stopWorker(); }
   }
 });
+
+test('catalogue source token cannot be exchanged after a same-generation playback reset', async()=>{
+  let current=true;
+  const {app,scope,sender,add}=parentFixture({
+    'media-source-options':()=>parentReply(),
+    'media-select':{ok:true}
+  },()=>current);
+  try{
+    await add('https://catalog.example/stream.mpd','dash');
+    const options=await app.message({...scope,type:'media-options'},sender);
+    assert.equal(options.ok,true,JSON.stringify(options));
+    const choice=options.data.sourceChoices[0];
+    current=false;
+    const selected=await app.message({...scope,type:'media-source-select',sourceChoice:choice.token},sender);
+    assert.equal(selected.code,'expired-selection');
+    assert.equal(app.sent.filter(r=>r.type==='media-select').length,0);
+  }finally{app.stopWorker();}
+});
+
+test('catalogue submission rechecks live playback and reconciles only an existing receipt after reset',async()=>{
+  let current=true;
+  const accepted=new Set();
+  const {app,scope,sender,add}=parentFixture({
+    'media-source-options':()=>parentReply(),
+    'media-select':r=>{accepted.add(r.id);return {ok:true};},
+    'media-selection-status':r=>({ok:accepted.has(r.id)})
+  },()=>current);
+  try{
+    await add('https://catalog.example/stream.mpd','dash');
+    const options=await app.message({...scope,type:'media-options'},sender);
+    assert.equal(options.ok,true,JSON.stringify(options));
+    const selection=await app.message({...scope,type:'media-source-select',sourceChoice:options.data.sourceChoices[0].token},sender);
+    assert.equal(selection.ok,true,JSON.stringify(selection));
+    const submit={...scope,type:'media-select',mediaSession:selection.data.mediaSession,formatChoice:0,mode:'download'};
+    assert.equal((await app.message(submit,sender)).ok,true,'live request can submit');
+    current=false;
+    assert.equal((await app.message(submit,sender)).ok,true,'existing receipt survives reset');
+    const refused=await app.message({...submit,mode:'queue'},sender);
+    assert.equal(refused.code,'expired-selection','a different job cannot be submitted after reset');
+    assert.equal(app.sent.filter(r=>r.type==='media-select').length,1);
+    assert.equal(app.sent.filter(r=>r.type==='media-selection-status').length,2);
+  }finally{app.stopWorker();}
+});
+
+test('late catalogue discovery cannot issue a token after playback changes during native verification',async()=>{
+  let current=true,finish;
+  const {app,scope,sender,add}=parentFixture({
+    'media-source-options':()=>new Promise(resolve=>{finish=resolve;})
+  },()=>current);
+  try{
+    await add('https://catalog.example/stream.mpd','dash');
+    const pending=app.message({...scope,type:'media-options'},sender);
+    await waitFor(()=>!!finish);
+    current=false;finish(parentReply());
+    const reply=await pending;
+    assert.ok(!reply.ok&&!reply.data?.sourceChoices?.length,JSON.stringify(reply));
+    assert.equal(app.sent.filter(r=>r.type==='media-select').length,0);
+  }finally{app.stopWorker();}
+});
+
+
+test('verified parent choice survives worker restart with scoped redacted state and remains single-use',async()=>{
+  const replies={'media-source-options':()=>parentReply(),'media-select':{ok:true}};
+  const {app,scope,sender,add}=parentFixture(replies);
+  let restarted;
+  try{
+    const parent='https://catalog.example/private-path/stream.mpd?signature=fixture-secret';
+    await add(parent,'dash');
+    scope.title='fixture private title';
+    const options=await app.message({...scope,type:'media-options'},sender);
+    assert.equal(options.ok,true,JSON.stringify(options));
+    const token=options.data.sourceChoices[0].token;
+    const leases=app.sessionData.vesperSourceLeases;
+    assert.ok(Array.isArray(leases)&&leases.length===1,'publish a bounded session lease');
+    assert.doesNotMatch(JSON.stringify(leases),/fixture-secret|private-path|fixture private title|blob:https|new-player\.example/);
+    app.stopWorker();
+    restarted=load(replies,{sessionData:app.sessionData,currentProbe:()=>true,uuidSeed:1000});
+    const exchange={...scope,type:'media-source-select',sourceChoice:token};
+    const selected=await restarted.message(exchange,sender);
+    assert.equal(selected.ok,true,JSON.stringify(selected));
+    assert.equal(restarted.sent.filter(r=>r.type==='media-source-options').length,0,'reuse already verified native session');
+    assert.equal((await restarted.message(exchange,sender)).code,'expired-selection','capability is single-use');
+    assert.equal(restarted.sessionData.vesperSourceLeases.length,0);
+  }finally{app.stopWorker();restarted?.stopWorker();}
+});
+
+test('restored parent choice refuses a different document and refuses a reset with shared evidence',async()=>{
+  for(const wrongDocument of [true,false]){
+    const replies={'media-source-options':()=>parentReply()};
+    const {app,scope,sender,add}=parentFixture(replies);
+    let restarted;
+    try{
+      await add('https://catalog.example/stream.mpd','dash');
+      const options=await app.message({...scope,type:'media-options'},sender);
+      assert.equal(options.ok,true,JSON.stringify(options));
+      app.stopWorker();
+      restarted=load(replies,{sessionData:app.sessionData,currentProbe:()=>false,uuidSeed:1000});
+      const exchange={...scope,type:'media-source-select',sourceChoice:options.data.sourceChoices[0].token};
+      const selected=await restarted.message(exchange,wrongDocument?{...sender,documentId:'different-document'}:sender);
+      assert.equal(selected.code,'expired-selection');
+      assert.equal(restarted.sent.filter(r=>r.type==='media-source-options'||r.type==='media-select').length,0);
+    }finally{app.stopWorker();restarted?.stopWorker();}
+  }
+});

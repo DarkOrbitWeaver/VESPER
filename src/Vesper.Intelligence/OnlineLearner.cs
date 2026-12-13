@@ -17,7 +17,8 @@ public sealed class OnlineLearner
     private const double HalfLifeHours = 168.0; // 7-day exponential half-life so site changes heal automatically
     private const double MaxEffectiveObservations = 32.0;
 
-    public sealed record ArmPosterior(double Alpha, double Beta, double AvgThroughputBps, long UpdatedUnixMs)
+    public sealed record ArmPosterior(double Alpha, double Beta, double AvgThroughputBps, long UpdatedUnixMs,
+        double ThroughputWeight = 0, double ChangeEvidence = 0)
     {
         public double Mean => Alpha / (Alpha + Beta);
         public double Variance => (Alpha * Beta) / (Math.Pow(Alpha + Beta, 2) * (Alpha + Beta + 1));
@@ -61,8 +62,21 @@ public sealed class OnlineLearner
                         _state.Receipts.Remove(oldest);
             }
             ArmPosterior decayed = GetDecayedLocked(key, ts);
-            double alpha = decayed.Alpha + (succeeded ? 1.0 : 0.0);
-            double beta = decayed.Beta + (succeeded ? 0.0 : 1.0);
+            // Only independently established discovery outcomes reach this learner.
+            // Forget stale success evidence faster after a sustained adverse change.
+            // A single structural miss does not reset an established route.
+            double change = decayed.Alpha >= 5 && decayed.Mean >= 0.65
+                ? Math.Max(0, decayed.ChangeEvidence + decayed.Mean - (succeeded ? 1.0 : 0.0) - 0.15)
+                : 0;
+            double alpha = decayed.Alpha, beta = decayed.Beta;
+            if (change >= 1.6)
+            {
+                alpha = 1 + (alpha - 1) * 0.1;
+                beta = 1 + (beta - 1) * 0.1;
+                change = 0;
+            }
+            alpha += succeeded ? 1.0 : 0.0;
+            beta += succeeded ? 0.0 : 1.0;
             double total = alpha + beta;
             if (total > MaxEffectiveObservations)
             {
@@ -72,11 +86,16 @@ public sealed class OnlineLearner
                 alpha = 1.0 + (alpha - 1.0) * scale;
                 beta = 1.0 + (beta - 1.0) * scale;
             }
-            double speed = succeeded && double.IsFinite(bytesPerSecond) && bytesPerSecond > 0
-                ? (decayed.AvgThroughputBps > 0 ? decayed.AvgThroughputBps * 0.65 + bytesPerSecond * 0.35 : bytesPerSecond)
-                : decayed.AvgThroughputBps;
+            double speed = decayed.AvgThroughputBps, weight = decayed.ThroughputWeight;
+            if (succeeded && double.IsFinite(bytesPerSecond) && bytesPerSecond > 0)
+            {
+                // Decay confidence in a measurement, not the physical rate.
+                double fraction = 1 / (weight + 1);
+                speed = speed * (1 - fraction) + bytesPerSecond * fraction;
+                weight = Math.Min(30, weight + 1);
+            }
 
-            _state.Arms[key] = new ArmPosterior(alpha, beta, speed, ts);
+            _state.Arms[key] = new ArmPosterior(alpha, beta, speed, ts, weight, change);
             TrimArmsLocked();
             SaveToDiskLocked();
         }
@@ -95,7 +114,7 @@ public sealed class OnlineLearner
             {
                 string key = HashKey(domainOrProvider, route);
                 ArmPosterior arm = GetDecayedLocked(key, ts);
-                double throughputBonus = arm.AvgThroughputBps > 0 ? Math.Min(0.12, Math.Log10(1 + arm.AvgThroughputBps / 1_000_000.0) * 0.06) : 0;
+                double throughputBonus = arm.AvgThroughputBps > 0 ? Math.Min(0.12, Math.Log10(1 + arm.AvgThroughputBps / 1_000_000.0) * 0.06) * arm.ThroughputWeight / (arm.ThroughputWeight + 1) : 0;
                 double score = arm.UcbScore() + throughputBonus;
                 if (score > bestScore)
                 {
@@ -115,7 +134,8 @@ public sealed class OnlineLearner
         double decay = Math.Pow(0.5, elapsedHours / HalfLifeHours);
         double alpha = 1.0 + (prior.Alpha - 1.0) * decay;
         double beta = 1.0 + (prior.Beta - 1.0) * decay;
-        return new ArmPosterior(alpha, beta, prior.AvgThroughputBps * decay, nowMs);
+        return new ArmPosterior(alpha, beta, prior.AvgThroughputBps, nowMs,
+            prior.ThroughputWeight * decay, prior.ChangeEvidence * decay);
     }
 
     private string HashKey(string scope, string arm)
@@ -164,9 +184,18 @@ public sealed class OnlineLearner
                 && arm.Alpha is >= 1 and <= MaxEffectiveObservations
                 && arm.Beta is >= 1 and <= MaxEffectiveObservations
                 && double.IsFinite(arm.AvgThroughputBps) && arm.AvgThroughputBps >= 0
+                && double.IsFinite(arm.ThroughputWeight) && arm.ThroughputWeight is >= 0 and <= 30
+                && double.IsFinite(arm.ChangeEvidence) && arm.ChangeEvidence is >= 0 and < 1.6
                 && arm.UpdatedUnixMs >= 0 && arm.UpdatedUnixMs <= DateTimeOffset.MaxValue.ToUnixTimeMilliseconds())
                 .OrderByDescending(pair => pair.Value.UpdatedUnixMs).Take(MaxArms)
                 .ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal);
+            // Legacy snapshots have a rate but no confidence field. Treat it as one observation.
+            foreach (string key in loaded.Arms.Keys.ToArray())
+            {
+                var arm = loaded.Arms[key];
+                if (arm.ThroughputWeight == 0 && arm.AvgThroughputBps > 0)
+                    loaded.Arms[key] = arm with { ThroughputWeight = 1 };
+            }
             loaded.Receipts = (loaded.Receipts ?? new()).Where(pair => pair.Key.Length == 24 && pair.Key.All(Uri.IsHexDigit)
                 && pair.Value >= 0 && pair.Value <= DateTimeOffset.MaxValue.ToUnixTimeMilliseconds())
                 .OrderByDescending(pair => pair.Value).Take(1024).ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.Ordinal);

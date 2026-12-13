@@ -6,7 +6,7 @@ const VesperExperience = (() => {
   const KEY = 'vesperExperience';
   const MAX_ENTRIES = 256;
   const HALF_LIFE_MS = 7 * 24 * 60 * 60_000;
-  // One refusal can be an expired click; two with no verified file since are a pattern. A pair of refusals
+  // One refusal can be an expired click; repeated refusals are a pattern. A pair of refusals
   // fades below this line after about three days, which is when VESPER asks the site again.
   const STAND_DOWN = 1.5;
   // Caps how long repeated refusals can keep VESPER away: about seventeen days at the limit.
@@ -108,12 +108,12 @@ const release = (() => { try { const manifest = globalThis.chrome?.runtime?.getM
     if (receipt) memory.receipts[receipt] = now;
     const old = memory.entries[key];
   const [verified, refused] = old ? faded(old, now) : [0, 0];
-    // A positive outcome clears refusal history for this strategy.
+    // A positive outcome offsets one refusal without erasing the rest of the history.
     const pace = old?.[3] || 0;
   const elapsed = outcome === 'verified' && Number.isFinite(elapsedMs) && elapsedMs > 0 && elapsedMs <= MAX_PACE_MS ? elapsedMs : 0;
   const nextPace = elapsed ? Math.max(1, Math.round(pace ? pace + PACE_WEIGHT * (elapsed - pace) : elapsed)) : pace;
   const entry = outcome === 'verified'
-    ? [Math.min(MAX_WEIGHT, verified + 1), 0, now]
+    ? [Math.min(MAX_WEIGHT, verified + 1), Math.max(0, refused - 1), now]
     : [verified, Math.min(MAX_WEIGHT, refused + 1), now];
   memory.entries[key] = nextPace ? [...entry, nextPace] : entry;
     await save(memory);

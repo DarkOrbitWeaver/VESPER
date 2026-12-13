@@ -687,6 +687,150 @@ async function bindFormatSession(reply, message, sender, evidence = formatReplyE
   return reply;
 }
 
+
+// Source choices normally live in the worker heap. A short session lease can
+// restore simple independently observed, unsigned choices after worker sleep.
+// Store only digests and the native opaque session's display metadata, never
+// raw page/player/source URLs, titles, credentials or authorization material.
+const sourceLeases = new Map();
+const sourceLeasesKey = 'vesperSourceLeases';
+let sourceLeaseWrites = Promise.resolve();
+const sourceLeaseDigest = value => typeof value === 'string' && /^[a-f0-9]{64}$/i.test(value);
+const sourceLeaseToken = value => typeof value === 'string' && /^[a-f0-9-]{36}$/i.test(value);
+
+function sourceLeaseReply(reply) {
+  const data = reply?.data;
+  if (!reply?.ok || !/^[a-f0-9]{32}$/i.test(data?.mediaSession || '')
+      || !Array.isArray(data.choices) || !data.choices.length || data.choices.length > 64) return null;
+  const clean = {};
+  for (const key of ['mediaSession','formatsExpireAt','deliveryFingerprint','deliveryRecipeFingerprints',
+    'deliveryTrackFingerprint','duration','isLive','height','videoHeight','hasVideo','hasAudio',
+    'choices','originalChoices','audioM4a','audioOutputs','more','audioTracks','subtitleOptions',
+    'playbackVideoSamples','playbackAudioSamples','playbackMatches','playbackCatalogueComplete',
+    'playbackWitnesses','hasMoreUnverifiedFormats','speculativeMedia'])
+    if (data[key] !== undefined) clean[key] = data[key];
+  const encoded = JSON.stringify(clean);
+  if (encoded.length > 32768 || /(?:https?:|blob:|data:|file:|cookie|authorization|credential)/i.test(encoded)) return null;
+  return {ok:true,data:JSON.parse(encoded)};
+}
+
+function sourceLeaseContext(selection) {
+  if (!selection || selection.signed !== false || selection.group || selection.sliceEvidence || selection.objectProof
+      || selection.postDeclaration || selection.workerDeclaration || selection.workerObserved || selection.independentWorker
+      || !Number.isFinite(selection.seen) || !['hls','dash','direct'].includes(selection.kind)) return null;
+  const context = {signed:false};
+  for (const key of ['independentObject','independentDirect','independentControlled','independentSinglePlayer','anonymousSampleOnly'])
+    if (typeof selection[key] === 'boolean') context[key] = selection[key];
+  context.playerFacts = VesperMediaEvidence.playerFacts(selection.playerFacts || {});
+  if (selection.redirectDigest !== undefined) {
+    if (!sourceLeaseDigest(selection.redirectDigest)) return null;
+    context.redirectDigest = selection.redirectDigest;
+  }
+  if (selection.payloadWitnesses?.length) {
+    const witnesses=playbackWitnesses(selection.payloadWitnesses,16);
+    if (witnesses.length !== selection.payloadWitnesses.length) return null;
+    context.payloadWitnesses=witnesses;
+  }
+  if (selection.parentWitnesses) {
+    const witnesses=playbackWitnesses(selection.parentWitnesses,12);
+    if (!witnesses.length || witnesses.length !== selection.parentWitnesses.length
+        || !sourceLeaseDigest(selection.parentSet) || !Number.isFinite(selection.parentChangedAt)) return null;
+    Object.assign(context,{parentWitnesses:witnesses,parentSet:selection.parentSet,parentChangedAt:selection.parentChangedAt});
+  }
+  return context;
+}
+
+const sourceLeasesReady = chrome.storage.session.get(sourceLeasesKey).then(saved => {
+  const now = Date.now();
+  for (const row of (Array.isArray(saved?.[sourceLeasesKey]) ? saved[sourceLeasesKey] : []).slice(-32)) {
+    if (!Array.isArray(row) || row.length !== 2) continue;
+    const [token,lease]=row;
+    if (!sourceLeaseToken(token) || !sourceLeaseDigest(lease?.scope) || !sourceLeaseDigest(lease.digest)
+        || !Number.isSafeInteger(lease.tab) || lease.tab < 0 || !Number.isFinite(lease.seen)
+        || !Number.isFinite(lease.expires) || lease.expires <= now || lease.expires > now+60_000
+        || !lease.context || lease.context.signed !== false || !['direct','hls','dash'].includes(lease.kind)) continue;
+    const verified=sourceLeaseReply(lease.verified);
+    const context=sourceLeaseContext({...lease.context,kind:lease.kind,seen:lease.seen});
+    if (!verified || !context) continue;
+    sourceLeases.set(token,{scope:lease.scope,digest:lease.digest,tab:lease.tab,seen:lease.seen,
+      expires:lease.expires,kind:lease.kind,context,verified});
+  }
+}).catch(()=>{});
+
+function saveSourceLeases() {
+  const now=Date.now();
+  for (const [token,lease] of sourceLeases) if (lease.expires<=now) sourceLeases.delete(token);
+  while (sourceLeases.size>32) sourceLeases.delete(sourceLeases.keys().next().value);
+  const snapshot=[...sourceLeases];
+  const write=sourceLeaseWrites.then(()=>chrome.storage.session.set({[sourceLeasesKey]:snapshot}));
+  sourceLeaseWrites=write.catch(()=>{});
+  return write;
+}
+
+async function preserveSourceLeases(reply,message,sender) {
+  if (sender.tab?.incognito || message.prefetch===true || !reply?.ok || !reply.data?.sourceChoices?.length) return;
+  const scope=await formatScope(message,sender);
+  if (!scope) return;
+  await sourceLeasesReady;
+  let changed=false;
+  for (const choice of reply.data.sourceChoices.slice(0,32)) {
+    const token=choice.token, selection=sourceSelections.get(token);
+    if (!sourceLeaseToken(token) || !selection || selection.expires<=Date.now()) continue;
+    const context=sourceLeaseContext(selection), verified=sourceLeaseReply(selection.verified);
+    if (!context || !verified) continue;
+    const digest=await evidenceDigest(evidenceSignature(selection));
+    if (sourceSelections.get(token)!==selection || selection.expires<=Date.now()) continue;
+    sourceLeases.set(token,{scope,digest,tab:selection.tab,kind:selection.kind,seen:selection.seen,
+      expires:selection.expires,context,verified});
+    changed=true;
+  }
+  if(changed) await saveSourceLeases().catch(()=>{});
+}
+
+async function takeSourceSelection(token,message,sender) {
+  await sourceLeasesReady;
+  const live=sourceSelections.get(token), lease=sourceLeases.get(token);
+  // A transient context mismatch (e.g. another visible player) must not eat
+  // the user's choice. The caller rejects it before using the capability.
+  // Once context is eligible, claim synchronously before any further await.
+  const context=live || lease?.context;
+  if (context && (message.serviceWorkerPlayback===true && !context.independentObject
+      || context.independentObject && ((message.serviceWorkerPlayback===true)!==(context.independentControlled!==false)
+        || sender.tab?.incognito || context.independentSinglePlayer && message.multiplePlayers!==false
+        || context.independentWorker && (message.workerMediaSource!==true || message.multiplePlayers!==false))))
+    return live || null;
+  // A persisted removal must precede verification.
+  sourceSelections.delete(token);
+  if (lease) {
+    sourceLeases.delete(token);
+    try { await saveSourceLeases(); } catch { return null; }
+  }
+  if (live) return live;
+  if (!lease || sender.tab?.incognito || lease.expires<=Date.now() || lease.tab!==sender.tab?.id
+      || lease.scope!==await formatScope(message,sender)) return null;
+  const state=await tabState(lease.tab);
+  const candidates=state.sources.filter(item=>item.documentId===sender.documentId
+    && (item.frameId??0)===(sender.frameId??0) && item.kind===lease.kind && item.seen>=lease.seen
+    && !item.conflictingValidator);
+  const matches=[];
+  for (const item of candidates)
+    if (await evidenceDigest(evidenceSignature(item))===lease.digest) matches.push(item);
+  if (matches.length!==1 || lease.expires<=Date.now()) return null;
+  const page=mediaPage(message,sender);
+  if (!page) return null;
+  return {...matches[0],...lease.context,seen:lease.seen,expires:lease.expires,verified:lease.verified,
+    identity:VesperPlayerSource.identity(page.href),tab:lease.tab,frame:sender.frameId??0,
+    documentId:sender.documentId,generation:message.generation,playerKey:message.playerKey,playerUrl:message.playerUrl||''};
+}
+
+async function clearSourceLeasesForTab(tabId) {
+  await sourceLeasesReady;
+  let changed=false;
+  for (const [token,selection] of sourceSelections) if (selection.tab===tabId) sourceSelections.delete(token);
+  for (const [token,lease] of sourceLeases) if (lease.tab===tabId) { sourceLeases.delete(token); changed=true; }
+  if(changed) await saveSourceLeases();
+}
+
 async function scopedFormatSession(token, message, sender) {
   await formatSessionsReady;
   const entry = formatSessions.get(token);
@@ -1932,6 +2076,7 @@ chrome.tabs.onUpdated.addListener((tabId, change) => {
       await chrome.storage.session.remove(`tab:${tabId}`);
       await clearBrowserChoicesForTab(tabId);
       await clearFormatSessions(tabId);
+      await clearSourceLeasesForTab(tabId);
       await chrome.action.setBadgeText({ tabId, text: '' });
     }).catch(() => {});
   }
@@ -1944,6 +2089,7 @@ chrome.tabs.onRemoved.addListener(tabId => inTabOrder(tabId, async () => {
   await chrome.storage.session.remove(`tab:${tabId}`);
   await clearBrowserChoicesForTab(tabId);
   await clearFormatSessions(tabId);
+  await clearSourceLeasesForTab(tabId);
 }).catch(() => {}));
 
 async function mediaAuthorization(pageUrl, sender, { userGesture = false, candidateUrls = [] } = {}) {
@@ -2241,6 +2387,24 @@ async function recoverReservedParent(parents,checked,message,sender,page,player,
   return recoverObservedParent(message,sender,page,player,latest,trace,deadline,signal);
 }
 
+// Recheck the exact document, player, request and currently appended witness at
+// asynchronous boundaries. This is a negative guard, not new acquisition proof.
+async function currentParentPlayback(message, sender, witnesses, stage = 'discover') {
+  if (!Number.isSafeInteger(sender.tab?.id) || !sender.documentId
+      || !diagnosticCaseId(message.attempt) || !Array.isArray(witnesses) || !witnesses.length) return false;
+  let timer;
+  try {
+    const reply = await Promise.race([
+      chrome.tabs.sendMessage(sender.tab.id, {type:'vesper-probe-current', stage,
+        attempt:message.attempt, generation:message.generation, playerKey:message.playerKey,
+        witnesses:witnesses.slice(0,12), controlled:message.serviceWorkerPlayback===true},
+      {documentId:sender.documentId,frameId:sender.frameId??0}),
+      new Promise(resolve=>{timer=setTimeout(()=>resolve(null),750)})
+    ]);
+    return reply?.ok===true;
+  } catch { return false; } finally { clearTimeout(timer); }
+}
+
 async function recoverObservedParent(message,sender,page,player,state,trace,deadline=Date.now()+VERIFY_DEADLINE_MS,signal) {
   if (signal?.aborted) return discoveryCancelled();
   if(message.workerMediaSource===true
@@ -2255,13 +2419,7 @@ async function recoverObservedParent(message,sender,page,player,state,trace,dead
   const parentSet=await parentSetDigest(parents);
   const stillCurrent=async candidate=>{
     if(!await refreshNeverCaptureHosts()||matchesNeverCaptureHost({url:candidate.url,referrer:sender.url}))return false;
-    let timer;
-    try{
-      const reply=await Promise.race([chrome.tabs.sendMessage(tab,{type:'vesper-probe-current',attempt:message.attempt,
-        generation:message.generation,playerKey:message.playerKey,witnesses,controlled:message.serviceWorkerPlayback===true},{documentId:sender.documentId,frameId:frame}),
-        new Promise(resolve=>{timer=setTimeout(()=>resolve(null),750)})]);
-      return reply?.ok===true;
-    }catch{return false;}finally{clearTimeout(timer);}
+    return currentParentPlayback(message, sender, witnesses);
   };
   const admission=parentGovernor.admit({tab,site:page.hostname});
   if(!admission.allow)return {ok:false,code:'rate-limited',data:{retryAt:new Date(Date.now()+(admission.retryAfterMs||5000)).toISOString()}};
@@ -3344,7 +3502,7 @@ async function selectBrowserFile(message, sender) {
 
 async function selectMediaSource(message, sender) {
   const token = message.sourceChoice;
-  const selection = sourceSelections.get(token);
+  const selection = await takeSourceSelection(token,message,sender);
   const refuse = reason => {
     const page = mediaPage(message, sender);
     if (page) developmentStep(message, sender, page, 'source-selection', 'source-selection-refused', {reason});
@@ -3439,6 +3597,8 @@ async function selectMediaSource(message, sender) {
       || !Array.isArray(reply.data?.wholeObjectResources))) return refuse('proof-changed');
   const finalGuard = { ...guard, signed: auth.authorized === true };
   if (!await matchesFormatEvidence(finalGuard, message, sender)) return refuse('final-guard-changed');
+  if (finalGuard.parentWitnesses && !await currentParentPlayback(message, sender, finalGuard.parentWitnesses, 'source'))
+    return refuse('playback-changed');
   const bound=await bindFormatSession(reply,message,sender,finalGuard);
   if(bound?.ok&&bound.data?.choices?.length){
     if(selection.experienceCase)await VesperExperience.note(page.hostname,'observed-lookup-v2','verified',Date.now(),selection.experienceCase).catch(()=>{});
@@ -3691,7 +3851,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         };
         activeDiscoverySubscribers.add(subscriber);
         try {
-          return bindFormatSession(await playerOptions(message, sender, controller.signal), message, sender);
+          const reply=await playerOptions(message, sender, controller.signal);
+          if (controller.signal.aborted) return discoveryCancelled();
+          await preserveSourceLeases(reply,message,sender);
+          return bindFormatSession(reply, message, sender);
         } finally {
           activeDiscoverySubscribers.delete(subscriber);
         }
@@ -3760,6 +3923,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         const id = selectionKey.length <= 64 ? selectionKey
           : 'msel-' + (await evidenceDigest(selectionKey)).slice(0, 56);
         if (!extensionPage && (!await matchesFormatEvidence(session.evidence, message, sender)
+            || session.evidence.parentWitnesses && !await currentParentPlayback(message, sender, session.evidence.parentWitnesses, 'submit')
             || formatSessions.get(mediaSession) !== session || session.expires <= Date.now())) {
           // A stale guard cannot authorize a new job. Query only the existing receipt.
           const receipt = await nativeRequest(envelope('media-selection-status', { id,

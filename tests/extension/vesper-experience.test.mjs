@@ -49,13 +49,13 @@ test('a stand-down fades: the site is asked again after about three days', async
   assert.equal(await experience.promising('files.example', 'takeover', start + 4 * DAY), true);
 });
 
-test('a verified file clears the doubt earlier refusals raised', async () => {
+test('a verified file restores a chance without erasing earlier refusals', async () => {
   const { experience } = load();
   await experience.note('files.example', 'takeover', 'refused');
   await experience.note('files.example', 'takeover', 'refused');
   await experience.note('files.example', 'takeover', 'verified');
   assert.equal(await experience.promising('files.example', 'takeover'), true);
-  assert.equal((await experience.standing('files.example', 'takeover')).refused, 0);
+  assert.ok((await experience.standing('files.example', 'takeover')).refused > 0.99);
 });
 
 test('a site that mostly works keeps being tried until refusals outnumber verified files', async () => {

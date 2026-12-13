@@ -20,6 +20,29 @@ if (root.GetProperty("schema").GetString() != "vesper.controlled-adaptive-witnes
     throw new InvalidOperationException("Expected passed controlled browser receipt.");
 const string origin = "https://adaptive.example.test";
 string Hash(string s) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(origin + s))).ToLowerInvariant();
+if (root.TryGetProperty("rangeManifest", out var rangeManifest))
+{
+    var rangeUrl = new Uri(origin + "/r/index.m3u8");
+    var catalogue = HlsRepresentationBuilder.FromMedia(HlsParser.Parse(rangeManifest.GetString()!, rangeUrl).Media!, rangeUrl, MediaRequestContext.Empty).Representations;
+    var rangeCase = root.GetProperty("cases").EnumerateArray().Single(r => r.GetProperty("name").GetString() == "three exact ranges of the same resource remain distinct");
+    var observed = rangeCase.GetProperty("evidence").GetProperty("paths").EnumerateArray()
+        .Select(p => p.GetProperty("rangeFingerprint").GetString()).Where(p => p != null).Select(p => p!).Distinct().ToArray();
+    var expected = rangeCase.GetProperty("expected").EnumerateArray().Select(p => p.GetString()!).ToArray();
+    var initial = root.GetProperty("extents")[0];
+    string RangeHash(string url, long offset, long length) => Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(FormattableString.Invariant($"vesper-range-v1\n{url}\n{offset}\n{length}")))).ToLowerInvariant();
+    string initDigest = RangeHash(origin + "/r/whole.mp4", initial.GetProperty("offset").GetInt64(), initial.GetProperty("length").GetInt64());
+    var checks = new[] {
+        new { name = "complete exact-range catalogue", pass = ManifestPlaybackEvidence.IsWholeSegmentCatalogue(catalogue) },
+        new { name = "browser range fingerprints cross native parser", pass = observed.Length == 3 && observed.Order().SequenceEqual(expected.Order()) && ManifestPlaybackEvidence.MatchingWitnesses(catalogue, observed).Order().SequenceEqual(expected.Order()) },
+        new { name = "initialization, unqualified URL and unrelated extent do not match", pass = ManifestPlaybackEvidence.MatchingWitnesses(catalogue, [initDigest, Hash("/r/whole.mp4"), RangeHash(origin + "/r/whole.mp4", 1, 1)]).Count == 0 }
+    };
+    bool rangePassed = checks.All(c => c.pass);
+    var rangeResult = new { schema = "vesper.controlled-native-range/1", status = rangePassed ? "passed" : "failed", cases = checks };
+    using (var file = new FileStream(args[1], FileMode.CreateNew, FileAccess.Write))
+    using (var writer = new StreamWriter(file)) writer.WriteLine(JsonSerializer.Serialize(rangeResult, new JsonSerializerOptions { WriteIndented = true }));
+    Console.WriteLine(JsonSerializer.Serialize(rangeResult));
+    return rangePassed ? 0 : 1;
+}
 var manifests = root.GetProperty("manifests");
 var hlsUrl = new Uri(origin + "/a/index.m3u8");
 var dashUrl = new Uri(origin + "/b/index.mpd");
