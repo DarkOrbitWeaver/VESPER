@@ -1360,6 +1360,7 @@
         // A new initialization after retained bytes were discarded cannot
         // establish continuity with the previous program.
         if (inspected?.hasInit && track.totalAppendedBytes > 0 && !track.initBytes) {
+          if (!empty && !track.awaitingEmpty) invalidateContinuity(track);
           track.paths.clear();
           track.payloadSamples = [];
         }

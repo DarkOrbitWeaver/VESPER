@@ -1188,3 +1188,18 @@ test('exact HTTP byte extents get distinct append witnesses; partial and copied 
   await new Promise(resolve=>setTimeout(resolve,15));
   for(const player of [partial,copied,fake])assert.equal(b.request(player.el).some(row=>row.rangeFingerprint),false);
 });
+
+test('new init after partial trim revokes stale continuity when previous init is unavailable',()=>{
+  const b=setup(),a=b.player(),other=b.player();
+  const attr='data-vesper-media-epoch';
+  const epoch=el=>{el.removeAttribute(attr);b.epochRequest(el);return el.getAttribute(attr);};
+  const init=Uint8Array.of(0,0,0,8,102,116,121,112,0,0,0,8,109,111,111,118);
+  const changed=Uint8Array.of(0,0,0,8,102,116,121,112,0,0,0,12,109,111,111,118,1,2,3,4);
+  a.buffer.appendBuffer(init);
+  a.buffer.appendBuffer(Uint8Array.of(0,0,0,8,109,100,97,116));
+  a.buffer.remove(0,1);
+  assert.equal(epoch(a.el),'0');
+  a.buffer.appendBuffer(changed);
+  assert.equal(epoch(a.el),'1');
+  assert.equal(epoch(other.el),'0');
+});
