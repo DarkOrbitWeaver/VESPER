@@ -109,6 +109,7 @@ public static class DashParser
                 int bandwidth = int.TryParse(rep.Attribute("bandwidth")?.Value, out var bw) ? bw : 0;
                 SegmentPlan? plan = null;
                 Uri? progressive = null;
+                ByteRange? indexEvidence = null, initEvidence = null;
 
                 if (!dynamic)
                 {
@@ -123,7 +124,24 @@ public static class DashParser
                     else if (list is not null)
                         plan = ExpandList(list, repBase, maxSegments, periodSeconds, fmp4, periodStartSeconds);
                     else if (hasBase)
+                    {
                         progressive = repBase;
+                        var sb = Kid(rep, "SegmentBase");
+                        if (fmp4 && sb?.Attribute("indexRangeExact")?.Value == "true"
+                            && Kid(mpd, "SegmentBase") is null && Kid(period, "SegmentBase") is null
+                            && Kid(aset, "SegmentBase") is null && Kid(sb, "RepresentationIndex") is null
+                            && Kid(sb, "Initialization") is { } initialization
+                            && initialization.Attribute("sourceURL") is null)
+                        {
+                            // A malformed optional index must not break ordinary whole-file delivery.
+                            try
+                            {
+                                indexEvidence = ParseRange(sb.Attribute("indexRange")?.Value);
+                                initEvidence = ParseRange(initialization.Attribute("range")?.Value);
+                            }
+                            catch (MediaResolverException) { indexEvidence = initEvidence = null; }
+                        }
+                    }
                     else
                     {
                         warnings.Add($"Representation '{repId}' has no segment information");
@@ -150,6 +168,8 @@ public static class DashParser
                     Lang = asLang,
                     IsAudioDescription = describes,
                     ProgressiveUrl = progressive,
+                    EvidenceIndexRange = indexEvidence,
+                    EvidenceInitRange = initEvidence,
                     Segments = plan
                 });
             }

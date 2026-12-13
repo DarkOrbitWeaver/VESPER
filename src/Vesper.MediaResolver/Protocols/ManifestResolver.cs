@@ -35,7 +35,7 @@ public sealed class ManifestResolver
         if (LooksLikeHls(text))
             return await ResolveHlsAsync(text, url, ctx, ct).ConfigureAwait(false);
         if (text.Contains("<MPD", StringComparison.Ordinal))
-            return ResolveDash(text, url, ctx);
+            return await ResolveDashAsync(text, url, ctx, ct).ConfigureAwait(false);
         throw new MediaResolverException(MediaErrors.UnsupportedManifest("Content is neither an HLS playlist nor a DASH manifest")
             with { UserMessage = "The site did not send a readable HLS or DASH playlist." });
     }
@@ -202,7 +202,7 @@ public sealed class ManifestResolver
             throw new MediaResolverException(MediaErrors.UnsupportedManifest("HLS I-frame-only playlists are not supported"));
     }
 
-    private ManifestResult ResolveDash(string text, Uri url, MediaRequestContext ctx)
+    private async Task<ManifestResult> ResolveDashAsync(string text, Uri url, MediaRequestContext ctx, CancellationToken ct)
     {
         var m = DashParser.Parse(text, url, _o.MaxSegmentsPerRepresentation);
         if (m.IsProtected)
@@ -212,6 +212,26 @@ public sealed class ManifestResolver
         if (m.Representations.Count == 0)
             throw new MediaResolverException(MediaErrors.UnsupportedManifest(
                 "DASH manifest contains no usable representations" + (m.Warnings.Count > 0 ? $" ({m.Warnings[0]})" : "")));
-        return DashRepresentationBuilder.Build(m, url, ctx);
+        var result = DashRepresentationBuilder.Build(m, url, ctx);
+        if (m.Representations is not [var declaration] || result.Representations is not [var rep]
+            || declaration.ProgressiveUrl is not { } source || rep.Protocol != StreamProtocol.Http
+            || declaration.EvidenceInitRange is not { } init || declaration.EvidenceIndexRange is not { } index
+            || init.Offset != 0 || init.Length <= 0 || index.Offset != init.Length
+            || index.Length is < 32 or > DashIndexEvidence.MaxIndexBytes) return result;
+        using var evidenceBudget = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        evidenceBudget.CancelAfter(TimeSpan.FromMilliseconds(1200));
+        try
+        {
+            var probe = await _http.ProbeAsync(source, ctx, evidenceBudget.Token).ConfigureAwait(false);
+            if (!probe.IsSuccess || probe.FinalUrl != source || probe.StrongETag is null
+                || probe.ContentLength is not long length || index.Offset > length - index.Length) return result;
+            var bytes = await _http.ReadBoundedRangeAsync(source, ctx, probe, index.Offset, (int)index.Length, evidenceBudget.Token).ConfigureAwait(false);
+            if (bytes is null) return result;
+            var evidence = DashIndexEvidence.Parse(source, init, index, bytes, length, _o.MaxSegmentsPerRepresentation);
+            if (evidence is not null) return result with { Representations = [rep with { PlaybackIndexEvidence = evidence }] };
+        }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested) { /* Optional evidence budget expired. */ }
+        catch (MediaResolverException) { ct.ThrowIfCancellationRequested(); /* Optional evidence unavailable. */ }
+        return result;
     }
 }

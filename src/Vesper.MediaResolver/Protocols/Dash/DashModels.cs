@@ -21,6 +21,8 @@ public sealed record DashRepresentationInfo
 
     /// <summary>Set when the representation is one plain file (BaseURL + optional SegmentBase): downloadable with ordinary HTTP.</summary>
     public Uri? ProgressiveUrl { get; init; }
+    internal ByteRange? EvidenceIndexRange { get; init; }
+    internal ByteRange? EvidenceInitRange { get; init; }
 
     /// <summary>Set for template/list based representations. Never partially filled.</summary>
     public SegmentPlan? Segments { get; init; }

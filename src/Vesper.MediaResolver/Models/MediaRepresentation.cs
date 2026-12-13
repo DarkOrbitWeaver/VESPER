@@ -94,6 +94,8 @@ public sealed record MediaRepresentation
     public SegmentPlan? Segments { get; init; }
     // Bounded evidence from a parsed playlist, not a download plan or a byte-identity assertion.
     [JsonIgnore] public IReadOnlyList<Uri> PlaybackEvidenceUrls { get; init; } = [];
+    // Optional complete flat DASH index, independent of the executable HTTP delivery plan.
+    [JsonIgnore] internal SegmentPlan? PlaybackIndexEvidence { get; init; }
     // Samples of already inspected encoded payload, never a complete-file hash.
     // Do not persist this evidence in media plans, history or telemetry.
     [JsonIgnore] public IReadOnlyList<string> PlaybackPayloadFingerprints { get; init; } = [];

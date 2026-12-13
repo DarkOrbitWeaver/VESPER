@@ -25,8 +25,9 @@ public static class ManifestPlaybackEvidence
         int inspected = 0;
         foreach (var representation in representations)
         {
-            if (representation.Protocol is not (StreamProtocol.Hls or StreamProtocol.Dash)) continue;
-            var plan = representation.Segments;
+            if (representation.Protocol is not (StreamProtocol.Hls or StreamProtocol.Dash)
+                && representation.PlaybackIndexEvidence is null) continue;
+            var plan = representation.PlaybackIndexEvidence ?? representation.Segments;
             foreach (var segment in plan?.Segments ?? [])
             {
                 if (++inspected > MaxInspectedAddresses) return matched;
@@ -63,8 +64,9 @@ public static class ManifestPlaybackEvidence
     // Do not let incomplete, discontinuous or sibling catalogues certify
     // uniqueness. An exact range can distinguish media from a shared init URL.
     public static bool IsWholeSegmentCatalogue(IReadOnlyList<MediaRepresentation> representations) =>
-        representations is [var rep] && rep.Protocol is (StreamProtocol.Hls or StreamProtocol.Dash)
-        && rep.Segments is { HasDiscontinuities: false, Segments.Count: > 0 and <= MaxInspectedAddresses } plan
+        representations is [var rep] && (rep.Protocol is (StreamProtocol.Hls or StreamProtocol.Dash)
+            || rep.Protocol == StreamProtocol.Http && rep.PlaybackIndexEvidence is not null)
+        && (rep.PlaybackIndexEvidence ?? rep.Segments) is { HasDiscontinuities: false, Segments.Count: > 0 and <= MaxInspectedAddresses } plan
         && rep.PlaybackEvidenceUrls.Count == 0
         && plan.Segments.All(s => ValidAddress(s.Url) && s.Url.Fragment.Length == 0
             && (s.Range is not { } range || ValidRange(range))
