@@ -657,6 +657,8 @@ async function bindFormatSession(reply, message, sender, evidence = formatReplyE
   if (!reply?.ok || !reply.data?.choices?.length || !/^[a-f0-9]{32}$/i.test(token || '')
       || message.prefetch === true || !sender.tab) return reply;
   const scope = await formatScope(message, sender);
+  await generationFencesReady;
+  if(generationRevoked(message,sender))return expiredFormats();
   // A result from an older content script can still be displayed, but must
   // not authorize a native submission without a scoped selection.
   if (!scope) return reply;
@@ -682,9 +684,10 @@ async function bindFormatSession(reply, message, sender, evidence = formatReplyE
       return expiredFormats();
     if (!await matchesFormatEvidence(evidence, message, sender)) return expiredFormats();
   }
+  if(generationRevoked(message,sender))return expiredFormats();
   formatSessions.set(token, { scope, tab: sender.tab.id, expires: Date.now() + 600_000, ...(evidence ? { evidence } : {}) });
   await persistFormatSessions();
-  return reply;
+  return generationRevoked(message,sender)?expiredFormats():reply;
 }
 
 
@@ -831,6 +834,52 @@ async function clearSourceLeasesForTab(tabId) {
   if(changed) await saveSourceLeases();
 }
 
+
+// A revocation is a monotone denial, never acquisition authority. Retain it
+// across worker restarts for longer than any existing picker capability.
+const generationFences = new Map();
+const generationFencesKey = 'vesperGenerationFences';
+const generationFenceLifetime = 20 * 60_000;
+let generationFenceWrites = Promise.resolve();
+function generationFenceKey(message,sender) {
+  if (!Number.isSafeInteger(sender.tab?.id) || typeof sender.documentId !== 'string'
+      || !sender.documentId || sender.documentId.length > 128
+      || !/^player-\d{1,12}$/.test(message.playerKey || '')
+      || !Number.isSafeInteger(message.generation) || message.generation <= 0) return null;
+  return JSON.stringify([sender.tab.id,sender.frameId??0,sender.documentId,message.playerKey]);
+}
+const generationFencesReady = chrome.storage.session.get(generationFencesKey).then(saved=>{
+  for(const row of (Array.isArray(saved?.[generationFencesKey])?saved[generationFencesKey]:[]).slice(-512)){
+    if(!Array.isArray(row)||row.length!==2)continue;
+    const [key,v]=row;
+    if(typeof key==='string'&&key.length<=256&&Number.isSafeInteger(v?.through)&&v.through>=0
+      &&Number.isFinite(v.expires)&&v.expires>Date.now()&&v.expires<=Date.now()+generationFenceLifetime)
+      generationFences.set(key,{through:v.through,expires:v.expires,private:false});
+  }
+}).catch(()=>{});
+function generationRevoked(message,sender){
+  const key=generationFenceKey(message,sender),entry=key&&generationFences.get(key);
+  return !!entry&&entry.expires>Date.now()&&message.generation<=entry.through;
+}
+async function recordGenerationFence(message,sender,revoke=false){
+  await generationFencesReady;
+  const key=generationFenceKey(message,sender);
+  if(!key)return !revoke;
+  const through=message.generation-(revoke?0:1),now=Date.now();
+  const old=generationFences.get(key);
+  if(old&&old.expires>now&&old.through>=through)return true;
+  for(const [k,v] of generationFences)if(v.expires<=now)generationFences.delete(k);
+  if(!generationFences.has(key)&&generationFences.size>=512)return false;
+  generationFences.set(key,{through,expires:now+generationFenceLifetime,private:sender.tab.incognito===true});
+  if(!sender.tab.incognito){
+    const snapshot=[...generationFences].filter(([,v])=>!v.private).map(([k,{through,expires}])=>[k,{through,expires}]);
+    const write=generationFenceWrites.then(()=>chrome.storage.session.set({[generationFencesKey]:snapshot}));
+    generationFenceWrites=write.catch(()=>{});
+    try{await write;}catch{return false;}
+  }
+  return true;
+}
+
 async function scopedFormatSession(token, message, sender) {
   await formatSessionsReady;
   const entry = formatSessions.get(token);
@@ -893,11 +942,16 @@ async function findStartedBrowserChoice(choice) {
   return downloads.find(download => download.url === choice.url && download.byExtensionId === chrome.runtime.id) || null;
 }
 
-async function startBrowserChoice(choice) {
+async function startBrowserChoice(choice,stillCurrent=()=>true) {
   choice.started = true;
   choice.startedAt = Date.now();
   delete choice.downloadId;
   await saveBrowserChoices();
+  if(!stillCurrent()){
+    choice.started=false;delete choice.startedAt;
+    await saveBrowserChoices().catch(()=>{});
+    return false;
+  }
   try {
     choice.downloadId = await chrome.downloads.download({ url: choice.url, saveAs: false, conflictAction: 'uniquify' });
     await saveBrowserChoices().catch(() => {});
@@ -3131,6 +3185,7 @@ async function playerOptions(message, sender, signal) {
         if (choice.expires <= Date.now()) browserChoices.delete(key);
       while (browserChoices.size >= 32) browserChoices.delete(browserChoices.keys().next().value);
       browserChoices.set(token, { url: source.href, generation: message.generation ?? 0,
+        ...(typeof message.playerKey==='string'?{playerKey:message.playerKey}:{}),
         identity, page: page.origin, nativeFailure: mediaLookupTrace(failure),
         tab, frame, documentId: sender.documentId, expires: Date.now() + 120_000 });
       await saveBrowserChoices();
@@ -3486,21 +3541,24 @@ async function playerOptions(message, sender, signal) {
 async function selectBrowserFile(message, sender) {
   if (message.serviceWorkerPlayback === true) return { ok:false, code:'expired-selection', message:'Refresh the formats for the current video.' };
   await browserChoicesReady;
+  await generationFencesReady;
   const choice = browserChoices.get(message.browserChoice);
   if (!choice || choice.expires <= Date.now() || choice.tab !== sender.tab?.id || choice.frame !== (sender.frameId ?? 0)
     || !sender.documentId || choice.documentId !== sender.documentId
-    || choice.generation !== (message.generation ?? 0) || choice.url !== VesperPlayerSource.http(message.playerUrl)?.href
+    || choice.generation !== (message.generation ?? 0) || choice.playerKey&&choice.playerKey!==message.playerKey || choice.url !== VesperPlayerSource.http(message.playerUrl)?.href
     || choice.identity !== VesperPlayerSource.identity(mediaPage(message, sender)?.href))
     return { ok: false, code: 'expired-selection', message: 'Refresh the formats for the current video.' };
   const inFlight = browserChoiceStarts.get(message.browserChoice);
   if (inFlight) return await inFlight;
-  const operation = confirmOrStartBrowserChoice(choice);
+  const operation = confirmOrStartBrowserChoice(choice,()=>!generationRevoked(message,sender));
   browserChoiceStarts.set(message.browserChoice, operation);
   try { return await operation; }
   finally { if (browserChoiceStarts.get(message.browserChoice) === operation) browserChoiceStarts.delete(message.browserChoice); }
 }
 
 async function selectMediaSource(message, sender) {
+  await generationFencesReady;
+  if(generationRevoked(message,sender))return expiredFormats();
   const token = message.sourceChoice;
   const selection = await takeSourceSelection(token,message,sender);
   const refuse = reason => {
@@ -3608,7 +3666,7 @@ async function selectMediaSource(message, sender) {
   return bound;
 }
 
-async function confirmOrStartBrowserChoice(choice) {
+async function confirmOrStartBrowserChoice(choice,stillCurrent=()=>true) {
   if (choice.started) {
     let existing;
     try { existing = await findStartedBrowserChoice(choice); }
@@ -3623,7 +3681,10 @@ async function confirmOrStartBrowserChoice(choice) {
     delete choice.downloadId;
     await saveBrowserChoices();
   }
-  return await startBrowserChoice(choice)
+  if(!stillCurrent())return expiredFormats();
+  const started=await startBrowserChoice(choice,stillCurrent);
+  if(!started&&!stillCurrent())return expiredFormats();
+  return started
     ? { ok: true }
     : { ok: false, code: 'chrome-download-failed', message: 'Chrome could not start this download.' };
 }
@@ -3679,7 +3740,7 @@ async function describe(url, durationSeconds) {
 // Content scripts run inside web pages, and a page that breaks out of its sandbox can forge their messages.
 // They get only what the in-page picker needs. Link submissions and settings stay with extension pages.
 const EXTENSION_PAGES = `chrome-extension://${chrome.runtime.id}/`;
-const CONTENT_COMMANDS = new Set(['early-download', 'embedded-media-review', 'torrent-add', 'smart-submit', 'media-element', 'media-options', 'media-discovery-detach', 'playback-copy-gate', 'media-select', 'media-source-select', 'browser-media-select', 'native-picker',
+const CONTENT_COMMANDS = new Set(['early-download', 'embedded-media-review', 'torrent-add', 'smart-submit', 'media-element', 'media-options', 'media-generation-revoke', 'media-discovery-detach', 'playback-copy-gate', 'media-select', 'media-source-select', 'browser-media-select', 'native-picker',
   'diagnostic-failure', 'acquisition-outcome',
   'batch-arm', 'batch-status', 'batch-clear', 'batch-disarm', 'batch-journal-read', 'batch-journal-write', 'batch-journal-ack', 'browser-body-status', 'browser-body-media-proof']);
 const PAGE_COMMANDS = new Set([...CONTENT_COMMANDS, 'tab-state', 'hello',
@@ -3839,7 +3900,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       }
       case 'managed-downloads': return { ok: true, files: await listManagedCandidates() };
       case 'continue-managed': return continueManagedDownload(message.id, message.startTime);
+      case 'media-generation-revoke': {
+        if(!await recordGenerationFence(message,sender,true))return {ok:false};
+        for(const sub of activeDiscoverySubscribers){
+          if(sub.tab===sender.tab?.id&&sub.frame===(sender.frameId??0)&&sub.documentId===sender.documentId
+              &&sub.playerKey===message.playerKey&&sub.generation<=message.generation)sub.controller.abort();
+        }
+        return {ok:true};
+      }
       case 'media-options': {
+        if(message.prefetch!==true&&(!await recordGenerationFence(message,sender)||generationRevoked(message,sender)))return expiredFormats();
         const controller = new AbortController();
         const subscriber = {
           tab: sender.tab?.id, frame: sender.frameId ?? 0, documentId: sender.documentId || null,
@@ -3853,7 +3923,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         try {
           const reply=await playerOptions(message, sender, controller.signal);
           if (controller.signal.aborted) return discoveryCancelled();
+          if(generationRevoked(message,sender))return expiredFormats();
           await preserveSourceLeases(reply,message,sender);
+          if(controller.signal.aborted||generationRevoked(message,sender))return expiredFormats();
           return bindFormatSession(reply, message, sender);
         } finally {
           activeDiscoverySubscribers.delete(subscriber);
@@ -3922,8 +3994,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         // the complete session, format, mode, range and track/subtitle intent.
         const id = selectionKey.length <= 64 ? selectionKey
           : 'msel-' + (await evidenceDigest(selectionKey)).slice(0, 56);
+        await generationFencesReady;
         if (!extensionPage && (!await matchesFormatEvidence(session.evidence, message, sender)
             || session.evidence.parentWitnesses && !await currentParentPlayback(message, sender, session.evidence.parentWitnesses, 'submit')
+            || generationRevoked(message,sender)
             || formatSessions.get(mediaSession) !== session || session.expires <= Date.now())) {
           // A stale guard cannot authorize a new job. Query only the existing receipt.
           const receipt = await nativeRequest(envelope('media-selection-status', { id,

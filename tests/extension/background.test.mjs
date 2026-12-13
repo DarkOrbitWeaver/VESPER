@@ -6926,3 +6926,86 @@ test('restored parent choice refuses a different document and refuses a reset wi
     }finally{app.stopWorker();restarted?.stopWorker();}
   }
 });
+
+
+test('generation revocation survives worker restart and cannot be rolled back by an old beacon',async()=>{
+  const replies={'media-source-options':()=>parentReply()};
+  const {app,scope,sender,add}=parentFixture(replies);
+  let restarted;
+  try{
+    await add('https://catalog.example/stream.mpd','dash');
+    const options=await app.message({...scope,type:'media-options'},sender);
+    assert.equal(options.ok,true,JSON.stringify(options));
+    const token=options.data.sourceChoices[0].token;
+    assert.equal((await app.message({type:'media-generation-revoke',playerKey:scope.playerKey,generation:scope.generation},sender)).ok,true);
+    assert.equal((await app.message({type:'media-generation-revoke',playerKey:scope.playerKey,generation:scope.generation-1},sender)).ok,true);
+    app.stopWorker();
+    restarted=load(replies,{sessionData:app.sessionData,currentProbe:()=>true,uuidSeed:1000});
+    assert.equal((await restarted.message({...scope,type:'media-source-select',sourceChoice:token},sender)).code,'expired-selection');
+    assert.equal((await restarted.message({...scope,type:'media-options'},sender)).code,'expired-selection');
+    assert.equal(restarted.sent.filter(r=>r.type==='media-source-options'||r.type==='media-select').length,0);
+  }finally{app.stopWorker();restarted?.stopWorker();}
+});
+
+test('revoked generation cannot submit a new native job but can reconcile an accepted receipt',async()=>{
+  const accepted=new Set();
+  const {app,scope,sender,add}=parentFixture({
+    'media-source-options':()=>parentReply(),
+    'media-select':r=>{accepted.add(r.id);return {ok:true};},
+    'media-selection-status':r=>({ok:accepted.has(r.id)})
+  });
+  try{
+    await add('https://catalog.example/stream.mpd','dash');
+    const opts=await app.message({...scope,type:'media-options'},sender);
+    const selected=await app.message({...scope,type:'media-source-select',sourceChoice:opts.data.sourceChoices[0].token},sender);
+    assert.equal(selected.ok,true,JSON.stringify(selected));
+    const submit={...scope,type:'media-select',mediaSession:selected.data.mediaSession,formatChoice:0,mode:'download'};
+    assert.equal((await app.message(submit,sender)).ok,true);
+    assert.equal((await app.message({type:'media-generation-revoke',playerKey:scope.playerKey,generation:scope.generation},sender)).ok,true);
+    assert.equal((await app.message(submit,sender)).ok,true);
+    assert.equal((await app.message({...submit,mode:'queue'},sender)).code,'expired-selection');
+    assert.equal(app.sent.filter(r=>r.type==='media-select').length,1);
+  }finally{app.stopWorker();}
+});
+
+test('generation revocation is scoped to the exact document and player and permits the next generation',async()=>{
+  const {app,scope,sender,add}=parentFixture({'media-source-options':()=>parentReply()});
+  try{
+    await add('https://catalog.example/stream.mpd','dash');
+    assert.equal((await app.message({type:'media-generation-revoke',playerKey:scope.playerKey,generation:scope.generation},{...sender,documentId:'other-document'})).ok,true);
+    assert.equal((await app.message({type:'media-generation-revoke',playerKey:'player-7',generation:99},sender)).ok,true);
+    assert.equal((await app.message({...scope,type:'media-options'},sender)).ok,true);
+    assert.equal((await app.message({type:'media-generation-revoke',playerKey:scope.playerKey,generation:scope.generation},sender)).ok,true);
+    assert.equal((await app.message({...scope,type:'media-options'},sender)).code,'expired-selection');
+    const fresh=await app.message({...scope,type:'media-options',generation:scope.generation+1,attempt:'abcd1234-0000-0000-0000-123456789013'},sender);
+    assert.ok(fresh.ok||fresh.code==='rate-limited',JSON.stringify(fresh));
+  }finally{app.stopWorker();}
+});
+
+
+test('generation fence aborts delayed parent discovery even while the old live witness answers true',async()=>{
+  let finish;
+  const {app,scope,sender,add}=parentFixture({'media-source-options':()=>new Promise(resolve=>{finish=resolve;})});
+  try{
+    await add('https://catalog.example/stream.mpd','dash');
+    const pending=app.message({...scope,type:'media-options'},sender);
+    await waitFor(()=>!!finish);
+    assert.equal((await app.message({type:'media-generation-revoke',playerKey:scope.playerKey,generation:scope.generation},sender)).ok,true);
+    finish(parentReply());
+    const reply=await pending;
+    assert.ok(!reply.ok&&!reply.data?.sourceChoices?.length,JSON.stringify(reply));
+    assert.equal(app.sent.filter(r=>r.type==='media-select').length,0);
+  }finally{app.stopWorker();}
+});
+
+test('newer player generation is not blocked by an older revocation and establishes a monotone floor',async()=>{
+  const {app,scope,sender,add}=parentFixture({'media-source-options':()=>parentReply()});
+  try{
+    await add('https://catalog.example/stream.mpd','dash');
+    assert.equal((await app.message({type:'media-generation-revoke',playerKey:scope.playerKey,generation:scope.generation-1},sender)).ok,true);
+    const opts=await app.message({...scope,type:'media-options'},sender);
+    assert.equal(opts.ok,true,JSON.stringify(opts));
+    const stale=await app.message({...scope,type:'media-options',generation:scope.generation-1},sender);
+    assert.equal(stale.code,'expired-selection');
+  }finally{app.stopWorker();}
+});

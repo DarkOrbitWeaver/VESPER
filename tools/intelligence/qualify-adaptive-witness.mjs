@@ -198,6 +198,7 @@ try {
       const panel=await openPicker();
       await call('append','a',1);await sleep(80);
       const ordinary=await matches(),ordinaryProbe=await probeCurrent(panel);
+      const ordinaryRevoked=await ev('window.__messages.some(m=>m.type==="media-generation-revoke"&&m.generation==='+panel.generation+'&&m.playerKey==='+JSON.stringify(panel.playerKey)+')');
       const stage=kind==='remove'?'source':'submit',stageAttempt=kind==='remove'?'11111111-1111-4111-8111-111111111111':'22222222-2222-4222-8222-222222222222';
       await ev('window.__pickerProbe.setStage('+JSON.stringify(stage)+','+JSON.stringify(stageAttempt)+');true');
       const stageProbe=await probeCurrent(panel,stage,stageAttempt),wrongStageProbe=await probeCurrent(panel,stage,panel?.attempt);
@@ -206,9 +207,10 @@ try {
       const after=await snap(),same=await matches();
       const staleProbe=await probeCurrent(panel,stage,stageAttempt);
       const current=panel?await ev('window.__pickerProbe.current('+JSON.stringify(panel.request)+')'):null;
+      const revoked=await ev('window.__messages.some(m=>m.type==="media-generation-revoke"&&m.generation==='+panel.generation+'&&m.playerKey==='+JSON.stringify(panel.playerKey)+')');
       const fresh=await openPicker();
-      assert('same-object '+kind+' invalidates stale picker, ordinary append does not',!!(panel&&ordinary&&ordinaryProbe===true&&stageProbe===true&&wrongStageProbe===false&&before.current===after.current&&!same&&staleProbe===false&&current===false&&fresh?.generation>panel.generation),
-        {kind,before:{current:before.current,epoch:before.mediaEpoch??null},after:{current:after.current,epoch:after.mediaEpoch??null},panel,fresh,ordinary,ordinaryProbe,stage,stageProbe,wrongStageProbe,same,staleProbe,current,reset});
+      assert('same-object '+kind+' invalidates stale picker, ordinary append does not',!!(panel&&ordinary&&!ordinaryRevoked&&revoked&&ordinaryProbe===true&&stageProbe===true&&wrongStageProbe===false&&before.current===after.current&&!same&&staleProbe===false&&current===false&&fresh?.generation>panel.generation),
+        {kind,before:{current:before.current,epoch:before.mediaEpoch??null},after:{current:after.current,epoch:after.mediaEpoch??null},panel,fresh,ordinary,ordinaryRevoked,revoked,ordinaryProbe,stage,stageProbe,wrongStageProbe,same,staleProbe,current,reset});
     }
     report.status=report.cases.every(c=>c.pass)?'passed':'failed';
   }else{

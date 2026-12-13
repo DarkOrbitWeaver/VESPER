@@ -197,6 +197,7 @@
     activePreview = null;
     playerInteraction = null;
     pointerTarget = null;
+    if(panelMedia&&!panelMedia.preview)revokePickerGeneration(panelMedia.player,playback.get(panelMedia.player));
     if (panelMedia || receiptTimer) closePanel();
     if (video && !video.isConnected) losePlayer();
   }
@@ -281,6 +282,12 @@
       && matchesWorkerDeclaration(media);
   }
 
+  function revokePickerGeneration(player,binding) {
+    if(!binding?.generation||binding.fenceRevoked)return;
+    binding.fenceRevoked=true;
+    void send({type:'media-generation-revoke',playerKey:evidenceKey(player),generation:binding.generation});
+  }
+
   function isCurrentRequest(request) {
     if (!alive() || request !== panelRequest || !panelMedia) return false;
     const pageMatches = panelMedia.documentIdentity === VesperPlayerSource.identity(pageAddress());
@@ -292,10 +299,13 @@
           playerSource(panelMedia.player), pageForPlayer(panelMedia.player))) closePanel();
       return false;
     }
+    const pickerMatches=panelMedia.preview?false:sourceMatches&&matchesPickerPlayer(panelMedia);
     if (pageMatches && previewMatches && (panelMedia.preview
       ? watchPreviewCurrent(panelMedia.preview, true) && watchPreviewInView(panelMedia.preview)
         && !panelMedia.player.mediaKeys && !protectedVideos.has(panelMedia.player)
-      : sourceMatches && matchesPickerPlayer(panelMedia))) return true;
+      : pickerMatches)) return true;
+    if(!panelMedia.preview&&binding?.generation===panelMedia.generation&&(!pageMatches||!pickerMatches))
+      revokePickerGeneration(panelMedia.player,binding);
     retainedPickerDraft = null;
     closePanel();
     return false;
@@ -1087,7 +1097,7 @@
     // Only explicit lookup boundaries query the page bridge; ordinary playback
     // observation does not add a per-frame or per-timeupdate DOM roundtrip.
     const mediaEpoch = checkEpoch ? pickerPlayerState(el).mediaEpoch : undefined;
-    const epochChanged = checkEpoch && previous?.mediaEpoch !== undefined && previous.mediaEpoch !== mediaEpoch;
+    const epochChanged = checkEpoch && (previous?.fenceRevoked===true || previous?.mediaEpoch !== undefined && previous.mediaEpoch !== mediaEpoch);
     if (checkEpoch && previous && previous.mediaEpoch === undefined) previous.mediaEpoch = mediaEpoch;
     if ((el.readyState >= 1 || epochChanged) && (epochChanged || previous?.src !== src || previous?.srcObject !== el.srcObject || !samePage)
         && !(isCurrentEndedPlayer(el) && !src)) {
@@ -1097,6 +1107,7 @@
       const changedAt = Date.now();
       const binding = { src, srcObject: el.srcObject, page, generation: ++generation, changedAt,
         ...(checkEpoch ? { mediaEpoch } : {}) };
+      if(previous?.fenceIssued)revokePickerGeneration(el,previous);
       playback.set(el, binding);
       if (endedPlayer?.player === el && binding.generation !== endedPlayer.binding.generation) {
         endedPlayer = null;
@@ -2687,6 +2698,7 @@
       : undefined;
     const initialPostEvidence = current && !isPreview ? freshPostEvidence(player, targetPage) : {};
     lookup.postEvidence = initialPostEvidence.postResourceUrls || [];
+    if(current&&binding)binding.fenceIssued=true;
     const result = await Promise.race([
       send({ type: 'media-options', caseId, attempt, refresh, pageUrl: targetPage, multiplePlayers: hasOtherPlayer(player),
       firstVerifiedFormat: !refresh && !quick,
@@ -3666,7 +3678,7 @@
     const workerManifest = worker ? VesperPlayerSource.http(lookup.player?.getAttribute?.('data-vesper-player-manifest'))?.href || '' : '';
     lookup.submitAttempt = globalThis.crypto?.randomUUID?.();
     const reply = await send(formats.browserChoice ? { type: 'browser-media-select', caseId: lookup.caseId, attempt: lookup.submitAttempt, browserChoice: formats.browserChoice,
-      pageUrl: panelMedia.pageUrl, generation: panelMedia.generation, playerUrl: panelMedia.src,
+      pageUrl: panelMedia.pageUrl, generation: panelMedia.generation, playerKey:panelMedia.playerKey, playerUrl: panelMedia.src,
       serviceWorkerPlayback: serviceWorkerPlayback(lookup.player) }
       : { type: 'media-select', caseId: lookup.caseId, attempt: lookup.submitAttempt, mediaSession: formats.mediaSession, formatChoice, mode, ...intent,
         pageUrl: panelMedia.pageUrl, generation: panelMedia.generation, playerKey: panelMedia.playerKey, playerUrl: panelMedia.formatSrc,
