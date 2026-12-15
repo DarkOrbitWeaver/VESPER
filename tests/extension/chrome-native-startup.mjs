@@ -221,6 +221,9 @@ try {
         }
         return res.end(refreshPayload.subarray(from,to+1));
       }
+      if (filenameGate && url.pathname === '/handoff-redirect') {
+        res.writeHead(302,{Location:'/download?id='+encodeURIComponent(url.searchParams.get('id')||'')});return res.end();
+      }
       const fileName = url.pathname === '/download' ? url.searchParams.get('id')
         : url.pathname === '/export' ? url.searchParams.get('file') : url.pathname.slice(1);
       if (/^fixture-\d+\.bin$/.test(fileName || '') && ['GET','HEAD'].includes(req.method)) {
@@ -245,11 +248,17 @@ try {
           ...(range?{'Content-Range':'bytes '+from+'-'+to+'/'+payload.length}:{})});
         if (filenameGate && req.method==='GET' && !range && req.headers['sec-fetch-mode']==='navigate') {
           res.flushHeaders();
-          // Give Chromium a genuine response before any native stage. A
-          // separate native GET sees the same representation immediately.
           res.write(payload.subarray(from,from+1024));
-          await delay(2200);
-          if(!res.destroyed) res.end(payload.subarray(from+1024,to+1));
+          if(active?.scenario==='filename-race') {
+            for(let offset=from+1024;offset<=to&&!res.destroyed;offset+=16384) {
+              await delay(75);
+              if(!res.destroyed)res.write(payload.subarray(offset,Math.min(offset+16384,to+1)));
+            }
+            if(!res.destroyed)res.end();
+          } else {
+            await delay(2200);
+            if(!res.destroyed) res.end(payload.subarray(from+1024,to+1));
+          }
           return;
         }
         return res.end(req.method === 'HEAD' ? undefined : payload.subarray(from,to+1));
@@ -266,6 +275,7 @@ try {
       relayEvents.push({trial,type:message.type,stage:'received'});
       const host = sessions.get(key) || openHost(key);
       const reply = await host.send(message);
+      if (active?.scenario==='filename-race' && message.type==='browser-capture') await delay(900);
       calls.push({trial,type:message.type,operation:message.operation,ok:reply.ok,key,ms:performance.now()-started,
         jobId:reply.results?.[0]?.jobId||reply.data?.jobId,code:reply.code,
         ...(filenameGate && message.type==='browser-capture' ? {sourcePage:message.items?.[0]?.originalPageUrl,referer:message.items?.[0]?.referer,refresh:!!message.refreshSession} : {}),
@@ -396,14 +406,20 @@ try {
   }
   if(filenameGate) {
     for(let trial=0;trial<2;trial++) {
-      active={trial,delayMs:0,scenario:'filename-gate'};
+      active={trial,delayMs:0,scenario:trial===1?'filename-race':'filename-gate'};
       const name='fixture-'+trial+'.bin';
       const sourcePage=base+'/fixture?name='+name;
       await send('Page.navigate',{url:sourcePage},page);
       await until(()=>evaluate(page,'location.href==='+JSON.stringify(sourcePage)+'&&!!document.querySelector("#download")'));
       // Script navigation cannot be intercepted by the click recognizer.
       const started=Date.now();
-      await evaluate(page,'location.href='+JSON.stringify(base+'/download?id='+name));
+      await evaluate(page,'location.href='+JSON.stringify(base+(trial===1?'/handoff-redirect?id=':'/download?id=')+name));
+      if(trial===1) {
+        await until(()=>relayEvents.some(e=>e.trial===trial&&e.type==='browser-capture'),10000);
+        const parked=await evaluate(worker,'(async()=> (await chrome.downloads.search({state:"in_progress"})).find(x=>x.url.endsWith('+JSON.stringify(name)+')))()');
+        assert.equal(parked?.paused,true,'Chrome must be parked before native staging finishes');
+        assert.ok(parked.bytesReceived<=payload.length/8);
+      }
       const stage=await until(()=>calls.find(c=>c.trial===trial&&c.type==='browser-capture'&&c.ok&&c.jobId),10000).catch(async error=>{
         throw Error(error.message+' GATE '+JSON.stringify(await evaluate(worker,'({paused:capturePaused,starts:[...chromeStarts],facts:[...responseFacts],observed:[...observedDownloads]})')));
       });

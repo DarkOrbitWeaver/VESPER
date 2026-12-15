@@ -312,8 +312,24 @@ async function recoverLateCapture(id, record) {
     if (!item || sameDownload(item, record) && item.state === 'interrupted' && item.error === 'USER_CANCELED')
       return true;
   }
-  const stopped = await transferCommand(record.transferId, 'abandon', 5000, record);
-  if (!stopped?.ok || !['failed', 'complete'].includes(stopped.data?.state)) return false;
+  const stopped = record.nativeAttempted === false ? {ok:true, data:{state:'failed'}}
+    : await transferCommand(record.transferId, 'abandon', 5000, record);
+  if (!stopped?.ok || !['failed', 'complete'].includes(stopped.data?.state)) {
+    // Before acceptance a staged native request cannot publish. Don't leave
+    // the original paused just because the native host is unreachable.
+    if (record.earlyPark && record.stage === 'late-parking' && record.resumeChrome) {
+      const item = await getChromeDownload(id);
+      if (sameDownload(item, record) && item.paused && item.state === 'in_progress' && isSafe(item)) {
+        await chrome.downloads.resume(id);
+        const updated = await getChromeDownload(id);
+        if (sameDownload(updated, record) && updated.state === 'in_progress' && updated.paused) return false;
+      }
+      record.resumeChrome = false;
+      record.pauseAttempted = false;
+      await writeBrowserRecord(id, record);
+    }
+    return false;
+  }
   const item = await getChromeDownload(id);
   if (record.resumeChrome) {
     if (sameDownload(item, record) && item.paused && item.state === 'in_progress' && isSafe(item)) {
@@ -438,8 +454,8 @@ async function notifyLateRecovery(item, filenameGate = false) {
 }
 
 
-// Use the actual browser response, not another HEAD/GET probe. A new large
-// attachment may be parked only after native staging reproduces its identity.
+// Use the actual browser response, not another HEAD/GET probe. Park early
+// only for a verified range-capable GET; otherwise stage before pausing.
 const LATE_CAPTURE_AGE = 15_000;
 const LATE_CAPTURE_BYTES = 8 * 1024 * 1024;
 function lateCaptureProof(item, parked = false) {
@@ -546,16 +562,50 @@ async function tryLateCapture(item, generation, decision, gate = null) {
       items: [{ url: candidate.url, originalUrl: candidate.original, ...(referer ? { referer } : {}),
         ...(originalPageUrl ? {originalPageUrl} : {}), userAgent: navigator.userAgent }],
       ...(refreshSession ? {refreshSession} : {}), ...acquisitionCorrelation(correlation) });
-    const record = { startTime: item.startTime, transferId: request.id, stage: 'late-staging', ...correlation };
+    const record = { startTime: item.startTime, transferId: request.id, stage: 'late-staging', nativeAttempted: false,
+      earlyPark: candidate.proof.acceptsRanges === true, ...correlation };
     await armBrowserRecovery();
     if (!await writeBrowserRecord(item.id, record)) return;
     let finished = false;
     try {
       if (!captureAllowed(generation) || gate && !gate.active || matchesNeverCaptureHost(current)
           || !sameLateProof(lateCaptureProof(current), candidate)) return;
+      const currentDecline = async (parked = false) => {
+        const live = await getChromeDownload(item.id);
+        if (!captureAllowed(generation) || gate && !gate.active) return 'capture-disabled';
+        if (!live) return 'chrome-item-missing';
+        if (!sameDownload(live, item)) return 'chrome-item-changed';
+        if (matchesNeverCaptureHost(live)) return 'capture-disabled';
+        if (live.state !== 'in_progress') return 'chrome-item-ended';
+        if (!!live.paused !== parked || parked && live.canResume !== true) return 'chrome-pause-changed';
+        if (live.bytesReceived > Math.min(LATE_CAPTURE_BYTES, Math.floor(candidate.proof.length / 8)))
+          return 'chrome-byte-limit';
+        return sameLateProof(lateCaptureProof(live, parked), candidate) ? null : 'chrome-proof-changed';
+      };
+      const parkChrome = async () => {
+        record.stage = 'late-parking';
+        record.resumeChrome = false;
+        await writeBrowserRecord(item.id, record);
+        if (await currentDecline()) return false;
+        record.pauseAttempted = true;
+        await writeBrowserRecord(item.id, record);
+        if (await currentDecline()) return false;
+        seen.lateAttempted = true;
+        await chrome.downloads.pause(item.id);
+        record.resumeChrome = true;
+        await writeBrowserRecord(item.id, record);
+        return !await currentDecline(true);
+      };
+      // A verified GET with byte ranges can safely be parked before the
+      // native probe. Without ranges, keep the original connection running.
+      if (record.earlyPark && !await parkChrome()) return;
       // A missing or outdated Chrome snapshot can be checked again. Once a
       // native request is sent, only the existing receipt recovery may act.
       seen.lateAttempted = true;
+      if (await currentDecline(record.earlyPark)) return;
+      record.nativeAttempted = true;
+      await writeBrowserRecord(item.id, record);
+      if (await currentDecline(record.earlyPark)) return;
       const localClock = () => globalThis.performance?.now() ?? Date.now();
       const stageStart = localClock();
       const staged = await nativeRequest(request, 10000);
@@ -574,19 +624,7 @@ async function tryLateCapture(item, generation, decision, gate = null) {
         return;
       }
       seen.proofReady = true;
-      const currentDecline = async (parked = false) => {
-        const live = await getChromeDownload(item.id);
-        if (!captureAllowed(generation) || gate && !gate.active) return 'capture-disabled';
-        if (!live) return 'chrome-item-missing';
-        if (!sameDownload(live, item)) return 'chrome-item-changed';
-        if (matchesNeverCaptureHost(live)) return 'capture-disabled';
-        if (live.state !== 'in_progress') return 'chrome-item-ended';
-        if (!!live.paused !== parked || parked && live.canResume !== true) return 'chrome-pause-changed';
-        if (live.bytesReceived > Math.min(LATE_CAPTURE_BYTES, Math.floor(candidate.proof.length / 8)))
-          return 'chrome-byte-limit';
-        return sameLateProof(lateCaptureProof(live, parked), candidate) ? null : 'chrome-proof-changed';
-      };
-      const decline = await currentDecline();
+      const decline = await currentDecline(record.earlyPark);
       if (decline) {
         void recordAcquisitionEvent('late-chrome-progressed', item.referrer, candidate.url, {
           ...correlation, attempt: correlation.attemptId, stage: 'late-handoff', browserId: item.id,
@@ -594,18 +632,10 @@ async function tryLateCapture(item, generation, decision, gate = null) {
         }).catch(() => {});
         return;
       }
-      record.stage = 'late-parking';
-      record.resumeChrome = false;
-      await writeBrowserRecord(item.id, record);
-      if (await currentDecline()) return;
-      record.pauseAttempted = true;
-      await writeBrowserRecord(item.id, record);
-      await chrome.downloads.pause(item.id);
-      record.resumeChrome = true;
-      await writeBrowserRecord(item.id, record);
-      if (await currentDecline(true)) return;
+      if (!record.earlyPark && !await parkChrome()) return;
       record.stage = 'late-accepting';
       await writeBrowserRecord(item.id, record);
+      if (await currentDecline(true)) return;
       const acceptStart = localClock();
       let accepted = await transferCommand(request.id, 'accept', 5000, correlation);
       if (!accepted?.ok || !['active', 'complete'].includes(accepted.data?.state))
@@ -636,7 +666,7 @@ async function tryLateCapture(item, generation, decision, gate = null) {
     } finally {
       // A refusal, timeout or user action keeps Chrome running. If cancellation
       // was already successful, recovery keeps the accepted native job instead.
-      if (!seen.lateAttempted || finished || await recoverLateCapture(item.id, record).catch(() => false))
+      if ((!record.nativeAttempted && !record.pauseAttempted) || finished || await recoverLateCapture(item.id, record).catch(() => false))
         await writeBrowserRecord(item.id, null);
       else await armBrowserRecovery();
     }

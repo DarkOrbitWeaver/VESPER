@@ -156,23 +156,25 @@ function load(nativeReplies = {}, { download, downloadHistory = [], signInPermis
         downloadHistory.push({ id, url, startTime: new Date().toISOString(), state: 'in_progress', byExtensionId: chrome.runtime.id });
         return id;
       },
-      pause: async () => { actions.push('pause'); download.paused = true; download.canResume = true; },
-      resume: async () => {
+      pause: async id => { const item = downloadHistory.find(entry => entry.id === id); actions.push('pause'); item.paused = true; item.canResume = true; },
+      resume: async id => {
+        const item = downloadHistory.find(entry => entry.id === id);
         actions.push('resume');
         if (typeof failDownloadResume === 'function' ? failDownloadResume() : failDownloadResume)
           throw new Error('Chrome refused to resume the download.');
-        download.paused = false;
-        if (download.state === 'interrupted') download.state = 'in_progress';
-        download.canResume = false;
+        item.paused = false;
+        if (item.state === 'interrupted') item.state = 'in_progress';
+        item.canResume = false;
       },
-      cancel: async () => {
+      cancel: async id => {
+        const item = downloadHistory.find(entry => entry.id === id);
         actions.push('cancel');
         if (failDownloadCancel) throw new Error('Chrome refused cancellation.');
         if (deferDownloadCancel) await new Promise(resolve => { finishDownloadCancel = resolve; });
-        download.state = 'interrupted';
-        download.paused = false;
-        download.canResume = false;
-        download.error = 'USER_CANCELED';
+        item.state = 'interrupted';
+        item.paused = false;
+        item.canResume = false;
+        item.error = 'USER_CANCELED';
       },
       erase: async () => actions.push('erase')
     },
@@ -360,7 +362,7 @@ test('filename gate acquires an attachment without the retired late-recovery pre
     await app.onCreated(file);
     assert.equal(app.sent.filter(isBrowserSubmission).length,0);
     await app.determineFilename(file);
-    assert.deepEqual(app.actions,['native','pause','native','cancel','erase']);
+    assert.deepEqual(app.actions,['pause','native','native','cancel','erase']);
     assert.equal(file.error,'USER_CANCELED');
     assert.equal(app.sent.filter(isBrowserSubmission).length,1);
   } finally {app.stopWorker();}
@@ -377,7 +379,7 @@ test('an absent filename callback falls back once to the shared ownership transa
     assert.equal(app.sent.filter(isBrowserSubmission).length,0);
     app.advanceTime(300);
     await waitFor(()=>app.actions.includes('erase'),'Missing filename callback fallback');
-    assert.deepEqual(app.actions,['native','pause','native','cancel','erase']);
+    assert.deepEqual(app.actions,['pause','native','native','cancel','erase']);
     assert.equal(app.sent.filter(isBrowserSubmission).length,1);
   } finally {app.stopWorker();}
 });
@@ -395,6 +397,44 @@ test('filename gate refusal releases Chrome without cancelling or erasing its it
     assert.equal(file.paused,false);
     assert.ok(!app.actions.includes('cancel')&&!app.actions.includes('erase'));
     assert.equal(app.sent.filter(isBrowserSubmission).length,1);
+  } finally {app.stopWorker();}
+});
+
+test('redirected range download is parked before a slow native stage', async () => {
+  const file = {...newLargeAttachment(), url:'https://example.com/release',
+    finalUrl:'https://cdn.example.com/asset?ticket=fixture'};
+  const app = load({
+    'browser-capture': () => {
+      assert.equal(file.paused,true);
+      if (!file.paused) file.bytesReceived = 5*1024*1024;
+      return started;
+    },
+    'browser-transfer': m=>transfer(m.operation==='accept'?'active':'failed')
+  }, {download:file,filenameGate:true});
+  try {
+    await app.evaluate('capturePreferencesReady');
+    await observe(app,file);
+    await app.onCreated(file);
+    await app.determineFilename(file);
+    assert.deepEqual(app.actions,['pause','native','native','cancel','erase']);
+    assert.equal(file.error,'USER_CANCELED');
+  } finally {app.stopWorker();}
+});
+
+test('unreachable native host releases an early parked transfer before acceptance', async () => {
+  const file = newLargeAttachment();
+  const app = load({'browser-capture':{ok:false,code:'host-missing'},'browser-transfer':{ok:false}},
+    {download:file,filenameGate:true});
+  try {
+    await app.evaluate('capturePreferencesReady');
+    await observe(app,file);
+    await app.onCreated(file);
+    await app.determineFilename(file);
+    assert.equal(file.state,'in_progress');
+    assert.equal(file.paused,false);
+    assert.ok(app.actions.includes('resume'));
+    assert.ok(!app.actions.includes('cancel'));
+    assert.equal(app.localData.browserDownloads[file.id].resumeChrome,false);
   } finally {app.stopWorker();}
 });
 
@@ -434,7 +474,7 @@ test('observed attachments need no MIME header and actual binary downloads need 
       const proof = app.sent.find(isBrowserSubmission).browserProof;
       assert.equal(proof.contentType, variant.contentType || undefined);
       assert.equal(proof.attachment, variant.attachment);
-      assert.deepEqual(app.actions, ['native', 'pause', 'native', 'cancel']);
+      assert.deepEqual(app.actions, ['pause', 'native', 'native', 'cancel']);
     } finally { app.stopWorker(); }
   }
 });
@@ -449,7 +489,7 @@ test('response proof arriving after download creation triggers capture without a
     await app.onCreated(file);
     assert.deepEqual(app.actions, []);
     await observe(app, file);
-    assert.deepEqual(app.actions, ['native', 'pause', 'native', 'cancel']);
+    assert.deepEqual(app.actions, ['pause', 'native', 'native', 'cancel']);
   } finally { app.stopWorker(); }
 });
 
@@ -475,7 +515,7 @@ test('a late safe-download update does not wait for diagnostic storage before st
     const pending=app.onChanged({id:file.id,danger:{current:'safe'}});
     try {
       await waitFor(()=>app.actions.includes('cancel'),'Diagnostic storage blocked native ownership.');
-      assert.deepEqual(app.actions,['native','pause','native','cancel']);
+      assert.deepEqual(app.actions,['pause','native','native','cancel']);
     } finally {
       app.evaluate('releaseDecisionWrite()');
       await pending;
@@ -491,7 +531,7 @@ test('default automatic policy stages an eligible browser transfer without a use
     await app.evaluate('capturePreferencesReady');
     await observe(app,file);
     await app.onCreated(file);
-    assert.deepEqual(app.actions,['native','pause','native','cancel']);
+    assert.deepEqual(app.actions,['pause','native','native','cancel']);
     assert.equal(app.sent.filter(isBrowserSubmission).length,1);
   } finally {app.stopWorker();}
 });
@@ -506,7 +546,7 @@ test('actual GET proof can recover a refused HEAD without probing again', async 
     await observe(app,file);
     await app.onCreated(file);
     assert.equal(probes,1);
-    assert.deepEqual(app.actions,['native','pause','native','cancel']);
+    assert.deepEqual(app.actions,['pause','native','native','cancel']);
   } finally { app.stopWorker(); }
 });
 
@@ -540,8 +580,8 @@ test('late capture refusal and cancellation errors retain the original Chrome tr
       assert.equal(file.state, 'in_progress', scenario);
       assert.equal(file.paused, false, scenario);
       assert.equal(app.sent.at(-1).operation, 'abandon', scenario);
-      assert.equal(app.actions.includes('pause'), scenario !== 'stage-refused', scenario);
-      assert.equal(app.actions.includes('resume'), scenario !== 'stage-refused', scenario);
+      assert.equal(app.actions.includes('pause'), true, scenario);
+      assert.equal(app.actions.includes('resume'), true, scenario);
       assert.equal(Object.keys(app.localData.browserDownloads || {}).length, 0, scenario);
       assert.equal(app.ports.length, 0, scenario);
     } finally { app.stopWorker(); }
@@ -624,7 +664,7 @@ test('late capture can retry after Chrome temporarily omits the observed item be
     app.downloadHistory.push(file);
     await app.onChanged({ id: file.id, filename: { current: file.filename } });
     assert.equal(app.sent.filter(isBrowserSubmission).length, 1);
-    assert.deepEqual(app.actions, ['native', 'pause', 'native', 'cancel']);
+    assert.deepEqual(app.actions, ['pause', 'native', 'native', 'cancel']);
     assert.equal(file.error, 'USER_CANCELED');
   } finally { app.stopWorker(); }
 });
@@ -703,7 +743,7 @@ test('small slow attachments are eligible without requiring a filename extension
     await observe(app, file, { contentType: 'text/csv' });
     await app.onCreated(file);
     assert.equal(app.sent.find(isBrowserSubmission).browserProof.length, 65536);
-    assert.deepEqual(app.actions, ['native', 'pause', 'native', 'cancel']);
+    assert.deepEqual(app.actions, ['pause', 'native', 'native', 'cancel']);
   } finally { app.stopWorker(); }
 });
 
