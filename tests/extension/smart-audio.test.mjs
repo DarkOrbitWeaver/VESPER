@@ -52,6 +52,8 @@ test('late playing audio binds to its trusted gesture, not unrelated preloads', 
   assert.equal(api.playerAnchor(player), control);
   player.src = 'https://cdn.example/next.mp3';
   assert.equal(api.playerAnchor(player), null);
+  assert.equal(api.admitSmartAudio(player), false, 'a previous gesture cannot admit the next source');
+  assert.equal(api.playerAnchor(player), null);
   ctx.audioGesture = { control, page: ctx.page, at: Date.now(), player: null };
   assert.equal(api.admitSmartAudio(player), true);
   assert.equal(api.playerAnchor(player), control);

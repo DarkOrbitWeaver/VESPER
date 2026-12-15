@@ -386,9 +386,11 @@
       if (other !== el && !other.paused && !other.ended && !other.muted && other.volume !== 0
           && other.readyState >= 2) return false;
     }
-    if (gesture.player && gesture.player !== el) return false;
+    const src = playerSource(el);
+    if (gesture.player && (gesture.player !== el || gesture.src !== src)) return false;
     gesture.player = el;
-    smartAudioAnchors.set(el, { control: gesture.control, src: playerSource(el), page: gesture.page });
+    gesture.src = src;
+    smartAudioAnchors.set(el, { control: gesture.control, src, page: gesture.page });
     return true;
   }
 
