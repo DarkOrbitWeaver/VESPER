@@ -376,7 +376,12 @@ public sealed partial class DownloadEngine
             SaveLocked(updated); // The durable job mutation happens before any in-memory one.
             if (updated.Extents.TotalBytes > 0 && updated.PartialIdentity is not null)
                 WriteManifest(updated);
-            if (adoption is not null) _pendingAdoptions.Remove(adoption.RequestId[..^2]);
+            if (adoption is not null)
+            {
+                _pendingAdoptions.Remove(adoption.RequestId[..^2]);
+                if (adoption.RefreshSession is Guid refresh && _browserRefresh?.Id == refresh)
+                    _browserRefresh.Completed = true;
+            }
 
             RemoveDuplicateCandidateLocked(job, job.SourceUrl);
             _jobs[job.Id] = updated;

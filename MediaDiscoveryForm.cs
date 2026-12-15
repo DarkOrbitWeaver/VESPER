@@ -67,7 +67,17 @@ internal sealed class MediaDiscoveryForm : VesperPopupForm
     private bool _clipFieldsShown;
     private bool _syncingClip;
     private int _clipExtra;
-    private readonly CheckedListBox _entries;
+    private readonly VesperCheckedList _entries;
+    private readonly CheckBox _selectVisible;
+    private readonly TextBox _collectionSearch;
+    private readonly VesperSearchFrame _collectionSearchFrame;
+    private readonly Label _collectionCount;
+    private readonly HashSet<int> _selectedEntries = [];
+    private int[] _visibleEntries = [];
+    private readonly Dictionary<Uri, Bitmap> _entryThumbnails = [];
+    private readonly HashSet<Uri> _requestedThumbnails = [];
+    private readonly Queue<Uri> _thumbnailQueue = [];
+    private bool _loadingEntryThumbnails;
     private readonly VesperButton _download;
     private readonly VesperButton _queue;
     private readonly VesperButton _retry;
@@ -369,28 +379,53 @@ internal sealed class MediaDiscoveryForm : VesperPopupForm
         _collectionMoreButton.Click += async (_, _) => await LoadMoreCollectionEntriesAsync();
         _canvas.Controls.Add(_collectionMoreButton);
 
-        _entries = new VesperCheckedList(_colors)
+        _entries = new VesperCheckedList(_colors, collectionRows: true)
         {
             CheckOnClick = true, BorderStyle = BorderStyle.None,
             BackColor = _colors.Surface, ForeColor = _colors.Text,
-            Font = new Font("Segoe UI", 9), IntegralHeight = false, HorizontalScrollbar = true
+            Font = new Font("Segoe UI", 9), IntegralHeight = false, HorizontalScrollbar = false,
+            AccessibleName = "Collection entries",
+            CollectionRow = CollectionRowDetail
         };
-        _entries.ItemCheck += (_, _) =>
+        _selectVisible = new VesperCheckBox(_colors)
         {
-            if (_updatingCollectionRows) return;
-            BeginInvoke(() =>
-            {
-                if (_state == ViewState.Collection)
-                {
-                    ClearCollectionAvailability();
-                    _status.Text = "Selection changed. Check the selected entries again.";
-                    _notice.Text = "No entries are added until you confirm; updated Ready or Skipped results will appear in the list.";
-                    UpdateCollectionActions();
-                    FitToContent();
-                }
-            });
+            Text = "Select visible", AutoSize = false, AutoCheck = false,
+            ThreeState = true, BackColor = _colors.Surface, ForeColor = _colors.Text,
+            Font = UiKit.Text(9), Visible = false
         };
-        _canvas.Controls.Add(_entries);
+        _collectionSearchFrame = new VesperSearchFrame
+        {
+            FillColor = _colors.Surface, OutlineColor = _colors.Border, FocusColor = _colors.MutedGreen,
+            SearchIconColor = VesperDrawing.Ink(VesperIcon.Search, _colors), Visible = false
+        };
+        _collectionSearch = new TextBox
+        {
+            PlaceholderText = "Find an entry…", AccessibleName = "Find a loaded collection entry",
+            BackColor = _colors.Surface, ForeColor = _colors.Text, BorderStyle = BorderStyle.None,
+            Font = UiKit.Text(9)
+        };
+        _collectionSearchFrame.Controls.Add(_collectionSearch);
+        _collectionCount = L("", 8.5f, muted: true);
+        _collectionCount.TextAlign = ContentAlignment.MiddleRight;
+        _collectionCount.Visible = false;
+        _selectVisible.Click += (_, _) =>
+        {
+            if (_busy || _visibleEntries.Length == 0) return;
+            bool select = !_visibleEntries.All(_selectedEntries.Contains);
+            foreach (int index in _visibleEntries)
+                if (select) _selectedEntries.Add(index); else _selectedEntries.Remove(index);
+            CollectionSelectionChanged();
+        };
+        _collectionSearch.TextChanged += (_, _) => RefreshCollectionRows();
+        _entries.ItemCheck += (_, e) =>
+        {
+            if (_updatingCollectionRows || e.Index < 0 || e.Index >= _visibleEntries.Length) return;
+            int index = _visibleEntries[e.Index];
+            if (e.NewValue == CheckState.Unchecked) _selectedEntries.Remove(index); else _selectedEntries.Add(index);
+            if (IsHandleCreated)
+                BeginInvoke(() => { if (!IsDisposed && _state == ViewState.Collection) CollectionSelectionChanged(); });
+        };
+        _canvas.Controls.AddRange([_selectVisible, _collectionSearchFrame, _entries, _collectionCount]);
 
         _cancel = B("Cancel", 88);
         _cancel.DialogResult = DialogResult.Cancel;
@@ -436,6 +471,8 @@ internal sealed class MediaDiscoveryForm : VesperPopupForm
         {
             _lifetime.Cancel();
             _poster?.Dispose();
+            foreach (Bitmap image in _entryThumbnails.Values) image.Dispose();
+            _entryThumbnails.Clear();
             _headingFont.Dispose();
             _resolver.Dispose();
             _thumbnails.Dispose();
@@ -562,8 +599,15 @@ internal sealed class MediaDiscoveryForm : VesperPopupForm
                 Place(_qualityLabel, margin, 181, contentWidth - outputWidth - S(8), 26);
             Place(_embedSubtitles, margin, 211, contentWidth, 25);
             Place(_quality, margin, 211 + subtitleShift, contentWidth, 34);
-            Place(_entries, margin, 256 + subtitleShift, contentWidth, 152);
-            Place(_collectionMoreButton, margin, 413 + subtitleShift, S(172), 30);
+            int searchWidth = Math.Min(S(210), contentWidth / 2);
+            Place(_selectVisible, margin, 252 + subtitleShift, contentWidth - searchWidth - S(8), 26);
+            Place(_collectionSearchFrame, width - margin - searchWidth, 251 + subtitleShift, searchWidth, 30);
+            _collectionSearch.SetBounds(S(32), Math.Max(1, (S(30) - _collectionSearch.PreferredHeight) / 2),
+                Math.Max(1, searchWidth - S(40)), _collectionSearch.PreferredHeight);
+            Place(_entries, margin, 286 + subtitleShift, contentWidth, 258);
+            Place(_collectionMoreButton, margin, 550 + subtitleShift, S(172), 30);
+            Place(_collectionCount, margin + (_collectionMoreButton.Visible ? S(180) : 0), 550 + subtitleShift,
+                contentWidth - (_collectionMoreButton.Visible ? S(180) : 0), 30);
             Place(_presetOptions, margin, 211 + subtitleShift, contentWidth, 181);
             for (int i = 0; i < _presets.Count; i++)
                 _presets[i].SetBounds(0, S(i * 37), contentWidth, S(i < 4 ? 37 : 33));
@@ -586,11 +630,10 @@ internal sealed class MediaDiscoveryForm : VesperPopupForm
             Place(_clipEnd, endX, clipY + 2, endWidth, 25);
             int clipNoteY = clipY + 31;
             Place(_clipNote, margin, clipNoteY, contentWidth, Math.Max(18, _clipExtra - 2));
-            int moreShift = _state == ViewState.Collection && _collectionMoreButton.Visible ? 36 : 0;
             int noticeY = _state switch
             {
                 ViewState.Ready => (IsExactFormat ? (_clipRowShown ? 495 : 464) : (_clipRowShown ? 440 : 402)) + _clipExtra,
-                ViewState.Collection => 417 + subtitleShift + moreShift,
+                ViewState.Collection => 585 + subtitleShift,
                 ViewState.Unavailable => 213,
                 _ => 191
             };
@@ -645,7 +688,7 @@ internal sealed class MediaDiscoveryForm : VesperPopupForm
         ViewState.Ready => (IsExactFormat ? (_clipRowShown ? 541 : 510)
             : _clipRowShown ? 485 : string.IsNullOrEmpty(_notice.Text) ? 407 : 448)
             + (_embedSubtitles.Visible ? 29 : 0) + _clipExtra,
-        ViewState.Collection => 464 + (_embedSubtitles.Visible ? 29 : 0) + (_collectionMoreButton.Visible ? 36 : 0),
+        ViewState.Collection => 632 + (_embedSubtitles.Visible ? 29 : 0),
         ViewState.Unavailable => 260,
         _ => 214
     };
@@ -686,7 +729,7 @@ internal sealed class MediaDiscoveryForm : VesperPopupForm
         _quality.Visible = list;
         _presetOptions.Visible = ready;
         _collectionButton.Visible = ready && _item?.Related is not null;
-        _entries.Visible = list;
+        _entries.Visible = _selectVisible.Visible = _collectionSearchFrame.Visible = _collectionCount.Visible = list;
         _collectionMoreButton.Visible = CollectionHasMore;
         _download.Visible = _queue.Visible = ready || list;
         _retry.Visible = state == ViewState.Unavailable;
@@ -696,7 +739,7 @@ internal sealed class MediaDiscoveryForm : VesperPopupForm
         UpdateQualityUi();
         if (!ready) SetClipControls(show: false, available: false);
         FitToContent();
-        if (!ready) SetButtonsEnabled(list && _entries.CheckedIndices.Count > 0);
+        if (!ready) SetButtonsEnabled(list && _selectedEntries.Count > 0);
     }
 
     private async Task DiscoverAsync()
@@ -1381,30 +1424,70 @@ internal sealed class MediaDiscoveryForm : VesperPopupForm
         }
     }
 
-    private void RebuildCollectionRows(bool[]? preservedChecks = null)
+    private void RebuildCollectionRows()
     {
         if (_collection is null) return;
         var seenVideos = new HashSet<string>(StringComparer.Ordinal);
         _collectionLabels = _collection.Select(entry =>
             (seenVideos.Add(entry.MediaId) ? "" : "Repeated entry · ") + Limit(entry.Title ?? entry.MediaId, 88)).ToArray();
-        _updatingCollectionRows = true;
-        _entries.BeginUpdate();
-        try
+        RefreshCollectionRows();
+    }
+
+    private void CollectionSelectionChanged()
+    {
+        _collectionAvailability.Clear();
+        _status.Text = "Selection changed. Check the selected entries again.";
+        _notice.Text = "No entries are added until you confirm; updated Ready or Skipped results will appear in the list.";
+        RefreshCollectionRows();
+        FitToContent();
+    }
+
+    private (Image? Thumbnail, string Title, string Detail) CollectionRowDetail(int row)
+    {
+        if (_collection is null || row < 0 || row >= _visibleEntries.Length) return (null, "", "");
+        int index = _visibleEntries[row];
+        CollectionEntry entry = _collection[index];
+        Uri? uri = entry.Thumbnail ?? entry.Resolved?.Thumbnail;
+        Bitmap? thumbnail = null;
+        if (uri is { Scheme: "https" } && !_entryThumbnails.TryGetValue(uri, out thumbnail)
+            && !_lifetime.IsCancellationRequested && _requestedThumbnails.Add(uri))
         {
-            _entries.Items.Clear();
-            for (int i = 0; i < _collectionLabels.Length; i++)
+            _thumbnailQueue.Enqueue(uri);
+            if (!_loadingEntryThumbnails && IsHandleCreated)
             {
-                string label = _collectionAvailability.TryGetValue(i, out string? status)
-                    ? CollectionRowText(_collectionLabels[i], status) : _collectionLabels[i];
-                bool isChecked = preservedChecks is not null && i < preservedChecks.Length && preservedChecks[i];
-                _entries.Items.Add(label, isChecked);
+                _loadingEntryThumbnails = true;
+                BeginInvoke(async () => await LoadEntryThumbnailsAsync());
             }
         }
-        finally
+        string detail = $"#{index + 1:00}";
+        if (entry.Duration is { } duration && duration > TimeSpan.Zero)
+            detail += " · " + (duration.TotalHours >= 1 ? duration.ToString(@"h\:mm\:ss") : duration.ToString(@"m\:ss"));
+        if (_collectionAvailability.TryGetValue(index, out string? status)) detail += " · " + status;
+        return (thumbnail, _collectionLabels[index], detail);
+    }
+
+    private async Task LoadEntryThumbnailsAsync()
+    {
+        CancellationToken token = _lifetime.Token;
+        try
         {
-            _entries.EndUpdate();
-            _updatingCollectionRows = false;
+            while (!token.IsCancellationRequested && !IsDisposed && _thumbnailQueue.TryDequeue(out Uri? url))
+            {
+                Bitmap? image = await MediaPoster.LoadAsync(_thumbnails, url, 108, 64, token);
+                if (image is null) continue;
+                if (token.IsCancellationRequested || IsDisposed) { image.Dispose(); return; }
+                if (_entryThumbnails.Count >= CollectionCap)
+                {
+                    Uri first = _entryThumbnails.Keys.First();
+                    _entryThumbnails[first].Dispose();
+                    _entryThumbnails.Remove(first);
+                    _requestedThumbnails.Remove(first);
+                }
+                _entryThumbnails[url] = image;
+                _entries.Invalidate();
+            }
         }
+        finally { _loadingEntryThumbnails = false; }
     }
 
     private void UpdateCollectionHeader(string provider)
@@ -1439,6 +1522,9 @@ internal sealed class MediaDiscoveryForm : VesperPopupForm
         _truncated = !collection.IsComplete || collection.Entries.Count > CollectionCap
             || _collectionBuffer.Count > _collection.Count || !string.IsNullOrEmpty(_collectionNextPageToken);
         _collectionAvailability.Clear();
+        _selectedEntries.Clear();
+        _collectionLabels = [];
+        _collectionSearch.Text = "";
         _title.Text = string.IsNullOrWhiteSpace(collection.Title) ? "Media collection" : collection.Title;
         _status.Text = _collection.Count == 0 ? "No accessible entries were listed."
             : "Choose entries and one quality. VESPER finds each selected entry's best matching format.";
@@ -1493,10 +1579,9 @@ internal sealed class MediaDiscoveryForm : VesperPopupForm
                 }
             }
 
-            bool[] preserved = Enumerable.Range(0, _entries.Items.Count).Select(_entries.GetItemChecked).ToArray();
             _collection = _collectionBuffer.Take(target).ToList();
             _truncated |= _collectionBuffer.Count > _collection.Count || !string.IsNullOrEmpty(_collectionNextPageToken);
-            RebuildCollectionRows(preserved);
+            RebuildCollectionRows();
             UpdateCollectionHeader(_collectionProvider ?? "Collection");
             _collectionMoreButton.Visible = CollectionHasMore;
             _status.Text = $"Showing {_collection.Count} entries. Check items and choose Download or Add to queue.";
@@ -1525,25 +1610,45 @@ internal sealed class MediaDiscoveryForm : VesperPopupForm
 
     private void RefreshCollectionRows()
     {
-        if (_collection is null || _entries.Items.Count != _collectionLabels.Length) return;
-        bool[] checkedItems = Enumerable.Range(0, _entries.Items.Count).Select(_entries.GetItemChecked).ToArray();
+        if (_collection is null || _collectionLabels.Length != _collection.Count) return;
+        string query = _collectionSearch.Text.Trim();
+        int[] visible = Enumerable.Range(0, _collection.Count)
+            .Where(i => query.Length == 0 || (_collection[i].Title ?? _collection[i].MediaId)
+                .Contains(query, StringComparison.OrdinalIgnoreCase)).ToArray();
+        int top = _entries.Items.Count == 0 ? 0 : _entries.TopIndex;
+        int current = _entries.SelectedIndex;
+        bool sameRows = visible.SequenceEqual(_visibleEntries) && _entries.Items.Count == visible.Length;
+        _visibleEntries = visible;
         _updatingCollectionRows = true;
         _entries.BeginUpdate();
         try
         {
-            for (int i = 0; i < _collectionLabels.Length; i++)
+            if (!sameRows) _entries.Items.Clear();
+            for (int row = 0; row < visible.Length; row++)
             {
-                string label = _collectionAvailability.TryGetValue(i, out string? status)
-                    ? CollectionRowText(_collectionLabels[i], status) : _collectionLabels[i];
-                _entries.Items[i] = label;
+                int index = visible[row];
+                string label = _collectionAvailability.TryGetValue(index, out string? status)
+                    ? CollectionRowText(_collectionLabels[index], status) : _collectionLabels[index];
+                bool selected = _selectedEntries.Contains(index);
+                if (sameRows)
+                {
+                    if (!Equals(_entries.Items[row], label)) _entries.Items[row] = label;
+                    if (_entries.GetItemChecked(row) != selected) _entries.SetItemChecked(row, selected);
+                }
+                else _entries.Items.Add(label, selected);
             }
-            for (int i = 0; i < checkedItems.Length; i++) _entries.SetItemChecked(i, checkedItems[i]);
+            if (sameRows && visible.Length > 0)
+            {
+                _entries.SelectedIndex = current;
+                _entries.TopIndex = Math.Clamp(top, 0, visible.Length - 1);
+            }
         }
         finally
         {
             _entries.EndUpdate();
             _updatingCollectionRows = false;
         }
+        UpdateCollectionActions();
     }
 
     private BrowserDiscoveryMessage? CollectionBrowserContext(Uri targetUrl)
@@ -1590,7 +1695,16 @@ internal sealed class MediaDiscoveryForm : VesperPopupForm
 
     private void UpdateCollectionActions()
     {
-        if (!IsDisposed && _state == ViewState.Collection) SetButtonsEnabled(_entries.CheckedIndices.Count > 0);
+        if (IsDisposed) return;
+        int checkedVisible = _visibleEntries.Count(_selectedEntries.Contains);
+        _selectVisible.CheckState = checkedVisible == 0 ? CheckState.Unchecked
+            : checkedVisible == _visibleEntries.Length ? CheckState.Checked : CheckState.Indeterminate;
+        _selectVisible.Enabled = !_busy && _visibleEntries.Length > 0;
+        int hidden = _selectedEntries.Count - checkedVisible;
+        _collectionCount.Text = hidden == 0
+            ? $"{_visibleEntries.Length} visible · {_selectedEntries.Count} selected"
+            : $"{_selectedEntries.Count} selected ({hidden} hidden)";
+        if (_state == ViewState.Collection) SetButtonsEnabled(_selectedEntries.Count > 0);
     }
 
     private async Task MakeSelectionsAsync(bool queueOnly)
@@ -1612,7 +1726,7 @@ internal sealed class MediaDiscoveryForm : VesperPopupForm
             }
             else if (_collection is { } collection)
             {
-                int[] selected = _entries.CheckedIndices.Cast<int>().ToArray();
+                int[] selected = _selectedEntries.Order().ToArray();
                 if (selected.Length == 0) { _status.Text = "Select at least one item."; return; }
                 if (_collectionProvider == "youtube")
                 {
@@ -1764,7 +1878,8 @@ internal sealed class MediaDiscoveryForm : VesperPopupForm
         _retry.Enabled = !_busy;
         _collectionButton.Enabled = !_busy;
         _collectionMoreButton.Enabled = !_busy && CollectionHasMore;
-        _entries.Enabled = !_busy;
+        _entries.Enabled = _collectionSearch.Enabled = !_busy;
+        _selectVisible.Enabled = !_busy && _visibleEntries.Length > 0;
         _quality.Enabled = !_busy && _state == ViewState.Collection;
         _audioTrack.Enabled = !_busy;
         _subtitleChoice.Enabled = !_busy;
@@ -1781,7 +1896,7 @@ internal sealed class MediaDiscoveryForm : VesperPopupForm
             UpdateChoiceSummary();
             FitToContent();
         }
-        else SetButtonsEnabled(_state == ViewState.Collection && _entries.CheckedIndices.Count > 0);
+        else SetButtonsEnabled(_state == ViewState.Collection && _selectedEntries.Count > 0);
     }
 
     private void SetButtonsEnabled(bool enabled)

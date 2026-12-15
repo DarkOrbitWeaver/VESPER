@@ -204,8 +204,10 @@ test('the butterfly motion picker has Animate and Off', () => {
 
 test('browser sign-in is global, with only the browser permission gate', () => {
   const popup = readFileSync(new URL('../../extension/popup.html', import.meta.url), 'utf8');
-  assert.match(popup, /Use my Chrome sign-in/);
-  assert.doesNotMatch(popup, /id="signin-site"|id="signin-host"|id="file-sign-in"/);
+  const options = readFileSync(new URL('../../extension/options.html', import.meta.url), 'utf8');
+  assert.match(options, /Use my Chrome sign-in/);
+  assert.doesNotMatch(options, /id="signin-site"|id="signin-host"|id="file-sign-in"/);
+  assert.doesNotMatch(popup, /id="signin"|id="lateRecovery"|id="check-connection"|id="copy-diagnostics"|id="version"/);
 });
 
 test('Pause is the only browser download setting', () => {
@@ -214,7 +216,7 @@ test('Pause is the only browser download setting', () => {
   assert.doesNotMatch(popup, /Browser downloads|After sending a file|Find video formats early/);
 });
 
-test('opening the popup shows the installed extension version without checking the app', async () => {
+test('opening the clean popup never checks the app; advanced options retain permission controls', async () => {
   for (const versionName of [undefined, '1.0.2-firstflight.3']) {
     const elements = new Map();
     const messages = [];
@@ -249,25 +251,38 @@ test('opening the popup shows the installed extension version without checking t
       { chrome, URL, document: { getElementById }, VesperTheme: { install() {} } });
     await new Promise(resolve => setImmediate(resolve));
 
-    assert.equal(getElementById('version').textContent, `Extension ${versionName || '1.0.2'}`);
+    assert.equal(elements.has('version'), false);
     const pause = getElementById('pause-vesper');
     assert.equal(pause.disabled, false);
     assert.equal(pause.checked, false);
     assert.equal(getElementById('motion').value, 'animate');
     assert.equal(getElementById('downloadAction').value, 'download');
-    assert.equal(getElementById('signin').checked, true);
-    const allow = getElementById('signin-permission');
-    assert.equal(allow.hidden, false);
     assert.deepEqual(messages, []);
     const siteToggle = getElementById('site-butterfly');
-    assert.equal(siteToggle.textContent, 'Hide butterfly on this site');
-    await siteToggle.onclick();
+    assert.equal(siteToggle.checked, true);
+    siteToggle.checked = false;
+    await siteToggle.onchange();
     assert.deepEqual(Array.from(local.vesperHiddenButterflyHosts), ['example.com']);
-    assert.equal(siteToggle.textContent, 'Show butterfly on this site');
+    assert.equal(siteToggle.checked, false);
+    siteToggle.checked = true;
+    await siteToggle.onchange();
+    assert.deepEqual(Array.from(local.vesperHiddenButterflyHosts), []);
     assert.deepEqual(permissionRequests, []);
     pause.checked = true;
     await pause.onchange();
     assert.equal(local.vesperPaused, true);
+    assert.equal(getElementById('smart-audio').checked, false);
+    const advanced = new Map();
+    const option = id => { if (!advanced.has(id)) advanced.set(id, {}); return advanced.get(id); };
+    vm.runInNewContext(source('options'), { chrome, URL,
+      document: { getElementById: option }, VesperTheme: { install() {} } });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(option('version').textContent, `Extension ${versionName || '1.0.2'}`);
+    assert.equal(option('developer-tools').hidden, true);
+    assert.equal(option('signin').checked, true);
+    const allow = option('signin-permission');
+    assert.equal(allow.hidden, false);
+    assert.deepEqual(messages.map(m=>m.type), ['hello']);
     await allow.onclick();
     assert.deepEqual(permissionRequests, [{ permissions: ['cookies'] }]);
     assert.equal(allow.hidden, true);
@@ -1307,6 +1322,7 @@ test('scroll re-ranks a competing visible feed player instead of merely moving t
   const end = content.indexOf('  function stopFullscreenIdle(', start);
   let ranked = 0, callback;
   const context = vm.createContext({ alive: () => true, frame:0, layout: null, scrolled: false, layoutChanged: false,
+    smartAudioEnabled:false, audioPerchHost:null,
     selectPlayer: continuous => { assert.equal(continuous, true); ranked++; },
     requestAnimationFrame: fn => (callback=fn,1) });
   const schedule = vm.runInContext(content.slice(start,end)+'\nschedule;', context);

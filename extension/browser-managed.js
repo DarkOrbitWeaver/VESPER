@@ -100,13 +100,18 @@ async function forgetManaged(entries) {
     await updateManagedItems(items => items.filter(item => !entries.some(entry => entry.id === item.id && sameDownload(entry, item))));
 }
 
+const managedContinuable = item => item?.state === 'in_progress'
+  || item?.state === 'interrupted' && item.canResume === true && !['USER_CANCELED','USER_SHUTDOWN'].includes(item.error);
+
 async function listManagedCandidates() {
   if (!managesChromeDownloads()) return [];
-  const [items, enrolled, records] = await Promise.all([
+  const [active, interrupted, enrolled, records] = await Promise.all([
     chrome.downloads.search({ state: 'in_progress', orderBy: ['-startTime'], limit: 32 }),
+    chrome.downloads.search({ state: 'interrupted', orderBy: ['-startTime'], limit: 32 }),
     managedItems(), readBrowserRecords(), siteRulesLoaded
   ]);
-  return items.filter(item => managedCandidate(item) && item.state === 'in_progress'
+  const items = [...new Map([...active,...interrupted].map(item=>[item.id,item])).values()];
+  return items.filter(item => managedCandidate(item) && managedContinuable(item)
       && !enrolled.some(entry => entry.id === item.id && sameDownload(item, entry)) && !nativeOwnsManagedItem(item, records)
       && !matchesNeverCaptureHost(item))
     .map(item => ({ id: item.id, startTime: item.startTime, name: chromeFileName(item) || 'Chrome download' }));
@@ -129,14 +134,14 @@ async function continueManagedDownload(id, startTime) {
   try {
     await siteRulesLoaded;
     const [item, entries, records] = await Promise.all([getChromeDownload(id), managedItems(), readBrowserRecords()]);
-    if (!managedCandidate(item) || item.state !== 'in_progress' || item.startTime !== startTime
+    if (!managedCandidate(item) || !managedContinuable(item) || item.startTime !== startTime
         || matchesNeverCaptureHost(item) || sameDownload(item, records[id] || {})
         || entries.some(entry => entry.id === id && sameDownload(item, entry))) return unavailable();
     const profile = await managedProfileId();
     const prior = await logChromeMiss(item, captureGeneration, false).catch(() => null);
     const correlation = { caseId: diagnosticCaseId(prior?.caseId) || crypto.randomUUID(), attemptId: crypto.randomUUID() };
     const live = await getChromeDownload(id);
-    if (!sameDownload(live, item) || !managedCandidate(live) || live.state !== 'in_progress'
+    if (!sameDownload(live, item) || !managedCandidate(live) || !managedContinuable(live)
         || matchesNeverCaptureHost(live)) return unavailable();
     // Durable explicit consent is the ownership fence even if connect's reply
     // is lost or the service worker restarts. A watch can reconcile the same
@@ -152,7 +157,7 @@ async function continueManagedDownload(id, startTime) {
       return { ok: false, message: 'This site is set to keep downloads in Chrome.' };
     }
     if (!reply?.ok) return { ok: false, message: 'Chrome is still downloading this file. VESPER will reconcile the requested tracking when connected.' };
-    return { ok: true, message: 'Chrome is still downloading this file. You can follow it in VESPER.' };
+    return { ok: true, message: 'You can follow this browser download in VESPER without losing its progress.' };
   } finally {
     if (browserOperations.get(id) === reservation) {
       browserOperations.delete(id);
@@ -160,6 +165,20 @@ async function continueManagedDownload(id, startTime) {
     }
     if (enrolled) void refreshManagedDownloads();
   }
+}
+
+// An explicit toolbar action, not a second browser download manager.
+async function followActiveBrowserDownloads() {
+  const candidates = await listManagedCandidates();
+  if (!candidates.length) return {ok:false,message:'No available browser downloads to follow.'};
+  let followed=0;
+  for (const item of candidates.slice(0,32)) {
+    const result=await continueManagedDownload(item.id,item.startTime);
+    if(result?.ok)followed++;
+  }
+  return {ok:followed>0,message:followed
+    ? (followed===1?'Browser download added to VESPER.':followed+' browser downloads added to VESPER.')
+    : 'No browser downloads could be added. Your existing transfers were left in Chrome.'};
 }
 
 function refreshManagedDownloads() {

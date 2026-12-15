@@ -13,8 +13,7 @@
   </header>
   <main>
     <label class="check pause"><input type="checkbox" id="pause-vesper" disabled><span>Pause VESPER in Chrome<small>Hide the butterfly and keep new downloads in Chrome.</small></span></label>
-    <button id="site-butterfly" class="text-action" type="button" disabled>Hide butterfly on this site</button>
-    <small id="site-butterfly-host" class="site-host"></small>
+    <label class="check"><input type="checkbox" id="site-butterfly" disabled><span>Butterfly on this site<small id="site-butterfly-host"></small></span></label>
     <label class="setting"><span>Appearance</span>
       <select id="theme">
         <option value="system">System</option>
@@ -34,21 +33,8 @@
         <option value="queue">Queue</option>
       </select>
     </label>
-    <label class="setting"><span>Missed downloads</span>
-      <select id="lateRecovery">
-        <option value="keep-browser">Keep in Chrome</option>
-        <option value="recover">Recover when safe</option>
-      </select>
-    </label>
-    <label class="check"><input type="checkbox" id="signin" disabled><span>Use my Chrome sign-in<small id="signin-access" role="status"></small></span></label>
-    <button id="signin-permission" class="action-btn" type="button" hidden>Allow Chrome sign-in access</button>
-    <button id="check-connection" class="text-action" type="button">Check desktop connection</button>
-    <small id="connection-status" class="result" role="status" hidden></small>
+    <label class="check"><input type="checkbox" id="smart-audio" disabled><span>Smart audio detection<small>Find songs and other audio during playback.</small></span></label>
     <small id="settings-status" class="result" role="status" hidden></small>
-    <footer class="version">
-      <button id="copy-diagnostics" class="text-action" type="button">Copy diagnostics</button>
-      <small id="version"></small>
-    </footer>
   </main>
   <script src="theme.js"></script>
   <script src="browser-preferences.js"></script>

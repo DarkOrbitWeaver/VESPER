@@ -90,8 +90,17 @@ internal sealed partial class BrowserBridgeHandler(Form1 owner, DownloadEngine e
                 return BridgeResponse.Success(request.Id, "VESPER is running.",
                     data: BrowserReplyJson.Element(new BrowserHello("VESPER", current.BrowserAction.ToString().ToLowerInvariant(),
                         CurrentBrowserSiteRules(), BrowserTransferProof.AcceptedBases, true,
-                        Vesper.Shared.BuildInfo.Version(typeof(BrowserBridgeHandler).Assembly)), BrowserReplyJson.Default.BrowserHello),
+                        Vesper.Shared.BuildInfo.Version(typeof(BrowserBridgeHandler).Assembly), current.BrowserDeveloperDiagnostics), BrowserReplyJson.Default.BrowserHello),
                     version: Vesper.Shared.BuildInfo.Number(typeof(BrowserBridgeHandler).Assembly));
+            }
+
+            case "browser-refresh":
+            {
+                if (request.RefreshSession is not Guid refresh)
+                    return BridgeResponse.Fail(request.Id, "invalid", "Invalid refresh session.");
+                if (request.Operation == "cancel") engine.CancelBrowserRefresh(refresh);
+                var state = engine.BrowserRefreshState(refresh, request.Operation == "claim");
+                return BridgeResponse.Success(request.Id, data: BrowserReplyJson.Element(state, BrowserReplyJson.Default.BrowserRefreshStatus));
             }
 
             case "capture-preflight":
@@ -409,10 +418,12 @@ internal sealed partial class BrowserBridgeHandler(Form1 owner, DownloadEngine e
 
             var addRequest = new AddRequest(item.Url, folder, item.FileName, startNow, item.Referer, item.UserAgent,
                 RequestId: $"{request.Id}:{i}", ExpectedSha256: ConfirmedChecksum(item, i, trustedChecksums),
-                Kind: item.Kind == "hls" ? JobKind.Hls : JobKind.Http, Secrets: secrets, BrowserProof: request.BrowserProof, CaseId: request.CaseId, AttemptId: request.AttemptId);
+                Kind: item.Kind == "hls" ? JobKind.Hls : JobKind.Http, Secrets: secrets, BrowserProof: request.BrowserProof,
+                OriginalPageUrl: item.OriginalPageUrl, CaseId: request.CaseId, AttemptId: request.AttemptId);
 
             // A download waiting for a new link continues from this one instead of a second copy being started.
-            if (request.ConfirmTransfer && await engine.OfferFreshLinkAsync(addRequest, ct) is { } waiting)
+            if (request.ConfirmTransfer && request.RefreshSession is Guid refresh
+                && await engine.OfferFreshLinkAsync(addRequest, ct, refresh) is { } waiting)
             {
                 results.Add(new BridgeResult(UrlPolicy.Redact(item.Url), "started", waiting.ToString("D"),
                     "VESPER will continue its saved download from this link.", true, null));

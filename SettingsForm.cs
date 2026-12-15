@@ -793,6 +793,10 @@ internal sealed class SettingsForm : VesperPopupForm
         var siteRules = Button("Site rules…", 142, symbol: VesperIcon.Provider);
         siteRules.SetBounds(25, 320, 142, 34);
         siteRules.Click += (_, _) => ShowPage("Sites");
+        var diagnostics = Check("Enable browser developer diagnostics", 25, 360, _draft.BrowserDeveloperDiagnostics,
+            value => _draft.BrowserDeveloperDiagnostics = value);
+        var browserOptions = Label("Session access, recovery and developer tools are in the browser extension’s Options.", 8, muted: true);
+        browserOptions.SetBounds(25, 396, 505, 35);
         helperAction.Click += (_, _) =>
         {
             NativeHostRegistrationStatus registrationStatus = NativeHostSetup.RegistrationStatus;
@@ -818,7 +822,7 @@ internal sealed class SettingsForm : VesperPopupForm
             RefreshHelper();
         };
 
-        page.Controls.AddRange([extensionTitle, status, open, helperAction, developerTip, siteRules]);
+        page.Controls.AddRange([extensionTitle, status, open, helperAction, developerTip, siteRules, diagnostics, browserOptions]);
         void RefreshHelper()
         {
             bool hostPresent = NativeHostSetup.HostPresent;
@@ -842,11 +846,13 @@ internal sealed class SettingsForm : VesperPopupForm
             helperAction.Top = open.Top = S(178);
             developerTip.Top = open.Bottom + S(7);
             siteRules.Top = developerTip.Bottom + S(6);
+            diagnostics.Top = siteRules.Bottom + S(9);
+            browserOptions.Top = diagnostics.Bottom + S(5);
         }
         void Layout()
         {
             int right = page.ClientSize.Width - S(25);
-            status.Width = developerTip.Width = Math.Max(S(180), right - S(25));
+            status.Width = developerTip.Width = browserOptions.Width = Math.Max(S(180), right - S(25));
         }
         page.Resize += (_, _) => Layout();
         Layout();

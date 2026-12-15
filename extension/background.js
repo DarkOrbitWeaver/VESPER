@@ -3747,10 +3747,10 @@ async function describe(url, durationSeconds) {
 // Content scripts run inside web pages, and a page that breaks out of its sandbox can forge their messages.
 // They get only what the in-page picker needs. Link submissions and settings stay with extension pages.
 const EXTENSION_PAGES = `chrome-extension://${chrome.runtime.id}/`;
-const CONTENT_COMMANDS = new Set(['early-download', 'embedded-media-review', 'torrent-add', 'smart-submit', 'media-element', 'media-options', 'media-generation-revoke', 'media-discovery-detach', 'playback-copy-gate', 'media-select', 'media-source-select', 'browser-media-select', 'native-picker',
+const CONTENT_COMMANDS = new Set(['refresh-page-status', 'butterfly-site-scope', 'early-download', 'embedded-media-review', 'torrent-add', 'smart-submit', 'media-element', 'media-options', 'media-generation-revoke', 'media-discovery-detach', 'playback-copy-gate', 'media-select', 'media-source-select', 'browser-media-select', 'native-picker',
   'diagnostic-failure', 'acquisition-outcome',
   'batch-arm', 'batch-status', 'batch-clear', 'batch-disarm', 'batch-journal-read', 'batch-journal-write', 'batch-journal-ack', 'browser-body-status', 'browser-body-media-proof']);
-const PAGE_COMMANDS = new Set([...CONTENT_COMMANDS, 'tab-state', 'hello',
+const PAGE_COMMANDS = new Set([...CONTENT_COMMANDS, 'refresh-claim', 'tab-state', 'hello',
   'native-picker', 'describe', 'retry', 'submit', 'managed-downloads', 'continue-managed']);
 
 function commandsFor(sender) {
@@ -3820,6 +3820,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return false;
   }
   (async () => {
+    if (message.type === 'refresh-claim') return claimBrowserRefresh(message,sender);
+    if (message.type === 'refresh-page-status') return refreshPageStatus(sender);
+    if (message.type === 'butterfly-site-scope') {
+      const top = VesperPlayerSource.http(sender.tab?.url || '');
+      return top && !sender.tab?.incognito ? {ok:true,host:top.hostname.toLowerCase()} : {ok:false};
+    }
     if (message.type === 'torrent-add') return requestTorrent(message.url, sender, message.explicitMetadata === true);
     if (message.type === 'embedded-media-review') {
       const page = VesperPlayerSource.http(sender.url), embed = VesperPlayerSource.http(message.url);
@@ -4120,6 +4126,7 @@ chrome.runtime.onInstalled.addListener(async () => {
   chrome.contextMenus.create({ id: 'vesper-page-media', title: 'Find media with VESPER', contexts: ['page'] });
   chrome.contextMenus.create({ id: 'vesper-download', title: 'Download with VESPER', contexts: ['link', 'video', 'audio'] });
   chrome.contextMenus.create({ id: 'vesper-transfers', title: 'VESPER transfers…', contexts: ['action'] });
+  chrome.contextMenus.create({ id: 'vesper-follow-active', title: 'Follow active browser downloads in VESPER', contexts: ['action'] });
   await updateBadge();
   await recoverChromeDownloads();
 });
@@ -4144,6 +4151,11 @@ async function openFramePicker(info, tab, playerUrl) {
 }
 
 async function runContextAction(info, tab) {
+  if (info.menuItemId === 'vesper-follow-active') {
+    const result = await followActiveBrowserDownloads();
+    await flash(tab?.id,result,0);
+    return;
+  }
   if (info.menuItemId === 'vesper-transfers') {
     await chrome.tabs.create({ url: chrome.runtime.getURL('transfers.html') });
     return;
@@ -4235,6 +4247,7 @@ async function flash(tabId, reply, frameId = 0) {
 
 // Chrome downloads
 
+importScripts('browser-refresh.js');
 importScripts('browser-downloads.js');
 // Restore only the bounded active-tab observation leases, not credentials or bodies.
 // The first wake event can precede asynchronous restoration; playback progress renews leases.

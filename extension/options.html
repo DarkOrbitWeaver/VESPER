@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>VESPER — Browser options</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body class="transfers">
+  <header><img src="icons/vesper-48.png" alt="" width="28" height="28"><h1>Browser options</h1></header>
+  <main>
+    <h2>Browser session access</h2>
+    <p class="hint">Allow VESPER to use your browser session for supported downloads. This is optional and uses Chrome's permission control.</p>
+    <label class="check"><input type="checkbox" id="signin" disabled><span>Use my Chrome sign-in<small id="signin-access" role="status"></small></span></label>
+    <button id="signin-permission" class="action-btn" type="button" hidden>Allow Chrome sign-in access</button>
+
+    <section id="developer-tools" hidden>
+      <h2>Developer diagnostics</h2>
+    <button id="check-connection" class="text-action" type="button">Check desktop connection</button>
+    <small id="connection-status" class="result" role="status" hidden></small>
+    <footer class="version">
+      <button id="copy-diagnostics" class="text-action" type="button">Copy diagnostics</button>
+      <small id="version"></small>
+    </footer>
+    </section>
+    <small id="settings-status" class="result" role="status" hidden></small>
+  </main>
+  <script src="theme.js"></script>
+  <script src="options.js"></script>
+</body>
+</html>

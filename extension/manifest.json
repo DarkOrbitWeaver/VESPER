@@ -21,6 +21,7 @@
       "32": "icons/vesper-32.png"
     }
   },
+  "options_ui": { "page": "options.html", "open_in_tab": true },
   "background": {
     "service_worker": "background.js"
   },
@@ -67,6 +68,7 @@
         "vesper-evidence-graph.js",
         "embedded-companion.js",
         "content.js",
+        "refresh-indicator.js",
         "vesper-smart-batch.js",
         "smart-select.js"
       ],

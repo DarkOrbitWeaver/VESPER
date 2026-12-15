@@ -37,7 +37,69 @@ public sealed partial class DownloadEngine
         lock (_lock) return BrowserTransferLocked(transferId) is { } job && _sessions.ContainsKey(job.Id);
     }
 
-    private sealed record BrowserAdoption(string RequestId, BrowserTransferProof Proof);
+    private sealed record BrowserAdoption(string RequestId, BrowserTransferProof Proof, Guid? RefreshSession = null);
+
+    public sealed record BrowserRefreshStatus(string State, string? Page = null);
+    private sealed record BrowserRefresh(Guid Id, Guid JobId, string Page, DateTime ExpiresUtc)
+    {
+        public bool Claimed { get; set; }
+        public bool Completed { get; set; }
+    }
+
+    private BrowserRefresh? _browserRefresh;
+
+    public Guid? BeginBrowserRefresh(Guid jobId)
+    {
+        lock (_lock)
+        {
+            if (!_jobs.TryGetValue(jobId, out var job)
+                || job is not { Kind: JobKind.Http, State: JobState.NeedsLink, Reason: "expired" or "forbidden" }
+                || job.Extents.TotalBytes == 0 || !UrlPolicy.TryParse(job.OriginalPageUrl, out Uri page, out _)
+                || _sessions.ContainsKey(jobId) || _cancelling.Contains(jobId) || IsCleanupPending(job)) return null;
+            if (_browserRefresh is { } prior) CancelBrowserRefreshLocked(prior.Id);
+            Guid id = Guid.NewGuid();
+            _browserRefresh = new(id, jobId, page.AbsoluteUri, DateTime.UtcNow.AddMinutes(5));
+            return id;
+        }
+    }
+
+    public BrowserRefreshStatus BrowserRefreshState(Guid id, bool claim = false)
+    {
+        lock (_lock)
+        {
+            if (_browserRefresh is not { } session || session.Id != id) return new("closed");
+            if (session.Completed) return new("completed");
+            if (session.ExpiresUtc <= DateTime.UtcNow)
+            {
+                CancelBrowserRefreshLocked(id);
+                return new("expired");
+            }
+            if (claim)
+            {
+                if (session.Claimed) return new("closed");
+                session.Claimed = true;
+                return new("waiting", session.Page);
+            }
+            return new(session.Claimed ? "waiting" : "opening");
+        }
+    }
+
+    public void CancelBrowserRefresh(Guid id)
+    {
+        lock (_lock) CancelBrowserRefreshLocked(id);
+    }
+
+    private void CancelBrowserRefreshLocked(Guid id)
+    {
+        if (_browserRefresh?.Id != id) return;
+        _browserRefresh = null;
+        foreach (string transfer in _pendingAdoptions.Where(p => p.Value.Binding.RefreshSession == id).Select(p => p.Key).ToArray())
+            _pendingAdoptions.Remove(transfer);
+    }
+
+    private bool RefreshActiveLocked(Guid id, Guid jobId)
+        => _browserRefresh is { Claimed: true, Completed: false } session
+            && session.Id == id && session.JobId == jobId && session.ExpiresUtc > DateTime.UtcNow;
 
     private sealed record PendingAdoption(Guid JobId, string ExpiredSource, string Url, RequestCredentials? Credentials,
         BrowserAdoption Binding, DateTime OfferedUtc)
@@ -59,7 +121,7 @@ public sealed partial class DownloadEngine
     /// download switches to the new address only in <see cref="AcceptBrowserTransferAsync"/>, once Chrome is parked.
     /// </summary>
     /// <returns>The waiting download that would continue, or null when Chrome's download is simply a new file.</returns>
-    public async Task<Guid?> OfferFreshLinkAsync(AddRequest request, CancellationToken ct = default)
+    public async Task<Guid?> OfferFreshLinkAsync(AddRequest request, CancellationToken ct = default, Guid? refreshSession = null)
     {
         using var operation = EnterOperation(ct);
         ct = operation.Token;
@@ -83,15 +145,22 @@ public sealed partial class DownloadEngine
                 _pendingAdoptions.Remove(lapsed);
             if (_pendingAdoptions.TryGetValue(transferId, out PendingAdoption? existing))
             {
-                if (existing.Ready && existing.Url == request.Url && existing.Binding.Proof == proof)
+                if (existing.Ready && existing.Url == request.Url && existing.Binding.Proof == proof
+                    && existing.Binding.RefreshSession == refreshSession)
                     return existing.JobId;
                 throw new InvalidOperationException("A fresh-link offer is already being checked.");
             }
-            DownloadJob[] waiting = [.. _jobs.Values.Where(job => WaitsForLinkLocked(job, fresh, length, proof))];
+            if (refreshSession is Guid selected && (_browserRefresh is not { } session
+                || !RefreshActiveLocked(selected, session.JobId)
+                || !UrlPolicy.TryParse(request.OriginalPageUrl, out Uri sourcePage, out _)
+                || sourcePage.AbsoluteUri != session.Page)) return null;
+            DownloadJob[] waiting = [.. _jobs.Values.Where(job =>
+                (refreshSession is null || RefreshActiveLocked(refreshSession.Value, job.Id))
+                && WaitsForLinkLocked(job, fresh, length, proof))];
             if (waiting.Length != 1 || _pendingAdoptions.Count >= MaxPendingAdoptions
                 || _pendingAdoptions.Values.Any(entry => entry.JobId == waiting[0].Id)) return null;
             offer = new PendingAdoption(waiting[0].Id, waiting[0].SourceUrl, request.Url, credentials,
-                new BrowserAdoption(requestId, proof), now);
+                new BrowserAdoption(requestId, proof, refreshSession), now);
             // Reserve before awaiting network I/O so an abandon can revoke even an unfinished offer.
             _pendingAdoptions.Add(transferId, offer);
         }
@@ -179,7 +248,8 @@ public sealed partial class DownloadEngine
     private bool AdoptionStillAcceptedLocked(BrowserAdoption adoption, Guid jobId)
         => _pendingAdoptions.TryGetValue(adoption.RequestId[..^2], out PendingAdoption? offer)
             && ReferenceEquals(offer.Binding, adoption) && offer.JobId == jobId && offer.Accepting
-            && DateTime.UtcNow - offer.OfferedUtc <= AdoptionWindow;
+            && DateTime.UtcNow - offer.OfferedUtc <= AdoptionWindow
+            && (adoption.RefreshSession is null || RefreshActiveLocked(adoption.RefreshSession.Value, jobId));
 
     // Chrome takes the file back. Keep the adoption binding until its runner stops, and
     // never let an earlier submission receipt control a later adoption of this same job.

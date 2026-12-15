@@ -9,8 +9,8 @@ const isBrowserSubmission = message => ['browser-capture', 'browser-submit'].inc
 
 function load(nativeReplies = {}, { download, downloadHistory = [], signInPermission = false, prefs = {}, activity = false, sessionData = {},
   failDownloadSearch = false, failDownloadCancel = false, failDownloadResume = false, deferDownloadCancel = false,
-  localData = {}, syncData = { lateRecovery: 'recover', ...prefs }, cookies = [{ name: 'session', value: 'test-value', path: '/' }],
-  preflightReady = false, preflightDelay = 0, playerPicker = false, currentProbe, helperProofs, earlyFetch, diagnosticBuild, uuidSeed = 0 } = {}) {
+  localData = {}, syncData = { ...prefs }, cookies = [{ name: 'session', value: 'test-value', path: '/' }],
+  preflightReady = false, preflightDelay = 0, playerPicker = false, currentProbe, helperProofs, earlyFetch, diagnosticBuild, uuidSeed = 0, filenameGate = false } = {}) {
   const listeners = [];
   const event = { addListener: (fn) => listeners.push(fn) };
   const storage = (data = {}) => {
@@ -141,7 +141,7 @@ function load(nativeReplies = {}, { download, downloadHistory = [], signInPermis
     downloads: {
       onCreated: { addListener: fn => { onCreated = fn; } },
       onChanged: { addListener: fn => { onChanged = fn; } },
-      onDeterminingFilename: { addListener: fn => { onFilename = fn; } },
+      ...(filenameGate ? {onDeterminingFilename: { addListener: fn => { onFilename = fn; } }} : {}),
       search: async ({ id, state, startedAfter, startedBefore, limit }) => {
         if (failDownloadSearch) throw new Error('Chrome download search failed.');
         return downloadHistory
@@ -238,6 +238,11 @@ function load(nativeReplies = {}, { download, downloadHistory = [], signInPermis
       onFilename(item, suggestion => { suggested = suggestion; });
       return suggested;
     },
+    determineFilename: item => new Promise(resolve => {
+      if (!onFilename) throw new Error('Filename listener missing');
+      const result = onFilename(item, () => resolve());
+      assert.ok(result === true || result === undefined);
+    }),
     install: details => onInstalled(details),
     finishDownloadCancel: () => finishDownloadCancel?.(),
     deferDigestAt: callsAhead => { deferredDigestCall = digestCalls + callsAhead; },
@@ -345,6 +350,54 @@ async function waitFor(condition, message) {
 const newLargeAttachment = () => ({ ...activeDownload(), startTime: new Date().toISOString(),
   fileSize: 32 * 1024 * 1024, totalBytes: 32 * 1024 * 1024 });
 
+test('filename gate acquires an attachment without the retired late-recovery preference', async () => {
+  const file = {...newLargeAttachment(),url:'https://example.com/opaque/48216'};
+  const app = load({'browser-capture':started,'browser-transfer':m=>transfer(m.operation==='accept'?'active':'failed')},
+    {download:file,filenameGate:true,syncData:{lateRecovery:'keep-browser'}});
+  try {
+    await app.evaluate('capturePreferencesReady');
+    await observe(app,file);
+    await app.onCreated(file);
+    assert.equal(app.sent.filter(isBrowserSubmission).length,0);
+    await app.determineFilename(file);
+    assert.deepEqual(app.actions,['native','pause','native','cancel','erase']);
+    assert.equal(file.error,'USER_CANCELED');
+    assert.equal(app.sent.filter(isBrowserSubmission).length,1);
+  } finally {app.stopWorker();}
+});
+
+test('an absent filename callback falls back once to the shared ownership transaction', async () => {
+  const file = newLargeAttachment();
+  const app = load({'browser-capture':started,'browser-transfer':m=>transfer(m.operation==='accept'?'active':'failed')},
+    {download:file,filenameGate:true});
+  try {
+    await app.evaluate('capturePreferencesReady');
+    await observe(app,file);
+    await app.onCreated(file);
+    assert.equal(app.sent.filter(isBrowserSubmission).length,0);
+    app.advanceTime(300);
+    await waitFor(()=>app.actions.includes('erase'),'Missing filename callback fallback');
+    assert.deepEqual(app.actions,['native','pause','native','cancel','erase']);
+    assert.equal(app.sent.filter(isBrowserSubmission).length,1);
+  } finally {app.stopWorker();}
+});
+
+test('filename gate refusal releases Chrome without cancelling or erasing its item', async () => {
+  const file = newLargeAttachment();
+  const app = load({'browser-capture':{ok:false},'browser-transfer':transfer('failed')},
+    {download:file,filenameGate:true});
+  try {
+    await app.evaluate('capturePreferencesReady');
+    await observe(app,file);
+    await app.onCreated(file);
+    await app.determineFilename(file);
+    assert.equal(file.state,'in_progress');
+    assert.equal(file.paused,false);
+    assert.ok(!app.actions.includes('cancel')&&!app.actions.includes('erase'));
+    assert.equal(app.sent.filter(isBrowserSubmission).length,1);
+  } finally {app.stopWorker();}
+});
+
 test('a fresh opaque-path GET attachment is staged without a HEAD probe and transferred to native ownership', async () => {
   const file = { ...newLargeAttachment(), url: 'https://example.com/opaque/48216' };
   const app = load({ 'browser-capture': started,
@@ -431,15 +484,15 @@ test('a late safe-download update does not wait for diagnostic storage before st
 });
 
 
-test('default missed-download policy leaves the original Chrome transfer untouched', async () => {
+test('default automatic policy stages an eligible browser transfer without a user setting', async () => {
   const file=newLargeAttachment();
   const app=load({'browser-capture':started,'browser-transfer':transfer('active')},{download:file,syncData:{}});
   try {
     await app.evaluate('capturePreferencesReady');
     await observe(app,file);
     await app.onCreated(file);
-    assert.deepEqual(app.actions,[]);
-    assert.equal(app.sent.filter(isBrowserSubmission).length,0);
+    assert.deepEqual(app.actions,['native','pause','native','cancel']);
+    assert.equal(app.sent.filter(isBrowserSubmission).length,1);
   } finally {app.stopWorker();}
 });
 test('actual GET proof can recover a refused HEAD without probing again', async () => {
@@ -3533,6 +3586,22 @@ test('Continue in VESPER follows a non-resumable transfer without acting on the 
   assert.equal(download.state, 'in_progress');
 });
 
+test('toolbar follows an interrupted resumable Chrome item without restarting or discarding bytes', async () => {
+  const file = {...newLargeAttachment(), state:'interrupted',error:'NETWORK_FAILED',canResume:true,bytesReceived:65536};
+  const app = load({'browser-managed':{ok:true}}, {download:file,activity:true});
+  try {
+    const list = await app.message({type:'managed-downloads'});
+    assert.equal(list.files.length,1);
+    const result = await app.evaluate('followActiveBrowserDownloads()');
+    assert.equal(result.ok,true);
+    assert.deepEqual(app.actions,['native']);
+    const offer=app.sent.find(x=>x.type==='browser-managed'&&x.operation==='connect');
+    assert.equal(offer.files[0].received,65536);
+    assert.equal(offer.files[0].paused,true);
+    assert.equal(file.state,'interrupted');
+  } finally {app.stopWorker();}
+});
+
 test('manual reservation prevents late capture while connecting and after durable enrollment', async () => {
   const file = newLargeAttachment();
   const app = load({'browser-managed': {ok:true}, 'browser-capture':started,
@@ -4220,7 +4289,7 @@ test('Smart Select and Download use separate Chrome right-click contexts', async
   await app.install();
   const registered = app.contextMenuItems.map(menu => [menu.id, Array.from(menu.contexts).join(',')]);
   assert.deepEqual(registered, [
-    ['vesper-smart', 'page'], ['vesper-page-media', 'page'], ['vesper-download', 'link,video,audio'], ['vesper-transfers', 'action']
+    ['vesper-smart', 'page'], ['vesper-page-media', 'page'], ['vesper-download', 'link,video,audio'], ['vesper-transfers', 'action'], ['vesper-follow-active', 'action']
   ]);
 });
 

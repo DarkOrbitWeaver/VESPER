@@ -2132,6 +2132,7 @@ public partial class Form1 : Form
         to.EnableAdaptiveHttp2 = from.EnableAdaptiveHttp2;
         to.ProxyMode = from.ProxyMode; to.ProxyAddress = from.ProxyAddress; to.ScheduleEnabled = from.ScheduleEnabled;
         to.ScheduleStart = from.ScheduleStart; to.ScheduleEnd = from.ScheduleEnd; to.BrowserAction = from.BrowserAction;
+        to.BrowserDeveloperDiagnostics = from.BrowserDeveloperDiagnostics;
     }
 
     // row context menu: built once, reused, only availability changes per right-click

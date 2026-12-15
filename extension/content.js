@@ -29,6 +29,10 @@
   let pageUrl = pageAddress(), mediaChangedAt = 0, panelMedia = null;
   let motionMode = 'animate', unwatchMotion = null;
   let extensionPaused = true, unwatchPause = null, contextPicker = false;
+  let smartAudioEnabled = false, audioGesture = null, audioPreferenceChanged = false;
+  let audioPerchHost = null, audioPerchRoot = null;
+  const audioPerches = new Map();
+  let smartLinkedAudioControls = new WeakMap();
   let prefetchTimer = 0, prefetchTarget = null;
   let hiddenButterflyHosts;
   let retainedPickerDraft = null;
@@ -40,7 +44,24 @@
   const placementRecoveryAt = new WeakMap();
   const still = () => motionMode === 'still';
   let embeddedParentPerch = false, refreshEmbedded = null;
-  const butterflyHidden = () => embeddedParentPerch || extensionPaused || !hiddenButterflyHosts || hiddenButterflyHosts.has((location.hostname || '').toLowerCase());
+  const ownHost = (location.hostname || new URL(location.href).hostname || '').toLowerCase();
+  const nestedFrame = window.top != null && window.top !== window;
+  let butterflySiteHost = nestedFrame ? null : ownHost;
+  let siteScopeRequest = 0;
+  const butterflyHidden = () => embeddedParentPerch || extensionPaused || !hiddenButterflyHosts
+    || !butterflySiteHost || hiddenButterflyHosts.has(butterflySiteHost);
+  function refreshButterflySiteScope() {
+    if (!nestedFrame || !alive()) return;
+    const request = ++siteScopeRequest;
+    void chrome.runtime.sendMessage({type:'butterfly-site-scope'}).catch(()=>null).then(reply=>{
+      if (!alive() || request !== siteScopeRequest) return;
+      const next = reply?.ok && typeof reply.host === 'string' && reply.host ? reply.host : null;
+      if (next === butterflySiteHost) return;
+      butterflySiteHost = next;
+      refreshPlayers();
+      refreshEmbedded?.();
+    });
+  }
   function setHiddenButterflyHosts(hosts) {
     hiddenButterflyHosts = new Set(Array.isArray(hosts)
       ? hosts.filter(host => typeof host === 'string').map(host => host.toLowerCase()) : []);
@@ -51,6 +72,10 @@
   function onExtensionPreferencesChanged(changes, areaName) {
     if (areaName === 'local' && changes.vesperHiddenButterflyHosts)
       setHiddenButterflyHosts(changes.vesperHiddenButterflyHosts.newValue);
+    if (areaName === 'local' && changes.vesperSmartAudio) {
+      audioPreferenceChanged = true;
+      setSmartAudio(changes.vesperSmartAudio.newValue);
+    }
   }
   chrome.storage?.onChanged?.addListener?.(onExtensionPreferencesChanged);
   const protectedVideos = new WeakSet();
@@ -59,6 +84,7 @@
   const playerEvidenceKeys = new WeakMap();
   let playerInteraction = null;
   const audioControls = new WeakMap();
+  let smartAudioAnchors = new WeakMap();
   let intentCertain = true;
   let evidenceSerial = 0, resourceObserver = null;
   function viewportCenterDistance(rect) {
@@ -160,6 +186,7 @@
     clearTimeout(contextNoticeTimer);
     clearTimeout(endedPlayerTimer);
     contextNotice?.remove();
+    clearAudioPerches();
     detach();
     delete window.__vesperContent;
   }
@@ -317,10 +344,60 @@
     return el?.tagName === 'AUDIO' && el.controls === true;
   }
 
+  function setSmartAudio(value) {
+    const enabled = value === true;
+    if (smartAudioEnabled === enabled) return;
+    smartAudioEnabled = enabled;
+    if (!enabled) {
+      audioGesture = null;
+      smartAudioAnchors = new WeakMap();
+      smartLinkedAudioControls = new WeakMap();
+      clearAudioPerches();
+      if (video?.tagName === 'AUDIO' && !playerAnchor(video)) losePlayer();
+    } else if (document.documentElement) {
+      discoveryNodes.add(document.documentElement);
+      scheduleDiscovery();
+    }
+    refreshPlayers();
+  }
+
+  // A custom control supplies geometry, never download authority.
+  function smartAudioAnchor(el) {
+    if (!smartAudioEnabled || !el?.isConnected) return null;
+    const binding = smartAudioAnchors.get(el);
+    return binding?.control.isConnected && binding.page === pageAddress()
+      && binding.src === playerSource(el) && !el.mediaKeys && !protectedVideos.has(el)
+      ? binding.control : null;
+  }
+
+  function admitSmartAudio(el) {
+    if (!smartAudioEnabled || butterflyHidden() || document.hidden || el.tagName !== 'AUDIO'
+        || !el.isConnected || el.paused || el.ended || el.muted || el.volume === 0
+        || el.readyState < 2 || !Number.isFinite(el.duration) || el.duration < 8
+        || !playerSource(el) || el.mediaKeys || protectedVideos.has(el) || advertisementContext(el)
+        || nativeAudioPlayer(el)) return false;
+    if (smartAudioAnchor(el)) return true;
+    const gesture = audioGesture;
+    if (!gesture || gesture.page !== pageAddress() || Date.now() - gesture.at > 5000
+        || !gesture.control.isConnected || advertisementContext(gesture.control)
+        || !renderedPlayerBox(gesture.control)
+        || !clippedPlayerRect(gesture.control.getBoundingClientRect(), 20, 20)) return false;
+    for (const other of document.querySelectorAll('audio')) {
+      if (other !== el && !other.paused && !other.ended && !other.muted && other.volume !== 0
+          && other.readyState >= 2) return false;
+    }
+    if (gesture.player && gesture.player !== el) return false;
+    gesture.player = el;
+    smartAudioAnchors.set(el, { control: gesture.control, src: playerSource(el), page: gesture.page });
+    return true;
+  }
+
   function playerAnchor(el) {
     if (el?.tagName !== 'AUDIO' || nativeAudioPlayer(el)) return el;
     const control = audioControls.get(el);
-    return control?.isConnected && controlledPlayer(control) === el ? control : null;
+    if (control?.isConnected && controlledPlayer(control) === el) return control;
+    const linked = smartAudioEnabled && smartLinkedAudioControls.get(el);
+    return linked?.isConnected && controlledPlayer(linked) === el ? linked : smartAudioAnchor(el);
   }
 
   function controlledPlayer(control) {
@@ -755,6 +832,63 @@
     // The exact card can itself name a slide; do not overwrite a different
     // explicit target with the document's selection.
     return contextIndex !== null ? contextPage : pageAddress();
+  }
+
+  // Presentation hints never establish source identity or authorize acquisition.
+  // Do not borrow page-wide cover art for a reused player on a multi-song page.
+  function audioPresentation(player, targetPage) {
+    if (!smartAudioEnabled || player?.tagName !== 'AUDIO' || player.readyState < 1
+        || player.mediaKeys || protectedVideos.has(player) || advertisementContext(player)) return null;
+    const others = [...document.querySelectorAll('video,audio')].filter(el => el !== player
+      && el.readyState >= 1 && (!Number.isFinite(el.duration) || el.duration >= 8));
+    if (others.some(el => !el.paused && !el.ended && !el.muted && el.volume !== 0)) return null;
+    const safeImage = value => {
+      const url = VesperPlayerSource.http(value || '');
+      return url?.protocol === 'https:' && !url.username && !url.password && !url.search
+        && url.href.length <= 2048 ? url.href : '';
+    };
+    const text = value => typeof value === 'string' ? value.trim().slice(0, 300) : '';
+    // Media Session is a browser-standard now-playing record. Prefer a site
+    // that explicitly declares playing state, never a paused or inactive record.
+    const session = globalThis.navigator?.mediaSession;
+    if (!player.paused && !player.ended && session?.playbackState === 'playing') {
+      const metadata = session.metadata;
+      const title = text(metadata?.title);
+      if (title) {
+        const images = (metadata.artwork || []).slice(0, 16).map(item => ({
+          url: safeImage(item.src),
+          pixels: Math.min(4096, Number.parseInt(item.sizes, 10) || 0)
+        })).filter(item => item.url).sort((a,b) => b.pixels-a.pixels);
+        return { title, poster: images[0]?.url || '' };
+      }
+    }
+    const meta = name => document.querySelector('meta[property="' + name + '"]')?.content || '';
+    // Only song-specific Open Graph records on the exact current page.
+    const declared = [meta('og:url'), document.querySelector('link[rel="canonical"]')?.href].filter(Boolean);
+    const page = pageAddress();
+    const identity = VesperPlayerSource.identity(page);
+    const title = text(meta('og:title'));
+    const currentUrl = VesperPlayerSource.http(page);
+    // Canonical song links may omit share/tracking parameters. This is
+    // presentation metadata only; never relax the acquisition identity.
+    const sameSongDocument = value => {
+      if (VesperPlayerSource.identity(value) === identity) return true;
+      const canonical = VesperPlayerSource.http(value);
+      return !!(currentUrl && canonical && canonical.origin === currentUrl.origin
+        && canonical.pathname === currentUrl.pathname && canonical.pathname.split('/').filter(Boolean).length >= 2
+        && !canonical.search);
+    };
+    if (!title || !identity || VesperPlayerSource.identity(targetPage) !== identity
+        || !declared.length || declared.some(value => !sameSongDocument(value))
+        || !/^music\.song$/i.test(meta('og:type'))) return null;
+    // An exact song page can corroborate the standard now-playing record even
+    // when the site leaves the optional playbackState property at "none".
+    const corroborated = session?.metadata && !player.paused && !player.ended
+      && session.playbackState !== 'paused' && text(session.metadata.title) === title;
+    if (others.length && !corroborated) return null;
+    const sessionArt = corroborated
+      ? (session.metadata.artwork || []).slice(0,16).map(item=>safeImage(item.src)).find(Boolean) : '';
+    return { title, poster: sessionArt || safeImage(meta('og:image')) };
   }
 
   function titleForPlayer(player, targetPage, useDocumentTitle) {
@@ -1235,6 +1369,13 @@
         } else if (node.tagName === 'SOURCE') {
           consider(node.parentElement);
           playersChanged = true;
+        } else if (smartAudioEnabled && node.getAttribute?.('aria-controls') && node.matches?.('button,[role="button"]')) {
+          const linked = controlledPlayer(node);
+          if (linked?.tagName === 'AUDIO' && !nativeAudioPlayer(linked) && !playerAnchor(linked)) {
+            smartLinkedAudioControls.set(linked, node);
+            consider(linked);
+            playersChanged = true;
+          }
         } else if (node.tagName === 'A' && touchesCurrentCard(node)) {
           refreshAfterDiscovery = true;
         }
@@ -1380,6 +1521,14 @@
 
   function onMediaEvent({ type, target: player }) {
     if (!alive() || !(player instanceof HTMLMediaElement)) return;
+    if (player.tagName === 'AUDIO' && smartAudioEnabled
+        && (type === 'playing' || type === 'loadeddata' || type === 'durationchange')
+        && !playerAnchor(player) && admitSmartAudio(player)) {
+      consider(player);
+      const binding = playback.get(player);
+      if (binding) playerInteraction = { id: evidenceKey(player), generation: binding.generation, at: Date.now() };
+      schedule();
+    }
     if (type === 'timeupdate') {
       // A long playing video can outlive the extension worker or its watch lease.
       // The existing announcement throttle limits renewal to once per minute.
@@ -1424,6 +1573,7 @@
       protectedVideos.add(player);
       if (player === video) closePanel();
       consider(player);
+      if (smartAudioEnabled && player.tagName === 'AUDIO') schedule();
       return;
     }
     if (type === 'emptied' || type === 'loadstart') {
@@ -1610,6 +1760,7 @@
         .head{display:flex;gap:10px;min-width:0;padding:13px 12px;border-bottom:1px solid var(--border);align-items:center;background:var(--paper)}
         .head>div:nth-child(2){flex:1 1 auto;min-width:0;overflow:hidden}
         .thumb{width:64px;height:41px;border-radius:6px;background:var(--wash) center/cover;flex:none}
+        .audio-thumb{width:41px;display:grid;place-items:center;font-size:21px;line-height:1;color:var(--muted)}
         .t{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;font:600 14px/1.25 Georgia,serif;
           overflow:hidden;overflow-wrap:anywhere}.d{font-size:11px;color:var(--muted);margin-top:3px;overflow-wrap:anywhere}
         .x{flex:none;margin-left:auto;border:0;background:none;font-size:18px;color:var(--muted);cursor:pointer;align-self:flex-start;padding:0 2px}
@@ -1738,10 +1889,11 @@
     fullscreenPlayer = false;
     if (host) mount();
     selectPlayer();
+    if (smartAudioEnabled || audioPerchHost) updateAudioPerches();
   }, { passive: true, signal });
   document.addEventListener('visibilitychange', () => {
     if (!alive()) return;
-    if (document.hidden) stopFullscreenIdle();
+    if (document.hidden) { stopFullscreenIdle(); clearAudioPerches(); }
     else if (fullscreenPlayer) wakeFullscreen();
     updateFlyVisibility();
   }, { signal });
@@ -2127,6 +2279,90 @@
     return recent.slice(start).concat(recent.slice(0, start));
   }
 
+  // One lightweight shared root and one existing picker, not a resolver per track.
+  const AUDIO_PERCH_SIZE = 36, MAX_AUDIO_PERCHES = 24;
+  function clearAudioPerches() {
+    audioPerches.clear();
+    audioPerchHost?.remove();
+    audioPerchHost = audioPerchRoot = null;
+  }
+
+  function audioPerchPosition(rect, used, clear, width = innerWidth, height = innerHeight) {
+    const size = AUDIO_PERCH_SIZE;
+    const candidates = [
+      {x:rect.right+3,y:(rect.top+rect.bottom-size)/2},
+      {x:rect.right-size,y:rect.top-size-3},
+      {x:rect.left-size-3,y:(rect.top+rect.bottom-size)/2},
+      {x:rect.right-size,y:rect.bottom+3}
+    ];
+    return candidates.find(p => p.x>=3 && p.y>=3 && p.x+size<=width-3 && p.y+size<=height-3
+      && !used.some(r=>p.x<r.right&&p.x+size>r.left&&p.y<r.bottom&&p.y+size>r.top) && clear(p)) || null;
+  }
+
+  function createAudioPerch(player) {
+    if (!audioPerchHost) {
+      audioPerchHost = document.createElement('div');
+      audioPerchHost.dataset.vesperAudioPerches = '';
+      audioPerchHost.style.cssText = 'all:initial!important;position:fixed!important;inset:0 auto auto 0!important;width:0!important;height:0!important;overflow:visible!important;pointer-events:none!important;z-index:2147483646!important;';
+      audioPerchRoot = audioPerchHost.attachShadow({mode:'closed'});
+      const style = document.createElement('style');
+      const size = AUDIO_PERCH_SIZE;
+      style.textContent = `button{all:initial;position:fixed;width:${size}px;height:${size}px;pointer-events:auto;cursor:pointer;border-radius:6px;touch-action:manipulation;background-image:url("${chrome.runtime.getURL('icons/vesper-companion-atlas.png')}");background-size:${size*10}px ${size*15}px;background-position:-${size}px 0}button:hover{filter:brightness(1.12)}button:focus-visible{outline:2px solid #8eab85;outline-offset:1px}`;
+      audioPerchRoot.append(style);
+      document.documentElement.append(audioPerchHost);
+    }
+    const action = document.createElement('button');
+    action.type = 'button';
+    action.title = 'Find this audio with VESPER';
+    action.setAttribute('aria-label', action.title);
+    action.className = 'audio-perch';
+    const row = {action,binding:null};
+    action.addEventListener('click', e=>{
+      if (!e.isTrusted || butterflyHidden() || document.hidden || !smartAudioEnabled
+          || !player.isConnected || player.mediaKeys || protectedVideos.has(player)
+          || advertisementContext(player)) return;
+      const shown = row.binding, current = playback.get(player);
+      if (!shown || !current || shown.generation!==current.generation
+          || shown.src!==playerSource(player) || shown.page!==pageAddress()
+          || shown.anchor!==playerAnchor(player) || !visiblePlayer(player)) { schedule(); return; }
+      openMediaIntent({player,playerKey:evidenceKey(player),generation:shown.generation,
+        reason:'butterfly',quick:e.shiftKey});
+    });
+    audioPerchRoot.append(action);
+    audioPerches.set(player,row);
+    return row;
+  }
+
+  function updateAudioPerches() {
+    if (!smartAudioEnabled || butterflyHidden() || document.hidden || fullscreenTarget()) {
+      if (audioPerchHost) clearAudioPerches();
+      return;
+    }
+    const used = [];
+    if (perch && button && !button.hidden) used.push({left:perch.x,top:perch.y,right:perch.x+FLY_SIZE,bottom:perch.y+FLY_SIZE});
+    const keep = new Set();
+    for (const player of nearby) {
+      if (keep.size>=MAX_AUDIO_PERCHES) break;
+      if (player===video || player.tagName!=='AUDIO' || !player.isConnected || player.mediaKeys
+          || protectedVideos.has(player) || advertisementContext(player) || !playerSource(player)) continue;
+      const binding = playback.get(player), anchor = playerAnchor(player), rect = visiblePlayer(player);
+      if (!binding || binding.src!==playerSource(player) || !anchor || !rect) continue;
+      const p = audioPerchPosition(rect,used,position=>![7,18,29].some(dx=>
+        (document.elementsFromPoint(position.x+dx,position.y+18)||[]).some(el=>
+          el!==audioPerchHost && el!==host && el.closest?.('button,a[href],input,select,textarea,[role="button"]'))));
+      if (!p) continue;
+      const row = audioPerches.get(player) || createAudioPerch(player);
+      row.binding = {generation:binding.generation,src:binding.src,page:pageAddress(),anchor};
+      row.action.style.left = Math.round(p.x)+'px'; row.action.style.top = Math.round(p.y)+'px';
+      keep.add(player);
+      used.push({left:p.x,top:p.y,right:p.x+AUDIO_PERCH_SIZE,bottom:p.y+AUDIO_PERCH_SIZE});
+    }
+    for (const [player,row] of audioPerches) if (!keep.has(player)) {
+      row.action.remove(); audioPerches.delete(player);
+    }
+    if (!keep.size && audioPerchHost) clearAudioPerches();
+  }
+
   function schedule() {
     if (alive() && !frame) frame = requestAnimationFrame(() => {
       frame = 0;
@@ -2144,6 +2380,7 @@
       }
       refreshPlayerLayout();
       selectPlayer(true);
+      if (smartAudioEnabled || audioPerchHost) updateAudioPerches();
     });
   }
 
@@ -2635,12 +2872,13 @@
     updateFlyVisibility();
     const isPreview = !!preview;
     const onPlayerPage = current && !isPreview && identity === panelMedia.documentIdentity;
+    const audioInfo = current && player.tagName === 'AUDIO' ? audioPresentation(player, targetPage) : null;
     const title = watchPreview ? watchPreview.watchLink.textContent?.trim().slice(0, 300) || 'This video'
-      : titleForPlayer(player, targetPage, onPlayerPage);
+      : audioInfo?.title || titleForPlayer(player, targetPage, onPlayerPage);
     // A feed's page-wide Open Graph image often belongs to the site rather than this player.
     const playerPageIsSpecific = identity && !/^https?:/.test(identity);
     const dynamicMeta = /(?:^|\.)(?:instagram\.com|facebook\.com)$/i.test(location.hostname || '');
-    const poster = current ? player.poster || (onPlayerPage && playerPageIsSpecific && !dynamicMeta && document.querySelector('meta[property="og:image"]')?.content) || '' : '';
+    const poster = current ? audioInfo?.poster || player.poster || (onPlayerPage && playerPageIsSpecific && !dynamicMeta && document.querySelector('meta[property="og:image"]')?.content) || '' : '';
     const duration = current && Number.isFinite(player.duration) ? player.duration : null;
     const playerFacts = current ? {} : null;
     if (playerFacts) {
@@ -2840,9 +3078,12 @@
       if (await recoverPicker(result, lookup, request, 'formats', playerWitness)) return;
       if (!isCurrentRequest(request)) return;
       lookup.phase = 'choices';
-      const message = errorMessage(result, current && player.readyState >= 1);
+      const isAudio = playerFacts?.kind === 'audio';
+      const message = errorMessage(result, current && player.readyState >= 1, isAudio);
       if (playbackCopyReason === 'playback-incomplete')
-        message.append(' Chrome has only part of this playback available to copy.');
+        message.append(isAudio
+          ? ' Only part of this audio is buffered. Keep playing it and retry when the full track is available.'
+          : ' Chrome has only part of this playback available to copy.');
       else if (playbackCopyReason === 'playback-start-missing')
         message.append(' Chrome did not retain the start of every track.');
       else if (playbackCopyReason === 'playback-edited-timeline')
@@ -3016,7 +3257,12 @@
   function renderShell(title, poster, seconds, ...body) {
     const clock = seconds ? `${Math.floor(seconds / 3600) ? Math.floor(seconds / 3600) + ':' : ''}${String(Math.floor(seconds / 60) % 60).padStart(Math.floor(seconds / 3600) ? 2 : 1, '0')}:${String(Math.floor(seconds % 60)).padStart(2, '0')}` : '';
     const head = element('div', 'head');
-    const thumb = element('div', 'thumb');
+    const audio = panelMedia?.player?.tagName === 'AUDIO';
+    const thumb = element('div', audio ? 'thumb audio-thumb' : 'thumb');
+    if (audio && !/^https?:\/\//i.test(poster || '')) {
+      thumb.textContent = '♫';
+      thumb.setAttribute('aria-hidden', 'true');
+    }
     if (/^https?:\/\//i.test(poster || '')) thumb.style.backgroundImage = `url("${poster.replace(/"/g, '%22')}")`;
     const labels = element('div');
     labels.append(element('div', 't', title), element('div', 'd', clock));
@@ -3818,7 +4064,7 @@
   // Identical to BridgeFailure.PrivilegeMismatch in the desktop helper. A test compares the two sources.
   const PRIVILEGE_MISMATCH = 'VESPER could not access the desktop connection. It may be running with different Windows privileges than your browser. Close VESPER and start it normally.';
 
-  function errorMessage(reply, playbackReady = false) {
+  function errorMessage(reply, playbackReady = false, audio = false) {
     const text = {
       'host-missing': 'Open VESPER → Settings → Browser to connect or repair the helper.',
       // The desktop is running but refuses this helper. Reporting only a failed connection
@@ -3830,12 +4076,12 @@
       cancelled: 'Cancelled in VESPER.',
       timeout: 'VESPER didn’t answer in time.',
       'no-media': playbackReady ? 'VESPER couldn’t verify a downloadable stream from this playback.'
-        : 'Play the video in Chrome, then try again.',
-      'no-reusable-source': 'This player’s video isn’t available as a file or stream VESPER can reuse.',
-      'site-refused': playbackReady ? 'The site refused access to this video source.'
-        : reply?.message || 'The site refused the video request.',
-      unavailable: 'VESPER couldn’t open this video. Refresh the page and try again.',
-      'source-expired': 'The video link expired. Try again to look for a fresh link.',
+        : audio ? 'Play the audio in Chrome, then try again.' : 'Play the video in Chrome, then try again.',
+      'no-reusable-source': audio ? 'VESPER couldn’t verify a complete audio source.' : 'This player’s video isn’t available as a file or stream VESPER can reuse.',
+      'site-refused': playbackReady ? (audio ? 'The site refused access to this audio source.' : 'The site refused access to this video source.')
+        : reply?.message || (audio ? 'The site refused the audio request.' : 'The site refused the video request.'),
+      unavailable: audio ? 'VESPER couldn’t open this audio. Refresh the page and try again.' : 'VESPER couldn’t open this video. Refresh the page and try again.',
+      'source-expired': audio ? 'The audio link expired. Try again to look for a fresh link.' : 'The video link expired. Try again to look for a fresh link.',
       'source-changed': 'The source no longer matches this media. Refresh the formats.',
       'expired-selection': 'Those choices expired. Try again to refresh them.',
       'sign-in': 'Sign in on this site, then try again.',
@@ -3913,6 +4159,12 @@
     if (!event.isTrusted || event.composedPath().includes(host)) return null;
     const control = event.target.closest?.('button, [role="button"], input[type="range"], [role="slider"]');
     const player = observed.has(event.target) ? event.target : control && controlledPlayer(control);
+    if (smartAudioEnabled && !butterflyHidden() && !document.hidden && control
+        && !player && control.matches('button, [role="button"]')) {
+      audioGesture = { control, page: pageAddress(), at: Date.now(), player: null };
+    } else if (smartAudioEnabled) {
+      audioGesture = null;
+    }
     if (!player?.isConnected) return null;
     if (player.tagName === 'AUDIO' && !nativeAudioPlayer(player) && control) {
       if (audioControls.get(player) !== control) {
@@ -4099,7 +4351,7 @@
   });
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) cancelPrefetch();
-    else { refreshPlayers(); schedulePrefetch(video); }
+    else { refreshButterflySiteScope(); refreshPlayers(); schedulePrefetch(video); }
   }, { signal });
   window.addEventListener('pagehide', e => {
     cancelPrefetch();
@@ -4107,7 +4359,7 @@
     generatedCopy?.controller.abort();
     if (e.persisted) companion?.setVisible(false); else retire();
   }, { signal });
-  window.addEventListener('pageshow', refreshPlayers, { signal });
+  window.addEventListener('pageshow', () => { refreshButterflySiteScope(); refreshPlayers(); }, { signal });
   const geometryChanged = () => { if ((!butterflyHidden() || panelMedia) && (nearby.size || video || host)) schedule(); };
   window.addEventListener('scroll', () => {
     if (butterflyHidden() && !panelMedia) return;
@@ -4143,6 +4395,10 @@
     applyMotion();
   });
   const hiddenHostsKey = 'vesperHiddenButterflyHosts';
+  refreshButterflySiteScope();
+  void chrome.storage.local.get('vesperSmartAudio').catch(() => ({})).then(prefs => {
+    if (!audioPreferenceChanged && alive()) setSmartAudio(prefs.vesperSmartAudio);
+  });
   void chrome.storage.local.get(hiddenHostsKey).catch(() => ({})).then(prefs => {
     if (!hiddenButterflyHosts && alive()) setHiddenButterflyHosts(prefs[hiddenHostsKey]);
   });

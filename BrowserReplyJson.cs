@@ -8,7 +8,8 @@ namespace VESPER;
 
 internal sealed record BrowserSiteRules(IReadOnlyList<string> NeverCaptureHosts);
 internal sealed record BrowserHello(string App, string Handoff, BrowserSiteRules SiteRules, IReadOnlyList<string> Proofs,
-    bool ManagedDownloads, string Build);
+    bool ManagedDownloads, string Build,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool DeveloperDiagnostics = false);
 internal sealed record BrowserPreflight(bool Ready, BrowserSiteRules SiteRules, IReadOnlyList<string> Proofs);
 internal sealed record BrowserManagedConnect(bool ManagedDownloads, BrowserSiteRules SiteRules, IReadOnlyList<string> Blocked);
 internal sealed record BrowserCommand(string Id, string Action);
@@ -36,6 +37,7 @@ internal sealed record BrowserMediaOptionsData(
 [JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase,
     DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
 [JsonSerializable(typeof(BrowserHello))]
+[JsonSerializable(typeof(DownloadEngine.BrowserRefreshStatus))]
 [JsonSerializable(typeof(BrowserPreflight))]
 [JsonSerializable(typeof(MediaProbeResult))]
 [JsonSerializable(typeof(BrowserManagedConnect))]

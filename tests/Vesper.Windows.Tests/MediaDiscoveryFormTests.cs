@@ -412,8 +412,10 @@ public sealed class MediaDiscoveryFormTests
     {
         OnSta(() =>
         {
+            if (!string.IsNullOrEmpty(Environment.GetEnvironmentVariable("VESPER_COLLECTION_CAPTURE")))
+                Application.SetColorMode(SystemColorMode.Dark);
             var resolver = new PagedCollectionResolver();
-            using var form = new MediaDiscoveryForm(new VesperPreferences(), new Uri("https://youtube.com/playlist?list=PLTEST"))
+            using var form = new MediaDiscoveryForm(new VesperPreferences { Theme = ThemeChoice.Dark }, new Uri("https://youtube.com/playlist?list=PLTEST"))
             {
                 ResolverOverride = resolver,
                 StartPosition = FormStartPosition.Manual
@@ -433,7 +435,38 @@ public sealed class MediaDiscoveryFormTests
 
             Assert.Equal(20, entries.Items.Count);
             Assert.True(more.Visible);
+            Assert.True(entries.GetItemRectangle(0).Height >= UiKit.Scale(entries, 40));
+            var search = (TextBox)typeof(MediaDiscoveryForm).GetField("_collectionSearch", binding)!.GetValue(form)!;
+            var select = (CheckBox)typeof(MediaDiscoveryForm).GetField("_selectVisible", binding)!.GetValue(form)!;
+            var count = (Label)typeof(MediaDiscoveryForm).GetField("_collectionCount", binding)!.GetValue(form)!;
+            void ToggleVisible() => typeof(CheckBox).GetMethod("OnClick", binding)!.Invoke(select, [EventArgs.Empty]);
+            ToggleVisible();
+            Assert.Equal(20, entries.CheckedIndices.Count);
+            Assert.Equal(CheckState.Checked, select.CheckState);
+            Assert.Contains("20 selected", count.Text);
+            string first = entries.GetItemText(entries.Items[0])!;
+            search.Text = first;
+            Assert.True(entries.Items.Count < 20);
+            int matched = entries.Items.Count;
+            Assert.True(matched > 0);
+            ToggleVisible();
+            Assert.Empty(entries.CheckedIndices.Cast<int>());
+            search.Text = "";
+            Assert.Equal(20 - matched, entries.CheckedIndices.Count);
+            Assert.Equal(CheckState.Indeterminate, select.CheckState);
+            ToggleVisible();
+            Assert.Equal(20, entries.CheckedIndices.Count);
+            ToggleVisible();
+            Assert.Empty(entries.CheckedIndices.Cast<int>());
             entries.SetItemChecked(3, true);
+            Application.DoEvents();
+            if (Environment.GetEnvironmentVariable("VESPER_COLLECTION_CAPTURE") is { Length: > 0 } capture)
+            {
+                form.Refresh();
+                using var bitmap = new Bitmap(form.Width, form.Height);
+                form.DrawToBitmap(bitmap, new Rectangle(Point.Empty, bitmap.Size));
+                bitmap.Save(capture, System.Drawing.Imaging.ImageFormat.Png);
+            }
 
             form.LoadMoreCollectionEntriesAsync().GetAwaiter().GetResult();
             Assert.Equal(40, entries.Items.Count);
@@ -519,6 +552,7 @@ public sealed class MediaDiscoveryFormTests
                     MediaId = $"vid-{i}",
                     Url = new Uri($"https://youtube.com/watch?v=vid-{i}"),
                     Title = $"Item {i}",
+                    Duration = TimeSpan.FromSeconds(200 + i * 3),
                     Index = i - 1
                 }).ToArray(),
                 NextPageToken = first ? "page-2" : NextToken,

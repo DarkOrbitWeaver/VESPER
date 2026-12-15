@@ -447,6 +447,43 @@ public sealed class BrowserDownloadTests
     }
 
     [Fact]
+    public async Task Desktop_refresh_is_bound_to_the_selected_job_page_and_cancel_revokes_an_offer()
+    {
+        await using var server = new FaultServer();
+        await server.StartAsync();
+        using var harness = new Harness();
+        string page = server.Url("/source-page");
+        AddResult added = harness.Engine.Add(new AddRequest(server.Url("/expires-after-truncate"),
+            FileName: "scoped.bin", OriginalPageUrl: page));
+        Assert.True(added.Ok);
+        var waiting = await harness.WaitForStateAsync(added.JobId, JobState.NeedsLink);
+        Assert.True(waiting.CommittedBytes > 0);
+        Guid ticket = Assert.IsType<Guid>(harness.Engine.BeginBrowserRefresh(added.JobId));
+        Assert.Equal("opening", harness.Engine.BrowserRefreshState(ticket).State);
+        AddRequest fresh = FreshLink(server, "/expires-after-truncate") with { OriginalPageUrl = page };
+        Assert.Null(await harness.Engine.OfferFreshLinkAsync(fresh, refreshSession: ticket));
+        Assert.Equal(page, harness.Engine.BrowserRefreshState(ticket, claim: true).Page);
+        Assert.Equal("closed", harness.Engine.BrowserRefreshState(ticket, claim: true).State);
+        Assert.Null(await harness.Engine.OfferFreshLinkAsync(fresh with { OriginalPageUrl = server.Url("/other-page") }, refreshSession: ticket));
+        Assert.Null(await harness.Engine.OfferFreshLinkAsync(fresh, refreshSession: Guid.NewGuid()));
+        Assert.Equal(added.JobId, await harness.Engine.OfferFreshLinkAsync(fresh, refreshSession: ticket));
+        harness.Engine.CancelBrowserRefresh(ticket);
+        Assert.False(await harness.Engine.AcceptBrowserTransferAsync(TransferId));
+        Assert.Equal("closed", harness.Engine.BrowserRefreshState(ticket).State);
+        Assert.Equal(waiting.CommittedBytes, harness.Engine.Snapshot(added.JobId)!.CommittedBytes);
+        Assert.Equal(JobState.NeedsLink, harness.Engine.Snapshot(added.JobId)!.State);
+
+        Guid next = Assert.IsType<Guid>(harness.Engine.BeginBrowserRefresh(added.JobId));
+        Assert.Equal(page, harness.Engine.BrowserRefreshState(next, claim: true).Page);
+        Assert.Equal(added.JobId, await harness.Engine.OfferFreshLinkAsync(fresh, refreshSession: next));
+        Assert.True(await harness.Engine.AcceptBrowserTransferAsync(TransferId));
+        Assert.Equal("completed", harness.Engine.BrowserRefreshState(next).State);
+        var done = await harness.WaitForStateAsync(added.JobId, JobState.Completed);
+        Assert.Single(harness.Engine.Snapshots());
+        Assert.Equal(Payloads.Sha256(server.V1), Payloads.Sha256(File.ReadAllBytes(done.FinalPath!)));
+    }
+
+    [Fact]
     public async Task A_fresh_browser_link_continues_the_waiting_download_from_its_saved_bytes()
     {
         await using var server = new FaultServer();

@@ -56,6 +56,7 @@ public sealed class BrowserStartupBenchmarkTests
         Directory.CreateDirectory(downloads);
         string? campaignPath = Environment.GetEnvironmentVariable("VESPER_QA_PUBLIC_CASES");
         bool publicCampaign = Environment.GetEnvironmentVariable("VESPER_QA_PUBLIC_MEDIA") == "1" && !string.IsNullOrEmpty(campaignPath);
+        bool publicAudio = publicCampaign && Environment.GetEnvironmentVariable("VESPER_QA_PUBLIC_AUDIO") == "1";
         using var deadline = new CancellationTokenSource(TimeSpan.FromMinutes(publicCampaign ? 10 : 3));
         CancellationToken ct = deadline.Token;
         try
@@ -93,7 +94,32 @@ public sealed class BrowserStartupBenchmarkTests
                 using var process = Process.Start(start)!;
                 Task<string> stdout = process.StandardOutput.ReadToEndAsync(ct);
                 Task<string> stderr = process.StandardError.ReadToEndAsync(ct);
-                try { await process.WaitForExitAsync(ct); }
+                Guid? refreshJob = null;
+                try
+                {
+                    if (Environment.GetEnvironmentVariable("VESPER_QA_REFRESH_GATE") == "1")
+                    {
+                        string basePath = start.Environment["VESPER_QA_RESULT"]! + ".base";
+                        while (!File.Exists(basePath) && !process.HasExited) await Task.Delay(25, ct);
+                        string address = await File.ReadAllTextAsync(basePath, ct);
+                        var added = engine.Add(new AddRequest(address + "/refresh-file?token=expired", FileName: "refresh.bin",
+                            OriginalPageUrl: address + "/refresh-source"));
+                        Assert.True(added.Ok, added.Message);
+                        refreshJob = added.JobId;
+                        JobSnapshot? waiting;
+                        do
+                        {
+                            await Task.Delay(25, ct);
+                            waiting = engine.Snapshot(added.JobId);
+                        } while (waiting?.State is not (JobState.NeedsLink or JobState.Completed or JobState.Failed or JobState.NeedsAttention) && !process.HasExited);
+                        Assert.NotNull(waiting);
+                        Assert.Equal(JobState.NeedsLink, waiting.State);
+                        Assert.True(waiting.CommittedBytes > 0);
+                        Guid ticket = Assert.IsType<Guid>(engine.BeginBrowserRefresh(added.JobId));
+                        await File.WriteAllTextAsync(start.Environment["VESPER_QA_RESULT"]! + ".ticket", ticket.ToString("D"), ct);
+                    }
+                    await process.WaitForExitAsync(ct);
+                }
                 finally { if (!process.HasExited) process.Kill(entireProcessTree: true); }
                 Assert.True(process.ExitCode == 0, (await stdout) + "\n" + (await stderr));
                 using var result = JsonDocument.Parse(await File.ReadAllTextAsync(start.Environment["VESPER_QA_RESULT"]!, ct));
@@ -102,7 +128,8 @@ public sealed class BrowserStartupBenchmarkTests
                 bool retainedMedia = Environment.GetEnvironmentVariable("VESPER_QA_RETAINED_MEDIA") == "1";
                 bool publicArchive = Environment.GetEnvironmentVariable("VESPER_QA_PUBLIC_ARCHIVE") == "1";
                 Assert.True(new[] { publicMedia, retainedMedia, publicArchive }.Count(v => v) <= 1);
-                Assert.Equal(publicMedia || retainedMedia || publicArchive ? 0 : 12, rows.Length);
+                bool filenameGate = Environment.GetEnvironmentVariable("VESPER_QA_FILENAME_GATE") == "1";
+                Assert.Equal(publicMedia || retainedMedia || publicArchive || filenameGate ? 0 : 12, rows.Length);
                 byte[] expected = new byte[256 * 1024];
                 for (int i = 0; i < expected.Length; i++) expected[i] = (byte)(i * 31 + (i >> 8));
                 var ids = new HashSet<Guid>();
@@ -162,7 +189,7 @@ public sealed class BrowserStartupBenchmarkTests
                         }
                         try
                         {
-                        Assert.Equal(addresses[i], row.GetProperty("playback").GetProperty("src").GetString());
+                        if (!publicAudio) Assert.Equal(addresses[i], row.GetProperty("playback").GetProperty("src").GetString());
                         Guid id = row.GetProperty("jobId").GetGuid();
                         Assert.True(ids.Add(id));
                         JobSnapshot? snapshot;
@@ -176,6 +203,38 @@ public sealed class BrowserStartupBenchmarkTests
                             await Task.Delay(25, ct);
                         }
                         Assert.True(snapshot.State == JobState.Completed, $"{snapshot.State}: {snapshot.Reason} {snapshot.Message}");
+                        if (publicAudio)
+                        {
+                            Assert.Equal(".m4a", Path.GetExtension(snapshot.FinalPath!).ToLowerInvariant());
+                            using var audioFile = File.OpenRead(snapshot.FinalPath!);
+                            var audio = Assert.Single(Mp4Demuxer.Read(audioFile, audioFile.Length, ct));
+                            Assert.Equal(TrackKind.Audio, audio.Kind);
+                            // Compare the selected player's two or more independent encoded-payload
+                            // witnesses against sample boundaries in the published audio.
+                            var playback = row.GetProperty("playback");
+                            var expectedSamples = playback.GetProperty("samples").EnumerateArray()
+                                .Select(s => s.GetString()!).ToHashSet(StringComparer.OrdinalIgnoreCase);
+                            var matches = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                            byte[] prefix = new byte[512];
+                            foreach (var sample in audio.Samples)
+                            {
+                                ct.ThrowIfCancellationRequested();
+                                if (sample.Offset > audioFile.Length - prefix.Length) continue;
+                                audioFile.Position = sample.Offset;
+                                audioFile.ReadExactly(prefix);
+                                string digest = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(prefix));
+                                if (expectedSamples.Contains(digest)) matches.Add(digest);
+                            }
+                            Assert.True(matches.Count >= 2, $"Only {matches.Count} independent audio payload witnesses matched");
+                            double duration = audio.Samples.Sum(s => (double)s.Duration) / audio.Timescale;
+                            Assert.InRange(duration, playback.GetProperty("duration").GetDouble() - 1, playback.GetProperty("duration").GetDouble() + 1);
+                            var audioResult = new { address = addresses[i], duration, samples = audio.Samples.Count,
+                                matched = matches.Count, bytes = audioFile.Length, route = row.GetProperty("route").GetString(), verified = true };
+                            campaignOutcomes.Add(audioResult);
+                            publicVerified++;
+                            Console.WriteLine("PUBLIC_AUDIO " + JsonSerializer.Serialize(audioResult));
+                            continue;
+                        }
                         using var reference = await client.GetAsync(addresses[i], HttpCompletionOption.ResponseHeadersRead, ct);
                         reference.EnsureSuccessStatusCode();
                         int limit = (publicCampaign ? 16 : 4) * 1024 * 1024;
@@ -256,12 +315,23 @@ public sealed class BrowserStartupBenchmarkTests
                     }
                     Assert.True(snapshot.State == JobState.Completed, $"{snapshot.State}: {snapshot.Reason} {snapshot.Message}");
                     string repo = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(script)!, "..", ".."));
-                    using var input = File.OpenRead(Path.Combine(repo, "tests", "Vesper.Tests", "Fixtures", "Media", "instinct-mse.mp4"));
+                    string fixtures = Path.Combine(repo, "tests", "Vesper.Tests", "Fixtures", "Media");
+                    bool audioOnly = row.TryGetProperty("audioOnly", out var audio) && audio.GetBoolean();
+                    using Stream input = audioOnly
+                        ? new MemoryStream((await File.ReadAllBytesAsync(Path.Combine(fixtures, "audio-init.mp4"), ct))
+                            .Concat(await File.ReadAllBytesAsync(Path.Combine(fixtures, "audio-1.m4s"), ct)).ToArray())
+                        : File.OpenRead(Path.Combine(fixtures, "instinct-mse.mp4"));
                     using var output = File.OpenRead(snapshot.FinalPath!);
                     var original = Mp4Demuxer.Read(input, input.Length, ct).OrderBy(t => t.Kind).ToArray();
                     var actual = Mp4Demuxer.Read(output, output.Length, ct).OrderBy(t => t.Kind).ToArray();
                     Assert.Equal(original.Length, actual.Length);
-                    Assert.Contains(actual, t => t.Kind == TrackKind.Video);
+                    if (audioOnly)
+                    {
+                        Assert.Equal(".m4a", Path.GetExtension(snapshot.FinalPath!).ToLowerInvariant());
+                        Assert.Single(actual);
+                        Assert.Equal(TrackKind.Audio, actual[0].Kind);
+                    }
+                    else Assert.Contains(actual, t => t.Kind == TrackKind.Video);
                     Assert.Contains(actual, t => t.Kind == TrackKind.Audio);
                     int samples = 0;
                     for (int i = 0; i < original.Length; i++)
@@ -334,9 +404,40 @@ public sealed class BrowserStartupBenchmarkTests
                         }));
                     }
                 }
-                Assert.Equal(rows.Length + mediaRows.Length + retainedRows.Length + archiveRows.Length, engine.Snapshots().Count);
-                Assert.Equal(rows.Length + mediaRows.Length + retainedRows.Length + archiveRows.Length, Directory.GetFiles(downloads).Length);
-                Assert.Equal(0, result.RootElement.GetProperty("chromeDownloads").GetInt32());
+                var gateRows = result.RootElement.GetProperty("gateRows").EnumerateArray().ToArray();
+                Assert.Equal(filenameGate ? 2 : 0, gateRows.Length);
+                foreach (var row in gateRows)
+                {
+                    Guid id = row.GetProperty("jobId").GetGuid();
+                    Assert.True(ids.Add(id));
+                    var saved = engine.Snapshot(id);
+                    Assert.NotNull(saved);
+                    Assert.Equal(JobState.Completed, saved.State);
+                    Assert.Equal(expected, await File.ReadAllBytesAsync(saved.FinalPath!, ct));
+                    Assert.Equal(row.GetProperty("sourcePage").GetString(), saved.OriginalPageUrl);
+                    Console.WriteLine("FILENAME_GATE " + row.GetRawText());
+                }
+                var refreshRows = result.RootElement.GetProperty("refreshRows").EnumerateArray().ToArray();
+                Assert.Equal(refreshJob.HasValue ? 1 : 0, refreshRows.Length);
+                foreach (var row in refreshRows)
+                {
+                    Guid id = row.GetProperty("jobId").GetGuid();
+                    Assert.Equal(refreshJob, id);
+                    var saved = engine.Snapshot(id);
+                    Assert.NotNull(saved);
+                    Assert.Equal(JobState.Completed, saved.State);
+                    byte[] content = new byte[2 * 1024 * 1024];
+                    for (int i = 0; i < content.Length; i++) content[i] = (byte)(i * 31 + (i >> 8));
+                    Assert.Equal(content, await File.ReadAllBytesAsync(saved.FinalPath!, ct));
+                    Assert.True(row.GetProperty("indicator").GetBoolean());
+                    Assert.True(row.GetProperty("otherTabIsolated").GetBoolean());
+                    Assert.True(row.GetProperty("indicatorRemoved").GetBoolean());
+                    Console.WriteLine("REFRESH_GATE " + row.GetRawText());
+                }
+                int expectedJobs = rows.Length + mediaRows.Length + retainedRows.Length + archiveRows.Length + gateRows.Length + refreshRows.Length;
+                Assert.Equal(expectedJobs, engine.Snapshots().Count);
+                Assert.Equal(expectedJobs, Directory.GetFiles(downloads).Length);
+                if (!filenameGate) Assert.Equal(0, result.RootElement.GetProperty("chromeDownloads").GetInt32());
                 string diagnosticId = result.RootElement.GetProperty("diagnosticId").GetString()!;
                 string diagnostic = Assert.Single(engine.ReadLog(), line => line.Contains(diagnosticId, StringComparison.OrdinalIgnoreCase));
                 Assert.Contains("qa-controlled-source", diagnostic);

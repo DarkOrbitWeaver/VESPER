@@ -32,6 +32,7 @@ internal sealed class RescueForm : VesperPopupForm
     private readonly bool _refreshOnly;
     private bool _advancedVisible;
     private string? _pieceJson;
+    private Guid? _browserRefresh;
 
     public RescueForm(DownloadEngine engine, JobSnapshot job, VesperPreferences preferences)
     {
@@ -74,13 +75,22 @@ internal sealed class RescueForm : VesperPopupForm
         _advanced.LinkClicked += (_, _) => ToggleAdvanced();
         _refreshSource = new LinkLabel
         {
-            Text = "Refresh original media link", AutoSize = true,
+            Text = _refreshOnly ? "Refresh original media link" : "Open original page", AutoSize = true,
             Location = _refreshOnly ? new Point(23, 94) : new Point(322, 163),
             LinkColor = _colors.Link, ActiveLinkColor = _colors.Text,
-            Font = new Font("Segoe UI", 8.5F), Visible = MediaSourceRescue.CanRefresh(job)
+            Font = new Font("Segoe UI", 8.5F), Visible = _refreshOnly ? MediaSourceRescue.CanRefresh(job)
+                : job.Kind == JobKind.Http && !string.IsNullOrWhiteSpace(job.OriginalPageUrl) && job.State == JobState.NeedsLink
         };
-        _refreshSource.LinkClicked += async (_, _) => await RefreshSourceAsync();
-        FormClosing += (_, _) => _lifetime.Cancel();
+        _refreshSource.LinkClicked += async (_, _) =>
+        {
+            if (_refreshOnly) await RefreshSourceAsync();
+            else await CaptureFreshLinkAsync();
+        };
+        FormClosing += (_, _) =>
+        {
+            if (_browserRefresh is Guid id) _engine.CancelBrowserRefresh(id);
+            _lifetime.Cancel();
+        };
         FormClosed += (_, _) => _lifetime.Dispose();
         _shaLabel = Text_("Publisher-provided SHA-256", 9, bold: true);
         _shaLabel.SetBounds(23, 194, 474, 20);
@@ -115,7 +125,7 @@ internal sealed class RescueForm : VesperPopupForm
         {
             _replace.SetBounds(_footer.Width - S(23 + 130), S(14), S(130), S(34));
             _separateCopy.SetBounds(_replace.Left - S(8 + 170), S(14), S(170), S(34));
-            _cancel.SetBounds(S(23), S(14), S(85), S(34));
+            _cancel.SetBounds(S(23), S(14), S(130), S(34));
         }
         _footer.Resize += (_, _) => LayoutFooter();
 
@@ -240,6 +250,52 @@ internal sealed class RescueForm : VesperPopupForm
             if (!IsDisposed && !token.IsCancellationRequested) Show("Could not replace the link: " + ex.Message, error: true);
         }
         finally { if (!IsDisposed) SetBusy(false); }
+    }
+
+    private async Task CaptureFreshLinkAsync()
+    {
+        if (_browserRefresh is not null) return;
+        if (_engine.BeginBrowserRefresh(_job.Id) is not Guid id)
+        {
+            Show("Automatic refresh requires a waiting download with verifiable saved progress. You can enter a fresh link manually.", false);
+            return;
+        }
+        _browserRefresh = id;
+        SetBusy(true);
+        _cancel.Text = "Cancel capture";
+        Show("Waiting for a fresh link. Start the same download again on its original page.", false);
+        try
+        {
+            if (!BrowserRefreshLauncher.Open(id))
+            {
+                Show("Chrome could not be opened. Enter the fresh link manually.", true);
+                return;
+            }
+            while (!_lifetime.IsCancellationRequested)
+            {
+                string state = _engine.BrowserRefreshState(id).State;
+                if (state == "completed")
+                {
+                    Show("Link refreshed. VESPER will continue your existing download.", false);
+                    _replace.Visible = _refreshSource.Visible = false;
+                    return;
+                }
+                if (state is "closed" or "expired")
+                {
+                    Show("Capture ended. Your previous link and saved data were kept.", false);
+                    return;
+                }
+                await Task.Delay(500, _lifetime.Token);
+            }
+        }
+        catch (OperationCanceledException) { }
+        catch (Exception) { if (!IsDisposed) Show("Capture could not be opened. Enter a link manually.", true); }
+        finally
+        {
+            _engine.CancelBrowserRefresh(id);
+            _browserRefresh = null;
+            if (!IsDisposed) { _cancel.Text = "Close"; SetBusy(false); }
+        }
     }
 
     private async Task RefreshSourceAsync()

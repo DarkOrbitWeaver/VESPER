@@ -25,6 +25,7 @@ const directControlTest = process.env.VESPER_DIRECT_CONTROL_TEST === '1';
 const fenceLifecycleTest = process.env.VESPER_FENCE_LIFECYCLE_TEST === '1';
 const simulatedHostTest = captureRaceTest || directControlTest;
 const playerRaceTest = process.env.VESPER_PLAYER_RACE_TEST === '1';
+const smartAudioTest = process.env.VESPER_SMART_AUDIO_TEST === '1';
 // Opt-in matched renderer workload; run independently of capture/native tests.
 const feedPerformanceTest = process.env.VESPER_FEED_PERFORMANCE_TEST === '1';
 const feedPerformanceRounds = Number(process.env.VESPER_FEED_PERFORMANCE_ROUNDS || 1);
@@ -504,6 +505,40 @@ async function main() {
         + '#player.expanded{position:fixed;inset:0}</style>');
       return;
     }
+    if (request.url === '/audio-swarm') {
+      response.writeHead(200, {'Content-Type':'text/html; charset=utf-8'});
+      response.end('<!doctype html><title>Independent audio controls</title><main style="padding:90px">'
+        + [1,2,3].map(i=>'<p style="height:85px"><audio controls preload="metadata" style="width:300px" src="/smart-track.wav?'+i+'"></audio></p>').join('')
+        + '<button style="width:160px;height:40px" aria-controls="voice">Voice message</button>'
+        + '<audio hidden preload="metadata" id="voice" src="/smart-track.wav?voice"></audio></main>');
+      return;
+    }
+    if (request.url === '/audio-parent') {
+      response.writeHead(200, {'Content-Type':'text/html; charset=utf-8'});
+      response.end('<!doctype html><title>Parent site</title><iframe style="width:700px;height:620px;border:0" src="http://localhost:'+new URL('http://'+request.headers.host).port+'/audio-swarm"></iframe>');
+      return;
+    }
+    if (request.url === '/smart-audio') {
+      response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      response.end('<!doctype html><title>Late audio fixture</title>'
+        + '<div><button id="track-a" style="position:absolute;left:160px;top:200px;width:160px;height:48px">Track A</button>'
+        + '<button id="track-b" style="position:absolute;left:480px;top:200px;width:160px;height:48px">Track B</button></div>'
+        + '<section><audio id="hidden-track" preload="none" hidden></audio></section>'
+        + '<script>const player=document.getElementById("hidden-track");for(const id of ["track-a","track-b"])'
+        + 'document.getElementById(id).onclick=()=>{player.pause();setTimeout(()=>{player.src="/smart-track.wav?"+id;player.play().catch(console.error)},350)};</script>');
+      return;
+    }
+    if (request.url.startsWith('/smart-track.wav?')) {
+      // Ten seconds of deterministic PCM; no external music or binary fixture.
+      const rate=8000, length=rate*10*2, wav=Buffer.alloc(44+length);
+      wav.write('RIFF'); wav.writeUInt32LE(wav.length-8,4); wav.write('WAVEfmt ',8);
+      wav.writeUInt32LE(16,16); wav.writeUInt16LE(1,20); wav.writeUInt16LE(1,22);
+      wav.writeUInt32LE(rate,24); wav.writeUInt32LE(rate*2,28); wav.writeUInt16LE(2,32);
+      wav.writeUInt16LE(16,34); wav.write('data',36); wav.writeUInt32LE(length,40);
+      response.writeHead(200, {'Content-Type':'audio/wav','Content-Length':wav.length});
+      response.end(wav);
+      return;
+    }
     if (request.url === '/custom-audio') {
       response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       response.end('<!doctype html><title>Custom audio fixture</title>'
@@ -806,7 +841,7 @@ async function main() {
         returnByValue: true }, popupSession);
       return result.value?.length ? result.value : null;
     }, 5000, 'Extension settings did not open.');
-    assert.deepEqual(toggleStyles, ['none', 'none']);
+    assert.deepEqual(toggleStyles, ['none', 'none', 'none']);
     await browser.send('Target.closeTarget', { targetId: popupTarget });
 
     // Trigger the unpacked extension without asking native messaging to launch an installed VESPER.
@@ -883,6 +918,193 @@ async function main() {
     const tab = (await browser.send('Target.attachToTarget',
       { targetId: page, flatten: true })).sessionId;
     await browser.send('Page.enable', {}, tab);
+    if (smartAudioTest) {
+      assert.ok(!nativeHostTest && !simulatedHostTest && !feedPerformanceTest && !playerRaceTest);
+      const evalPage = async expression => {
+        const reply = await browser.send('Runtime.evaluate', {expression, awaitPromise:true, returnByValue:true}, tab);
+        if (reply.exceptionDetails) throw new Error(reply.exceptionDetails.text);
+        return reply.result.value;
+      };
+      await evaluate('Enable existing VESPER integration', 'chrome.storage.local.set({vesperPaused:false})');
+      assert.notEqual(await evaluate('Read default audio setting', 'chrome.storage.local.get("vesperSmartAudio").then(p=>p.vesperSmartAudio)'),true);
+      await browser.send('Target.activateTarget',{targetId:page});
+      await browser.send('Page.navigate',{url:'http://127.0.0.1:'+port+'/smart-audio'},tab);
+      await waitFor(()=>evalPage('!!document.getElementById("track-a")'),5000,'Audio fixture did not load');
+      const click = async id => {
+        const {x,y} = await evalPage('(()=>{const r=document.getElementById('+JSON.stringify(id)+').getBoundingClientRect();return{x:r.x+r.width/2,y:r.y+r.height/2}})()');
+        for(const type of ['mousePressed','mouseReleased'])
+          await browser.send('Input.dispatchMouseEvent',{type,x,y,button:'left',clickCount:1},tab);
+      };
+      const playing = id => evalPage('(()=>{const a=document.getElementById("hidden-track");return !a.paused&&a.currentTime>0&&a.currentSrc.endsWith('+JSON.stringify('?'+id)+')})()');
+      const flyCenter = async () => {
+        const {root:dom} = await browser.send('DOM.getDocument',{depth:-1,pierce:true},tab);
+        const nodes=[dom];
+        for(const node of nodes) {
+          nodes.push(...(node.children||[]),...(node.shadowRoots||[]));
+          if(node.nodeName!=='BUTTON') continue;
+          const i=node.attributes?.indexOf('class')??-1;
+          if(i<0||!node.attributes[i+1].split(' ').includes('fly')) continue;
+          try{const {model}=await browser.send('DOM.getBoxModel',{nodeId:node.nodeId},tab);return (model.border[0]+model.border[4])/2;}catch{}
+        }
+        return null;
+      };
+      await click('track-a');
+      await waitFor(()=>playing('track-a'),5000,'Default-mode audio did not play');
+      await delay(500);
+      assert.equal(await flyCenter(),null,'Disabled audio detection presented a butterfly');
+      await evaluate('Enable smart audio', 'chrome.storage.local.set({vesperSmartAudio:true})');
+      await delay(300);
+      await click('track-b');
+      await waitFor(()=>playing('track-b'),5000,'Late audio did not play');
+      await waitFor(async()=>{const x=await flyCenter();return x!==null&&x>=480&&x<=640},5000,'Butterfly did not follow late track B');
+      await click('track-a');
+      await waitFor(()=>playing('track-a'),5000,'Switched audio did not play');
+      await waitFor(async()=>{const x=await flyCenter();return x!==null&&x>=160&&x<=320},5000,'Butterfly did not follow switched track A');
+      await evaluate('Disable smart audio', 'chrome.storage.local.set({vesperSmartAudio:false})');
+      await waitFor(async()=>await flyCenter()===null,5000,'Disabling audio left a stale butterfly');
+      await evaluate('Enable independent audio perches', 'chrome.storage.local.set({vesperSmartAudio:true})');
+      await browser.send('Page.navigate',{url:'http://127.0.0.1:'+port+'/audio-swarm'},tab);
+      await waitFor(()=>evalPage('[...document.querySelectorAll("audio")].length===4&&[...document.querySelectorAll("audio")].every(a=>a.readyState>=1)'),7000,'Audio list fixture did not load');
+      const perches = async session => {
+        const {root:dom}=await browser.send('DOM.getDocument',{depth:-1,pierce:true},session);
+        const nodes=[dom],result=[];
+        for (const node of nodes) {
+          nodes.push(...(node.children||[]),...(node.shadowRoots||[]));
+          if(node.contentDocument) nodes.push(node.contentDocument);
+          if(node.nodeName!=='BUTTON')continue;
+          const i=node.attributes?.indexOf('class')??-1;
+          if(i<0||!node.attributes[i+1].split(' ').some(c=>c==='fly'||c==='audio-perch'))continue;
+          try {const {model}=await browser.send('DOM.getBoxModel',{nodeId:node.nodeId},session);
+            result.push({class:node.attributes[i+1],x:model.border[0],y:model.border[1]});}catch{}
+        }
+        return result;
+      };
+      const multiple=await waitFor(async()=>{const p=await perches(tab);return p.length===4?p:null},7000,'Independent audio controls did not receive four distinct perches');
+      assert.equal(new Set(multiple.map(p=>p.x+','+p.y)).size,4);
+      await evaluate('Disable swarm','chrome.storage.local.set({vesperSmartAudio:false})');
+      await waitFor(async()=>!(await perches(tab)).some(p=>p.class==='audio-perch'),5000,'Disabling smart audio left secondary perches');
+      await evaluate('Hide parent before cross-origin navigation','chrome.storage.local.set({vesperSmartAudio:true,vesperHiddenButterflyHosts:["127.0.0.1"]})');
+      await browser.send('Page.navigate',{url:'http://127.0.0.1:'+port+'/audio-parent'},tab);
+      const embedded=await waitFor(async()=>{
+        const targets=(await browser.send('Target.getTargets')).targetInfos;
+        return targets.find(t=>t.type==='iframe'&&t.url.endsWith('/audio-swarm'));
+      },7000,'Cross-origin audio iframe did not appear');
+      const child=(await browser.send('Target.attachToTarget',{targetId:embedded.targetId,flatten:true})).sessionId;
+      await waitFor(async()=>{
+        const r=await browser.send('Runtime.evaluate',{expression:'[...document.querySelectorAll("audio")].length===4&&[...document.querySelectorAll("audio")].every(a=>a.readyState>=1)',returnByValue:true},child);
+        return r.result.value;
+      },7000,'Embedded audio did not load');
+      await delay(500);
+      assert.equal((await perches(child)).length,0,'Hidden parent allowed child-frame perches');
+      await evaluate('Show parent','chrome.storage.local.set({vesperHiddenButterflyHosts:[]})');
+      await waitFor(async()=>(await perches(child)).length>=3,7000,'Showing parent failed to restore child-frame perches');
+      await evaluate('Hide parent again','chrome.storage.local.set({vesperHiddenButterflyHosts:["127.0.0.1"]})');
+      await waitFor(async()=>(await perches(child)).length===0,5000,'Hidden parent left child-frame perches');
+      const other=(await browser.send('Target.createTarget',{url:'about:blank'})).targetId;
+      await browser.send('Target.activateTarget',{targetId:other});
+      await delay(200);
+      await browser.send('Target.activateTarget',{targetId:page});
+      await delay(500);
+      assert.equal((await perches(child)).length,0,'Tab switch overrode parent visibility');
+      await browser.send('Target.closeTarget',{targetId:other});
+      await evaluate('Reset site visibility','chrome.storage.local.set({vesperHiddenButterflyHosts:[]})');
+      process.stdout.write(JSON.stringify({ok:true,defaultOff:true,latePlayback:true,reusedPlayer:true,liveDisable:true,independentPerches:multiple.length,iframeVisibility:true,tabReturn:true,nativeHostTest:false})+'\n');
+      if (process.env.VESPER_SMART_AUDIO_PUBLIC === '1') {
+        await evaluate('Enable smart audio for public probes', 'chrome.storage.local.set({vesperSmartAudio:true})');
+        // Test-only witness: inspect even detached players without touching their bytes.
+        await browser.send('Page.addScriptToEvaluateOnNewDocument',{source:`(() => {
+          const seen=[]; Object.defineProperty(window,'__audioProbe',{value:seen});
+          const play=HTMLMediaElement.prototype.play;
+          HTMLMediaElement.prototype.play=function(...args){
+            if(this.tagName==='AUDIO'&&seen.length<24&&!seen.some(r=>r.deref()===this))seen.push(new WeakRef(this));
+            return Reflect.apply(play,this,args);
+          };
+        })()`},tab);
+        const contexts=new Map();
+        const onContext=event=>{
+          const m=JSON.parse(event.data);
+          if(m.sessionId!==tab)return;
+          if(m.method==='Runtime.executionContextsCleared')contexts.clear();
+          if(m.method==='Runtime.executionContextCreated')contexts.set(m.params.context.id,m.params.context);
+          if(m.method==='Runtime.executionContextDestroyed')contexts.delete(m.params.executionContextId);
+        };
+        browser.socket.addEventListener('message',onContext);
+        await browser.send('Runtime.enable',{},tab);
+        await browser.send('Network.enable',{},tab);
+        const responses=[];
+        const onNetwork=event=>{
+          const m=JSON.parse(event.data);
+          if(m.sessionId!==tab||m.method!=='Network.responseReceived')return;
+          const r=m.params.response;
+          if((r.mimeType||'').toLowerCase().startsWith('audio/')||m.params.type==='Media'){
+            try{responses.push({mime:r.mimeType,host:new URL(r.url).hostname,status:r.status});}catch{}
+          }
+        };
+        browser.socket.addEventListener('message',onNetwork);
+        for (const slug of ['qUFqPZpVqWkELpPU','PJCS4MET5yKbQxNW','qRbSUj8s8OvdkJnl','KOUbZTbzH7ZUP09Y']) {
+          responses.length=0;
+          let result={slug};
+          try {
+            const nav=await browser.send('Page.navigate',{url:'https://suno.com/s/'+slug},tab);
+            if(nav.errorText)throw new Error(nav.errorText);
+            const getControls=()=>evalPage(`(() => {
+              if(document.readyState==='loading'||!document.body)return null;
+              const candidates=[...document.querySelectorAll('button,[role=button]')].map(b=>{
+                const r=b.getBoundingClientRect(),label=(b.getAttribute('aria-label')||b.title||b.textContent||'').trim().slice(0,120);
+                return {label,x:r.x+r.width/2,y:r.y+r.height/2,w:r.width,h:r.height,context:b.parentElement?.textContent.trim().slice(0,100),hit:document.elementFromPoint(r.x+r.width/2,r.y+r.height/2)?.closest('button,[role=button]')===b};
+              }).filter(b=>b.w>=16&&b.h>=16&&b.x>=0&&b.x<innerWidth&&b.y>=0&&b.y<innerHeight);
+              const play=candidates.filter(b=>/^(play|play song|play track|play audio)(\\s|$)/i.test(b.label));
+              return play.length?{title:document.title,play}:null;
+            })()`);
+            await waitFor(getControls,12000,'No identifiable play control in the public page');
+            await delay(1500); // SSR buttons may precede React hydration.
+            const controls=await getControls();
+            result.title=controls.title;
+            result.controls=controls.play;
+            const available=controls.play.filter(c=>c.hit).sort((a,b)=>b.w*b.h-a.w*a.h);
+            if(!available.length || available.length>1 && available[0].w*available[0].h===available[1].w*available[1].h)
+              throw new Error('Ambiguous or obscured play controls');
+            const {x,y}=available[0];
+            for(const type of ['mousePressed','mouseReleased'])
+              await browser.send('Input.dispatchMouseEvent',{type,x,y,button:'left',clickCount:1},tab);
+            const observed=()=>evalPage(`[...new Set([...document.querySelectorAll('audio'),...(window.__audioProbe||[]).map(r=>r.deref()).filter(Boolean)])].map(a=>({connected:a.isConnected,paused:a.paused,ready:a.readyState,duration:Number.isFinite(a.duration)?a.duration:null,progress:a.currentTime,source:a.currentSrc?new URL(a.currentSrc).protocol:null}))`);
+            result.players=await waitFor(async()=>{const p=await observed();return p.some(a=>!a.paused&&a.progress>0)?p:null},10000,'Audio playback was not observed');
+            await delay(400);
+            result.butterfly=(await flyCenter())!==null;
+            for(const context of contexts.values()){
+              if(context.auxData?.isDefault!==false)continue;
+              try{
+                const reply=await browser.send('Runtime.evaluate',{contextId:context.id,expression:`(async()=>{
+                  if(typeof VesperBrowserBody==='undefined')return {extension:false};
+                  const players=[...document.querySelectorAll('audio')].filter(a=>!a.paused&&a.readyState>=2&&!a.mediaKeys);
+                  if(players.length!==1)return {extension:true,proof:null};
+                  const proof=await VesperBrowserBody.inspectLocalMedia(players[0].currentSrc,location.origin,undefined,'audio');
+                  const player=players[0], attr='data-vesper-media-provenance';
+                  player.removeAttribute(attr);
+                  player.dispatchEvent(new Event('vesper-media-provenance-request',{bubbles:true,composed:true}));
+                  const witness=JSON.parse(player.getAttribute(attr)||'null');player.removeAttribute(attr);
+                  const tracks=(witness?.tracks||[]).map(t=>({role:t.role,mime:t.mimeType,init:t.hasInit,retained:t.retainedBytes,appended:t.totalAppendedBytes,complete:t.bufferedComplete,ended:t.ended,retentionLoss:t.retentionLoss}));
+                  return {extension:true,proof:proof&&{mime:proof.mime,bytes:proof.sizeBytes,container:proof.container,sniffed:proof.sniffed},witness:{kind:witness?.kind,paths:witness?.paths?.length,tracks}};
+                })()`,awaitPromise:true,returnByValue:true},tab);
+                if(reply.result.value?.extension){result.localAudioProof=reply.result.value.proof;result.witness=reply.result.value.witness;break;}
+              }catch{}
+            }
+            result.audioResponses=responses.slice(0,12);
+          } catch(error) {
+            result.error=error.message;
+            try{result.page=await evalPage(`({title:document.title,url:location.origin+location.pathname,
+              text:document.body?.innerText.slice(0,300),
+              players:[...new Set([...document.querySelectorAll('audio'),...(window.__audioProbe||[]).map(r=>r.deref()).filter(Boolean)])].map(a=>({connected:a.isConnected,paused:a.paused,ready:a.readyState,duration:Number.isFinite(a.duration)?a.duration:null,progress:a.currentTime,source:a.currentSrc?new URL(a.currentSrc).protocol:null})),
+              dialogs:[...document.querySelectorAll('[role=dialog]')].map(d=>d.innerText.slice(0,200))})`)}catch{}
+            result.audioResponses=responses.slice(0,12);
+          }
+          process.stdout.write(JSON.stringify(result)+'\n');
+        }
+        browser.socket.removeEventListener('message',onNetwork);
+        browser.socket.removeEventListener('message',onContext);
+      }
+      return;
+    }
     if (fenceLifecycleTest) {
       assert.ok(!nativeHostTest&&!captureRaceTest&&!directControlTest&&!playerRaceTest&&!feedPerformanceTest);
       const pageUrl='http://127.0.0.1:'+port+'/page';

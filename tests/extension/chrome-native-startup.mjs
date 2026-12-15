@@ -34,14 +34,24 @@ async function until(fn, limit = 10000) {
 const sessions = new Map(), calls = [], rows = [], requests = [], mediaRows = [], retainedRows = [], relayEvents = [], browserErrors = [];
 const publicMedia = process.env.VESPER_QA_PUBLIC_MEDIA === '1';
 const retainedMedia = process.env.VESPER_QA_RETAINED_MEDIA === '1';
+const retainedAudio = retainedMedia && process.env.VESPER_QA_RETAINED_AUDIO === '1';
 const publicCampaign = publicMedia && !!process.env.VESPER_QA_PUBLIC_CASES;
+const publicAudio = publicCampaign && process.env.VESPER_QA_PUBLIC_AUDIO === '1';
 const downloadVariants = process.env.VESPER_QA_DOWNLOAD_VARIANTS === '1';
 const publicArchive = process.env.VESPER_QA_PUBLIC_ARCHIVE === '1';
-assert([publicMedia,retainedMedia,publicArchive].filter(Boolean).length<=1);
+const filenameGate = process.env.VESPER_QA_FILENAME_GATE === '1';
+const gateRows = [];
+const refreshGate = filenameGate && process.env.VESPER_QA_REFRESH_GATE === '1';
+const refreshRows=[];
+const refreshPayload=Buffer.alloc(2*1024*1024);for(let i=0;i<refreshPayload.length;i++)refreshPayload[i]=(i*31+(i>>8))&255;
+let refreshExpired=false,refreshReopened=false;
+assert([publicMedia,retainedMedia,publicArchive,filenameGate].filter(Boolean).length<=1);
 const archiveAddresses = ['https://github.com/octocat/Hello-World/archive/refs/heads/master.zip',
   'https://codeload.github.com/octocat/Hello-World/zip/7fd1a60b01f91b314f59955a4e4d4e80d8edf11d'];
 const archiveRows=[];
-const retainedBytes = retainedMedia ? await readFile(join(root,'tests/Vesper.Tests/Fixtures/Media/instinct-mse.mp4')) : null;
+const fixtureBytes = name => readFile(join(root,'tests/Vesper.Tests/Fixtures/Media',name));
+const retainedBytes = retainedAudio ? Buffer.concat(await Promise.all(['audio-init.mp4','audio-1.m4s'].map(fixtureBytes)))
+  : retainedMedia ? await fixtureBytes('instinct-mse.mp4') : null;
 let proc, socket, server, seq = 0, active, chromeDownloads = 0;
 const pending = new Map();
 function openHost(key) {
@@ -91,7 +101,8 @@ async function evaluate(sessionId, expression) {
 }
 const allowed = new Set(['session-open','hello','capture-preflight','browser-capture','browser-submit','browser-transfer','browser-diagnostics']);
 if (downloadVariants) allowed.add('browser-body');
-if (publicMedia || retainedMedia) for (const type of ['media-options','media-source-options','media-select','media-selection-status','browser-diagnostics','browser-body']) allowed.add(type);
+if (refreshGate) allowed.add('browser-refresh');
+if (publicMedia || retainedMedia) for (const type of ['media-options','media-source-options','media-range-options','media-group-options','media-select','media-selection-status','browser-diagnostics','browser-body']) allowed.add(type);
 try {
   await mkdir(chromeFolder,{recursive:true});
   await cp(join(root,'extension'),ext,{recursive:true});
@@ -105,7 +116,9 @@ try {
       }
       if (retainedMedia && url.pathname === '/retained-mse') {
         res.writeHead(200,{'Content-Type':'text/html','Cache-Control':'no-store'});
-        return res.end(`<!doctype html><title>Retained playback fixture</title><video width="640" height="360" controls muted autoplay></video><script>
+        const playerMarkup = retainedAudio ? '<audio style="width:360px;height:54px" controls muted autoplay></audio>' : '<video width="640" height="360" controls muted autoplay></video>';
+        const mime = retainedAudio ? 'audio/mp4; codecs="mp4a.40.2"' : 'video/mp4; codecs="avc1.42c00a,mp4a.40.2"';
+        return res.end(`<!doctype html><title>Retained playback fixture</title>${playerMarkup}<script>
           window.retained={ready:false,error:null};
           (async()=>{
             // The real service-worker guard takes the browser-context route;
@@ -113,10 +126,10 @@ try {
             await navigator.serviceWorker.register('/retained-sw.js');
             await navigator.serviceWorker.ready;
             if(!navigator.serviceWorker.controller)await new Promise(resolve=>navigator.serviceWorker.addEventListener('controllerchange',resolve,{once:true}));
-            const video=document.querySelector('video'),ms=new MediaSource();
+            const video=document.querySelector('video,audio'),ms=new MediaSource();
             video.src=URL.createObjectURL(ms);
             await new Promise(resolve=>ms.addEventListener('sourceopen',resolve,{once:true}));
-            const track=ms.addSourceBuffer('video/mp4; codecs="avc1.42c00a,mp4a.40.2"');
+            const track=ms.addSourceBuffer(${JSON.stringify(mime)});
             const bytes=Uint8Array.from(atob(${JSON.stringify(retainedBytes.toString('base64'))}),c=>c.charCodeAt(0));
             // Actual browser parser receives split MP4 box headers and data.
             for(let start=0;start<bytes.length;){
@@ -154,6 +167,35 @@ try {
           return res.end('<button id="download">Export file</button><script>document.querySelector("#download").addEventListener("click",()=>setTimeout(()=>{const a=document.createElement("a");a.href="/export?file='+name+'";a.download="'+name+'";a.click()},500));</script>');
         return res.end('<a id="download" href="/'+name+'">Download fixture</a>');
       }
+      if (refreshGate && url.pathname==='/refresh-source') {
+        res.writeHead(200,{'Content-Type':'text/html','Cache-Control':'no-store'});
+        return res.end('<title>Fresh address fixture</title><a id="download" href="/refresh-file?token=fresh">Download fixture</a>');
+      }
+      if(refreshGate && url.pathname==='/refresh-file' && ['GET','HEAD'].includes(req.method)){
+        if(url.searchParams.get('token')==='fresh'){
+          refreshReopened=true;
+          res.writeHead(302,{Location:'/refresh-file?token=expired'});return res.end();
+        }
+        const fresh=refreshReopened;
+        if(!fresh&&refreshExpired){res.writeHead(403);return res.end();}
+        const range=/^bytes=(\d+)-(\d*)$/.exec(req.headers.range||'');
+        const from=range?Number(range[1]):0,to=range?.[2]?Math.min(Number(range[2]),refreshPayload.length-1):refreshPayload.length-1;
+        if(from>to){res.writeHead(416);return res.end();}
+        res.writeHead(range?206:200,{'Content-Type':'application/octet-stream','Content-Length':to-from+1,
+          'Content-Disposition':'attachment; filename="refresh.bin"','Accept-Ranges':'bytes','ETag':'"refresh-v1"',
+          ...(range?{'Content-Range':'bytes '+from+'-'+to+'/'+refreshPayload.length}:{})});
+        if(req.method==='HEAD')return res.end();
+        if(!fresh && to-from>64*1024){
+          refreshExpired=true;
+          res.write(refreshPayload.subarray(from,from+Math.floor((to-from+1)*.6)));
+          await delay(100);res.destroy();return;
+        }
+        if(fresh&&!range&&req.headers['sec-fetch-mode']==='navigate'){
+          res.write(refreshPayload.subarray(0,1024));await delay(2200);
+          if(!res.destroyed)res.end(refreshPayload.subarray(1024));return;
+        }
+        return res.end(refreshPayload.subarray(from,to+1));
+      }
       const fileName = url.pathname === '/download' ? url.searchParams.get('id')
         : url.pathname === '/export' ? url.searchParams.get('file') : url.pathname.slice(1);
       if (/^fixture-\d+\.bin$/.test(fileName || '') && ['GET','HEAD'].includes(req.method)) {
@@ -176,6 +218,15 @@ try {
         res.writeHead(range?206:200,{'Content-Type':'application/octet-stream','Content-Length':to-from+1,
           'Content-Disposition':'attachment; filename="'+fileName+'"','Accept-Ranges':'bytes','ETag':'"fixture-v1"',
           ...(range?{'Content-Range':'bytes '+from+'-'+to+'/'+payload.length}:{})});
+        if (filenameGate && req.method==='GET' && !range && req.headers['sec-fetch-mode']==='navigate') {
+          res.flushHeaders();
+          // Give Chromium a genuine response before any native stage. A
+          // separate native GET sees the same representation immediately.
+          res.write(payload.subarray(from,from+1024));
+          await delay(2200);
+          if(!res.destroyed) res.end(payload.subarray(from+1024,to+1));
+          return;
+        }
         return res.end(req.method === 'HEAD' ? undefined : payload.subarray(from,to+1));
       }
       if (req.method !== 'POST' || url.pathname !== '/'+secret) { res.writeHead(404); return res.end(); }
@@ -191,12 +242,21 @@ try {
       const host = sessions.get(key) || openHost(key);
       const reply = await host.send(message);
       calls.push({trial,type:message.type,operation:message.operation,ok:reply.ok,key,ms:performance.now()-started,
-        jobId:reply.results?.[0]?.jobId||reply.data?.jobId,code:reply.code});
+        jobId:reply.results?.[0]?.jobId||reply.data?.jobId,code:reply.code,
+        ...(filenameGate && message.type==='browser-capture' ? {sourcePage:message.items?.[0]?.originalPageUrl,referer:message.items?.[0]?.referer,refresh:!!message.refreshSession} : {}),
+        ...(refreshGate && message.type==='browser-refresh' ? {refreshState:reply.data?.state} : {}),
+        ...(publicAudio && message.type.startsWith('media-') ? {
+          evidence: {candidates:message.candidates?.map(c=>{try{const u=new URL(c.url);return {host:u.host,path:u.pathname.slice(-160),query:!!u.search}}catch{return null}}),
+            asked:message.playbackPayloadFingerprints?.length,expectedDuration:message.expectedPlaybackDuration,
+            duration:reply.data?.duration,provider:reply.data?.provider,audioSamples:reply.data?.playbackAudioSamples?.length,
+            videoSamples:reply.data?.playbackVideoSamples?.length,choices:reply.data?.choices?.map(c=>({label:c.label,container:c.container,detail:c.detail})),thumbnail:!!reply.data?.thumbnail}
+        }: {})});
       return json(reply);
     } catch (e) { relayEvents.push({trial:active?.trial,stage:'error',message:String(e)}); res.writeHead(500); res.end(JSON.stringify({ok:false,code:'qa-error',message:String(e)})); }
   });
   await new Promise(ok=>server.listen(0,'127.0.0.1',ok));
   const base = 'http://127.0.0.1:'+server.address().port, relay=base+'/'+secret;
+  if(refreshGate)await writeFile(result+'.base',base);
   // This prelude is test-only. Session negotiation, queueing and deadlines
   // continue through the unmodified production VesperNativeSession.
   const prelude = '(()=>{const endpoint='+JSON.stringify(relay)+
@@ -205,10 +265,19 @@ try {
     'chrome.runtime.sendNativeMessage=(_host,message,cb)=>{const key=crypto.randomUUID();void exchange({key,message}).then(cb,()=>cb({ok:false,code:"qa-error"})).finally(()=>exchange({key,close:true}).catch(()=>{}))};})();\n';
   const nativePath=join(ext,'native-session.js');
   await writeFile(nativePath,prelude+await readFile(nativePath,'utf8'));
+  // The gate test uses the unmodified production capture code.
   const backgroundPath=join(ext,'background.js');
   // Target discovery can precede completion of importScripts and top-level initialization.
   // Signal only after the copied production worker has fully evaluated.
   await writeFile(backgroundPath,(await readFile(backgroundPath,'utf8'))+'\n;globalThis.__vesperQaReady=true;\n');
+  if (filenameGate) {
+    // CDP's download behavior bypasses the real filename determiner. Set
+    // ordinary profile preferences so Chrome uses its actual extension path.
+    await mkdir(join(profile,'Default'),{recursive:true});
+    await writeFile(join(profile,'Default','Preferences'),JSON.stringify({
+      download:{default_directory:chromeFolder,prompt_for_download:false,directory_upgrade:true}
+    }));
+  }
   proc=spawn(chrome,['--headless=new','--enable-unsafe-extension-debugging','--no-first-run','--no-default-browser-check',
     '--disable-background-networking','--disable-default-apps','--window-size=1100,800','--user-data-dir='+profile,
     '--remote-debugging-port=0','--remote-allow-origins=*','about:blank'],{stdio:'ignore',windowsHide:true});
@@ -225,7 +294,7 @@ try {
     if(m.error)p.reject(Error(m.error.message));else p.resolve(m.result||{});
   });
   const loaded=await send('Extensions.loadUnpacked',{path:ext});
-  await send('Browser.setDownloadBehavior',{behavior:'allow',downloadPath:chromeFolder,eventsEnabled:true});
+  if (!filenameGate) await send('Browser.setDownloadBehavior',{behavior:'allow',downloadPath:chromeFolder,eventsEnabled:true});
   const workerTarget=await until(async()=> (await send('Target.getTargets')).targetInfos.find(t=>t.type==='service_worker'&&t.url.includes(loaded.id)));
   const worker=(await send('Target.attachToTarget',{targetId:workerTarget.targetId,flatten:true})).sessionId;
   await send('Runtime.enable',{},worker);
@@ -250,7 +319,7 @@ try {
       || saved.vesperStartupTimings?.at(-1) || null;
   })()`);
   const variants = ['direct', 'labelled', 'delayed', 'head-forbidden', 'streamed', 'stopped-bubble'];
-  for(let trial=0;trial<(publicMedia||retainedMedia||publicArchive?0:12);trial++){
+  for(let trial=0;trial<(publicMedia||retainedMedia||publicArchive||filenameGate?0:12);trial++){
     const mode=trial%2?'warm':'cold', delayMs=trial<6?0:80, name='fixture-'+trial+'.bin';
     const scenario = downloadVariants ? ([4,11].includes(trial)?'generated-early':variants[trial % variants.length]) : 'direct';
     active={trial,delayMs,scenario};
@@ -299,6 +368,55 @@ try {
     if (scenario === 'head-forbidden') assert.deepEqual(http.map(request => request.method), ['HEAD', 'GET', 'GET']);
     if (scenario === 'streamed') assert.deepEqual(http.map(request => request.method), ['HEAD', 'GET']);
     rows.push({trial,mode,delayMs,scenario,jobId:stage.jobId,clickEpochMs,timing,handshakeMs:handshake?.ms??0,requests:http.length});
+  }
+  if(filenameGate) {
+    for(let trial=0;trial<2;trial++) {
+      active={trial,delayMs:0,scenario:'filename-gate'};
+      const name='fixture-'+trial+'.bin';
+      const sourcePage=base+'/fixture?name='+name;
+      await send('Page.navigate',{url:sourcePage},page);
+      await until(()=>evaluate(page,'location.href==='+JSON.stringify(sourcePage)+'&&!!document.querySelector("#download")'));
+      // Script navigation cannot be intercepted by the click recognizer.
+      const started=Date.now();
+      await evaluate(page,'location.href='+JSON.stringify(base+'/download?id='+name));
+      const stage=await until(()=>calls.find(c=>c.trial===trial&&c.type==='browser-capture'&&c.ok&&c.jobId),10000).catch(async error=>{
+        throw Error(error.message+' GATE '+JSON.stringify(await evaluate(worker,'({paused:capturePaused,starts:[...chromeStarts],facts:[...responseFacts],observed:[...observedDownloads]})')));
+      });
+      await until(()=>calls.find(c=>c.trial===trial&&c.operation==='accept'&&c.ok),10000);
+      await until(async()=>{try{return (await readFile(join(downloads,name))).equals(payload)}catch{return false}},10000);
+      await until(()=>evaluate(worker,'(async()=>!(await chrome.downloads.search({})).some(x=>x.url.endsWith('+JSON.stringify(name)+')))()'),10000);
+      assert.equal(calls.filter(c=>c.trial===trial&&c.type==='browser-capture').length,1);
+      assert.equal(stage.sourcePage,sourcePage,JSON.stringify({stage,facts:await evaluate(worker,'[...responseFacts]')}));
+      assert.equal(requests.some(r=>r.name===name&&r.method==='HEAD'),false);
+      assert.deepEqual(await readdir(chromeFolder),[]);
+      gateRows.push({trial,name,sourcePage,jobId:stage.jobId,elapsedMs:Date.now()-started,chromeDownloads,requests:requests.filter(r=>r.name===name).length});
+    }
+    console.log('FILENAME_GATE '+JSON.stringify(gateRows));
+    if(refreshGate){
+      active={trial:2,delayMs:0,scenario:'refresh-gate'};
+      const ticket=await until(async()=>{try{return (await readFile(result+'.ticket','utf8')).trim()}catch{return null}},30000);
+      const sourcePage=base+'/refresh-source';
+      await send('Page.navigate',{url:'chrome-extension://'+loaded.id+'/refresh.html#'+ticket},page);
+      await until(()=>evaluate(page,'location.href==='+JSON.stringify(sourcePage)+'&&!!document.querySelector("[data-vesper-refresh]")'),10000);
+      assert.equal(await evaluate(page,'getComputedStyle(document.querySelector("[data-vesper-refresh]")).pointerEvents'),'none');
+      const other=(await send('Target.createTarget',{url:sourcePage})).targetId;
+      const otherPage=(await send('Target.attachToTarget',{targetId:other,flatten:true})).sessionId;
+      await until(()=>evaluate(otherPage,'document.readyState==="complete"&&!!document.querySelector("#download")'));
+      await delay(350);
+      assert.equal(await evaluate(otherPage,'!!document.querySelector("[data-vesper-refresh]")'),false);
+      await send('Target.closeTarget',{targetId:other});
+      await send('Target.activateTarget',{targetId:target});
+      await evaluate(page,'location.href='+JSON.stringify(base+'/refresh-file?token=fresh'));
+      const stage=await until(()=>calls.find(c=>c.trial===2&&c.type==='browser-capture'&&c.ok&&c.jobId),10000);
+      await until(()=>calls.find(c=>c.trial===2&&c.operation==='accept'&&c.ok),10000);
+      await until(async()=>{try{return(await readFile(join(downloads,'refresh.bin'))).equals(refreshPayload)}catch{return false}},15000);
+      await until(()=>evaluate(page,'!document.querySelector("[data-vesper-refresh]")'),6000).catch(async e=>{
+        const state=await evaluate(worker,`refreshNative(${JSON.stringify(ticket)},'status')`);
+        throw Error(e.message+' '+JSON.stringify({stage,scope:await evaluate(worker,'readRefresh()'),state}));
+      });
+      refreshRows.push({jobId:stage.jobId,sourcePage,indicator:true,otherTabIsolated:true,indicatorRemoved:true});
+      console.log('REFRESH_GATE '+JSON.stringify(refreshRows));
+    }
   }
   if(publicArchive){
     for(const [trial,address] of archiveAddresses.entries()){
@@ -371,6 +489,7 @@ try {
     archiveRows.push({trial:releaseTrial,address:'github-release-asset',jobId:release.jobId});
   }
   if(publicMedia||retainedMedia){
+    if (publicAudio) await evaluate(worker,'chrome.storage.local.set({vesperSmartAudio:true,vesperPaused:false})');
     // These exact public sample URLs are independently referenced by the
     // C# test. Do not infer the expected source from VESPER's own result.
     const addresses=publicCampaign ? JSON.parse((await readFile(process.env.VESPER_QA_PUBLIC_CASES,'utf8')).replace(/^\uFEFF/,'')) :
@@ -428,19 +547,62 @@ try {
     }
     for(const [trial,address] of (publicMedia?addresses:[]).entries()){
       active={trial,delayMs:0};
-      let stage='navigate';
+      let stage='navigate', observedPlayback=null;
       try{
       const nav=await send('Page.navigate',{url:address},page);
       assert(!nav.errorText,nav.errorText);
       await send('Page.bringToFront',{},page);
       stage='playback';
-      const playback=await until(()=>evaluate(page,'(()=>{const v=document.querySelector("video,audio");return v?.readyState>=1&&v.currentSrc==='+JSON.stringify(address)+'?{src:v.currentSrc,duration:v.duration,width:v.videoWidth||0,height:v.videoHeight||0}:null})()'),15000);
+      if (publicAudio) {
+        const findPlay=()=>evaluate(page,`(()=>{
+          const choices=[...document.querySelectorAll('button,[role=button]')].map(b=>{
+            const r=b.getBoundingClientRect(),label=(b.getAttribute('aria-label')||b.title||b.textContent||'').trim();
+            const x=r.x+r.width/2,y=r.y+r.height/2;
+            return {x,y,area:r.width*r.height,label,hit:document.elementFromPoint(x,y)?.closest('button,[role=button]')===b};
+          }).filter(c=>c.hit&&c.area>=256&&/^play(?:\\s|$)/i.test(c.label)).sort((a,b)=>b.area-a.area);
+          return choices.length && (choices.length===1||choices[0].area>choices[1].area) ? choices[0]:null;
+        })()`);
+        await until(findPlay,15000);
+        await delay(1200);
+        const control=await until(findPlay,3000);
+        const {x,y}=control;
+        for(const type of ['mousePressed','mouseReleased'])
+          await send('Input.dispatchMouseEvent',{type,x,y,button:'left',clickCount:1},page);
+      }
+      const playback=publicAudio ? await until(()=>evaluate(page,`(()=>{
+        const candidates=[...document.querySelectorAll('audio')].filter(a=>!a.paused&&a.readyState>=2&&a.currentTime>0&&a.duration>=8&&!a.mediaKeys);
+        if(candidates.length!==1)return null;
+        const a=candidates[0],attr='data-vesper-media-provenance';
+        a.removeAttribute(attr);a.dispatchEvent(new Event('vesper-media-provenance-request',{bubbles:true,composed:true}));
+        const witness=JSON.parse(a.getAttribute(attr)||'null');a.removeAttribute(attr);
+        const samples=[...new Set((witness?.tracks||[]).flatMap(t=>t.payloadFingerprints||[]))];
+        if(samples.length<2)return null;
+        return {duration:a.duration,kind:'audio',samples,metadata:{state:navigator.mediaSession?.playbackState,title:navigator.mediaSession?.metadata?.title,artwork:navigator.mediaSession?.metadata?.artwork?.length,ogType:document.querySelector('meta[property="og:type"]')?.content,ogUrl:document.querySelector('meta[property="og:url"]')?.content,ogImage:!!document.querySelector('meta[property="og:image"]')?.content}};
+      })()`),15000) : await until(()=>evaluate(page,'(()=>{const v=document.querySelector("video,audio");return v?.readyState>=1&&v.currentSrc==='+JSON.stringify(address)+'?{src:v.currentSrc,duration:v.duration,width:v.videoWidth||0,height:v.videoHeight||0}:null})()'),15000);
       assert(playback.duration>0&&Number.isFinite(playback.duration));
+      observedPlayback=playback;
+      if(publicAudio) console.log('AUDIO_PLAYBACK '+JSON.stringify({trial,playback}));
       stage='picker';
       await click('fly');
+      if (publicAudio) {
+        observedPlayback.presentation = await until(async()=>{
+          const {root:dom}=await send('DOM.getDocument',{depth:-1,pierce:true},page);
+          const nodes=[dom];
+          for(const node of nodes){
+            nodes.push(...(node.children||[]),...(node.shadowRoots||[]));
+            if(node.nodeName!=='DIV'||!node.attributes?.includes('thumb audio-thumb'))continue;
+            const {object}=await send('DOM.resolveNode',{nodeId:node.nodeId},page);
+            try {
+              const reply=await send('Runtime.callFunctionOn',{objectId:object.objectId,
+                functionDeclaration:'function(){const r=this.getBoundingClientRect();return {title:this.parentElement.querySelector(".t")?.textContent,artwork:getComputedStyle(this).backgroundImage!=="none",width:r.width,height:r.height}}',returnByValue:true},page);
+              return reply.result.value;
+            } finally {await send('Runtime.releaseObject',{objectId:object.objectId},page).catch(()=>{});}
+          }
+        },3000);
+      }
       try {
         await button('primary');
-        if(publicCampaign)await selectOriginal();
+        if(publicCampaign && !publicAudio)await selectOriginal();
         stage='submission';
         await click('primary');
       }
@@ -458,7 +620,8 @@ try {
       }catch(error){
         if(!publicCampaign)throw error;
         mediaRows.push({trial,address,status:'failed',stage,reason:String(error.message).slice(0,1200),
-          codes:calls.filter(c=>c.trial===trial).map(c=>({type:c.type,code:c.code,ok:c.ok})).slice(-12)});
+          playback:observedPlayback,
+          codes:calls.filter(c=>c.trial===trial).map(c=>({type:c.type,code:c.code,ok:c.ok,evidence:c.evidence})).slice(-12)});
       }
       if(publicCampaign)console.log(JSON.stringify({trial,status:mediaRows.at(-1).status,stage:mediaRows.at(-1).stage}));
     }
@@ -468,7 +631,7 @@ try {
       await send('Page.bringToFront',{},page);
       const playback=await until(()=>evaluate(page,`(()=>{
         if(window.retained?.error)return {error:retained.error};
-        const v=document.querySelector('video');
+        const v=document.querySelector('video,audio');
         if(!window.retained?.ready||v?.readyState<1)return null;
         v.removeAttribute('data-vesper-media-provenance');
         v.dispatchEvent(new Event('vesper-media-provenance-request',{bubbles:true}));
@@ -478,6 +641,10 @@ try {
       assert(!playback.error,JSON.stringify(playback));
       assert(playback.witness?.tracks?.length===1&&playback.witness.tracks[0].bufferedComplete,JSON.stringify(playback));
       assert.deepEqual(playback.witness.paths,[]);
+      if (retainedAudio) {
+        await click('fly');
+        await click('primary');
+      } else {
       // The visible butterfly must remain clickable despite hostile broad CSS
       // and an ordinary transparent sibling at the maximum stacking level.
       await button('fly'); await delay(1200);
@@ -510,11 +677,13 @@ try {
       await send('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,...action},page);
       await send('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,...action},page);
       await click('primary');
+      }
       const accepted=await until(()=>calls.find(c=>c.type==='browser-body'&&c.operation==='finish'&&c.ok&&c.jobId),20000);
       assert.equal(calls.filter(c=>c.type==='browser-body'&&c.operation==='begin').length,1);
       assert.equal(calls.filter(c=>c.type==='media-select').length,0);
       retainedRows.push({jobId:accepted.jobId,duration:playback.duration,width:playback.width,height:playback.height,
-        bytes:retainedBytes.length});
+        bytes:retainedBytes.length,audioOnly:retainedAudio});
+      if (!retainedAudio) {
       // Removal must retire the actual host, not just hide or relocate its button.
       await evaluate(page,'window.qaDetachedPlayer=document.querySelector("video");document.querySelectorAll("video,audio").forEach(v=>v.remove());true');
       await until(async()=>await evaluate(page,'!document.querySelector("[data-vesper-player]")'),5000);
@@ -524,6 +693,7 @@ try {
       await evaluate(page,'document.body.append(window.qaDetachedPlayer);true');
       await until(async()=>await evaluate(page,'!!document.querySelector("[data-vesper-player]")'),5000);
       await button('fly');
+      }
     }
   }
   if(!publicCampaign){
@@ -534,10 +704,10 @@ try {
       for(const name of files) {const bytes=await readFile(join(downloads,name));actual.push({name,size:bytes.length,sha256:createHash('sha256').update(bytes).digest('hex')});}
       console.log('RELEASE QA '+JSON.stringify({browserItems,actual,chromeFiles:await readdir(chromeFolder),chromeDownloads}));
     }
-    assert.equal(chromeDownloads,0);
+    if (!filenameGate) assert.equal(chromeDownloads,0);
     assert.deepEqual(await readdir(chromeFolder),[]);
   }
-  await writeFile(result,JSON.stringify({rows,mediaRows,retainedRows,archiveRows,chromeDownloads,diagnosticId:diagnostic.id}));
+  await writeFile(result,JSON.stringify({rows,mediaRows,retainedRows,archiveRows,gateRows,refreshRows,chromeDownloads,diagnosticId:diagnostic.id}));
 } catch(error) {
   throw Error(error.message+' '+JSON.stringify({relayEvents:relayEvents.slice(-30),browserErrors,chromeDownloads,calls:calls.slice(-30).map(({key,...row})=>row)}),{cause:error});
 } finally {

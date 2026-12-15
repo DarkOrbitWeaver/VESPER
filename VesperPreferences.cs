@@ -46,6 +46,7 @@ internal sealed class VesperPreferences
     public string ScheduleStart { get; set; } = "01:00";
     public string ScheduleEnd { get; set; } = "07:00";
     public BrowserAction BrowserAction { get; set; } = BrowserAction.Ask;
+    public bool BrowserDeveloperDiagnostics { get; set; }
     public VesperPreferences Clone()
     {
         var copy = (VesperPreferences)MemberwiseClone();

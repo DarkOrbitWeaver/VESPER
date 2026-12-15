@@ -294,7 +294,7 @@ internal static class Program
         bool mayLaunch = request is not { Type: "browser-activity", Operation: "watch" }
             && request is not { Type: "browser-managed", Operation: "watch" or "complete" }
             && request is not { Type: "browser-body", BrowserBody.Operation: not "begin" }
-            && request.Type is not ("browser-diagnostics" or "media-review-status" or "media-session-promote" or "media-discovery-cancel");
+            && request.Type is not ("browser-diagnostics" or "media-review-status" or "media-session-promote" or "media-discovery-cancel" or "browser-refresh");
         var client = await ConnectOrLaunchAsync(pipe, DesktopInstanceName, mayLaunch, TryStartApp, ct);
         if (client is null)
             return Serialize(BridgeResponse.Fail(request.Id, "app-unavailable", "The desktop connection is unavailable."));

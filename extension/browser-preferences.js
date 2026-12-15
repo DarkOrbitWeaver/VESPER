@@ -64,9 +64,5 @@ globalThis.VesperBrowserPreferences = (() => {
     return downloadAction(saved.downloadAction);
   }
 
-  async function readLateRecovery() {
-    const saved = await chrome.storage.sync.get({lateRecovery: 'keep-browser'}).catch(() => ({}));
-    return saved.lateRecovery === 'recover';
-  }
-  return { readLateRecovery, migrate, readPause, watchPause, downloadAction, readDownloadAction };
+  return { migrate, readPause, watchPause, downloadAction, readDownloadAction };
 })();

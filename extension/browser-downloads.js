@@ -12,6 +12,10 @@ const observedDownloads = new Map();
 const browserOperations = new Map();
 const lateWakeQueue = new Map();
 const MAX_LATE_WAKE_QUEUE = 8;
+const filenameGateAvailable = !!chrome.downloads.onDeterminingFilename?.addListener;
+const filenameGates = new Map();
+const FILENAME_GATE_MS = 6000;
+const FILENAME_GRACE_MS = 250;
 
 function enqueueLateWake(item, generation, decision) {
   if (!Number.isSafeInteger(item?.id) || browserOperations.has(item.id) || lateWakeQueue.has(item.id)) return;
@@ -107,6 +111,7 @@ chrome.webRequest.onHeadersReceived.addListener(async details => {
   const encoding = header('content-encoding');
   rememberDownloadFact(responseFacts, details.url, {
     requestId: details.requestId, documentId: details.documentId, ambiguous,
+    tabId: details.tabId, initiator: details.initiator,
     method: ['GET', 'POST', 'HEAD'].includes(details.method) ? details.method : 'other',
     status: details.statusCode, type, attachment, etag, lastModified, strongEtag: !!etag,
     length: /^\d+$/.test(lengthText) ? byteCount(Number(lengthText)) : undefined,
@@ -421,7 +426,7 @@ chrome.alarms.onAlarm.addListener(alarm => {
   if (alarm.name === SOURCE_EXPIRY_ALARM) return pruneObservedSources().catch(() => {});
 });
 // Notify only after confirmed transfer ownership, never during a speculative replay.
-async function notifyLateRecovery(item) {
+async function notifyLateRecovery(item, filenameGate = false) {
   if (!chrome.tabs?.query || !item.referrer) return;
   const source = VesperPlayerSource.http(item.referrer);
   if (!source) return;
@@ -429,7 +434,7 @@ async function notifyLateRecovery(item) {
     !tab.incognito && Number.isSafeInteger(tab.id) && VesperPlayerSource.http(tab.url)?.href === source.href);
   if (tabs.length !== 1) return;
   await chrome.tabs.sendMessage(tabs[0].id, {type:'vesper-context-notice',
-    reply:{message:'Download recovered by VESPER'}}, {frameId:0}).catch(() => {});
+    reply:{message:filenameGate ? 'Sent to VESPER' : 'Download recovered by VESPER'}}, {frameId:0}).catch(() => {});
 }
 
 
@@ -468,6 +473,22 @@ function lateCaptureProof(item, parked = false) {
     length, ...(facts.type ? { contentType: facts.type } : {}), attachment: facts.attachment, acceptsRanges: facts.ranges } };
 }
 
+// Save the actual launch page separately from the transport Referer. It is
+// only a navigation hint for a later explicit refresh, never file identity.
+async function originalDownloadPage(item,candidate) {
+  const ref = VesperPlayerSource.http(item.referrer || '');
+  const facts = recentDownloadFact(responseFacts,candidate.url);
+  if (ref && ref.href.length<=4096 && ref.href!==candidate.url
+      && (ref.pathname!=='/' || ref.search)) return ref.href;
+  if (!facts || facts.ambiguous || !Number.isSafeInteger(facts.tabId) || facts.tabId<0 || !chrome.tabs?.get) return null;
+  const tab = await chrome.tabs.get(facts.tabId).catch(()=>null);
+  const page = VesperPlayerSource.http(tab?.url || '');
+  const initiator = VesperPlayerSource.http(facts.initiator || '');
+  if (tab?.incognito || !page || page.href.length>4096 || page.href===candidate.url
+      || page.origin!==(ref || initiator)?.origin || page.pathname==='/'&&!page.search) return null;
+  return page.href;
+}
+
 function sameLateProof(actual, expected) {
   return actual?.url === expected.url && actual.original === expected.original
     && JSON.stringify(actual.proof) === JSON.stringify(expected.proof);
@@ -478,12 +499,17 @@ function blocksLateCapture(address) {
   return !!failure && !failure.retryAfterResponse;
 }
 
-async function tryLateCapture(item, generation, decision) {
+async function tryLateCapture(item, generation, decision, gate = null) {
+  if (gate && (!gate.active || filenameGates.get(item?.id) !== gate)) return;
   const seen = recentDownloadFact(observedDownloads, item?.id);
+  // Give the real filename event first refusal. Some browser download paths
+  // never emit it; they still use the same bounded ownership transaction.
+  if (!gate && filenameGateAvailable && (filenameGates.has(item?.id)
+      || seen && Date.now()-seen.seen < FILENAME_GRACE_MS)) return;
   if (!seen || !sameDownload(item, seen) || seen.lateAttempted || seen.skipLate
       || browserOperations.has(item.id)) return;
   if (browserOperations.size >= 2) {
-    if (lateCaptureProof(item)) enqueueLateWake(item, generation, decision);
+    if (!gate && lateCaptureProof(item)) enqueueLateWake(item, generation, decision);
     return;
   }
   const candidate = lateCaptureProof(item);
@@ -494,7 +520,7 @@ async function tryLateCapture(item, generation, decision) {
   const operation = (async () => {
     await siteRulesLoaded;
     if (!captureAllowed(generation) || matchesNeverCaptureHost(item)
-        || !await VesperBrowserPreferences.readLateRecovery()
+        || gate && !gate.active
         || await VesperBrowserPreferences.readDownloadAction() !== 'download') return;
     if (!captureAllowed(generation)) return;
     // The local handshake contains no acquisition request. Overlap it with
@@ -513,16 +539,19 @@ async function tryLateCapture(item, generation, decision) {
     const correlation = { caseId: diagnosticCaseId(decision?.caseId) || seen.caseId || crypto.randomUUID(), attemptId: crypto.randomUUID() };
     const referer = VesperEarlyDownload.referrer(item.referrer, candidate.url);
     const chromeNameHint = chromeFileName(current);
+    const originalPageUrl = await originalDownloadPage(item,candidate);
+    const refreshSession = await refreshForDownload(item,candidate,originalPageUrl).catch(()=>null);
     const request = envelope('browser-capture', { mode: 'download',
       browserProof: { ...candidate.proof, ...(chromeNameHint ? { chromeNameHint } : {}) },
-      items: [{ url: candidate.url, originalUrl: candidate.original, ...(referer ? { referer } : {}), userAgent: navigator.userAgent }],
-      ...acquisitionCorrelation(correlation) });
+      items: [{ url: candidate.url, originalUrl: candidate.original, ...(referer ? { referer } : {}),
+        ...(originalPageUrl ? {originalPageUrl} : {}), userAgent: navigator.userAgent }],
+      ...(refreshSession ? {refreshSession} : {}), ...acquisitionCorrelation(correlation) });
     const record = { startTime: item.startTime, transferId: request.id, stage: 'late-staging', ...correlation };
     await armBrowserRecovery();
     if (!await writeBrowserRecord(item.id, record)) return;
     let finished = false;
     try {
-      if (!captureAllowed(generation) || matchesNeverCaptureHost(current)
+      if (!captureAllowed(generation) || gate && !gate.active || matchesNeverCaptureHost(current)
           || !sameLateProof(lateCaptureProof(current), candidate)) return;
       // A missing or outdated Chrome snapshot can be checked again. Once a
       // native request is sent, only the existing receipt recovery may act.
@@ -547,7 +576,7 @@ async function tryLateCapture(item, generation, decision) {
       seen.proofReady = true;
       const currentDecline = async (parked = false) => {
         const live = await getChromeDownload(item.id);
-        if (!captureAllowed(generation)) return 'capture-disabled';
+        if (!captureAllowed(generation) || gate && !gate.active) return 'capture-disabled';
         if (!live) return 'chrome-item-missing';
         if (!sameDownload(live, item)) return 'chrome-item-changed';
         if (matchesNeverCaptureHost(live)) return 'capture-disabled';
@@ -597,10 +626,10 @@ async function tryLateCapture(item, generation, decision) {
       const cancelled = await getChromeDownload(item.id);
       if (!sameDownload(cancelled, item) || cancelled.state !== 'interrupted' || cancelled.error !== 'USER_CANCELED') return;
       finished = true;
-      // A recovered download is not an early interception. Notify only the
-      // originating page when a unique, matching tab is available.
-      void notifyLateRecovery(item).catch(() => {});
-      void recordAcquisitionEvent('late-recovered', item.referrer, candidate.url, {
+      // Only the confirmed cancelled item is erased. Never delete a file.
+      if (filenameGateAvailable) await chrome.downloads.erase({ id:item.id }).catch(() => {});
+      void notifyLateRecovery(item, filenameGateAvailable).catch(() => {});
+      void recordAcquisitionEvent(gate ? 'filename-handoff' : 'late-recovered', item.referrer, candidate.url, {
         ...correlation, attempt: correlation.attemptId, stage: 'late-handoff', browserId: item.id,
         state: 'accepted', bytes: byteCount(cancelled.bytesReceived), total: candidate.proof.length, stageMs, acceptMs, elapsedMs: Date.now() - seen.seen
       }).catch(() => {});
@@ -626,6 +655,49 @@ async function tryLateCapture(item, generation, decision) {
   }
 }
 
+// The filename callback defers publication, not necessarily network traffic.
+// Reuse the existing transactional handoff rather than adding a second engine.
+if (filenameGateAvailable) chrome.downloads.onDeterminingFilename.addListener((item, suggest) => {
+  if (!item || item.incognito || item.byExtensionId || capturePaused === true
+      || !Number.isSafeInteger(item.id) || !/^https?:/i.test(item.url || '')
+      || filenameGates.has(item.id) || filenameGates.size >= 8) {
+    suggest();
+    return;
+  }
+  const gate = { active:true };
+  filenameGates.set(item.id,gate);
+  let timer;
+  const finish = () => {
+    if (!gate.active) return;
+    gate.active = false;
+    clearTimeout(timer);
+    if (filenameGates.get(item.id) === gate) filenameGates.delete(item.id);
+    suggest();
+  };
+  timer = setTimeout(finish,FILENAME_GATE_MS);
+  const generation = captureGeneration;
+  void (async () => {
+    if (!await captureCanBegin(generation) || !gate.active) return;
+    const original = item.url.split('#',1)[0], final = (item.finalUrl || original).split('#',1)[0];
+    for (const address of new Set([original,final])) {
+      const prior = recentDownloadFact(chromeStarts,address);
+      if (prior && prior.id !== item.id) return;
+      rememberDownloadFact(chromeStarts,address,{id:item.id});
+    }
+    const prior = recentDownloadFact(observedDownloads,item.id);
+    if (!prior || !sameDownload(item,prior)) {
+      const failure = recentDownloadFact(earlyFailures,original);
+      rememberDownloadFact(observedDownloads,item.id,{startTime:item.startTime,
+        caseId:failure?.caseId || crypto.randomUUID(),
+        retryAfterResponse:!!failure?.retryAfterResponse,skipLate:blocksLateCapture(original)});
+    }
+    const live = await getChromeDownload(item.id);
+    if (!sameDownload(live,item) || !gate.active) return;
+    await tryLateCapture(live,generation,null,gate);
+  })().catch(() => {}).finally(finish);
+  return true;
+});
+
 chrome.downloads.onCreated.addListener(async item => {
   const generation = captureGeneration;
   // Record ownership synchronously, before policy/storage/diagnostic awaits.
@@ -648,6 +720,19 @@ chrome.downloads.onCreated.addListener(async item => {
           || recentDownloadFact(nativeAttempts, item.url?.split('#', 1)[0])?.caseId || crypto.randomUUID(),
         retryAfterResponse: !!recentDownloadFact(earlyFailures, item.url?.split('#', 1)[0])?.retryAfterResponse,
         skipLate: blocksLateCapture(item.url?.split('#', 1)[0]) });
+    if (filenameGateAvailable && item?.state === 'in_progress' && !item.incognito
+        && !item.byExtensionId && /^https?:/i.test(item.url || '')) {
+      const seen = recentDownloadFact(observedDownloads,item.id);
+      if (sameDownload(item,seen || {}) && !seen.filenameFallbackScheduled) {
+        seen.filenameFallbackScheduled = true;
+        setTimeout(() => {
+          if (!captureAllowed(generation) || filenameGates.has(item.id)) return;
+          void getChromeDownload(item.id).then(live => {
+            if (sameDownload(live,item)) return tryLateCapture(live,generation);
+          }).catch(()=>{});
+        }, FILENAME_GRACE_MS+25);
+      }
+    }
     // Diagnostics must not consume the brief handoff window.
     await Promise.all([logChromeMiss(item, generation).catch(() => null),
       tryLateCapture(item, generation).catch(() => {})]);
@@ -737,6 +822,9 @@ async function earlyDirectDownload(message, sender) {
   const semanticOnly = !!url && !VesperEarlyDownload.candidate(message.url, page.href, message.downloadName);
   if (!url || !VesperEarlyDownload.probeEligible(url) || !sender.tab || sender.tab.incognito
       || !Number.isSafeInteger(sender.tab.id)) return chromeFallback;
+  // For an explicit refresh, let the original navigation produce the file.
+  // Avoid preliminary requests consuming a short-lived ticket.
+  if (await refreshScopeFor(sender.tab.id,page.href).catch(()=>null)) return chromeFallback;
   const attempt = crypto.randomUUID(), caseId = crypto.randomUUID();
   const started = Date.now();
   const facts = { caseId, attempt, stage: 'click', named: typeof message.downloadName === 'string', query: url.includes('?') };
@@ -924,6 +1012,7 @@ async function earlyDirectDownload(message, sender) {
       };
       const items = signedItems || [{ url: final.href, originalUrl: url,
         ...(referer ? { referer } : {}), userAgent: navigator.userAgent }];
+      if (page.href.length<=4096) items[0].originalPageUrl = page.href;
       // A server-specified attachment filename wins over the HTML download name.
       if (explicitName && !/;\s*filename\*?\s*=/i.test(disposition)) items[0].fileName = explicitName;
       const mode = await VesperBrowserPreferences.readDownloadAction();

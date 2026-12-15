@@ -8,7 +8,8 @@ namespace Vesper.Engine;
 
 public sealed record BridgeItem(string Url, string? FileName, string Kind, string? Referer, string? UserAgent, string? Sha256,
     string? Cookie, string? Authorization, string? OriginalUrl = null,
-    string? ReviewLabel = null, string? ReviewType = null, double? ReviewDurationSeconds = null);
+    string? ReviewLabel = null, string? ReviewType = null, double? ReviewDurationSeconds = null,
+    string? OriginalPageUrl = null);
 
 public sealed record BridgeHostCredential(string Url, string Cookie);
 
@@ -25,7 +26,8 @@ public sealed record BridgeRequest(string Id, string Type, string Mode, string? 
     IReadOnlyList<string>? PlaybackFingerprints = null, IReadOnlyList<BridgeHostCredential>? HostCredentials = null,
     IReadOnlyList<BrowserDiagnostic>? Diagnostics = null, Guid? CaseId = null, Guid? AttemptId = null,
     double? ExpectedPlaybackDuration = null, IReadOnlyList<string>? PlaybackPayloadFingerprints = null,
-    int? DiscoveryBudgetMs = null, bool ReviewCollection = false, bool FirstVerifiedFormat = false, bool SpeculativeMedia = false, Guid? DiscoveryOperation = null);
+    int? DiscoveryBudgetMs = null, bool ReviewCollection = false, bool FirstVerifiedFormat = false, bool SpeculativeMedia = false, Guid? DiscoveryOperation = null,
+    Guid? RefreshSession = null);
 
 public sealed record BrowserDiagnostic(Guid Id, DateTimeOffset Utc, string Build, string Kind, string Code,
     string? Page, string? Resource, JsonElement Facts);
@@ -97,7 +99,7 @@ public static class BridgeProtocol
 
             string type = Str(root, "type") ?? "";
             if (type is not ("hello" or "capture-preflight" or "probe" or "submit" or "batch-review" or "media-picker" or "media-review-open" or "media-review-status" or "media-options" or "media-source-options" or "media-range-options" or "media-group-options" or "media-select" or "media-selection-status" or "media-session-promote" or "media-discovery-cancel"
-                or "browser-submit" or "browser-capture" or "browser-transfer" or "browser-activity" or "browser-managed" or "browser-body" or "browser-diagnostics" or "torrent-add"))
+                or "browser-submit" or "browser-capture" or "browser-transfer" or "browser-activity" or "browser-managed" or "browser-body" or "browser-diagnostics" or "torrent-add" or "browser-refresh"))
             { error = "Unknown request type."; return false; }
 
             Guid? caseId = null, attemptId = null;
@@ -109,6 +111,24 @@ public static class BridgeProtocol
                     || !Guid.TryParseExact(attemptValue.GetString(), "D", out Guid a) || a == Guid.Empty)
                 { error = "Invalid acquisition correlation."; return false; }
                 caseId = c; attemptId = a;
+            }
+
+            Guid? refreshSession = null;
+            if (root.TryGetProperty("refreshSession", out var refresh))
+            {
+                if (type is not ("browser-refresh" or "browser-capture" or "browser-submit")
+                    || refresh.ValueKind != JsonValueKind.String
+                    || !Guid.TryParseExact(refresh.GetString(), "D", out Guid token) || token == Guid.Empty)
+                { error = "Invalid browser refresh session."; return false; }
+                refreshSession = token;
+            }
+            if (type == "browser-refresh")
+            {
+                string? action = Str(root, "operation");
+                if (refreshSession is null || action is not ("claim" or "status" or "cancel"))
+                { error = "Invalid browser refresh operation."; return false; }
+                request = new BridgeRequest(id, type, "ask", null, [], Operation: action, RefreshSession: refreshSession);
+                return true;
             }
 
             if (type == "media-discovery-cancel")
@@ -455,7 +475,8 @@ public static class BridgeProtocol
                 audioTrack, subtitleLanguages, autoSubtitles, embedSubtitles, completedFile, browserBody, playbackFingerprints,
                 hostCredentials.Count > 0 ? hostCredentials : null, CaseId: caseId, AttemptId: attemptId,
                 ExpectedPlaybackDuration: expectedPlaybackDuration, PlaybackPayloadFingerprints: playbackPayloadFingerprints,
-                DiscoveryBudgetMs: discoveryBudgetMs, ReviewCollection: reviewCollection, FirstVerifiedFormat: firstVerifiedFormat, SpeculativeMedia: speculativeMedia);
+                DiscoveryBudgetMs: discoveryBudgetMs, ReviewCollection: reviewCollection, FirstVerifiedFormat: firstVerifiedFormat, SpeculativeMedia: speculativeMedia,
+                RefreshSession: refreshSession);
             return true;
         }
         catch (Exception ex) when (ex is JsonException or InvalidOperationException or FormatException)
@@ -617,6 +638,14 @@ public static class BridgeProtocol
             originalUrl = originalUri.AbsoluteUri;
         }
 
+        string? originalPage = null;
+        if (browserSubmit && e.TryGetProperty("originalPageUrl", out JsonElement page))
+        {
+            if (page.ValueKind != JsonValueKind.String || page.GetString() is not { Length: <= 4096 } address
+                || !UrlPolicy.TryParse(address, out Uri parsedPage, out error)) return false;
+            originalPage = parsedPage.AbsoluteUri;
+        }
+
         string kind = Str(e, "kind") ?? "http";
         if (kind is not ("http" or "hls")) { error = "Unsupported item kind."; return false; }
 
@@ -630,7 +659,7 @@ public static class BridgeProtocol
         { error = "Invalid credential header."; return false; }
 
         item = new BridgeItem(uri.AbsoluteUri, Str(e, "fileName") is { Length: > 0 } n ? FileNames.Sanitize(n) : null,
-            kind, referer, agent, sha, cookie, authorization, originalUrl);
+            kind, referer, agent, sha, cookie, authorization, originalUrl, OriginalPageUrl: originalPage);
         error = "";
         return true;
     }
