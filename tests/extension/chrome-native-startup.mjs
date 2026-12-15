@@ -35,6 +35,7 @@ const sessions = new Map(), calls = [], rows = [], requests = [], mediaRows = []
 const publicMedia = process.env.VESPER_QA_PUBLIC_MEDIA === '1';
 const retainedMedia = process.env.VESPER_QA_RETAINED_MEDIA === '1';
 const retainedAudio = retainedMedia && process.env.VESPER_QA_RETAINED_AUDIO === '1';
+const pendingPlayback = retainedMedia && process.env.VESPER_QA_PENDING_PLAYBACK === '1';
 const publicCampaign = publicMedia && !!process.env.VESPER_QA_PUBLIC_CASES;
 const publicAudio = publicCampaign && process.env.VESPER_QA_PUBLIC_AUDIO === '1';
 const downloadVariants = process.env.VESPER_QA_DOWNLOAD_VARIANTS === '1';
@@ -131,11 +132,17 @@ try {
             await new Promise(resolve=>ms.addEventListener('sourceopen',resolve,{once:true}));
             const track=ms.addSourceBuffer(${JSON.stringify(mime)});
             const bytes=Uint8Array.from(atob(${JSON.stringify(retainedBytes.toString('base64'))}),c=>c.charCodeAt(0));
-            // Actual browser parser receives split MP4 box headers and data.
+            // Hold a genuine later fragment back until the picker enters its waiting state.
+            const pending=${pendingPlayback}, split=${retainedAudio?5000:19810}, duration=${retainedAudio?1.024:2.026666666666667};
+            let resume;
+            const wait=new Promise(resolve=>resume=resolve);
+            window.retained.release=()=>{resume();return true;};
             for(let start=0;start<bytes.length;){
               const length=start<24?7:1531;
-              const chunk=bytes.subarray(start,start+length);start+=chunk.length;
+              const end=pending&&start<split?Math.min(start+length,split):start+length;
+              const chunk=bytes.subarray(start,end);start+=chunk.length;
               await new Promise((resolve,reject)=>{track.addEventListener('updateend',resolve,{once:true});track.addEventListener('error',reject,{once:true});track.appendBuffer(chunk);});
+              if(pending&&start===split){ms.duration=duration;retained.ready=true;await wait;}
             }
             ms.endOfStream();retained.ready=true;
           })().catch(e=>retained.error=String(e));
@@ -639,9 +646,25 @@ try {
         return {duration:v.duration,width:v.videoWidth,height:v.videoHeight,witness};
       })()`),15000);
       assert(!playback.error,JSON.stringify(playback));
-      assert(playback.witness?.tracks?.length===1&&playback.witness.tracks[0].bufferedComplete,JSON.stringify(playback));
+      assert(playback.witness?.tracks?.length===1&&playback.witness.tracks[0].bufferedComplete===!pendingPlayback,JSON.stringify(playback));
       assert.deepEqual(playback.witness.paths,[]);
-      if (retainedAudio) {
+      if (pendingPlayback) {
+        const hasText = async text => {
+          const {root:dom}=await send('DOM.getDocument',{depth:-1,pierce:true},page);
+          const nodes=[dom];
+          for(const node of nodes){
+            nodes.push(...(node.children||[]),...(node.shadowRoots||[]));
+            if(node.nodeName==='#text'&&node.nodeValue===text)return true;
+          }
+          return false;
+        };
+        await click('fly');
+        await until(()=>hasText('Copy when ready'),10000);
+        await click('primary');
+        await until(()=>hasText('Waiting for complete playback. Keep playback running.'),5000);
+        assert.equal(calls.filter(c=>c.type==='browser-body'&&c.operation==='begin').length,0);
+        await evaluate(page,'retained.release()');
+      } else if (retainedAudio) {
         await click('fly');
         await click('primary');
       } else {

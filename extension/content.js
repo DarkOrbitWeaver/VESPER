@@ -1500,7 +1500,7 @@
       mutedLoop: current && activePreview?.player !== el && isMutedLoop(el, src),
       playerResourceFingerprints: witness?.fingerprints, playerPartialFingerprints: witness?.partial, playerFragmentUrls: witness?.paths,
       workerMediaSource: workerMediaSource(el), serviceWorkerPlayback: serviceWorkerPlayback(el),
-      manifestUrl: current && !VesperPlayerSource.http(src) ? declaredManifest(identity) : undefined
+      manifestUrl: current && !VesperPlayerSource.http(src) ? declaredManifest(identity,el) : undefined
     }).then(reply => {
       if (!reply?.data?.prefetchSkipped || prefetchedPlayers.get(el) !== key) return;
       const retry = reply.data.retryAfterMs;
@@ -2809,6 +2809,84 @@
     });
   }
 
+  // Pending copies only wait for the selected clear playback to complete.
+  // They do not seek, replay requests, alter the player, or synthesize bytes.
+  function pendingPlaybackTracks(tracks, duration, previous = null) {
+    if (!Number.isFinite(duration) || duration <= 0 || duration > 604800
+        || !Array.isArray(tracks) || tracks.length < 1 || tracks.length > 2) return false;
+    const ids = new Set(), roles = new Set(), containers = new Set();
+    let size = 0;
+    for (const t of tracks) {
+      const mime = /^(audio|video)\/(mp4|webm)(?:;|$)/i.exec(t?.mimeType || '');
+      if (!mime || !['audio','video','muxed'].includes(t.role) || (mime[1].toLowerCase() === 'audio') !== (t.role === 'audio')
+          || typeof t.id !== 'string' || !t.id || t.id.length > 100 || ids.has(t.id)
+          || !Number.isSafeInteger(t.revision) || t.revision < 0 || t.hasInit !== true
+          || t.timelineAdjusted !== false || t.retentionLoss || !Number.isSafeInteger(t.initLength)
+          || t.initLength <= 0 || !Number.isSafeInteger(t.retainedBytes) || t.retainedBytes < t.initLength
+          || t.retainedBytes > (t.diskBacked === true ? 16*1024**3 : 24*1024**2)
+          || !Number.isSafeInteger(t.totalAppendedBytes) || t.totalAppendedBytes < t.retainedBytes
+          || typeof t.bufferedComplete !== 'boolean') return false;
+      if (previous) {
+        const p = previous.find(v => v.id === t.id);
+        if (!p || p.mimeType !== t.mimeType || p.role !== t.role || p.initLength !== t.initLength
+            || t.revision < p.revision || t.retainedBytes < p.retainedBytes
+            || t.totalAppendedBytes < p.totalAppendedBytes) return false;
+      }
+      ids.add(t.id); roles.add(t.role); containers.add(mime[2].toLowerCase()); size += t.retainedBytes;
+    }
+    return (!previous || previous.length === tracks.length) && size <= 16*1024**3
+      && containers.size === 1 && (tracks.length === 1 || roles.has('audio') && roles.has('video'));
+  }
+
+  function mayWaitForPlayback(result, tracks, duration) {
+    // Do not offer new acquisition after an explicit access or policy refusal.
+    return (result?.ok === true || ['no-media','no-reusable-source','browser-context','source-unavailable','unsupported'].includes(result?.code))
+      && ![401,403,404,429,451].includes(Number(result?.data?.status))
+      && !['AuthorizationRequired','RegionRestricted','Protected','DrmProtected'].includes(result?.data?.resolver)
+      && !(Date.parse(result?.data?.retryAt) > Date.now())
+      && pendingPlaybackTracks(tracks,duration) && tracks.some(t=>!t.bufferedComplete);
+  }
+
+  async function awaitPlaybackCopy({ initial, duration, signal, isCurrent, inspect, assess, authorize, onStatus,
+      clock = Date.now, delay = 1000, idleLimit = 5*60_000, totalLimit = 6*60*60_000 }) {
+    const fail = (code, message) => Object.assign(new Error(message), {code});
+    const check = () => {
+      if (signal.aborted || !isCurrent()) throw fail('source-changed','Playback copy stopped because its source changed or capture was cancelled.');
+    };
+    const pause = () => new Promise((resolve,reject)=>{
+      if (signal.aborted) { reject(fail('source-changed','Playback copy cancelled.')); return; }
+      const stop = () => { clearTimeout(timer); reject(fail('source-changed','Playback copy cancelled.')); };
+      const timer = setTimeout(()=>{ signal.removeEventListener('abort',stop); resolve(); },delay);
+      signal.addEventListener('abort',stop,{once:true});
+    });
+    check();
+    if (!pendingPlaybackTracks(initial,duration)) throw fail('playback-incomplete','Playback is not eligible for a waiting copy.');
+    if (!(await authorize())?.ok) throw fail('blocked','Playback copy is not permitted on this site.');
+    const start = clock();
+    let progress = start, previous = initial, bytes = initial.reduce((n,t)=>n+t.retainedBytes,0);
+    onStatus('Waiting for complete playback. Keep playback running.');
+    while (true) {
+      check();
+      if (clock()-start >= totalLimit || clock()-progress >= idleLimit)
+        throw fail('playback-wait-timeout','Playback copy stopped waiting for missing data.');
+      const tracks = inspect();
+      if (!pendingPlaybackTracks(tracks,duration,previous))
+        throw fail('source-changed','The retained playback changed or became unavailable.');
+      if (assess(tracks)?.verdict === 'reconstructable-playback') {
+        if (!(await authorize())?.ok) throw fail('blocked','Playback copy is no longer permitted.');
+        check();
+        const latest = inspect();
+        if (!pendingPlaybackTracks(latest,duration,tracks) || assess(latest)?.verdict !== 'reconstructable-playback')
+          throw fail('source-changed','Playback changed during final verification.');
+        return latest;
+      }
+      const next = tracks.reduce((n,t)=>n+t.retainedBytes,0);
+      if (next > bytes) { bytes = next; progress = clock(); }
+      previous = tracks;
+      await pause();
+    }
+  }
+
   async function loadFormats(refresh = false, keepSource = true, quick = false, recovery = 0) {
     if (button?.disabled) return;
     syncPage();
@@ -2934,7 +3012,7 @@
       loading.append(' ', copy);
     }
     const bestManifest = current && !VesperPlayerSource.http(src)
-      ? (attachedManifest?.href || declaredManifest(identity))
+      ? (attachedManifest?.href || declaredManifest(identity,player))
       : undefined;
     const initialPostEvidence = current && !isPreview ? freshPostEvidence(player, targetPage) : {};
     lookup.postEvidence = initialPostEvidence.postResourceUrls || [];
@@ -3084,7 +3162,7 @@
       const message = errorMessage(result, current && player.readyState >= 1, isAudio);
       if (playbackCopyReason === 'playback-incomplete')
         message.append(isAudio
-          ? ' Only part of this audio is buffered. Keep playing it and retry when the full track is available.'
+          ? ' Only part of this audio is buffered.'
           : ' Chrome has only part of this playback available to copy.');
       else if (playbackCopyReason === 'playback-start-missing')
         message.append(' Chrome did not retain the start of every track.');
@@ -3100,6 +3178,19 @@
         lookup, { ...result?.data?.mediaFailure, refresh, quick, attemptedBody,
           ...(playbackCopyReason ? { reason: playbackCopyReason } : {}),
           status: result?.data?.status, native: result?.data?.resolver }, currentWitness));
+      if (playbackCopyReason === 'playback-incomplete' && current && !lookup.preview
+          && !workerMediaSource(player) && !activeBrowserCopy && !player.mediaKeys && !protectedVideos.has(player)
+          && mayWaitForPlayback(result,currentWitness?.tracks,duration)) {
+        const footer = element('div','foot');
+        const wait = element('button','vesper-button primary','Copy when ready');
+        wait.onclick = () => {
+          if (!isCurrentRequest(request) || !wait.isConnected) return;
+          void startBrowserCopy({player,src,title,poster,duration,formats:{pendingMseTracks:currentWitness.tracks}});
+        };
+        message.append(' Keep playback running to complete the copy.');
+        footer.append(wait);
+        return renderShell(title,poster,duration,message,footer);
+      }
       if (result?.ok || ['no-media', 'no-reusable-source', 'browser-context', 'source-unavailable',
         'source-changed', 'source-expired'].includes(result?.code))
         return renderShell(title, poster, duration, message, ...desktopPageAction(title, request));
@@ -3184,10 +3275,20 @@
       const options = { title, signal: controller.signal, onProgress,
         correlation: { caseId: copy.panelMedia.caseId, attempt: copy.panelMedia.copyAttempt } };
       let receipt;
-      if (formats.mseExportTracks) {
+      if (formats.mseExportTracks || formats.pendingMseTracks) {
         const isCurrent = () => playback.get(player) === binding && matchesPickerPlayer(copy.panelMedia)
           && copy.panelMedia.documentIdentity === VesperPlayerSource.identity(pageAddress());
-        receipt = await VesperBrowserBody.exportMseBuffer({ ...options, player, tracks: formats.mseExportTracks,
+        let tracks = formats.mseExportTracks;
+        if (formats.pendingMseTracks) {
+          const samePlayback = () => alive() && !butterflyHidden() && isCurrent() && Number.isFinite(player.duration) && Math.abs(player.duration-duration)<=0.05
+            && !workerMediaSource(player);
+          tracks = await awaitPlaybackCopy({initial:formats.pendingMseTracks,duration,signal:controller.signal,
+            isCurrent:samePlayback,inspect:()=>playerFragmentWitness(player,binding).tracks,
+            assess:t=>assessRetainedPlayback(player,binding,t,{durationSeconds:duration}),
+            authorize:()=>send({type:'playback-copy-gate',pageUrl:copy.panelMedia.pageUrl,playerPageUrl:copy.panelMedia.pageUrl}),
+            onStatus:status=>{copy.status=status;if(copy.statusElement?.isConnected)copy.statusElement.textContent=status;}});
+        }
+        receipt = await VesperBrowserBody.exportMseBuffer({ ...options, player, tracks,
           pageUrl: copy.panelMedia.pageUrl, isCurrent });
       } else if (formats.browserBodyProof?.workerFetch) {
         const witness = playerFragmentWitness(player, binding);
@@ -3221,13 +3322,14 @@
       const report = !copy.cancelledByUser && reportMediaFailure('browser-copy',
         error?.code || (controller.signal.aborted ? 'source-changed' : 'copy-failed'), copy.panelMedia, {
           bytes: copy.received, total: copy.total, native: error?.name, status: error?.status,
-          bodyProof: formats.mseExportTracks ? 'mse' : formats.browserBodyProof ? 'http' : 'blob'
+          bodyProof: (formats.mseExportTracks || formats.pendingMseTracks) ? 'mse' : formats.browserBodyProof ? 'http' : 'blob'
         });
       if (copy.request === panelRequest && isCurrentRequest(copy.request)) {
         const uncertain = error?.code === 'uncertain-finish';
         const message = element('div', 'msg bad', uncertain
           ? 'Copy outcome is uncertain. Check the VESPER queue before attempting another copy.'
           : controller.signal.aborted ? 'Browser copy stopped. No completion was confirmed.'
+          : error?.code === 'playback-wait-timeout' ? 'Playback copy stopped waiting for missing data. No partial file was saved.'
           : 'Could not download this format.');
         if (!uncertain) appendRetry(message, () => loadFormats(true));
         if (report) appendMediaFailureDetails(message, report);
@@ -3238,7 +3340,7 @@
     }
   }
 
-  function declaredManifest(identity) {
+  function declaredManifest(identity, player) {
     if (!identity) return;
     const urls = new Set();
     for (const script of [...document.querySelectorAll('script[type="application/ld+json"]')].slice(0, 6)) {
@@ -3247,11 +3349,11 @@
         const json = JSON.parse(script.textContent);
         const entries = Array.isArray(json) ? json : Array.isArray(json?.['@graph']) ? json['@graph'] : [json];
         for (const entry of entries.slice(0, 12)) {
-          if (entry?.['@type'] !== 'VideoObject' || ![entry.url, entry['@id'], entry.embedUrl].some(url => VesperPlayerSource.identity(url) === identity)) continue;
+          if (entry?.['@type'] !== (player?.tagName === 'AUDIO' ? 'AudioObject' : 'VideoObject') || ![entry.url, entry['@id'], entry.embedUrl].some(url => VesperPlayerSource.identity(url) === identity)) continue;
           const url = VesperPlayerSource.http(entry.contentUrl);
           if (url) urls.add(url.href);
         }
-      } catch { /* This page did not expose usable video metadata. */ }
+      } catch { /* This page did not expose usable media metadata. */ }
     }
     if (urls.size === 1) return urls.values().next().value;
   }
