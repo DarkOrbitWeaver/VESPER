@@ -898,6 +898,7 @@
     track.container = null;
     track.chunks = [];
     track.retainedBytes = 0;
+    track.trimmedThrough = 0;
     track.evicted = true;
     track.retentionLoss = reason;
     track.retentionCause = cause;
@@ -908,7 +909,7 @@
     if (typeof event.detail !== 'boolean' || retentionEnabled === event.detail) return;
     retentionEnabled = event.detail;
     if (!retentionEnabled) {
-      for (const track of [...retainedMseOrder]) if (!track.evicted) discardTrack(track);
+      for (const track of [...retainedMseOrder]) if (!track.evicted) discardTrack(track, null, 'policy-disabled');
       retainedMseOrder.length = 0;
     }
   });
@@ -1129,7 +1130,7 @@
     const remaining = MAX_INIT_BYTES - track.prefixLength;
     const count = Math.min(rawBytes.byteLength, remaining);
     if (count <= 0 || !reserveMseBytes(track, count)) {
-      if (!track.evicted) discardTrack(track);
+      if (!track.evicted) discardTrack(track, null, 'init-prefix-limit');
       return;
     }
     const length = track.prefixLength + count;
@@ -1147,7 +1148,7 @@
       track.prefix = null;
       track.prefixLength = 0;
       if (count < rawBytes.byteLength) appendRetained(track, rawBytes.subarray(count));
-    } else if (length === MAX_INIT_BYTES) discardTrack(track);
+    } else if (length === MAX_INIT_BYTES) discardTrack(track, null, 'init-prefix-limit');
   }
 
   function inferRole(mimeType) {
@@ -1272,7 +1273,7 @@
           invalidateContinuity(track);
           track.paths.clear();
           track.payloadSamples = [];
-          discardTrack(track);
+          discardTrack(track, null, 'buffer-event');
         });
         // Admit only when bytes are retained, not for empty preload buffers.
       } catch {}
@@ -1281,21 +1282,41 @@
 
     replace(SourceBuffer.prototype, 'remove', original => function (start, end, ...rest) {
       const track = sourceOwners.get(this);
-      // A finite remove(0, duration) can reset a representation just as
-      // completely as remove(0, Infinity). Recovery still requires an
-      // actually empty SourceBuffer and a new initialization on append.
       let removesAll = start === 0 && end === Infinity;
-      if (track && start === 0 && Number.isFinite(end)) {
-        try { removesAll = this.buffered.length > 0 && end >= this.buffered.end(this.buffered.length - 1); } catch {}
+      let prefixTrim = false;
+      if (track && Number.isFinite(start) && Number.isFinite(end)) {
+        try {
+          const ranges = this.buffered;
+          const first = ranges.length ? ranges.start(0) : NaN;
+          const last = ranges.length ? ranges.end(ranges.length - 1) : NaN;
+          removesAll = start <= first && end >= last;
+          const player = activePlayback?.player.deref();
+          const owner = track.ownerRef.deref();
+          // Only retain a contiguous prefix removed behind the playing cursor.
+          // Full resets, seeks, middle cuts and edited timelines still invalidate.
+          prefixTrim = retentionEnabled && !track.evicted && !!track.initBytes
+            && !track.timelineAdjusted && track.container === 'mp4'
+            && player && !player.paused && !player.ended && !player.seeking && !player.mediaKeys
+            && protectedState(activePlayback, 8000) === mediaSources.get(owner)
+            && ranges.length === 1 && first <= (track.trimmedThrough || 0) + 0.15
+            && start >= 0 && start <= first && end > first
+            && end < last && end <= player.currentTime - 0.15
+            && activeBuffer(track) === this;
+        } catch {}
       }
       const result = apply(original, this, [start, end, ...rest]);
       if (track) {
-        discardTrack(track);
-        track.awaitingEmpty = removesAll;
-        if (track.awaitingEmpty) {
-          invalidateContinuity(track);
-          track.paths.clear();
-          track.payloadSamples = [];
+        if (prefixTrim && !removesAll) {
+          track.trimmedThrough = Math.max(track.trimmedThrough || 0, end);
+          track.revision++;
+        } else {
+          discardTrack(track, null, 'buffer-removed');
+          track.awaitingEmpty = removesAll;
+          if (track.awaitingEmpty) {
+            invalidateContinuity(track);
+            track.paths.clear();
+            track.payloadSamples = [];
+          }
         }
       }
       return result;
@@ -1305,7 +1326,7 @@
       const track = sourceOwners.get(this);
       if (track) {
         invalidateContinuity(track);
-        discardTrack(track);
+        discardTrack(track, null, 'codec-changed');
         track.paths.clear();
         track.payloadSamples = [];
         track.awaitingEmpty = true;
@@ -1337,7 +1358,7 @@
       try {
         if (!track) return res;
         if (!retentionEnabled) {
-          if (!track.evicted) discardTrack(track);
+          if (!track.evicted) discardTrack(track, null, 'policy-disabled');
           return res;
         }
         // Even an equal-length replacement invalidates an open export snapshot.
@@ -1380,7 +1401,7 @@
             || this.appendWindowStart !== 0 || this.appendWindowEnd !== Infinity) {
           track.timelineAdjusted = true;
           // Raw bytes cannot reproduce an edited timeline. Release them now, not on eviction.
-          if (!track.evicted) discardTrack(track);
+          if (!track.evicted) discardTrack(track, null, 'timeline-edited');
         }
         if (!track.evicted && !track.initBytes) {
           appendInitial(track, rawBytes, inspected);
@@ -1394,7 +1415,7 @@
               invalidateContinuity(track);
               track.paths.clear();
               track.payloadSamples = [];
-              discardTrack(track);
+              discardTrack(track, null, 'init-replaced');
             }
           }
           else appendRetained(track, rawBytes);
@@ -1487,8 +1508,8 @@
     } catch {}
   }, true);
 
-  function coversPlayback(buffered, duration, tolerance = 0.15) {
-    return buffered?.length === 1 && buffered.start(0) <= 0.15
+  function coversPlayback(buffered, duration, tolerance = 0.15, retainedPrefix = 0) {
+    return buffered?.length === 1 && buffered.start(0) <= retainedPrefix + 0.15
       && buffered.end(0) >= duration - tolerance && buffered.end(0) <= duration + tolerance;
   }
 
@@ -1503,14 +1524,17 @@
     const finiteOpen = owner?.readyState === 'open' && Number.isFinite(owner.duration)
       && Math.abs(owner.duration - player.duration) <= 0.05
       && !Array.from(owner.activeSourceBuffers || []).some(item => item.updating);
+    const prefix = track.trimmedThrough || 0;
+    const playerPrefix = Math.max(0, ...[...(mediaSources.get(owner)?.tracks || [])]
+      .filter(activeBuffer).map(t => t.trimmedThrough || 0));
     return track.initBytes && !track.evicted && !track.timelineAdjusted
       && (owner?.readyState === 'ended' || finiteOpen)
       && (track.initHasMedia || track.chunks.length > 0 || track.spill?.length > 0)
       && (!track.spill || !track.spill.dead && track.spill.pending === 0) && buffer && !buffer.updating
       && Number.isFinite(player.duration) && player.duration > 0
-      && coversPlayback(player.buffered, player.duration)
+      && coversPlayback(player.buffered, player.duration, 0.15, playerPrefix)
       // AAC audio tails end up to one priming/frame group short of the video.
-      && coversPlayback(buffer.buffered, player.duration, track.role === 'audio' ? 0.35 : 0.15);
+      && coversPlayback(buffer.buffered, player.duration, track.role === 'audio' ? 0.35 : 0.15, prefix);
   }
 
   function currentObjectRecord(player) {
@@ -1623,6 +1647,7 @@
             ...(track.retentionCause ? {retentionCause:track.retentionCause} : {}),
             payloadFingerprints: [...new Set(track.payloadSamples.map(sample=>sample.digest).filter(Boolean))],
             timelineAdjusted: track.timelineAdjusted,
+            ...(track.trimmedThrough > 0 ? {trimmed:true} : {}),
             ended: track.ownerRef.deref()?.readyState === 'ended',
             ...(bufferedComplete && Number.isFinite(player.duration) ? {durationMs:Math.round(player.duration*1000)} : {})
           });
@@ -1650,7 +1675,7 @@
       const msState = mediaSourceState(player);
       if (!msState) return;
       const active = [...msState.tracks].filter(activeBuffer);
-      const open = active.some(t => t.ownerRef.deref()?.readyState !== 'ended');
+      const open = active.some(t => t.ownerRef.deref()?.readyState !== 'ended' || t.trimmedThrough > 0);
       if ((open || req.durationMs !== undefined) && (!Number.isSafeInteger(req.durationMs)
           || Math.round(player.duration*1000) !== req.durationMs)) return;
       if (!Array.isArray(req.tracks) || req.tracks.length !== active.length || active.length < 1 || active.length > 2

@@ -323,8 +323,8 @@ globalThis.VesperEvidenceGraph = (() => {
         if(!match||typeof track.id!=='string'||track.id.length>100||ids.has(track.id)
           || !Number.isSafeInteger(track.revision)||track.revision<0
           || !['audio','video','muxed'].includes(track.role)||track.bufferedComplete!==true
-          || (track.ended!==true && !(track.ended===false && Number.isSafeInteger(durationMs)
-            && durationMs>0 && durationMs<=604800000 && track.durationMs===durationMs))
+          || ((track.ended!==true || track.trimmed===true) && !((track.ended===true || track.ended===false)
+            && Number.isSafeInteger(durationMs) && durationMs>0 && durationMs<=604800000 && track.durationMs===durationMs))
           ||track.timelineAdjusted!==false||track.hasInit!==true
           || !Number.isSafeInteger(track.retainedBytes)||track.retainedBytes<=0||track.retainedBytes>(track.diskBacked===true?16*1024*1024*1024:24*1024*1024)
           || !Number.isSafeInteger(track.initLength)||track.initLength<=0||track.initLength>track.retainedBytes

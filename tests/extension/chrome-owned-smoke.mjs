@@ -1041,7 +1041,7 @@ async function main() {
           }
         };
         browser.socket.addEventListener('message',onNetwork);
-        for (const slug of ['qUFqPZpVqWkELpPU','PJCS4MET5yKbQxNW','qRbSUj8s8OvdkJnl','KOUbZTbzH7ZUP09Y']) {
+        for (const slug of (process.env.VESPER_QA_AUDIO_CONTINUITY === '1' ? ['KOUbZTbzH7ZUP09Y'] : ['qUFqPZpVqWkELpPU','PJCS4MET5yKbQxNW','qRbSUj8s8OvdkJnl','KOUbZTbzH7ZUP09Y'])) {
           responses.length=0;
           let result={slug};
           try {
@@ -1071,24 +1071,31 @@ async function main() {
             result.players=await waitFor(async()=>{const p=await observed();return p.some(a=>!a.paused&&a.progress>0)?p:null},10000,'Audio playback was not observed');
             await delay(400);
             result.butterfly=(await flyCenter())!==null;
-            for(const context of contexts.values()){
+            const observeOnly = process.env.VESPER_QA_AUDIO_CONTINUITY === '1';
+            const snapshots = [];
+            for (let sample = 0; sample < (observeOnly ? 7 : 1); sample++) {
+              if (sample) await delay(5000);
+              for(const context of contexts.values()){
               if(context.auxData?.isDefault!==false)continue;
               try{
                 const reply=await browser.send('Runtime.evaluate',{contextId:context.id,expression:`(async()=>{
                   if(typeof VesperBrowserBody==='undefined')return {extension:false};
                   const players=[...document.querySelectorAll('audio')].filter(a=>!a.paused&&a.readyState>=2&&!a.mediaKeys);
                   if(players.length!==1)return {extension:true,proof:null};
-                  const proof=await VesperBrowserBody.inspectLocalMedia(players[0].currentSrc,location.origin,undefined,'audio');
+                  const proof=${observeOnly} ? null : await VesperBrowserBody.inspectLocalMedia(players[0].currentSrc,location.origin,undefined,'audio');
                   const player=players[0], attr='data-vesper-media-provenance';
                   player.removeAttribute(attr);
                   player.dispatchEvent(new Event('vesper-media-provenance-request',{bubbles:true,composed:true}));
                   const witness=JSON.parse(player.getAttribute(attr)||'null');player.removeAttribute(attr);
-                  const tracks=(witness?.tracks||[]).map(t=>({role:t.role,mime:t.mimeType,init:t.hasInit,retained:t.retainedBytes,appended:t.totalAppendedBytes,complete:t.bufferedComplete,ended:t.ended,retentionLoss:t.retentionLoss}));
-                  return {extension:true,proof:proof&&{mime:proof.mime,bytes:proof.sizeBytes,container:proof.container,sniffed:proof.sniffed},witness:{kind:witness?.kind,paths:witness?.paths?.length,tracks}};
+                  const tracks=(witness?.tracks||[]).map(t=>({role:t.role,mime:t.mimeType,init:t.hasInit,retained:t.retainedBytes,appended:t.totalAppendedBytes,complete:t.bufferedComplete,ended:t.ended,retentionLoss:t.retentionLoss,retentionCause:t.retentionCause,revision:t.revision,initLength:t.initLength,timelineAdjusted:t.timelineAdjusted}));
+                  const epochAttr='data-vesper-media-epoch';player.dispatchEvent(new Event('vesper-media-epoch-request',{bubbles:true,composed:true}));const epoch=player.getAttribute(epochAttr);player.removeAttribute(epochAttr);
+                  return {extension:true,position:player.currentTime,duration:player.duration,epoch,proof:proof&&{mime:proof.mime,bytes:proof.sizeBytes,container:proof.container,sniffed:proof.sniffed},witness:{kind:witness?.kind,paths:witness?.paths?.length,tracks}};
                 })()`,awaitPromise:true,returnByValue:true},tab);
-                if(reply.result.value?.extension){result.localAudioProof=reply.result.value.proof;result.witness=reply.result.value.witness;break;}
+                if(reply.result.value?.extension){result.localAudioProof=reply.result.value.proof;result.witness=reply.result.value.witness;snapshots.push({sample,...reply.result.value});break;}
               }catch{}
             }
+            }
+            if (observeOnly) result.snapshots=snapshots;
             result.audioResponses=responses.slice(0,12);
           } catch(error) {
             result.error=error.message;

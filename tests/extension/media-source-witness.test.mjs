@@ -217,8 +217,50 @@ test('MSE keeps an identical init and refuses incomplete, inactive or edited tra
   buffer.buffered = el.buffered;
   buffer.remove(0, 1);
   assert.equal(fixture.provenance(el).tracks[0].bufferedComplete, false);
+  assert.equal(fixture.provenance(el).tracks[0].retentionCause, 'buffer-removed');
   source.activeSourceBuffers.length = 0;
   assert.equal(fixture.provenance(el).tracks.length, 0);
+});
+
+test('rolling MP4 prefix removal preserves the selected playback but fences old snapshots', () => {
+  const b=setup(), {source,el,buffer}=b.player();
+  const box=type=>Uint8Array.of(0,0,0,8,...[...type].map(c=>c.charCodeAt(0)));
+  const init=Uint8Array.of(...box('ftyp'),...box('moov'));
+  el.duration=10;el.paused=false;el.ended=false;el.seeking=false;el.currentTime=4;
+  buffer.buffered=el.buffered={length:1,start:()=>0,end:()=>6};
+  buffer.appendBuffer(init);buffer.appendBuffer(box('mdat'));
+  b.playing(el);
+  const first=b.provenance(el).tracks[0];
+  buffer.remove(0,2);
+  buffer.buffered=el.buffered={length:1,start:()=>2,end:()=>6};
+  const trimmed=b.provenance(el).tracks[0];
+  assert.equal(trimmed.retainedBytes,first.retainedBytes);
+  assert.equal(trimmed.hasInit,true);
+  assert.equal(trimmed.trimmed,true);
+  assert.equal(trimmed.bufferedComplete,false);
+  assert.ok(trimmed.revision>first.revision);
+  buffer.appendBuffer(box('mdat'));
+  buffer.buffered=el.buffered={length:1,start:()=>2,end:()=>10};
+  const complete=b.provenance(el).tracks[0];
+  assert.equal(complete.bufferedComplete,true);
+  const snapshot=[{id:complete.id,revision:complete.revision,length:complete.retainedBytes}];
+  assert.equal(b.exportChunk(el,{tracks:snapshot,validateOnly:true}),null);
+  assert.equal(b.exportChunk(el,{tracks:snapshot,durationMs:10000,validateOnly:true}).valid,true);
+  buffer.remove(3,5);
+  assert.equal(b.provenance(el).tracks[0].hasInit,false,'middle removal still discards retained data');
+});
+
+test('rolling retention rejects removal ahead of playback, a seek or a gap', () => {
+  const box=type=>Uint8Array.of(0,0,0,8,...[...type].map(c=>c.charCodeAt(0)));
+  for(const variant of ['ahead','seek','gap','reset']){
+    const b=setup(),{el,buffer}=b.player();
+    el.duration=10;el.currentTime=4;el.paused=false;el.ended=false;el.seeking=variant==='seek';
+    el.buffered=buffer.buffered={length:1,start:()=>variant==='gap'?1:0,end:()=>10};
+    buffer.appendBuffer(Uint8Array.of(...box('ftyp'),...box('moov')));
+    buffer.appendBuffer(box('mdat'));b.playing(el);
+    buffer.remove(0,variant==='ahead'?5:variant==='reset'?10:2);
+    assert.equal(b.provenance(el).tracks[0].hasInit,false,variant);
+  }
 });
 
 test('passive retention is off before preferences load and pause discards retained bytes', () => {

@@ -36,6 +36,7 @@ const publicMedia = process.env.VESPER_QA_PUBLIC_MEDIA === '1';
 const retainedMedia = process.env.VESPER_QA_RETAINED_MEDIA === '1';
 const retainedAudio = retainedMedia && process.env.VESPER_QA_RETAINED_AUDIO === '1';
 const pendingPlayback = retainedMedia && process.env.VESPER_QA_PENDING_PLAYBACK === '1';
+const rollingPlayback = pendingPlayback && retainedAudio && process.env.VESPER_QA_ROLLING_PLAYBACK === '1';
 const publicCampaign = publicMedia && !!process.env.VESPER_QA_PUBLIC_CASES;
 const publicAudio = publicCampaign && process.env.VESPER_QA_PUBLIC_AUDIO === '1';
 const downloadVariants = process.env.VESPER_QA_DOWNLOAD_VARIANTS === '1';
@@ -133,10 +134,27 @@ try {
             const track=ms.addSourceBuffer(${JSON.stringify(mime)});
             const bytes=Uint8Array.from(atob(${JSON.stringify(retainedBytes.toString('base64'))}),c=>c.charCodeAt(0));
             // Hold a genuine later fragment back until the picker enters its waiting state.
-            const pending=${pendingPlayback}, split=${retainedAudio?5000:19810}, duration=${retainedAudio?1.024:2.026666666666667};
+            const pending=${pendingPlayback}, split=${retainedAudio?(rollingPlayback?8000:5000):19810}, duration=${retainedAudio?1.024:2.026666666666667};
             let resume;
             const wait=new Promise(resolve=>resume=resolve);
             window.retained.release=()=>{resume();return true;};
+            if (${rollingPlayback}) window.retained.trim=async()=>{
+              video.muted=true; await video.play();
+              const deadline=performance.now()+3000;
+              while(video.currentTime<0.32&&performance.now()<deadline)await new Promise(resolve=>setTimeout(resolve,25));
+              const end=Math.min(video.currentTime-0.16,track.buffered.end(0)-0.08,0.25);
+              if(end<0.05)throw Error('Fixture did not play enough: '+JSON.stringify({position:video.currentTime,paused:video.paused,ready:video.readyState,bufferEnd:track.buffered.end(0)}));
+              await new Promise((resolve,reject)=>{
+                track.addEventListener('updateend',resolve,{once:true});
+                track.addEventListener('error',reject,{once:true});
+                track.remove(0,end);
+              });
+              const attr='data-vesper-media-provenance';
+              video.dispatchEvent(new Event('vesper-media-provenance-request',{bubbles:true,composed:true}));
+              const witness=JSON.parse(video.getAttribute(attr)||'null');
+              video.removeAttribute(attr);
+              return {start:track.buffered.start(0),end,witness};
+            };
             for(let start=0;start<bytes.length;){
               const length=start<24?7:1531;
               const end=pending&&start<split?Math.min(start+length,split):start+length;
@@ -663,6 +681,12 @@ try {
         await click('primary');
         await until(()=>hasText('Waiting for complete playback. Keep playback running.'),5000);
         assert.equal(calls.filter(c=>c.type==='browser-body'&&c.operation==='begin').length,0);
+        if (rollingPlayback) {
+          const trim=await evaluate(page,'retained.trim()');
+          assert(trim.start>0&&trim.witness?.tracks?.[0]?.trimmed===true,JSON.stringify(trim));
+          assert.equal(trim.witness.tracks[0].retainedBytes,playback.witness.tracks[0].retainedBytes);
+          assert.equal(trim.witness.tracks[0].hasInit,true);
+        }
         await evaluate(page,'retained.release()');
       } else if (retainedAudio) {
         await click('fly');

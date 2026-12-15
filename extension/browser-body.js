@@ -528,7 +528,7 @@ globalThis.VesperBrowserBody = (() => {
       length: t.retainedBytes
     }));
 
-    const durationMs = tracks.some(t => t.ended === false) ? Math.round(player.duration*1000) : undefined;
+    const durationMs = tracks.some(t => t.ended === false || t.trimmed === true) ? Math.round(player.duration*1000) : undefined;
     if (durationMs !== undefined && (!Number.isSafeInteger(durationMs) || durationMs <= 0 || durationMs > 604800000
         || tracks.some(t => t.durationMs !== durationMs))) throw new Error('The selected finite playback duration changed.');
     const snapshot = tracks.map(t => ({ id: t.id, revision: t.revision, length: t.retainedBytes }));

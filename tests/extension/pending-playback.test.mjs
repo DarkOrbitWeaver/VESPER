@@ -33,9 +33,15 @@ for(const roles of [['audio'],['muxed'],['video','audio']]){
 
 test('rejects changed track, lost bytes and revoked authorization',async()=>{
   const initial=[track()];
-  for(const changed of [[track('muxed')],[track('audio',{retainedBytes:512})],[track('audio',{timelineAdjusted:true})]]){
-    await assert.rejects(api.awaitPlaybackCopy(fixture(initial,()=>changed)),{code:'source-changed'});
+  for(const [changed,reason] of [
+    [[track('muxed')],'track-changed'],
+    [[track('audio',{retainedBytes:512})],'retention-reset'],
+    [[track('audio',{timelineAdjusted:true})],'edited-timeline'],
+    [[track('audio',{retentionLoss:'playback-storage-limit'})],'retention-lost']
+  ]){
+    await assert.rejects(api.awaitPlaybackCopy(fixture(initial,()=>changed)),{code:'source-changed',reason});
   }
+  await assert.rejects(api.awaitPlaybackCopy(fixture(initial,()=>initial,{currentProblem:()=> 'duration-changed'})),{code:'source-changed',reason:'duration-changed'});
   let gates=0;
   await assert.rejects(api.awaitPlaybackCopy(fixture(initial,()=>initial.map(complete),{authorize:async()=>({ok:++gates===1})})),{code:'blocked'});
 });

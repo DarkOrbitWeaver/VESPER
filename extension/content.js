@@ -2812,30 +2812,40 @@
   // Pending copies only wait for the selected clear playback to complete.
   // They do not seek, replay requests, alter the player, or synthesize bytes.
   function pendingPlaybackTracks(tracks, duration, previous = null) {
-    if (!Number.isFinite(duration) || duration <= 0 || duration > 604800
-        || !Array.isArray(tracks) || tracks.length < 1 || tracks.length > 2) return false;
+    return pendingPlaybackProblem(tracks, duration, previous) === null;
+  }
+
+  function pendingPlaybackProblem(tracks, duration, previous = null) {
+    if (!Number.isFinite(duration) || duration <= 0 || duration > 604800) return 'invalid-duration';
+    if (!Array.isArray(tracks) || tracks.length < 1 || tracks.length > 2
+        || previous && previous.length !== tracks.length) return 'track-count-changed';
     const ids = new Set(), roles = new Set(), containers = new Set();
     let size = 0;
     for (const t of tracks) {
       const mime = /^(audio|video)\/(mp4|webm)(?:;|$)/i.exec(t?.mimeType || '');
       if (!mime || !['audio','video','muxed'].includes(t.role) || (mime[1].toLowerCase() === 'audio') !== (t.role === 'audio')
           || typeof t.id !== 'string' || !t.id || t.id.length > 100 || ids.has(t.id)
-          || !Number.isSafeInteger(t.revision) || t.revision < 0 || t.hasInit !== true
-          || t.timelineAdjusted !== false || t.retentionLoss || !Number.isSafeInteger(t.initLength)
-          || t.initLength <= 0 || !Number.isSafeInteger(t.retainedBytes) || t.retainedBytes < t.initLength
+          || !Number.isSafeInteger(t.revision) || t.revision < 0) return 'invalid-track';
+      if (t.timelineAdjusted !== false) return 'edited-timeline';
+      if (t.retentionLoss) return 'retention-lost';
+      if (t.hasInit !== true || !Number.isSafeInteger(t.initLength) || t.initLength <= 0) return 'missing-initialization';
+      if (!Number.isSafeInteger(t.retainedBytes) || t.retainedBytes < t.initLength
           || t.retainedBytes > (t.diskBacked === true ? 16*1024**3 : 24*1024**2)
           || !Number.isSafeInteger(t.totalAppendedBytes) || t.totalAppendedBytes < t.retainedBytes
-          || typeof t.bufferedComplete !== 'boolean') return false;
+          || typeof t.bufferedComplete !== 'boolean') return 'invalid-retention';
       if (previous) {
         const p = previous.find(v => v.id === t.id);
-        if (!p || p.mimeType !== t.mimeType || p.role !== t.role || p.initLength !== t.initLength
-            || t.revision < p.revision || t.retainedBytes < p.retainedBytes
-            || t.totalAppendedBytes < p.totalAppendedBytes) return false;
+        if (!p || p.mimeType !== t.mimeType || p.role !== t.role || p.initLength !== t.initLength)
+          return 'track-changed';
+        if (t.revision < p.revision || t.retainedBytes < p.retainedBytes
+            || t.totalAppendedBytes < p.totalAppendedBytes) return 'retention-reset';
       }
       ids.add(t.id); roles.add(t.role); containers.add(mime[2].toLowerCase()); size += t.retainedBytes;
     }
-    return (!previous || previous.length === tracks.length) && size <= 16*1024**3
-      && containers.size === 1 && (tracks.length === 1 || roles.has('audio') && roles.has('video'));
+    if (size > 16*1024**3) return 'retention-limit';
+    if (containers.size !== 1 || tracks.length !== 1 && !(roles.has('audio') && roles.has('video')))
+      return 'incompatible-tracks';
+    return null;
   }
 
   function mayWaitForPlayback(result, tracks, duration) {
@@ -2847,20 +2857,23 @@
       && pendingPlaybackTracks(tracks,duration) && tracks.some(t=>!t.bufferedComplete);
   }
 
-  async function awaitPlaybackCopy({ initial, duration, signal, isCurrent, inspect, assess, authorize, onStatus,
+  async function awaitPlaybackCopy({ initial, duration, signal, isCurrent, currentProblem, inspect, assess, authorize, onStatus,
       clock = Date.now, delay = 1000, idleLimit = 5*60_000, totalLimit = 6*60*60_000 }) {
-    const fail = (code, message) => Object.assign(new Error(message), {code});
+    const fail = (code, message, reason) => Object.assign(new Error(message), {code, reason});
     const check = () => {
-      if (signal.aborted || !isCurrent()) throw fail('source-changed','Playback copy stopped because its source changed or capture was cancelled.');
+      if (signal.aborted) throw fail('source-changed','Playback copy cancelled.','cancelled');
+      const reason = currentProblem ? currentProblem() : !isCurrent() ? 'player-changed' : null;
+      if (reason) throw fail('source-changed','The selected playback is no longer available.',reason);
     };
     const pause = () => new Promise((resolve,reject)=>{
-      if (signal.aborted) { reject(fail('source-changed','Playback copy cancelled.')); return; }
-      const stop = () => { clearTimeout(timer); reject(fail('source-changed','Playback copy cancelled.')); };
+      if (signal.aborted) { reject(fail('source-changed','Playback copy cancelled.','cancelled')); return; }
+      const stop = () => { clearTimeout(timer); reject(fail('source-changed','Playback copy cancelled.','cancelled')); };
       const timer = setTimeout(()=>{ signal.removeEventListener('abort',stop); resolve(); },delay);
       signal.addEventListener('abort',stop,{once:true});
     });
     check();
-    if (!pendingPlaybackTracks(initial,duration)) throw fail('playback-incomplete','Playback is not eligible for a waiting copy.');
+    const initialProblem = pendingPlaybackProblem(initial,duration);
+    if (initialProblem) throw fail('playback-incomplete','Playback is not eligible for a waiting copy.',initialProblem);
     if (!(await authorize())?.ok) throw fail('blocked','Playback copy is not permitted on this site.');
     const start = clock();
     let progress = start, previous = initial, bytes = initial.reduce((n,t)=>n+t.retainedBytes,0);
@@ -2870,14 +2883,15 @@
       if (clock()-start >= totalLimit || clock()-progress >= idleLimit)
         throw fail('playback-wait-timeout','Playback copy stopped waiting for missing data.');
       const tracks = inspect();
-      if (!pendingPlaybackTracks(tracks,duration,previous))
-        throw fail('source-changed','The retained playback changed or became unavailable.');
+      const problem = pendingPlaybackProblem(tracks,duration,previous);
+      if (problem) throw fail('source-changed','The retained playback changed or became unavailable.',problem);
       if (assess(tracks)?.verdict === 'reconstructable-playback') {
         if (!(await authorize())?.ok) throw fail('blocked','Playback copy is no longer permitted.');
         check();
         const latest = inspect();
-        if (!pendingPlaybackTracks(latest,duration,tracks) || assess(latest)?.verdict !== 'reconstructable-playback')
-          throw fail('source-changed','Playback changed during final verification.');
+        const finalProblem = pendingPlaybackProblem(latest,duration,tracks);
+        if (finalProblem || assess(latest)?.verdict !== 'reconstructable-playback')
+          throw fail('source-changed','Playback changed during final verification.',finalProblem || 'coverage-changed');
         return latest;
       }
       const next = tracks.reduce((n,t)=>n+t.retainedBytes,0);
@@ -3280,11 +3294,16 @@
           && copy.panelMedia.documentIdentity === VesperPlayerSource.identity(pageAddress());
         let tracks = formats.mseExportTracks;
         if (formats.pendingMseTracks) {
-          const samePlayback = () => alive() && !butterflyHidden() && isCurrent() && Number.isFinite(player.duration) && Math.abs(player.duration-duration)<=0.05
-            && !workerMediaSource(player);
+          const currentProblem = () => {
+            if (!alive() || butterflyHidden()) return 'capture-disabled';
+            if (!isCurrent()) return 'player-changed';
+            if (!Number.isFinite(player.duration) || Math.abs(player.duration-duration)>0.05) return 'duration-changed';
+            if (workerMediaSource(player)) return 'worker-source';
+            return null;
+          };
           tracks = await awaitPlaybackCopy({initial:formats.pendingMseTracks,duration,signal:controller.signal,
-            isCurrent:samePlayback,inspect:()=>playerFragmentWitness(player,binding).tracks,
-            assess:t=>assessRetainedPlayback(player,binding,t,{durationSeconds:duration}),
+            currentProblem,inspect:()=>playerFragmentWitness(player,binding).tracks,
+            assess:t=>assessRetainedPlayback(player,binding,t,{durationSeconds:player.duration}),
             authorize:()=>send({type:'playback-copy-gate',pageUrl:copy.panelMedia.pageUrl,playerPageUrl:copy.panelMedia.pageUrl}),
             onStatus:status=>{copy.status=status;if(copy.statusElement?.isConnected)copy.statusElement.textContent=status;}});
         }
@@ -3319,17 +3338,25 @@
         await confirmSend('Sent to VESPER', copy.request).catch(() => {});
     } catch (error) {
       noteBrowserCopy(copy.panelMedia.caseId, copy.panelMedia.copyAttempt, 'browser-copy', null, error, copy.cancelledByUser);
+      const failedBinding = playback.get(player);
+      const failedWitness = !copy.cancelledByUser && (formats.mseExportTracks || formats.pendingMseTracks)
+        && failedBinding?.generation === copy.panelMedia.generation && failedBinding.src === src
+        ? playerFragmentWitness(player, failedBinding) : undefined;
       const report = !copy.cancelledByUser && reportMediaFailure('browser-copy',
         error?.code || (controller.signal.aborted ? 'source-changed' : 'copy-failed'), copy.panelMedia, {
-          bytes: copy.received, total: copy.total, native: error?.name, status: error?.status,
+          bytes: copy.received, total: copy.total, native: error?.name, status: error?.status, reason: error?.reason,
+          expectedDurationMs: formats.pendingMseTracks && Number.isFinite(duration) ? Math.round(duration*1000) : undefined,
           bodyProof: (formats.mseExportTracks || formats.pendingMseTracks) ? 'mse' : formats.browserBodyProof ? 'http' : 'blob'
-        });
+        }, failedWitness);
       if (copy.request === panelRequest && isCurrentRequest(copy.request)) {
         const uncertain = error?.code === 'uncertain-finish';
         const message = element('div', 'msg bad', uncertain
           ? 'Copy outcome is uncertain. Check the VESPER queue before attempting another copy.'
           : controller.signal.aborted ? 'Browser copy stopped. No completion was confirmed.'
           : error?.code === 'playback-wait-timeout' ? 'Playback copy stopped waiting for missing data. No partial file was saved.'
+          : error?.reason === 'retention-lost' || error?.reason === 'retention-reset' || error?.reason === 'edited-timeline'
+            ? 'Chrome no longer has a complete copy of this playback.'
+          : error?.code === 'source-changed' ? 'Playback changed. Try again from the same song or video.'
           : 'Could not download this format.');
         if (!uncertain) appendRetry(message, () => loadFormats(true));
         if (report) appendMediaFailureDetails(message, report);
@@ -4129,7 +4156,7 @@
       preview: !!lookup?.preview || extra.preview, witnesses: witness?.fingerprints?.length,
       tracks: tracks?.length, completeTracks: tracks?.filter(track => track.bufferedComplete).length,
       retentionCause: [...new Set((tracks||[]).map(t=>t.retentionCause).filter(c=>
-        ['track-count','document-memory','track-bytes','origin-quota','disk-budget','pending-writes','disk-write'].includes(c)))].join('+') || undefined,
+        ['track-count','document-memory','track-bytes','origin-quota','disk-budget','pending-writes','disk-write','policy-disabled','init-prefix-limit','buffer-event','buffer-removed','codec-changed','timeline-edited','init-replaced'].includes(c)))].join('+') || undefined,
       boundPost: !!lookup?.pageUrl && /^(?:tiktok|instagram):/.test(VesperPlayerSource.identity(lookup.pageUrl)||''),
       postDeclarations: lookup?.postEvidence?.length,
       retainedBytes: tracks?.reduce((sum, track) => sum + (Number.isSafeInteger(track.retainedBytes) ? track.retainedBytes : 0), 0)

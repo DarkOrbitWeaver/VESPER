@@ -172,6 +172,19 @@ test('finite MSE export requires native duration acknowledgement and rejects cha
   await assert.rejects(body.exportMseBuffer({...changed,title:'Fixture',pageUrl:origin+'/watch',connect:bridge().connect}),/duration changed/);
 });
 
+
+test('ended rolling-buffer export still requires native finite duration verification',async()=>{
+  const fixture=msePlayer('trimmed',source.slice(0,2048));
+  fixture.player.duration=10;
+  Object.assign(fixture.tracks[0],{ended:true,trimmed:true,durationMs:10000});
+  const current=bridge();
+  await body.exportMseBuffer({...fixture,title:'Fixture',pageUrl:origin+'/watch',connect:current.connect});
+  assert.equal(current.messages[0].expectedPlaybackMs,10000);
+  fixture.tracks[0].id='trimmed';
+  const old=bridge({oldSnapshotHelper:true});
+  await assert.rejects(body.exportMseBuffer({...fixture,title:'Fixture',pageUrl:origin+'/watch',connect:old.connect}),/Update the native/);
+  assert.equal(old.messages.some(m=>m.operation==='finish'),false);
+});
 test('MSE copy checks exact snapshot before publication and recovers a lost finish receipt',async()=>{
   const bytes=source.slice(0,2048);
   const complete=msePlayer('retained-complete',bytes), b=bridge();
