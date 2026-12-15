@@ -14,20 +14,19 @@ A lightweight Windows download manager with a botanical interface.
 
 ## Features
 
-- Accelerated HTTP/HTTPS transfers with adaptive scheduling, verified resume, bandwidth limits and queues.
-- Chrome companion with early download interception, safe browser handoff, generated-file capture and media discovery.
-- Video and audio format selection, native remuxing, supported conversion and clipping, and complete retained playback copying when available.
-- Media collection and batch review: select items and confirm before adding downloads.
-- BitTorrent and magnet links, per-file selection and priorities, optional seeding, and Windows file/protocol association support.
-- Local history, scheduling, tray operation and on-demand torrent networking.
-- Compact native maintenance utility instead of a retained copy of the full installer in current packages.
+- HTTP/HTTPS downloads with adaptive connections, resume, queues and speed limits.
+- Chrome integration with automatic download capture and link recovery.
+- Video and audio downloads, format selection, remuxing, conversion and Playback Copy.
+- Playlist and batch downloads.
+- Torrents and magnet links with file selection and optional seeding.
+- Download history, scheduling and tray support.
 
 ## Installation
 
-Download `VESPER-Setup.exe` from [Releases](https://github.com/DarkOrbitWeaver/VESPER/releases) when available. Run it on Windows 11 x64 and connect the matching Chrome companion using the [installation guide](DOCUMENTATION/RELEASE.md).
+Download [VESPER-Setup.exe](https://github.com/DarkOrbitWeaver/VESPER/releases/latest) (Windows 11 x64). Follow the [Chrome extension setup](DOCUMENTATION/RELEASE.md) after installing.
 
-The current experimental full-Native-AOT build retains the botanical WinForms interface. The supported composite ReadyToRun desktop remains the compatibility option. Experimental candidates are not a guarantee of universal website or framework compatibility.
+The current release uses Native AOT. The installer is unsigned and some websites are not supported.
 
 ## Development
 
-See the [build and test instructions](DOCUMENTATION/RELEASE.md), [architecture overview](DOCUMENTATION/ARCHITECTURE.md) and [media support guide](MEDIA_ENGINE_LIMITATIONS.md).
+C# / .NET 10, WinForms and a Chromium extension. See [build instructions](DOCUMENTATION/RELEASE.md), [architecture](DOCUMENTATION/ARCHITECTURE.md) and [media support](MEDIA_ENGINE_LIMITATIONS.md).
