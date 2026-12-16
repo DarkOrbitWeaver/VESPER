@@ -46,6 +46,57 @@ internal static class MaintenanceLock
         throw new IOException("VESPER accepted the exit request but has not released its running lock. Wait for VESPER to finish closing, then try setup again.");
     }
 
+    // Called only after the desktop lock has been acquired and a file move
+    // has exhausted its normal retry window. Never stop another installation.
+    internal static bool CloseBrowserHelpers(string hostPath, Func<bool> confirm, CancellationToken ct)
+    {
+        InstallTransaction.CheckPath(hostPath);
+        using var current = Process.GetCurrentProcess();
+        Process[] processes = Process.GetProcessesByName(Path.GetFileNameWithoutExtension(hostPath));
+        var helpers = new List<Process>();
+        try
+        {
+            foreach (Process process in processes)
+            {
+                ct.ThrowIfCancellationRequested();
+                try
+                {
+                    // Keep the process handle open across confirmation so a
+                    // reused PID cannot identify a different process.
+                    _ = process.SafeHandle;
+                    if (!process.HasExited && process.SessionId == current.SessionId
+                        && string.Equals(process.MainModule?.FileName, hostPath, StringComparison.OrdinalIgnoreCase))
+                        helpers.Add(process);
+                }
+                catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception)
+                {
+                    // Exited or inaccessible: do not guess which process it is.
+                }
+            }
+
+            if (!helpers.Any(process => !process.HasExited)) return true;
+            if (!confirm()) return false;
+            ct.ThrowIfCancellationRequested();
+            foreach (Process process in helpers)
+            {
+                ct.ThrowIfCancellationRequested();
+                try
+                {
+                    if (!process.HasExited) process.Kill();
+                }
+                catch (InvalidOperationException) when (process.HasExited) { }
+                catch (System.ComponentModel.Win32Exception) when (process.HasExited) { }
+                if (!process.WaitForExit(5000))
+                    throw new IOException("VESPER's browser helper is still closing. Please try again.");
+            }
+            return true;
+        }
+        finally
+        {
+            foreach (Process process in processes) process.Dispose();
+        }
+    }
+
     private static AppLock? TryAcquireAppLock(string mutexName)
     {
         var mutex = new Mutex(initiallyOwned: false, mutexName);

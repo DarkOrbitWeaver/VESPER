@@ -14,6 +14,84 @@ public sealed class InstallTests : IDisposable
     private InstallPaths Paths => new(Path.Combine(_root, "Programs"), Path.Combine(_root, "VESPER"), Path.Combine(_root, "StartMenu"));
 
     [Fact]
+    public void CloseBrowserHelperRequiresConsentAndOnlyClosesTheExactInstalledPath()
+    {
+        Directory.CreateDirectory(Paths.App);
+        string unrelated = Path.Combine(_root, "unrelated");
+        Directory.CreateDirectory(unrelated);
+        string otherHost = Path.Combine(unrelated, "vesper-host.exe");
+        string command = Path.Combine(Environment.SystemDirectory, "cmd.exe");
+        File.Copy(command, Paths.Host);
+        File.Copy(command, otherHost);
+        using var helper = StartWaitingProcess(Paths.Host);
+        using var other = StartWaitingProcess(otherHost);
+        try
+        {
+            int confirmations = 0;
+            Assert.False(MaintenanceLock.CloseBrowserHelpers(Paths.Host, () => { confirmations++; return false; }, default));
+            Assert.False(helper.HasExited);
+            Assert.False(other.HasExited);
+            Assert.Equal(1, confirmations);
+            Assert.True(MaintenanceLock.CloseBrowserHelpers(Paths.Host, () => { confirmations++; return true; }, default));
+            Assert.True(helper.WaitForExit(5000));
+            Assert.False(other.HasExited);
+            Assert.Equal(2, confirmations);
+            Assert.True(MaintenanceLock.CloseBrowserHelpers(Paths.Host, () => throw new InvalidOperationException("No helper remains"), default));
+        }
+        finally
+        {
+            foreach (var process in new[] { helper, other })
+            {
+                if (!process.HasExited) process.Kill();
+                process.WaitForExit(5000);
+            }
+        }
+    }
+
+    private static System.Diagnostics.Process StartWaitingProcess(string path)
+    {
+        var start = new System.Diagnostics.ProcessStartInfo(path, "/d /q /k")
+        {
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true
+        };
+        return System.Diagnostics.Process.Start(start) ?? throw new IOException("Could not start test helper.");
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void LockedUpgradeContinuesAfterConsentOrPreservesInstallationOnCancellation(bool consent)
+    {
+        ExistingInstallation();
+        using var lockedFile = new FileStream(Paths.Executable, FileMode.Open, FileAccess.Read, FileShare.None);
+        using var cancellation = new CancellationTokenSource();
+        int prompts = 0;
+        var setup = new InstallTransaction(Paths, _registration, _ => new EmptyLock(), _ =>
+        {
+            prompts++;
+            if (consent) lockedFile.Dispose();
+            else cancellation.Cancel();
+            return consent;
+        });
+
+        if (consent)
+            RunPackage(setup, SetupMode.Install, SetupSource(), cancellation.Token);
+        else
+            Assert.ThrowsAny<OperationCanceledException>(() => RunPackage(setup, SetupMode.Install, SetupSource(), cancellation.Token));
+
+        lockedFile.Dispose();
+        Assert.Equal(1, prompts);
+        Assert.Equal(consent ? "new app" : "old app", File.ReadAllText(Paths.Executable));
+        Assert.Equal(consent ? "1.2.3" : "1.0.0", _registration.Version);
+        Assert.False(File.Exists(Paths.Journal));
+        Assert.Single(Directory.EnumerateDirectories(Paths.Programs));
+    }
+
+    [Fact]
     public void TypedRegistrySnapshotsPreserveTheHistoricalJsonFormat()
     {
         object[] values = ["quoted \"text\" é", new[] { "a", "", "é" }, int.MinValue, long.MaxValue, new byte[] { 0, 1, 255 }];

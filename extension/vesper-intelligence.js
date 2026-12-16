@@ -2,7 +2,6 @@
 // Page data is evidence, never authority to execute an unapproved download.
 'use strict';
 globalThis.VesperIntelligence = (() => {
-  const MAX_ITEMS = 50;
   const MAX_MEDIA = 40;
   const MAX_EVIDENCE = 160;
   const MAX_URL = 4096;
@@ -213,93 +212,6 @@ globalThis.VesperIntelligence = (() => {
     return { playback, record, matches, forget, get: key => { const value = players.get(key); return value && { ...value }; },
       snapshot: () => ({ players: players.size, evidence: evidence.length }) };
   }
-  function makeBatchPlan({ items, action, origin, id } = {}) {
-    const scope = http(origin);
-    if (!scope || !Array.isArray(items) || items.length < 1 || items.length > MAX_ITEMS
-        || !action || typeof action.label !== 'string' || !normText(action.label) || !/^[\w-]{12,80}$/.test(id || ''))
-      throw new Error('Invalid approved batch');
-    const keys = new Set();
-    const steps = items.map((item, index) => {
-      const key = String(item?.key || '');
-      if (!key || key.length > 160 || keys.has(key) || !normText(item?.label)) throw new Error('Ambiguous selected item');
-      keys.add(key);
-      return { index, key, label: normText(item.label), state: 'approved', intentId: `${id}:${index}` };
-    });
-    return { id, origin: scope.origin, action: { label: normText(action.label), key: String(action.key || '') }, steps };
-  }
-  const FINAL = new Set(['submitted', 'verified-native', 'verified-chrome', 'needs-input', 'indeterminate', 'failed-confirmed', 'cancelled']);
-  function createBatchExecutor({ plan, adapter, journal, now = Date.now } = {}) {
-    if (!plan?.steps?.length || !adapter || !journal?.save) throw new Error('Missing batch dependencies');
-    let stopped = false, active = false;
-    const started = now();
-    const states = plan.steps.map(step => ({ ...step, at: started }));
-    const persist = async (step, state, detail = '') => {
-      step.state = state; step.at = now(); step.detail = normText(detail);
-      await journal.save({ id: plan.id, origin: plan.origin, at: now(),
-        steps: states.map(s => ({ index: s.index, key: s.key, state: s.state, at: s.at, detail: s.detail || '' })) });
-    };
-    async function run() {
-      if (active) throw new Error('Batch already running');
-      active = true;
-      try {
-        const prior = await journal.load?.(plan.id);
-        if (prior?.steps?.length === states.length) {
-          for (const previous of prior.steps) {
-            const step = states[previous.index];
-            if (!step || step.key !== previous.key) throw new Error('Saved batch differs from approved plan');
-            if (previous.state === 'cancelled') {
-              step.state = 'cancelled';
-              step.detail = previous.detail || '';
-              stopped = true;
-            } else if (previous.state !== 'approved') {
-              step.state = FINAL.has(previous.state) ? previous.state : 'indeterminate';
-              step.detail = previous.detail || 'Previous action requires reconciliation';
-              // A previous unresolved effect blocks the rest of the approved sequence.
-              if (!['submitted', 'verified-native', 'verified-chrome'].includes(step.state)) stopped = true;
-            }
-          }
-        }
-        for (const step of states) {
-          if (stopped) { if (step.state === 'approved') await persist(step, 'cancelled'); continue; }
-          if (step.state !== 'approved') continue;
-          try {
-            await persist(step, 'activating');
-            const selected = await adapter.activate(step);
-            if (!selected?.exact) { await persist(step, 'needs-input', 'The selected item was not uniquely found'); stopped = true; break; }
-            await persist(step, 'waiting');
-            const ready = await adapter.waitReady(step, selected);
-            if (stopped) { await adapter.disarm?.(step); await persist(step, 'cancelled'); continue; }
-            if (!ready?.verified || ready.itemKey !== step.key || !ready.actionKey
-                || ready.actionKey !== plan.action.key) {
-              await persist(step, 'needs-input', 'The shared Download button did not prove it belongs to this item');
-              stopped = true; break;
-            }
-            await persist(step, 'ready');
-            if (stopped) { await adapter.disarm?.(step); await persist(step, 'cancelled'); continue; }
-            // Write-before-click. A crash after this point MUST NOT replay the click automatically.
-            await persist(step, 'action-recorded');
-            if (stopped) { await adapter.disarm?.(step); await persist(step, 'cancelled'); continue; }
-            await adapter.trigger(step, ready);
-            await persist(step, 'reconciling');
-            const result = await adapter.reconcile(step, ready);
-            const outcome = result?.ownership === 'native' && result.verified === true ? 'verified-native'
-              : result?.ownership === 'chrome' && result.verified === true ? 'verified-chrome'
-              : result?.effect === 'started-confirmed' && result?.verified === true ? 'submitted'
-              : result?.effect === 'none-confirmed' ? 'failed-confirmed' : 'indeterminate';
-            await persist(step, outcome, result?.detail || '');
-            if (!['submitted', 'verified-native', 'verified-chrome'].includes(outcome)) { stopped = true; break; }
-          } catch (error) {
-            const afterSideEffect = ['action-recorded', 'reconciling'].includes(step.state);
-            await persist(step, afterSideEffect ? 'indeterminate' : 'needs-input', error?.message || 'Workflow interrupted');
-            stopped = true; break;
-          }
-        }
-        if (stopped) for (const step of states) if (step.state === 'approved') await persist(step, 'cancelled');
-        return states.map(s => ({ ...s }));
-      } finally { active = false; }
-    }
-    return { run, cancel: () => { stopped = true; }, snapshot: () => states.map(s => ({ ...s })) };
-  }
   function operationDecision({ approval, chromeCreated, model, navigates, inlinePdf, requestKind } = {}) {
     // An explicit VESPER action or *actual* Chrome download is the authority, not a model score.
     if (requestKind === 'drm' || requestKind === 'opaque') return 'unsupported';
@@ -309,5 +221,5 @@ globalThis.VesperIntelligence = (() => {
     return model?.classification === 'download-likely' ? 'observe-only' : 'ignore';
   }
   return Object.freeze({ http, safeScope, sourceKind, proposeControl,
-    operationDecision, rankPlayers, createPlayerRanker, playerFeatures, PLAYER_FEATURES, PLAYER_POLICY, createMediaLedger, makeBatchPlan, createBatchExecutor, MAX_ITEMS });
+    operationDecision, rankPlayers, createPlayerRanker, playerFeatures, PLAYER_FEATURES, PLAYER_POLICY, createMediaLedger });
 })();

@@ -37,6 +37,8 @@ const retainedMedia = process.env.VESPER_QA_RETAINED_MEDIA === '1';
 const retainedAudio = retainedMedia && process.env.VESPER_QA_RETAINED_AUDIO === '1';
 const pendingPlayback = retainedMedia && process.env.VESPER_QA_PENDING_PLAYBACK === '1';
 const rollingPlayback = pendingPlayback && retainedAudio && process.env.VESPER_QA_ROLLING_PLAYBACK === '1';
+const repeatInitialization = pendingPlayback && !retainedAudio && process.env.VESPER_QA_REPEAT_INIT === '1';
+const audioRepeats = pendingPlayback && retainedAudio && process.env.VESPER_QA_LONG_AUDIO === '1' ? 1500 : 1;
 const publicCampaign = publicMedia && !!process.env.VESPER_QA_PUBLIC_CASES;
 const publicAudio = publicCampaign && process.env.VESPER_QA_PUBLIC_AUDIO === '1';
 const downloadVariants = process.env.VESPER_QA_DOWNLOAD_VARIANTS === '1';
@@ -132,12 +134,27 @@ try {
             video.src=URL.createObjectURL(ms);
             await new Promise(resolve=>ms.addEventListener('sourceopen',resolve,{once:true}));
             const track=ms.addSourceBuffer(${JSON.stringify(mime)});
-            const bytes=Uint8Array.from(atob(${JSON.stringify(retainedBytes.toString('base64'))}),c=>c.charCodeAt(0));
+            const template=Uint8Array.from(atob(${JSON.stringify(retainedBytes.toString('base64'))}),c=>c.charCodeAt(0));
+            const repeats=${audioRepeats};
+            let bytes=template;
+            if(repeats>1){
+              // Repeat the owned 48-frame AAC fixture with consecutive decode times.
+              const header=new DataView(template.buffer),moov=header.getUint32(0),initEnd=moov+header.getUint32(moov);
+              const segment=template.subarray(initEnd),length=segment.length;
+              if(length!==8816||header.getUint32(initEnd)!==484||header.getUint32(initEnd+64)!==0x74666474)
+                throw Error('Unexpected audio fixture layout');
+              bytes=new Uint8Array(initEnd+length*repeats);bytes.set(template.subarray(0,initEnd));
+              const view=new DataView(bytes.buffer);
+              for(let i=0;i<repeats;i++){
+                const offset=initEnd+i*length;bytes.set(segment,offset);
+                view.setUint32(offset+20,i+1);view.setBigUint64(offset+72,BigInt(i)*49024n);
+              }
+            }
             // Hold a genuine later fragment back until the picker enters its waiting state.
-            const pending=${pendingPlayback}, split=${retainedAudio?(rollingPlayback?8000:5000):19810}, duration=${retainedAudio?1.024:2.026666666666667};
+            const pending=${pendingPlayback}, split=${audioRepeats>1?retainedBytes.length:retainedAudio?(rollingPlayback?8000:5000):19810}, duration=${retainedAudio?(audioRepeats>1?49024/48000*audioRepeats:1.024):2.026666666666667};
             let resume;
             const wait=new Promise(resolve=>resume=resolve);
-            window.retained.release=()=>{resume();return true;};
+            window.retained.release=()=>{if(repeats>1)video.playbackRate=16;resume();return true;};
             if (${rollingPlayback}) window.retained.trim=async()=>{
               video.muted=true; await video.play();
               const deadline=performance.now()+3000;
@@ -156,9 +173,25 @@ try {
               return {start:track.buffered.start(0),end,witness};
             };
             for(let start=0;start<bytes.length;){
-              const length=start<24?7:1531;
+              // Chromium has its own audio quota. Let this owned fixture roll
+              // behind actual accelerated playback instead of overriding it.
+              if(repeats>1&&start>=split&&track.buffered.length===1&&track.buffered.end(0)-track.buffered.start(0)>750){
+                const target=track.buffered.start(0)+130,deadline=performance.now()+20000;
+                while(video.currentTime<target&&performance.now()<deadline)await new Promise(resolve=>setTimeout(resolve,50));
+                if(video.currentTime<target)throw Error('Long fixture playback did not advance: '+video.currentTime);
+                const end=video.currentTime-2;
+                await new Promise((resolve,reject)=>{track.addEventListener('updateend',resolve,{once:true});track.addEventListener('error',reject,{once:true});track.remove(0,end);});
+              }
+              const repeat=${repeatInitialization}&&start===split;
+              const length=repeat?8:start<24?7:repeats>1?131072:1531;
               const end=pending&&start<split?Math.min(start+length,split):start+length;
-              const chunk=bytes.subarray(start,end);start+=chunk.length;
+              let chunk=bytes.subarray(start,end);start+=chunk.length;
+              if(repeat){
+                const view=new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength);
+                const moov=view.getUint32(0),initEnd=moov+view.getUint32(moov);
+                const combined=new Uint8Array(initEnd+chunk.length);
+                combined.set(bytes.subarray(0,initEnd));combined.set(chunk,initEnd);chunk=combined;
+              }
               await new Promise((resolve,reject)=>{track.addEventListener('updateend',resolve,{once:true});track.addEventListener('error',reject,{once:true});track.appendBuffer(chunk);});
               if(pending&&start===split){ms.duration=duration;retained.ready=true;await wait;}
             }
@@ -688,7 +721,7 @@ try {
           const nodes=[dom];
           for(const node of nodes){
             nodes.push(...(node.children||[]),...(node.shadowRoots||[]));
-            if(node.nodeName==='#text'&&node.nodeValue===text)return true;
+            if(node.nodeName==='#text'&&node.nodeValue.startsWith(text))return true;
           }
           return false;
         };
@@ -720,32 +753,33 @@ try {
       await button('primary');
       await click('x');
       await evaluate(page,'document.querySelector("#qa-cover").remove();true');
-      const tabId=await evaluate(worker,'(async()=> (await chrome.tabs.query({})).find(t=>t.url==='+JSON.stringify(base+'/retained-mse')+').id)()');
-      // Smart Select must list the actual MSE player without a file anchor.
-      await evaluate(worker,'chrome.tabs.sendMessage('+tabId+', {type:"vesper-smart-select"}, {frameId:0})');
-      const action=await until(async()=>{
-        const {root:dom}=await send('DOM.getDocument',{depth:-1,pierce:true},page);
-        const nodes=[dom];
-        for(const node of nodes){
-          nodes.push(...(node.children||[]),...(node.shadowRoots||[]));
-          if(node.nodeName!=='BUTTON'||!node.children?.some(n=>n.nodeName==='#text'&&n.nodeValue.includes('Choose formats')))continue;
-          try{
-            const {model}=await send('DOM.getBoxModel',{nodeId:node.nodeId},page);
-            return {x:(model.border[0]+model.border[4])/2,y:(model.border[1]+model.border[5])/2};
-          }catch{}
-        }
-        return null;
-      },10000);
-      await send('Input.dispatchMouseEvent',{type:'mouseMoved',...action},page);
-      await send('Input.dispatchMouseEvent',{type:'mousePressed',button:'left',clickCount:1,...action},page);
-      await send('Input.dispatchMouseEvent',{type:'mouseReleased',button:'left',clickCount:1,...action},page);
+      await click('fly');
       await click('primary');
       }
-      const accepted=await until(()=>calls.find(c=>c.type==='browser-body'&&c.operation==='finish'&&c.ok&&c.jobId),20000);
+      let accepted;
+      try {
+        accepted=await until(()=>calls.find(c=>c.type==='browser-body'&&c.operation==='finish'&&c.ok&&c.jobId),audioRepeats>1?120000:20000);
+      } catch(error) {
+        if(audioRepeats>1){
+          const state=await evaluate(page,`(()=>{const v=document.querySelector('audio');v.dispatchEvent(new Event('vesper-media-provenance-request',{bubbles:true}));return {error:retained.error,duration:v.duration,position:v.currentTime,ranges:Array.from({length:v.buffered.length},(_,i)=>[v.buffered.start(i),v.buffered.end(i)]),witness:JSON.parse(v.getAttribute('data-vesper-media-provenance')||'null')}})()`);
+          const {root:dom}=await send('DOM.getDocument',{depth:-1,pierce:true},page);
+          const nodes=[dom],messages=[];
+          for(const node of nodes){nodes.push(...(node.children||[]),...(node.shadowRoots||[]));if(node.nodeName==='#text'&&node.parentId)messages.push(node.nodeValue);}
+          console.log('LONG AUDIO FAILURE '+JSON.stringify({state,messages:messages.filter(t=>t.length>0&&t.length<240).slice(-30)}));
+        }
+        throw error;
+      }
       assert.equal(calls.filter(c=>c.type==='browser-body'&&c.operation==='begin').length,1);
       assert.equal(calls.filter(c=>c.type==='media-select').length,0);
+      let diskBacked=false,retainedLength=retainedBytes.length;
+      if(audioRepeats>1){
+        const verified=await evaluate(page,`(()=>{const v=document.querySelector('audio');v.dispatchEvent(new Event('vesper-media-provenance-request',{bubbles:true}));return JSON.parse(v.getAttribute('data-vesper-media-provenance')||'null')})()`);
+        diskBacked=verified?.tracks?.[0]?.diskBacked===true;
+        retainedLength=728+8816*audioRepeats;
+        assert(diskBacked&&verified.tracks[0].retainedBytes===retainedLength,JSON.stringify(verified));
+      }
       retainedRows.push({jobId:accepted.jobId,duration:playback.duration,width:playback.width,height:playback.height,
-        bytes:retainedBytes.length,audioOnly:retainedAudio});
+        bytes:retainedLength,audioOnly:retainedAudio,audioRepeats,diskBacked});
       if (!retainedAudio) {
       // Removal must retire the actual host, not just hide or relocate its button.
       await evaluate(page,'window.qaDetachedPlayer=document.querySelector("video");document.querySelectorAll("video,audio").forEach(v=>v.remove());true');

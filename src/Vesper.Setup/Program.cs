@@ -39,9 +39,11 @@ internal static class Program
                 WaitForLauncher(parent);
             VesperPalette palette = UiKit.Palette(UiKit.IsSystemDark(), botanical: true);
             VesperWindowChrome.ApplyNativeColors(palette);
-            var transaction = new InstallTransaction(paths, new WindowsInstallRegistration(paths), AcquireAppLock);
+            SetupWindow? owner = null;
             using var window = new SetupWindow(mode, paths, palette, (progress, ct, deleteUserData) =>
             {
+                var transaction = new InstallTransaction(paths, new WindowsInstallRegistration(paths), AcquireAppLock,
+                    token => MaintenanceLock.CloseBrowserHelpers(paths.Host, () => owner!.ConfirmCloseBrowserHelper(token), token));
                 if (mode == SetupMode.Uninstall) transaction.Run(mode, null, null, progress, ct, deleteUserData);
                 else
                 {
@@ -49,6 +51,7 @@ internal static class Program
                     transaction.Run(mode, new InstallPayload(package, InstallPayload.ReadManifest()), executable, progress, ct);
                 }
             });
+            owner = window;
             Application.Run(window);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)

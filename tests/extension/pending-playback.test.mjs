@@ -72,3 +72,24 @@ test('declared media hints are kind-specific, identity-bound and unambiguous',()
   entries.push({'@type':'AudioObject',url:identity,contentUrl:'https://cdn.example.test/other.m3u8'});
   assert.equal(discover(identity,{tagName:'AUDIO'}),undefined);
 });
+
+
+test('pending copy reports retained bytes, completed tracks and stalls without inventing a percentage',async()=>{
+  const initial=[track('video'),track('audio')];
+  const controller=new AbortController();
+  let now=0,reads=0;
+  const statuses=[];
+  const task=api.awaitPlaybackCopy(fixture(initial,()=>{
+    reads++;
+    return reads===1?initial:[complete(initial[0]),initial[1]];
+  },{signal:controller.signal,clock:()=>now,onStatus:status=>{
+    statuses.push(status);
+    if(status.includes('No new data'))controller.abort();
+  },delay:1}));
+  const timer=setInterval(()=>{now+=5000;},1);
+  try {await assert.rejects(task,{code:'source-changed'});}
+  finally {clearInterval(timer);}
+  assert.ok(statuses.some(s=>s.includes('2 KiB retained')&&s.includes('0/2')));
+  assert.ok(statuses.some(s=>s.includes('5 KiB retained')&&s.includes('1/2')));
+  assert.ok(statuses.some(s=>s.includes('No new data')));
+});

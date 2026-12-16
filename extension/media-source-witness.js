@@ -364,6 +364,7 @@
 
       // ISO BMFF / MP4 / fMP4 box scan
       let offset = 0, hasFtyp = false, hasMoov = false, hasMoof = false, hasMdat = false, initEnd = 0;
+      let partialMedia = false;
       for (let i = 0; i < 64 && offset + 8 <= bytes.length; i++) {
         let size = view.getUint32(offset), header = 8;
         const type = view.getUint32(offset + 4);
@@ -374,7 +375,11 @@
         } else if (size === 0) {
           size = bytes.length - offset;
         }
-        if (size < header || offset + size > bytes.length) break;
+        if (!Number.isSafeInteger(size) || size < header) break;
+        if (offset + size > bytes.length) {
+          partialMedia = hasMoov && offset === initEnd && (type === 0x6d6f6f66 || type === 0x6d646174);
+          break;
+        }
         if (type === 0x66747970) { hasFtyp = true; if (!hasMoof && !hasMdat) initEnd = offset + size; } // ftyp
         else if (type === 0x6d6f6f76) { hasMoov = true; if (!hasMoof && !hasMdat) initEnd = offset + size; } // moov
         else if (type === 0x73696478 && hasMoov && !hasMoof && !hasMdat) { initEnd = offset + size; } // sidx
@@ -386,8 +391,10 @@
         return {
           container: 'mp4',
           hasInit: hasMoov,
-          initEnd: hasMoov ? Math.min(initEnd || bytes.length, MAX_INIT_BYTES) : 0,
+          hasFtyp,
+          initEnd: hasMoov ? initEnd : 0,
           hasMedia: hasMdat || hasMoof,
+          partialMedia,
           // Only classify a completely parsed body. A prefix of a full
           // representation may contain no moov or no media yet.
           fragmentOnly: offset === bytes.length && (!hasMoov || !(hasMdat || hasMoof))
@@ -1118,6 +1125,10 @@
   // MSE accepts arbitrary byte partitions, not just whole initialization
   // boxes. Collect the initial prefix once, with bounded geometric growth.
   function appendInitial(track, rawBytes, inspected) {
+    if (inspected?.container === 'mp4' && inspected.hasInit && inspected.initEnd > MAX_INIT_BYTES) {
+      discardTrack(track, null, 'init-prefix-limit');
+      return;
+    }
     if (!track.prefix && inspected?.hasInit && track.totalAppendedBytes === 0) {
       const split = spillAvailable && inspected.container === 'mp4' && rawBytes.byteLength > SPILL_THRESHOLD
         ? inspected.initEnd : rawBytes.byteLength;
@@ -1380,13 +1391,15 @@
 
         // A new initialization after retained bytes were discarded cannot
         // establish continuity with the previous program.
-        if (inspected?.hasInit && track.totalAppendedBytes > 0 && !track.initBytes) {
+        // A first initialization arriving in pieces is not a replacement.
+        const freshInit = empty && (inspected?.hasInit || inspected?.hasFtyp && !inspected.hasMedia);
+        if ((inspected?.hasInit || freshInit) && track.evicted && track.totalAppendedBytes > 0 && !track.initBytes) {
           if (!empty && !track.awaitingEmpty) invalidateContinuity(track);
           track.paths.clear();
           track.payloadSamples = [];
         }
 
-        if (empty && inspected?.hasInit) {
+        if (freshInit) {
           track.awaitingEmpty = false;
           track.evicted = false;
           track.retentionLoss = null;
@@ -1407,10 +1420,15 @@
           appendInitial(track, rawBytes, inspected);
         } else if (!track.evicted && track.initBytes) {
           if (inspected?.hasInit) {
-            // The first append can contain init plus media. An identical
-            // later init-only append does not invalidate already retained frames.
-            const repeated = !inspected.hasMedia && track.initEnd === rawBytes.byteLength
+            // Skip an identical MP4 initialization prefix, not a new initialization.
+            // Keep subsequent media bytes exactly as for separate appends.
+            const samePrefix = (inspected.hasMedia || inspected.partialMedia)
+              && inspected.container === 'mp4' && track.container === 'mp4'
+              && inspected.initEnd === track.initEnd && track.initEnd <= rawBytes.byteLength
               && track.initBytes.subarray(0, track.initEnd).every((byte, index) => byte === rawBytes[index]);
+            const repeated = samePrefix || !inspected.hasMedia && track.initEnd === rawBytes.byteLength
+              && track.initBytes.subarray(0, track.initEnd).every((byte, index) => byte === rawBytes[index]);
+            if (samePrefix) appendRetained(track, rawBytes.subarray(track.initEnd));
             if (!repeated) {
               invalidateContinuity(track);
               track.paths.clear();

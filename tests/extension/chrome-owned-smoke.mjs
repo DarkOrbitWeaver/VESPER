@@ -518,6 +518,13 @@ async function main() {
       response.end('<!doctype html><title>Parent site</title><iframe style="width:700px;height:620px;border:0" src="http://localhost:'+new URL('http://'+request.headers.host).port+'/audio-swarm"></iframe>');
       return;
     }
+    if (request.url === '/audio-cover') {
+      response.writeHead(200, {'Content-Type':'text/html; charset=utf-8'});
+      response.end('<!doctype html><title>Cover-sized audio control</title><style>body{margin:0}.cover{position:absolute;left:160px;top:110px;width:250px;height:250px;background:#234236}.overlay{position:absolute;inset:0;display:grid;place-items:center;background:transparent;border:0}.overlay span{background:#eee;padding:10px;border-radius:50%}</style>'
+        + '<div class="cover"><button id="cover-play" aria-label="Play song" class="overlay"><span>Play</span></button></div>'
+        + '<audio id="hidden-track" hidden preload="none"></audio><script>window.playClicks=0;const player=document.getElementById("hidden-track");document.getElementById("cover-play").onclick=()=>{window.playClicks++;player.src="/smart-track.wav?cover-play";player.play().catch(console.error)};</script>');
+      return;
+    }
     if (request.url === '/smart-audio') {
       response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       response.end('<!doctype html><title>Late audio fixture</title>'
@@ -983,6 +990,35 @@ async function main() {
       assert.equal(new Set(multiple.map(p=>p.x+','+p.y)).size,4);
       await evaluate('Disable swarm','chrome.storage.local.set({vesperSmartAudio:false})');
       await waitFor(async()=>!(await perches(tab)).some(p=>p.class==='audio-perch'),5000,'Disabling smart audio left secondary perches');
+      await evaluate('Enable cover audio','chrome.storage.local.set({vesperSmartAudio:true})');
+      await browser.send('Page.navigate',{url:'http://127.0.0.1:'+port+'/audio-cover'},tab);
+      await waitFor(()=>evalPage('!!document.getElementById("cover-play")'),5000,'Cover fixture did not load');
+      await click('cover-play');
+      await waitFor(()=>playing('cover-play'),5000,'Cover audio did not play');
+      const coverPerch=()=>waitFor(async()=>{
+        const p=(await perches(tab)).find(p=>p.class.split(' ').includes('fly'));
+        if(!p)return null;
+        const rect=await evalPage('document.getElementById("cover-play").getBoundingClientRect().toJSON()');
+        return p.x+44<=rect.left||p.x>=rect.right||p.y+44<=rect.top||p.y>=rect.bottom?p:null;
+      },5000,'Butterfly overlaps the cover control');
+      let p=await coverPerch();
+      await evalPage('document.body.style.height="1200px";window.scrollTo(0,40)');
+      p=await waitFor(async()=>{const next=await coverPerch();return Math.abs(next.y-p.y)>=30?next:null},5000,'Butterfly did not follow scrolling');
+      const x=p.x+22,y=p.y+22;
+      await browser.send('Input.dispatchMouseEvent',{type:'mouseMoved',x,y},tab);
+      for(const type of ['mousePressed','mouseReleased'])
+        await browser.send('Input.dispatchMouseEvent',{type,x,y,button:'left',clickCount:1},tab);
+      await waitFor(async()=>{
+        const {root:dom}=await browser.send('DOM.getDocument',{depth:-1,pierce:true},tab);
+        const nodes=[dom];
+        for(const node of nodes){
+          nodes.push(...(node.children||[]),...(node.shadowRoots||[]));
+          if(node.attributes?.includes('panel show'))return true;
+        }
+        return false;
+      },5000,'Cover butterfly did not open the media picker');
+      assert.equal(await evalPage('window.playClicks'),1,'Butterfly click triggered page playback');
+      process.stdout.write(JSON.stringify({coverOverlay:true,scrollTracking:true,pickerClick:true,playbackClicks:1})+'\n');
       await evaluate('Hide parent before cross-origin navigation','chrome.storage.local.set({vesperSmartAudio:true,vesperHiddenButterflyHosts:["127.0.0.1"]})');
       await browser.send('Page.navigate',{url:'http://127.0.0.1:'+port+'/audio-parent'},tab);
       const embedded=await waitFor(async()=>{
@@ -1071,6 +1107,17 @@ async function main() {
             result.players=await waitFor(async()=>{const p=await observed();return p.some(a=>!a.paused&&a.progress>0)?p:null},10000,'Audio playback was not observed');
             await delay(400);
             result.butterfly=(await flyCenter())!==null;
+            const perchesNow=await perches(tab);
+            const fly=perchesNow.find(p=>p.class.split(' ').includes('fly'));
+            if(fly){
+              try{
+                const hit=await browser.send('DOM.getNodeForLocation',{x:Math.round(fly.x+22),y:Math.round(fly.y+22),includeUserAgentShadowDOM:true},tab);
+                const {object}=await browser.send('DOM.resolveNode',{backendNodeId:hit.backendNodeId},tab);
+                const verdict=await browser.send('Runtime.callFunctionOn',{objectId:object.objectId,
+                  functionDeclaration:'function(){return !!this.closest?.("button.fly")}',returnByValue:true},tab);
+                result.butterflyHit=verdict.result.value===true;
+              }catch(error){result.butterflyHitError=error.message;}
+            }
             const observeOnly = process.env.VESPER_QA_AUDIO_CONTINUITY === '1';
             const snapshots = [];
             for (let sample = 0; sample < (observeOnly ? 7 : 1); sample++) {

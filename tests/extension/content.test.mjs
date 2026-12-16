@@ -665,22 +665,7 @@ test('a temporary layout gap keeps the live overlay and rearms only after the pl
   assert.equal(timers.length, 1);
 });
 
-test('Smart Select filters navigation links and reports direct file details', () => {
-  const smartSelect = readFileSync(new URL('../../extension/smart-select.js', import.meta.url), 'utf8')
-    .replace(/\}\)\(\);\s*$/, 'globalThis.__details = fileDetails;\n})();');
-  const context = vm.createContext({ URL, chrome: { runtime: { onMessage: { addListener() {} } } } });
-  vm.runInContext(smartSelect, context);
-  const link = { dataset: {}, getAttribute: () => null, hasAttribute: () => false };
-  for (const path of ['/channel/abc', '/watch?v=123', '/playlist?list=123', '/about/']) {
-    assert.equal(context.__details(link, `https://youtube.com${path}`), null);
-  }
-  assert.equal(context.__details(link, 'https://example.test/setup.zip?signature=hidden').type, 'ZIP archive');
-  assert.equal(context.__details({ ...link, hasAttribute: key => key === 'download' }, 'https://example.test/export').type, 'File');
-  const movie = context.__details(link, 'https://example.test/movie.mp4', { tagName: 'VIDEO', duration: 95 });
-  assert.equal(movie.type, 'MP4 video');
-  assert.equal(movie.duration, 95);
-  assert.equal(context.__details(link, 'https://example.test/movie.mp4').duration, undefined);
-});
+
 
 test('butterfly hit repair is bounded and does not displace modal or interactive controls', () => {
   const script=source('content');
@@ -703,75 +688,11 @@ test('butterfly hit repair is bounded and does not displace modal or interactive
   assert.equal(repair(event),true);assert.equal(repairs,2);
 });
 
-test('explicit media discovery is independent of file anchors and revalidates the live player', () => {
-  const script = source('content');
-  const start = script.indexOf('  function explicitMediaCandidates()');
-  const end = script.indexOf('  let contextMedia = null;', start);
-  const a = {isConnected:true, readyState:4, tagName:'VIDEO', duration:10, src:'blob:https://example.test/clip'};
-  const b = {isConnected:true, readyState:4, tagName:'AUDIO', duration:20, src:'https://example.test/audio'};
-  const protectedPlayer = {...a, mediaKeys:{}};
-  const calls = [];
-  const ctx = vm.createContext({
-    alive:()=>true, butterflyHidden:()=>false, document:{hidden:false,querySelectorAll:()=>[a,b,protectedPlayer]},
-    nearby:new Set([a]), protectedVideos:new WeakSet(), advertisementContext:()=>false, visiblePlayer:()=>({}),
-    pickerPlayerState:p=>({current:p.src}), matchesPickerPlayer:c=>c.player.isConnected && c.playerState.current===c.player.src,
-    pageForPlayer:()=> 'https://example.test/watch', titleForPlayer:p=>p.tagName,
-    syncPage(){}, manualPlayer:null, video:null, panel:{}, button:{hidden:false,disabled:false},
-    attach(p){ctx.video=p;}, contextPicker:false, watchLayoutAgain:false, loadFormats(){calls.push(ctx.video);}, schedule(){}
-  });
-  vm.runInContext(script.slice(start,end)+';globalThis.test={explicitMediaCandidates,openExplicitMedia};',ctx);
-  const found = ctx.test.explicitMediaCandidates();
-  assert.equal(found.length,2);
-  assert.equal(found[0].player,a);
-  assert.equal(found[1].player,b);
-  a.src='blob:https://example.test/changed';
-  assert.equal(ctx.test.openExplicitMedia(found[0]),false);
-  assert.equal(ctx.test.openExplicitMedia(found[1]),true);
-  assert.equal(calls.length,1);
-  assert.equal(calls[0],b);
-});
 
-test('normal Smart Select opens the guided batch panel on request', () => {
-  const smartSelect = source('smart-select');
-  const guidedBatch = source('vesper-smart-batch');
-  assert.match(smartSelect, /Guided batch/);
-  assert.match(smartSelect, /VesperSmartBatch\?\.open\(\)/);
-  assert.match(guidedBatch, /dataset\.vesperBatch/);
-});
 
-test('Smart Select associates only one clearly labelled SHA-256 with its sole nearby file link', () => {
-  const smartSelect = readFileSync(new URL('../../extension/smart-select.js', import.meta.url), 'utf8')
-    .replace(/\}\)\(\);\s*$/, 'globalThis.__publisherChecksum = publisherChecksum;\n})();');
-  const context = vm.createContext({
-    URL,
-    location: { href: 'https://publisher.example/downloads/' },
-    chrome: { runtime: { id: 'vesper-test', onMessage: { addListener() {} } } }
-  });
-  vm.runInContext(smartSelect, context);
 
-  const url = 'https://cdn.example.test/archive.zip';
-  const checksum = 'a1'.repeat(32);
-  const link = { parentElement: null, dataset: {}, getAttribute: name => name === 'href' ? url : null };
-  const row = { parentElement: null, innerText: `archive.zip\nSHA-256: ${checksum}`, querySelectorAll: () => [link] };
-  link.parentElement = row;
 
-  assert.equal(context.__publisherChecksum(link, url), checksum.toUpperCase());
-  row.innerText = `archive.zip\nSHA-256 checksum = ${checksum}`;
-  assert.equal(context.__publisherChecksum(link, url), checksum.toUpperCase());
-  row.innerText = `archive.zip\nSHA-1: ${checksum}`;
-  assert.equal(context.__publisherChecksum(link, url), null);
-  row.innerText = `archive.zip\nSHA-256: ${checksum}\nSHA-256: ${checksum}`;
-  assert.equal(context.__publisherChecksum(link, url), null);
-  row.innerText = `archive.zip\nSHA-256: ${checksum}`;
-  row.querySelectorAll = () => [link, { dataset: {}, getAttribute: () => 'https://cdn.example.test/other.zip' }];
-  assert.equal(context.__publisherChecksum(link, url), null);
-  row.querySelectorAll = () => [link];
-  link.getClientRects = () => [];
-  assert.equal(context.__publisherChecksum(link, url), null);
-  link.getClientRects = () => [{}];
-  row.getClientRects = () => [];
-  assert.equal(context.__publisherChecksum(link, url), null);
-});
+
 
 test('an orphaned content script disconnects observers and storage listeners on the next page event', async () => {
   const document = Object.assign(new EventTarget(), { querySelectorAll: () => [] });
@@ -1550,14 +1471,13 @@ test('closing picker while media-options is in flight detaches scoped discovery'
   }]);
   assert.equal(context.panelMedia, null);
 });
-test('openMediaIntent unifies shortcut, Smart Select, and context entry without requiring overlay visibility', () => {
+test('openMediaIntent unifies shortcut and context entry without requiring overlay visibility', () => {
   const content = source('content');
   const start = content.indexOf('  function openMediaIntent(');
-  const end = content.indexOf('  let contextMedia = null;', start);
+  const end = content.indexOf('  globalThis.VesperMediaPicker =', start);
   const ctxStart = content.indexOf('  function openContextPicker(', end);
   const ctxEnd = content.indexOf('  chrome.runtime.onMessage.addListener(', ctxStart);
   const calls = [];
-  let smartSelectOpens = 0;
   const player1 = { isConnected: true, mediaKeys: null, src: 'https://cdn.example/one.mp4' };
   const player2 = { isConnected: true, mediaKeys: null, src: 'https://cdn.example/two.mp4' };
   let activeCandidates = [{ player: player1, playerState: { src: player1.src } }];
@@ -1569,7 +1489,6 @@ test('openMediaIntent unifies shortcut, Smart Select, and context entry without 
     extensionPaused: false, hiddenButterflyHosts: new Set(['example.com']),
     nearby: new Set(), document: { hidden: false, querySelectorAll: () => [player1, player2] },
     playback, protectedVideos: new WeakSet(),
-    VesperSmartSelect: { open() { smartSelectOpens++; } },
     alive: () => true, syncPage() {}, pageAddress: () => 'https://example.com/watch',
     butterflyHidden: () => true, playerSource: el => el.src,
     explicitMediaCandidates: () => activeCandidates,
@@ -1587,17 +1506,61 @@ test('openMediaIntent unifies shortcut, Smart Select, and context entry without 
   assert.equal(calls.length, 1);
 
   // Stale generation is rejected
-  assert.equal(context.openMediaIntent({ player: player1, playerKey: 'player-1', generation: 99, reason: 'smart-select' }), false);
+  assert.equal(context.openMediaIntent({ player: player1, playerKey: 'player-1', generation: 99, reason: 'context-picker' }), false);
 
-  // Multiple visible players on shortcut delegate to Smart Select chooser
+  // Multiple visible players without an explicit target must not guess
   activeCandidates = [
     { player: player1, playerState: { src: player1.src } },
     { player: player2, playerState: { src: player2.src } }
   ];
-  assert.equal(context.openMediaIntent({ reason: 'shortcut' }), true);
-  assert.equal(smartSelectOpens, 1);
+  assert.equal(context.openMediaIntent({ reason: 'shortcut' }), false);
 
   // Context picker binds exact HTTP player by URL
   assert.equal(context.openContextPicker('https://cdn.example/two.mp4'), true);
   assert.equal(context.video, player2);
+});
+test('explicit media discovery is independent of file anchors and revalidates the live player', () => {
+  const script = source('content');
+  const start = script.indexOf('  function explicitMediaCandidates()');
+  const end = script.indexOf('  globalThis.VesperMediaPicker =', start);
+  const a = {isConnected:true, readyState:4, tagName:'VIDEO', duration:10, src:'blob:https://example.test/clip'};
+  const b = {isConnected:true, readyState:4, tagName:'AUDIO', duration:20, src:'https://example.test/audio'};
+  const protectedPlayer = {...a, mediaKeys:{}};
+  const calls = [];
+  const ctx = vm.createContext({
+    alive:()=>true, butterflyHidden:()=>false, document:{hidden:false,querySelectorAll:()=>[a,b,protectedPlayer]},
+    nearby:new Set([a]), protectedVideos:new WeakSet(), advertisementContext:()=>false, visiblePlayer:()=>({}),
+    pickerPlayerState:p=>({current:p.src}), matchesPickerPlayer:c=>c.player.isConnected && c.playerState.current===c.player.src,
+    pageForPlayer:()=> 'https://example.test/watch', titleForPlayer:p=>p.tagName,
+    syncPage(){}, manualPlayer:null, video:null, panel:{}, button:{hidden:false,disabled:false},
+    attach(p){ctx.video=p;}, contextPicker:false, watchLayoutAgain:false, loadFormats(){calls.push(ctx.video);}, schedule(){}
+  });
+  vm.runInContext(script.slice(start,end)+';globalThis.test={explicitMediaCandidates,openMediaIntent};',ctx);
+  const found = ctx.test.explicitMediaCandidates();
+  assert.equal(found.length,2);
+  assert.equal(found[0].player,a);
+  assert.equal(found[1].player,b);
+  a.src='blob:https://example.test/changed';
+  assert.equal(ctx.test.openMediaIntent({player:found[0].player,expectedState:found[0].playerState,reason:'context-picker'}),false);
+  assert.equal(ctx.test.openMediaIntent({player:found[1].player,expectedState:found[1].playerState,reason:'context-picker'}),true);
+  assert.equal(calls.length,1);
+  assert.equal(calls[0],b);
+});
+
+test('audio perches avoid an invisible cover-sized play overlay',()=>{
+  const script=source('content');
+  const cover={left:100,top:100,right:320,bottom:320,width:220,height:220};
+  const control={left:180,top:180,right:220,bottom:220,width:40,height:40};
+  const overlay={parentElement:null,matches:()=>false,getBoundingClientRect:()=>cover};
+  const anchor={parentElement:overlay,matches:()=>true,getBoundingClientRect:()=>control};
+  const ctx=vm.createContext({document:{body:{},querySelector:()=>null,elementsFromPoint:(x,y)=>x>=100&&x<=320&&y>=100&&y<=320?[{closest:()=>anchor}]:[]},
+    getComputedStyle:node=>({pointerEvents:'auto',position:node===overlay?'absolute':'relative'}),
+    host:{},audioPerchHost:{},innerWidth:800,innerHeight:600,AUDIO_PERCH_SIZE:36});
+  const api=vm.runInContext(script.slice(script.indexOf('  function audioPlacementRect('),script.indexOf('  function playerPerch('))+
+    script.slice(script.indexOf('  function audioPerchPosition('),script.indexOf('  function createAudioPerch('))+';({audioPlacementRect,audioPerchClear,audioPerchPosition});',ctx);
+  assert.equal(api.audioPlacementRect(anchor,control),cover);
+  assert.equal(api.audioPerchClear(190,190,36),false);
+  const point=api.audioPerchPosition(cover,[],p=>api.audioPerchClear(p.x,p.y,36));
+  assert.ok(point);
+  assert.ok(point.x>=cover.right||point.x+36<=cover.left||point.y>=cover.bottom||point.y+36<=cover.top);
 });

@@ -317,6 +317,14 @@ public sealed class BrowserStartupBenchmarkTests
                     string repo = Path.GetFullPath(Path.Combine(Path.GetDirectoryName(script)!, "..", ".."));
                     string fixtures = Path.Combine(repo, "tests", "Vesper.Tests", "Fixtures", "Media");
                     bool audioOnly = row.TryGetProperty("audioOnly", out var audio) && audio.GetBoolean();
+                    int repeats = Environment.GetEnvironmentVariable("VESPER_QA_LONG_AUDIO") == "1" ? 1500 : 1;
+                    Assert.Equal(repeats, row.GetProperty("audioRepeats").GetInt32());
+                    if (repeats > 1)
+                    {
+                        Assert.True(audioOnly && row.GetProperty("diskBacked").GetBoolean());
+                        Assert.InRange(row.GetProperty("duration").GetDouble(), 1531.99, 1532.01);
+                        Assert.Equal(728 + 8816 * repeats, row.GetProperty("bytes").GetInt32());
+                    }
                     using Stream input = audioOnly
                         ? new MemoryStream((await File.ReadAllBytesAsync(Path.Combine(fixtures, "audio-init.mp4"), ct))
                             .Concat(await File.ReadAllBytesAsync(Path.Combine(fixtures, "audio-1.m4s"), ct)).ToArray())
@@ -339,10 +347,20 @@ public sealed class BrowserStartupBenchmarkTests
                         var a = original[i]; var b = actual[i];
                         Assert.Equal(a.Kind, b.Kind);
                         Assert.Equal(a.Codec, b.Codec);
-                        Assert.Equal(a.Samples.Count, b.Samples.Count);
-                        for (int n = 0; n < a.Samples.Count; n++)
+                        Assert.Equal(a.Samples.Count * repeats, b.Samples.Count);
+                        if (repeats > 1)
                         {
-                            var x = a.Samples[n]; var y = b.Samples[n];
+                            Assert.Equal(a.Timescale, b.Timescale);
+                            Assert.Equal(a.DurationTicks * repeats, b.DurationTicks);
+                        }
+                        for (int n = 0; n < b.Samples.Count; n++)
+                        {
+                            var x = a.Samples[n % a.Samples.Count]; var y = b.Samples[n];
+                            if (repeats > 1)
+                            {
+                                Assert.Equal(x.Duration, y.Duration);
+                                Assert.Equal(x.Dts + a.DurationTicks * (n / a.Samples.Count), y.Dts);
+                            }
                             Assert.Equal(x.Size, y.Size);
                             byte[] left = new byte[x.Size], right = new byte[y.Size];
                             input.Position = x.Offset; input.ReadExactly(left);
@@ -352,7 +370,8 @@ public sealed class BrowserStartupBenchmarkTests
                         }
                     }
                     Console.WriteLine("RETAINED_BROWSER_MEDIA " + JsonSerializer.Serialize(new { samples,
-                        inputBytes = input.Length, outputBytes = output.Length, tracks = actual.Length, verified = true }));
+                        inputBytes = row.GetProperty("bytes").GetInt64(), outputBytes = output.Length, tracks = actual.Length,
+                        durationSeconds = actual.Max(t => t.DurationSeconds), diskBacked = row.GetProperty("diskBacked").GetBoolean(), verified = true }));
                 }
                 var archiveRows = result.RootElement.GetProperty("archiveRows").EnumerateArray().ToArray();
                 Assert.Equal(publicArchive ? 2 : 0, archiveRows.Length);

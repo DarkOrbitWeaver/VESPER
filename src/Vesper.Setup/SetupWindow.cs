@@ -218,6 +218,19 @@ internal sealed class SetupWindow : Form
         else _action.Focus();
     }
 
+    internal bool ConfirmCloseBrowserHelper(CancellationToken ct)
+    {
+        return Invoke(() =>
+        {
+            ct.ThrowIfCancellationRequested();
+            var answer = MessageBox.Show(this,
+                "VESPER's browser helper is still running. Setup needs to close it to continue. Any browser copy in progress may be interrupted.\n\nClose the helper and continue?",
+                "VESPER Setup", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2);
+            if (answer != DialogResult.Yes) RequestCancellation();
+            return answer == DialogResult.Yes;
+        });
+    }
+
     private void RequestCancellation()
     {
         _cancellation?.Cancel();

@@ -929,6 +929,30 @@ test('a finite complete reset allows an independently complete replacement track
   buffer.buffered=el.buffered;
   assert.equal(b.provenance(el).tracks[0].bufferedComplete,true);
 });
+test('empty reset with partitioned replacement initialization preserves every new byte',async()=>{
+  const b=setup(),{el,buffer}=b.player();
+  el.duration=10;el.buffered=buffer.buffered;
+  const input=readFileSync(new URL('../Vesper.Tests/Fixtures/Media/instinct-mse.mp4',import.meta.url));
+  const split=input.readUInt32BE(0);
+  const previous=Uint8Array.of(...input.subarray(0,1252),...fragment(99));
+  await new b.FetchResponse('https://cdn.test/old.mp4','video/mp4',previous.buffer).arrayBuffer();
+  buffer.appendBuffer(previous);
+  buffer.remove(0,10);
+  buffer.buffered={length:0};
+  buffer.appendBuffer(new Uint8Array(input.subarray(0,split)));
+  assert.equal(b.provenance(el).tracks[0].bufferedComplete,false);
+  buffer.appendBuffer(new Uint8Array(input.subarray(split)));
+  buffer.buffered=el.buffered;
+  const track=b.provenance(el).tracks[0];
+  assert.equal(track.bufferedComplete,true);
+  assert.equal(track.retainedBytes,input.length);
+  assert.equal(b.request(el).some(row=>row.path==='https://cdn.test/old.mp4'),false);
+  const tracks=[{id:track.id,revision:track.revision,length:track.retainedBytes}];
+  const result=b.exportChunk(el,{tracks,trackId:track.id,partIndex:0,subOffset:0});
+  assert(result?.chunk);
+  assert.deepEqual(Buffer.from(result.chunk,'base64').subarray(0,split),input.subarray(0,split));
+});
+
 test('an identical init-only append after init and media preserves the original retained artifact',()=>{
   const b=setup(),{el,buffer}=b.player();
   el.duration=10;el.buffered=buffer.buffered;
@@ -1189,6 +1213,22 @@ test('same-MediaSource continuity marker changes only on structural resets and r
   assert.equal(epoch(a.el) ?? null,null,'protected playback provides no continuity marker');
 });
 
+test('first MP4 initialization split at a box boundary keeps continuity and provenance',async()=>{
+  const b=setup(),{el,buffer}=b.player(),attribute='data-vesper-media-epoch';
+  const ftyp=Uint8Array.of(0,0,0,8,102,116,121,112);
+  const moov=Uint8Array.of(0,0,0,8,109,111,111,118);
+  await new b.FetchResponse('https://cdn.test/init-header.mp4','video/mp4',ftyp.buffer).arrayBuffer();
+  await new b.FetchResponse('https://cdn.test/init-track.mp4','video/mp4',moov.buffer).arrayBuffer();
+  buffer.appendBuffer(ftyp);
+  buffer.appendBuffer(moov);
+  b.epochRequest(el);
+  assert.equal(el.getAttribute(attribute),'0');
+  const track=b.provenance(el).tracks[0];
+  assert.equal(track.hasInit,true);
+  assert.equal(track.retainedBytes,ftyp.length+moov.length);
+  assert.equal(b.request(el).some(row=>row.path==='https://cdn.test/init-header.mp4'),true);
+});
+
 test('non-identical initialization invalidates continuity but no retained-media authority is granted',()=>{
   const b=setup(),a=b.player(),attribute='data-vesper-media-epoch';
   const epoch=()=>{
@@ -1244,4 +1284,62 @@ test('new init after partial trim revokes stale continuity when previous init is
   a.buffer.appendBuffer(changed);
   assert.equal(epoch(a.el),'1');
   assert.equal(epoch(other.el),'0');
+});
+
+
+test('repeated exact MP4 init followed by a partitioned media box preserves the encoded artifact',()=>{
+  const b=setup(),{el,buffer}=b.player();
+  el.duration=10;el.buffered=buffer.buffered;
+  const input=readFileSync(new URL('../Vesper.Tests/Fixtures/Media/instinct-mse.mp4',import.meta.url));
+  const moov=input.readUInt32BE(0),initEnd=moov+input.readUInt32BE(moov);
+  const mdat=initEnd+input.readUInt32BE(initEnd),second=mdat+input.readUInt32BE(mdat);
+  assert.equal(input.toString('ascii',second+4,second+8),'moof');
+  buffer.appendBuffer(new Uint8Array(input.subarray(0,second)));
+  buffer.appendBuffer(new Uint8Array(Buffer.concat([input.subarray(0,initEnd),input.subarray(second,second+8)])));
+  buffer.appendBuffer(new Uint8Array(input.subarray(second+8)));
+  const track=b.provenance(el).tracks[0];
+  assert.equal(track.bufferedComplete,true);
+  assert.equal(track.retainedBytes,input.length);
+  const tracks=[{id:track.id,revision:track.revision,length:track.retainedBytes}];
+  const parts=[];let partIndex=0,subOffset=0;
+  while(true){
+    const next=b.exportChunk(el,{tracks,trackId:track.id,partIndex,subOffset});
+    assert(next?.chunk);
+    parts.push(Buffer.from(next.chunk,'base64'));
+    if(next.finishedAfterThis)break;
+    partIndex=next.nextPartIndex;subOffset=next.nextSubOffset;
+    assert(parts.length<8);
+  }
+  assert.deepEqual(Buffer.concat(parts),input);
+});
+
+test('complete oversized MP4 initialization cannot evade the bounded prefix check',()=>{
+  const b=setup(),{el,buffer}=b.player();
+  const init=new Uint8Array(256*1024+16);
+  const view=new DataView(init.buffer);
+  view.setUint32(0,8);init.set([102,116,121,112],4);
+  view.setUint32(8,init.length-8);init.set([109,111,111,118],12);
+  buffer.appendBuffer(init);
+  const track=b.provenance(el).tracks[0];
+  assert.equal(track.hasInit,false);
+  assert.equal(track.retainedBytes,0);
+  assert.equal(track.retentionCause,'init-prefix-limit');
+});
+
+test('identical MP4 init accompanying another fragment keeps the previous data',()=>{
+  const b=setup(),{el,buffer}=b.player();
+  const init=Uint8Array.of(0,0,0,8,102,116,121,112,0,0,0,8,109,111,111,118);
+  const first=fragment(1),second=fragment(2);
+  buffer.appendBuffer(init);
+  buffer.appendBuffer(first);
+  const before=b.provenance(el).tracks[0];
+  buffer.appendBuffer(Uint8Array.of(...init,...second));
+  const after=b.provenance(el).tracks[0];
+  assert.equal(after.hasInit,true);
+  assert.equal(after.retainedBytes,before.retainedBytes+second.length);
+  assert.ok(after.revision>before.revision);
+  const changed=Uint8Array.of(0,0,0,8,102,116,121,112,0,0,0,9,109,111,111,118,1);
+  buffer.appendBuffer(Uint8Array.of(...changed,...second));
+  assert.equal(b.provenance(el).tracks[0].hasInit,false);
+  assert.equal(b.provenance(el).tracks[0].retentionCause,'init-replaced');
 });

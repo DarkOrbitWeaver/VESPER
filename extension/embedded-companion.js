@@ -65,7 +65,7 @@ globalThis.VesperEmbeddedCompanion = (() => {
       host.style.cssText='all:initial;position:fixed;width:44px;height:44px;z-index:2147483647;pointer-events:none;';
       const root=host.attachShadow({mode:'closed'});
       button=document.createElement('button');
-      button.type='button'; button.title='Find media with VESPER'; button.setAttribute('aria-label',button.title);
+      button.type='button'; button.title='Choose media in VESPER'; button.setAttribute('aria-label',button.title);
       button.style.cssText='all:initial;display:block;position:relative;width:44px;height:44px;cursor:pointer;pointer-events:auto;touch-action:none;border-radius:8px;';
       art=document.createElement('span');
       art.style.cssText='display:block;width:44px;height:44px;pointer-events:none;background-image:url("'+chrome.runtime.getURL('icons/vesper-companion-atlas.png')+'");background-size:440px 660px;background-position:-44px 0;';

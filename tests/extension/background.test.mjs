@@ -123,8 +123,7 @@ function load(nativeReplies = {}, { download, downloadHistory = [], signInPermis
       sendMessage: async (tabId, message, options) => {
         tabMessages.push({ tabId, message, options });
         if (message.type === 'vesper-probe-current' && currentProbe) return {ok:currentProbe(message,options)};
-        if (['vesper-open-picker', 'vesper-open-page-media'].includes(message.type)) return playerPicker ? { ok: true } : { ok: false, code: 'no-player' };
-        if (message.type === 'vesper-smart-select') return { ok: true };
+        if (message.type === 'vesper-open-picker') return playerPicker ? { ok: true } : { ok: false, code: 'no-player' };
         throw new Error('No receiver');
       }
     },
@@ -4324,27 +4323,16 @@ test('the download action opens the existing picker for a blob-backed player', a
   assert.equal(app.sent.length, 0);
 });
 
-test('Smart Select and Download use separate Chrome right-click contexts', async () => {
+test('Only supported Chrome right-click actions are registered', async () => {
   const app = load();
   await app.install();
   const registered = app.contextMenuItems.map(menu => [menu.id, Array.from(menu.contexts).join(',')]);
   assert.deepEqual(registered, [
-    ['vesper-smart', 'page'], ['vesper-page-media', 'page'], ['vesper-download', 'link,video,audio'], ['vesper-transfers', 'action'], ['vesper-follow-active', 'action']
+    ['vesper-download', 'link,video,audio'], ['vesper-transfers', 'action'], ['vesper-follow-active', 'action']
   ]);
 });
 
-test('custom-player page menu opens the frame picker or offers explicit selection', async () => {
-  for (const playerPicker of [true, false]) {
-    const app = load({}, { playerPicker });
-    try {
-      await app.onContextClicked({ menuItemId: 'vesper-page-media', frameId: 7 }, { id: 11, url: 'https://player.example/watch' });
-      assert.deepEqual(app.tabMessages.map(x => x.message.type), playerPicker
-        ? ['vesper-open-page-media'] : ['vesper-open-page-media', 'vesper-smart-select']);
-      assert.ok(app.tabMessages.every(x => x.options.frameId === 7));
-      assert.equal(app.sent.length, 0, 'page menu never submits an unselected source');
-    } finally { app.stopWorker(); }
-  }
-});
+
 
 test('right-clicking a blob video on a page that cannot be inspected says so', async () => {
   const app = load({ 'media-review-open': { ok: true } });
@@ -4521,21 +4509,14 @@ test('long media intent keys satisfy the native protocol and recover the same du
   } finally {app.stopWorker();}
 });
 
-test('Smart Select from a content script cannot bypass native review or choose a destination', async () => {
-  const app = load({ 'batch-review': { ok: true, results: [] } });
-  const reply = await app.message({ type: 'smart-submit', mode: 'download', destination: 'C:\\Windows',
-    items: [{ url: 'https://files.example/a.zip', sha256: 'ab'.repeat(32), reviewLabel: 'Archive', reviewType: 'ZIP archive' },
-      { url: 'https://files.example/a.zip' }] },
-    { tab: { id: 7, url: 'https://page.example/list' }, frameId: 0, documentId: 'doc' });
-  assert.equal(reply.ok, true);
-  const request = app.sent.find(value => value.type === 'batch-review');
-  assert.equal(request.mode, 'ask');
-  assert.equal(request.items.length, 1);
-  assert.equal(request.items[0].sha256, 'AB'.repeat(32));
-  assert.equal(request.items[0].reviewLabel, 'Archive');
-  assert.equal(request.items[0].reviewType, 'ZIP archive');
-  assert.equal(request.items[0].fileName, undefined);
-  assert.equal(request.destination, undefined);
+test('removed page scanning commands cannot submit downloads', async () => {
+  const app = load();
+  try {
+    const reply = await app.message({ type: 'smart-submit', items:[{url:'https://files.example/a.zip'}] },
+      {tab:{id:7,url:'https://page.example/list'},frameId:0,documentId:'doc'});
+    assert.notEqual(reply?.ok,true);
+    assert.equal(app.sent.length,0);
+  } finally {app.stopWorker();}
 });
 
 test('media track intents get safe distinct idempotency keys', async () => {

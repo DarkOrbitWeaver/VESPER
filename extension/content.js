@@ -1821,7 +1821,7 @@
         .link{border:0;background:none;color:var(--blue);text-decoration:underline;cursor:pointer;font-size:12.5px;padding:0}
     `;
     button = element('button', 'fly');
-    button.title = 'Find media with VESPER (Alt+Shift+V · Shift+Click for quick download)';
+    button.title = 'Download media with VESPER (Alt+Shift+V · Shift+Click for quick download)';
     button.setAttribute('aria-label', button.title);
     button.setAttribute('aria-expanded', 'false');
     const fallback = element('span', 'fly-fallback', '↓');
@@ -1960,7 +1960,7 @@
       try { build(chrome.runtime.getURL('icons/vesper-companion-atlas.png')); }
       catch (error) { if (!VesperTheme.contextGone(error)) throw error; retire(); return; }
     }
-    button.title = 'Find media with VESPER (Alt+Shift+V · Shift+Click for quick download)';
+    button.title = 'Download media with VESPER (Alt+Shift+V · Shift+Click for quick download)';
     button.setAttribute('aria-label', button.title);
     resize.observe(playerAnchor(el) || el);
     companion?.scheduleIdle(idleContext);
@@ -2145,6 +2145,32 @@
     return false;
   }
 
+  function audioPlacementRect(anchor, rect) {
+    // A small play button can sit inside an invisible cover-sized click target.
+    // Place outside that target instead of covering another part of the cover.
+    let bounds = rect;
+    for (let node = anchor, depth = 0; node && depth < 4 && node !== document.body; node = node.parentElement, depth++) {
+      const style = getComputedStyle(node);
+      if (style.pointerEvents === 'none' || !(style.position === 'absolute' || style.position === 'fixed'
+          || node.matches?.('button,a[href],[role="button"]'))) continue;
+      const box = node.getBoundingClientRect();
+      if (box.left > bounds.left || box.top > bounds.top || box.right < bounds.right || box.bottom < bounds.bottom
+          || box.width > Math.min(640, innerWidth * 0.75) || box.height > Math.min(640, innerHeight * 0.75)) continue;
+      bounds = box;
+    }
+    return bounds;
+  }
+
+  function audioPerchClear(x, y, size) {
+    if (document.querySelector?.('dialog:modal')) return false;
+    for (const dx of [6, size / 2, size - 6]) for (const dy of [6, size / 2, size - 6]) {
+      const stack = document.elementsFromPoint?.(x + dx, y + dy) || [];
+      if (stack.some(el => el !== host && el !== audioPerchHost
+          && el.closest?.('button,a[href],input,select,textarea,[role="button"],dialog,[popover]:popover-open,[role="dialog"]'))) return false;
+    }
+    return true;
+  }
+
   function playerPerch(rect, fullscreen) {
     if (movedPerch) {
       // Bind manual positions to the *unclipped* element box. A clipped rect
@@ -2154,7 +2180,20 @@
       const height = anchor.bottom - anchor.top - FLY_SIZE;
       const x = Math.max(8, Math.min(anchor.left + width * movedPerch.x, innerWidth - FLY_SIZE - 8));
       const y = Math.max(8, Math.min(anchor.top + height * movedPerch.y, innerHeight - FLY_SIZE - 8));
-      return { x, y, faceLeft: movedPerch.x > 0.5 };
+      if (video.tagName !== 'AUDIO' || audioPerchClear(x,y,FLY_SIZE)) return { x, y, faceLeft: movedPerch.x > 0.5 };
+    }
+    if (video.tagName === 'AUDIO') {
+      const anchor = playerAnchor(video);
+      const bounds = audioPlacementRect(anchor, rect);
+      const corners = [{x:bounds.right-FLY_SIZE-10,faceLeft:true},{x:bounds.left+10,faceLeft:false}];
+      const candidates = [
+        ...corners.map(p=>({...p,y:bounds.top-FLY_SIZE-4})),
+        ...corners.map(p=>({...p,y:bounds.bottom+4})),
+        {x:bounds.right+4,y:bounds.top,faceLeft:true},
+        {x:bounds.left-FLY_SIZE-4,y:bounds.top,faceLeft:false}
+      ];
+      return candidates.find(({x,y})=>x>=4&&y>=4&&x+FLY_SIZE<=innerWidth-4
+        && y+FLY_SIZE<=innerHeight-4&&audioPerchClear(x,y,FLY_SIZE)) || null;
     }
     const preview = activePreview?.player === video && !fullscreen;
     const right = { x: rect.right - FLY_SIZE - 10, faceLeft: true };
@@ -2168,17 +2207,6 @@
           if (!control || control === host || control.contains?.(video)) return false;
           return true;
         }));
-    if (video.tagName === 'AUDIO') {
-      // Keep the audio controls clear.
-      const candidates = [
-        ...corners.map(corner => ({ ...corner, y: rect.top - FLY_SIZE - 4 })),
-        ...corners.map(corner => ({ ...corner, y: rect.bottom + 4 })),
-        { x: rect.right + 4, y: rect.top, faceLeft: true },
-        { x: rect.left - FLY_SIZE - 4, y: rect.top, faceLeft: false }
-      ];
-      return candidates.find(({ x, y }) => x >= 4 && y >= 4 && x + FLY_SIZE <= innerWidth - 4
-        && y + FLY_SIZE <= innerHeight - 4 && clear(x, y)) || null;
-    }
     const border = Math.abs(video.getBoundingClientRect().top - rect.top) < 2;
     const positions = fullscreen || !border ? [rect.top + 8] : [rect.top - VesperCompanion.footY, rect.top + 8];
     if (rect.bottom - rect.top >= 180) positions.push(rect.top + 56);
@@ -2289,8 +2317,7 @@
     audioPerchHost = audioPerchRoot = null;
   }
 
-  function audioPerchPosition(rect, used, clear, width = innerWidth, height = innerHeight) {
-    const size = AUDIO_PERCH_SIZE;
+  function audioPerchPosition(rect, used, clear, width = innerWidth, height = innerHeight, size = AUDIO_PERCH_SIZE) {
     const candidates = [
       {x:rect.right+3,y:(rect.top+rect.bottom-size)/2},
       {x:rect.right-size,y:rect.top-size-3},
@@ -2349,9 +2376,8 @@
           || protectedVideos.has(player) || advertisementContext(player) || !playerSource(player)) continue;
       const binding = playback.get(player), anchor = playerAnchor(player), rect = visiblePlayer(player);
       if (!binding || binding.src!==playerSource(player) || !anchor || !rect) continue;
-      const p = audioPerchPosition(rect,used,position=>![7,18,29].some(dx=>
-        (document.elementsFromPoint(position.x+dx,position.y+18)||[]).some(el=>
-          el!==audioPerchHost && el!==host && el.closest?.('button,a[href],input,select,textarea,[role="button"]'))));
+      const bounds = audioPlacementRect(anchor, rect);
+      const p = audioPerchPosition(bounds,used,position=>audioPerchClear(position.x,position.y,AUDIO_PERCH_SIZE));
       if (!p) continue;
       const row = audioPerches.get(player) || createAudioPerch(player);
       row.binding = {generation:binding.generation,src:binding.src,page:pageAddress(),anchor};
@@ -2877,7 +2903,17 @@
     if (!(await authorize())?.ok) throw fail('blocked','Playback copy is not permitted on this site.');
     const start = clock();
     let progress = start, previous = initial, bytes = initial.reduce((n,t)=>n+t.retainedBytes,0);
-    onStatus('Waiting for complete playback. Keep playback running.');
+    let lastStatus = '';
+    const report = (tracks, idle) => {
+      const retained = tracks.reduce((n,t)=>n+t.retainedBytes,0);
+      const size = retained < 1024*1024 ? Math.floor(retained/1024)+' KiB' : (retained/(1024*1024)).toFixed(2)+' MiB';
+      const complete = tracks.filter(t=>t.bufferedComplete).length;
+      const waiting = idle >= 15_000 ? 'No new data for '+Math.floor(idle/1000)+' s. Keep playback running.'
+        : 'Waiting for complete playback. Keep playback running.';
+      const status = waiting+' '+size+' retained · '+complete+'/'+tracks.length+' tracks ready';
+      if (status !== lastStatus) {lastStatus=status;onStatus(status);}
+    };
+    report(initial,0);
     while (true) {
       check();
       if (clock()-start >= totalLimit || clock()-progress >= idleLimit)
@@ -2896,6 +2932,7 @@
       }
       const next = tracks.reduce((n,t)=>n+t.retainedBytes,0);
       if (next > bytes) { bytes = next; progress = clock(); }
+      report(tracks,clock()-progress);
       previous = tracks;
       await pause();
     }
@@ -4370,10 +4407,7 @@
     if (!target && !url) {
       const candidates = explicitMediaCandidates();
       if (candidates.length === 1) target = candidates[0].player;
-      else if (candidates.length > 1 && reason === 'shortcut' && globalThis.VesperSmartSelect?.open) {
-        globalThis.VesperSmartSelect.open();
-        return true;
-      } else return false;
+      else return false;
     }
     if (preview?.watchLink && preview.player === target && (!watchPreviewCurrent(preview, true) || !watchPreviewInView(preview))) {
       if (video === target) losePlayer();
@@ -4408,30 +4442,7 @@
     return true;
   }
 
-  function openExplicitMedia(candidate) {
-    if (!candidate?.player) return false;
-    return openMediaIntent({
-      player: candidate.player,
-      playerKey: typeof evidenceKey === 'function' ? evidenceKey(candidate.player) : '',
-      expectedState: candidate.playerState,
-      reason: 'smart-select'
-    });
-  }
-
-  let contextMedia = null;
-  document.addEventListener('contextmenu', event => {
-    contextMedia = null;
-    if (!event.isTrusted || event.composedPath().includes(host)) return;
-    const matches = explicitMediaCandidates().filter(({player}) => {
-      if (event.composedPath().includes(player)) return true;
-      const rect = visiblePlayer(player, 110, 70);
-      return rect && event.clientX >= rect.left && event.clientX <= rect.right
-        && event.clientY >= rect.top && event.clientY <= rect.bottom;
-    });
-    if (matches.length === 1) contextMedia = { candidate: matches[0], at: Date.now() };
-  }, { capture: true, passive: true, signal });
-
-  globalThis.VesperMediaPicker = Object.freeze({ candidates: explicitMediaCandidates, open: openExplicitMedia, openIntent: openMediaIntent });
+  globalThis.VesperMediaPicker = Object.freeze({ openIntent: openMediaIntent });
 
   function openContextPicker(url) {
     if (!url) return false;
@@ -4459,21 +4470,6 @@
     }
     if (message?.type === 'vesper-copy-generated' && alive()) {
       sendResponse(copyGeneratedLink(message.url));
-      return false;
-    }
-    if (message?.type === 'vesper-open-page-media' && alive()) {
-      // A custom player may expose only Chrome's page context. Use the exact
-      // recent right-click target; otherwise require a unique visible player.
-      const candidates = explicitMediaCandidates();
-      const recent = contextMedia && Date.now() - contextMedia.at <= 30_000 ? contextMedia.candidate : null;
-      const candidate = recent || (candidates.length === 1 ? candidates[0] : null);
-      contextMedia = null;
-      sendResponse(openMediaIntent({
-        player: candidate?.player || null,
-        playerKey: candidate?.player ? evidenceKey(candidate.player) : '',
-        expectedState: candidate?.playerState || null,
-        reason: 'context-page'
-      }) ? { ok: true } : { ok: false, code: 'choose-player' });
       return false;
     }
     if (message?.type === 'vesper-open-picker' && alive())

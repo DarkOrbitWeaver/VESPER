@@ -251,6 +251,96 @@ public sealed class FirstFlightUiTests
         }, TimeSpan.FromSeconds(15));
     }
 
+    [SetupQaTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void BrowserHelperConfirmationUsesAnOwnedWindowsDialog(bool accept) => OnSta(() =>
+    {
+        var paths = new InstallPaths(Path.GetTempPath(), Path.GetTempPath(), Path.GetTempPath());
+        SetupWindow? window = null;
+        bool? answer = null;
+        using var owner = new SetupWindow(SetupMode.Repair, paths, VesperPalette.BotanicalDark, (_, ct) =>
+        {
+            answer = window!.ConfirmCloseBrowserHelper(ct);
+            ct.ThrowIfCancellationRequested();
+        });
+        window = owner;
+        owner.StartPosition = FormStartPosition.Manual;
+        owner.Location = new Point(-owner.Width - 80, -owner.Height - 80);
+        owner.Show();
+        bool handled = false;
+        Exception? failure = null;
+        var clock = Stopwatch.StartNew();
+        using var timer = new System.Windows.Forms.Timer { Interval = 50 };
+        timer.Tick += (_, _) =>
+        {
+            IntPtr dialog = GetWindow(owner.Handle, 6); // GW_ENABLEDPOPUP
+            if (dialog == IntPtr.Zero || dialog == owner.Handle || GetWindow(dialog, 4) != owner.Handle) return;
+            if (handled)
+            {
+                if (clock.Elapsed.TotalSeconds > 5) PostMessage(dialog, 0x10, IntPtr.Zero, IntPtr.Zero);
+                return;
+            }
+            IntPtr no = GetDlgItem(dialog, 7), yes = GetDlgItem(dialog, 6);
+            if (no == IntPtr.Zero || yes == IntPtr.Zero) return;
+            handled = true;
+            try
+            {
+                Assert.Equal(7L, SendMessage(dialog, 0x400, IntPtr.Zero, IntPtr.Zero).ToInt64() & 0xffff);
+                Assert.True(GetWindowRect(dialog, out WindowRect rect));
+                using var image = new Bitmap(rect.Right - rect.Left, rect.Bottom - rect.Top);
+                using Graphics graphics = Graphics.FromImage(image);
+                IntPtr dc = graphics.GetHdc();
+                bool captured;
+                try { captured = PrintWindow(dialog, dc, 0); }
+                finally { graphics.ReleaseHdc(dc); }
+                Assert.True(captured);
+                Save(image, accept ? "setup-helper-confirm-yes" : "setup-helper-confirm-no");
+            }
+            catch (Exception ex) { failure = ex; }
+            finally
+            {
+                // Send the button notification only to this test window's dialog.
+                bool proceed = accept && failure is null;
+                PostMessage(dialog, 0x111, new IntPtr(proceed ? 6 : 7), proceed ? yes : no);
+            }
+        };
+        timer.Start();
+        Task install = owner.RunAttemptAsync();
+        while (!install.IsCompleted && clock.Elapsed.TotalSeconds < 8)
+        {
+            Application.DoEvents();
+            Thread.Sleep(5);
+        }
+        timer.Stop();
+        if (failure is not null) ExceptionDispatchInfo.Capture(failure).Throw();
+        Assert.True(handled && install.IsCompleted, "The helper confirmation did not finish.");
+        install.GetAwaiter().GetResult();
+        Assert.Equal(accept, answer);
+        Assert.Contains(owner.Controls.OfType<Label>(), label => label.Visible
+            && label.Text == (accept ? "Installation complete" : "Setup canceled."));
+    }, TimeSpan.FromSeconds(12));
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct WindowRect { public int Left, Top, Right, Bottom; }
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetWindow(IntPtr handle, uint command);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetDlgItem(IntPtr dialog, int id);
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr SendMessage(IntPtr handle, uint message, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool PostMessage(IntPtr handle, uint message, IntPtr wParam, IntPtr lParam);
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetWindowRect(IntPtr handle, out WindowRect rect);
+
     private static VesperButton AssertIntroControls(SetupWindow window)
     {
         VesperButton visible = Assert.Single(window.Controls.OfType<VesperButton>(), button => button.Visible);

@@ -13,7 +13,7 @@ internal sealed record InstallJournal(Guid Id, SetupMode Mode, InstallPhase Phas
     RegistrationSnapshot? Registration = null, bool DeleteUserData = false);
 
 internal sealed class InstallTransaction(InstallPaths paths, IInstallRegistration registration,
-    Func<CancellationToken, IDisposable>? lockApp = null)
+    Func<CancellationToken, IDisposable>? lockApp = null, Func<CancellationToken, bool>? releaseFiles = null)
 {
     private const int MaxJournalBytes = 64 * 1024 * 1024;
     private const int AppRegistrationValueCount = 9;
@@ -79,7 +79,7 @@ internal sealed class InstallTransaction(InstallPaths paths, IInstallRegistratio
             if (journal.DeleteUserData) _ = FindUserDataFiles(journal);
             Save(journal);
             progress?.Report(new(mode == SetupMode.Uninstall ? "Removing VESPER…" : "Registering VESPER and its browser helper…"));
-            if (hadApp) MoveDirectoryWithRetry(paths.App, backup, ct);
+            if (hadApp) MoveDirectoryWithRetry(paths.App, backup, ct, releaseFiles);
             if (mode == SetupMode.Uninstall) registration.Uninstall();
             else
             {
@@ -116,22 +116,34 @@ internal sealed class InstallTransaction(InstallPaths paths, IInstallRegistratio
         Recover();
     }
 
-    // A native browser helper or antivirus can hold a short-lived handle after
-    // the desktop exits. Retry only sharing/locking violations; never kill
-    // unrelated processes or retry permission/path failures.
-    internal static void MoveDirectoryWithRetry(string source, string destination, CancellationToken ct)
+    // Retry transient locks before asking to close the browser helper.
+    // The recovery and staging paths never terminate a process.
+    internal static void MoveDirectoryWithRetry(string source, string destination, CancellationToken ct,
+        Func<CancellationToken, bool>? releaseFiles = null)
     {
+        // Windows can also return access denied when a running image or open
+        // file prevents renaming the live install directory.
+        bool liveSwap = releaseFiles is not null;
         for (int attempt = 0; ; attempt++)
         {
             ct.ThrowIfCancellationRequested();
             try { Directory.Move(source, destination); return; }
-            catch (IOException ex) when ((ex.HResult & 0xffff) is 32 or 33 && attempt < 20)
+            catch (IOException ex) when ((ex.HResult & 0xffff) is 32 or 33 || liveSwap && (ex.HResult & 0xffff) == 5)
             {
+                if (attempt >= 20)
+                {
+                    bool released = releaseFiles?.Invoke(ct) == true;
+                    ct.ThrowIfCancellationRequested();
+                    if (!released)
+                    {
+                        if ((ex.HResult & 0xffff) == 5) throw;
+                        throw new IOException("VESPER files are still in use. Close VESPER and its browser helper, then retry setup.", ex);
+                    }
+                    releaseFiles = null;
+                    attempt = -1;
+                    continue;
+                }
                 if (ct.WaitHandle.WaitOne(250)) ct.ThrowIfCancellationRequested();
-            }
-            catch (IOException ex) when ((ex.HResult & 0xffff) is 32 or 33)
-            {
-                throw new IOException("VESPER files are still in use. Close VESPER and its browser helper, then retry setup.", ex);
             }
         }
     }

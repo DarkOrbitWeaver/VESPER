@@ -3,7 +3,7 @@
 'use strict';
 
 importScripts('native-session.js', 'vesper-experience.js', 'player-source.js', 'media-evidence.js', 'vesper-intelligence.js',
-  'vesper-model.js', 'vesper-inference.js', 'vesper-evidence-graph.js', 'vesper-planner.js', 'vesper-batch-events.js',
+  'vesper-model.js', 'vesper-inference.js', 'vesper-evidence-graph.js', 'vesper-planner.js',
   'browser-preferences.js', 'browser-body.js', 'early-download.js', 'diagnostics.js');
 
 const HOST = 'com.vesper.downloader';
@@ -3747,9 +3747,9 @@ async function describe(url, durationSeconds) {
 // Content scripts run inside web pages, and a page that breaks out of its sandbox can forge their messages.
 // They get only what the in-page picker needs. Link submissions and settings stay with extension pages.
 const EXTENSION_PAGES = `chrome-extension://${chrome.runtime.id}/`;
-const CONTENT_COMMANDS = new Set(['refresh-page-status', 'butterfly-site-scope', 'early-download', 'embedded-media-review', 'torrent-add', 'smart-submit', 'media-element', 'media-options', 'media-generation-revoke', 'media-discovery-detach', 'playback-copy-gate', 'media-select', 'media-source-select', 'browser-media-select', 'native-picker',
+const CONTENT_COMMANDS = new Set(['refresh-page-status', 'butterfly-site-scope', 'early-download', 'embedded-media-review', 'torrent-add', 'media-element', 'media-options', 'media-generation-revoke', 'media-discovery-detach', 'playback-copy-gate', 'media-select', 'media-source-select', 'browser-media-select', 'native-picker',
   'diagnostic-failure', 'acquisition-outcome',
-  'batch-arm', 'batch-status', 'batch-clear', 'batch-disarm', 'batch-journal-read', 'batch-journal-write', 'batch-journal-ack', 'browser-body-status', 'browser-body-media-proof']);
+  'browser-body-status', 'browser-body-media-proof']);
 const PAGE_COMMANDS = new Set([...CONTENT_COMMANDS, 'refresh-claim', 'tab-state', 'hello',
   'native-picker', 'describe', 'retry', 'submit', 'managed-downloads', 'continue-managed']);
 
@@ -3787,7 +3787,7 @@ async function observeBrowserCopyOutcome(message, sender) {
 async function observeMediaAcquisition(message, sender, reply) {
   const caseId = diagnosticCaseId(message.caseId);
   if (!caseId || message.prefetch === true || !sender.tab || sender.tab.incognito
-      || !['media-options', 'media-source-select', 'media-select', 'browser-media-select', 'smart-submit', 'context-submit'].includes(message.type)) return;
+      || !['media-options', 'media-source-select', 'media-select', 'browser-media-select', 'context-submit'].includes(message.type)) return;
   const page = mediaPage(message, sender) || VesperPlayerSource.http(sender.url);
   if (!page) return;
   const generation = captureGeneration;
@@ -3860,34 +3860,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       return { ok: true, data: { prefetchSkipped: true } };
     if (message.type === 'browser-body-status') return bodyReceiptStatus(message, sender);
     if (message.type === 'browser-body-media-proof') return browserBodyMediaProof(message, sender);
-    if (message.type.startsWith('batch-journal-') || message.type === 'batch-arm' || message.type === 'batch-status'
-        || message.type === 'batch-clear' || message.type === 'batch-disarm')
-      return VesperBatchEvents.handle(message.type, message, sender);
     switch (message.type) {
-      case 'smart-submit': {
-        const page = mediaPage({}, sender);
-        if (!page || !Array.isArray(message.items) || message.items.length < 1 || message.items.length > 50)
-          return { ok: false, code: 'invalid', message: 'Select between 1 and 50 files.' };
-        const unique = new Set();
-        const safe = [];
-        for (const item of message.items) {
-          const url = VesperPlayerSource.http(item?.url);
-          if (!url || unique.has(url.href)) continue;
-          unique.add(url.href);
-          const sha256 = typeof item?.sha256 === 'string' && /^[a-f0-9]{64}$/i.test(item.sha256) ? item.sha256.toUpperCase() : undefined;
-          const reviewLabel = typeof item.reviewLabel === 'string' && item.reviewLabel.length <= 200 ? item.reviewLabel : undefined;
-          const reviewType = typeof item.reviewType === 'string' && /^[a-z0-9 ]{1,32}$/i.test(item.reviewType) ? item.reviewType : undefined;
-          const seconds = item.reviewDurationSeconds;
-          const reviewDurationSeconds = Number.isFinite(seconds) && seconds > 0 && seconds <= 31_536_000 ? seconds : undefined;
-          safe.push({ url: url.href, referer: page.href, userAgent: navigator.userAgent, ...(sha256 ? { sha256 } : {}),
-            reviewLabel, reviewType, reviewDurationSeconds });
-        }
-        if (!safe.length) return { ok: false, code: 'invalid', message: 'No reusable file addresses were selected.' };
-        // Untrusted content can propose links, never skip the native confirmation or choose a disk path.
-        const signed = await withSignIn(safe, { frame: { tabId: sender.tab.id, frameId: sender.frameId ?? 0 }, userGesture: true, incognito: sender.tab.incognito });
-        return submit(signed.items, 'ask', { authorized: signed.authorized, review: true,
-          correlation: sender.tab?.incognito ? null : message });
-      }
       case 'media-element': {
         // Renew the bounded media response observer for a tab with a video.
         await mediaWatchesReady;
@@ -4122,8 +4095,6 @@ chrome.storage.onChanged.addListener((changes, areaName) => {
 chrome.runtime.onInstalled.addListener(async () => {
   scheduleFailureExport();
   await chrome.contextMenus.removeAll();
-  chrome.contextMenus.create({ id: 'vesper-smart', title: 'Smart Select files with VESPER', contexts: ['page'] });
-  chrome.contextMenus.create({ id: 'vesper-page-media', title: 'Find media with VESPER', contexts: ['page'] });
   chrome.contextMenus.create({ id: 'vesper-download', title: 'Download with VESPER', contexts: ['link', 'video', 'audio'] });
   chrome.contextMenus.create({ id: 'vesper-transfers', title: 'VESPER transfers…', contexts: ['action'] });
   chrome.contextMenus.create({ id: 'vesper-follow-active', title: 'Follow active browser downloads in VESPER', contexts: ['action'] });
@@ -4158,19 +4129,6 @@ async function runContextAction(info, tab) {
   }
   if (info.menuItemId === 'vesper-transfers') {
     await chrome.tabs.create({ url: chrome.runtime.getURL('transfers.html') });
-    return;
-  }
-  if (info.menuItemId === 'vesper-page-media') {
-    try {
-      const options = { frameId: info.frameId ?? 0 };
-      const opened = await chrome.tabs.sendMessage(tab.id, { type: 'vesper-open-page-media' }, options);
-      if (opened?.ok !== true) await chrome.tabs.sendMessage(tab.id, { type: 'vesper-smart-select' }, options);
-    } catch { await flash(tab?.id, { ok: false, message: 'Media discovery is unavailable on this page.' }, info.frameId); }
-    return;
-  }
-  if (info.menuItemId === 'vesper-smart') {
-    try { await chrome.tabs.sendMessage(tab.id, { type: 'vesper-smart-select' }, { frameId: info.frameId ?? 0 }); }
-    catch { await flash(tab?.id, { ok: false, message: 'Smart Select is unavailable on this page.' }, info.frameId); }
     return;
   }
   if (info.menuItemId !== 'vesper-download') return;
