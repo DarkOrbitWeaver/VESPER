@@ -54,3 +54,56 @@ test('a proven identity arriving during recovery rebinds rather than repeating t
   assert.equal(f.calls.length,1);
   assert.equal(f.calls[0][0],'rebind');
 });
+
+function addressBarFixture(reply, {protectedPlayer=false,changed=false}={}) {
+  const player={duration:60,mediaKeys:protectedPlayer};
+  const lookup={player,pageUrl:'https://player.example/embed/8',
+    formatSrc:'blob:https://player.example/8',generation:1,playerKey:'player-1',caseId:'case'};
+  const requests=[],choices=[];
+  let current=true;
+  const context=vm.createContext({
+    Date,document:{hidden:false},protectedVideos:new Set(),isCurrentRequest:()=>current,
+    element:()=>({setAttribute(){}}),renderShell(){},
+    send:async request=>{requests.push(request);current=!changed;return reply;},
+    retainedPickerDraft:{},choice:null,renderChoices:(...args)=>choices.push(args)
+  });
+  const start=source.indexOf('  async function tryAddressBarFallback(');
+  const end=source.indexOf('  function showBrowserCopy(',start);
+  const fallback=vm.runInContext(source.slice(start,end)+'\ntryAddressBarFallback;',context);
+  return {requests,choices,run:result=>fallback(result,lookup,1,'Original player','old-poster',60)};
+}
+test('a terminal media miss returns page formats inside the butterfly and requires a new choice',async()=>{
+  const f=addressBarFixture({ok:true,data:{title:'Page media',duration:120,choices:[{index:0}]}});
+  assert.equal(await f.run({code:'site-refused',data:{status:403}}),true);
+  assert.equal(f.requests.length,1);
+  assert.equal(f.requests[0].type,'media-options');
+  assert.equal(f.requests[0].addressBarFallback,true);
+  assert.equal(f.choices.length,1);
+  assert.equal(f.choices[0][0],'Page media');
+  assert.equal(f.choices[0][1],'');
+  assert.equal(f.choices[0][2],120);
+  assert.equal(f.choices[0][3].selectionNeedsChoice,true);
+  assert.equal(await f.run({code:'no-media'}),false);
+  assert.equal(f.requests.length,1);
+});
+test('failed fallback stays a failure, and stale or protected playback never renders page choices',async()=>{
+  const f=addressBarFixture({ok:false,code:'no-media'});
+  assert.equal(await f.run({code:'unavailable'}),false);
+  assert.equal(await f.run({code:'unavailable'}),false);
+  assert.equal(f.requests.length,1);
+  assert.equal(f.choices.length,0);
+  const valid={ok:true,data:{choices:[{index:0}]}};
+  for(const code of ['protected','blocked','region-restricted','rate-limited','sign-in','cancelled','uncertain-finish']){
+    const blocked=addressBarFixture(valid);
+    assert.equal(await blocked.run({code}),false);
+    assert.equal(blocked.requests.length,0);
+  }
+  const protectedPlayer=addressBarFixture(valid,{protectedPlayer:true});
+  assert.equal(await protectedPlayer.run({code:'no-media'}),false);
+  const stale=addressBarFixture(valid,{changed:true});
+  assert.equal(await stale.run({code:'no-media'}),true);
+  assert.equal(stale.choices.length,0);
+  const alreadyFound=addressBarFixture(valid);
+  assert.equal(await alreadyFound.run(valid),false);
+  assert.equal(alreadyFound.requests.length,0);
+});

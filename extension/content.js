@@ -3242,6 +3242,7 @@
         footer.append(wait);
         return renderShell(title,poster,duration,message,footer);
       }
+      if (await tryAddressBarFallback(result, lookup, request, title, poster, duration)) return;
       if (result?.ok || ['no-media', 'no-reusable-source', 'browser-context', 'source-unavailable',
         'source-changed', 'source-expired'].includes(result?.code))
         return renderShell(title, poster, duration, message, ...desktopPageAction(title, request));
@@ -3273,6 +3274,43 @@
     }
     renderChoices(formats.title || title, formats.thumbnail || poster, pickerDuration,
       formats, false, restored.useOriginal, restored.useM4a);
+  }
+
+  // Last resort: ask the desktop for formats from the actual address bar.
+  // A page-wide result is not proof of player identity; require a format choice.
+  async function tryAddressBarFallback(result, lookup, request, title, poster, duration) {
+    const code = result?.ok ? 'no-choices' : result?.code;
+    const player = lookup?.player;
+    if (!player || lookup.addressBarAttempted || !isCurrentRequest(request) || document.hidden
+        || result?.ok && (result.data?.choices?.length || result.data?.sourceChoices?.length)
+        || player.mediaKeys || protectedVideos.has(player) || player.duration === Infinity
+        || Date.parse(result?.data?.retryAt) > Date.now() || [401,429].includes(result?.data?.status)
+        || !['no-choices','no-media','no-reusable-source','browser-context','unavailable','unsupported',
+          'source-unavailable','source-changed','source-expired','site-refused','network','timeout','resolver-error',
+          'copy-failed','proof-unavailable','playback-wait-timeout'].includes(code)) return false;
+    lookup.addressBarAttempted = true;
+    lookup.phase = 'discover';
+    lookup.discoverySettled = false;
+    lookup.attempt = globalThis.crypto?.randomUUID?.();
+    const loading = element('div', 'msg', 'Checking page address…');
+    loading.setAttribute('role', 'status');
+    renderShell(title, poster, duration, loading);
+    const reply = await send({type:'media-options', addressBarFallback:true, caseId:lookup.caseId,
+      attempt:lookup.attempt, pageUrl:lookup.pageUrl, generation:lookup.generation,
+      playerKey:lookup.playerKey, playerUrl:lookup.formatSrc});
+    lookup.discoverySettled = true;
+    if (!isCurrentRequest(request)) return true;
+    lookup.phase = 'choices';
+    if (!reply?.ok || !reply.data?.choices?.length) return false;
+    const formats = reply.data;
+    formats.selectionNeedsChoice = true;
+    formats.selectionNotice = 'Found media from the page address. Confirm the intended format before downloading.';
+    formats.playerLive = formats.isLive === true;
+    retainedPickerDraft = null;
+    choice = formats.choices[0];
+    renderChoices(formats.title || 'Page media', formats.thumbnail || '',
+      formats.playerLive ? null : formats.duration ?? null, formats);
+    return true;
   }
 
   function showBrowserCopy(copy, request) {
@@ -3397,6 +3435,11 @@
           : 'Could not download this format.');
         if (!uncertain) appendRetry(message, () => loadFormats(true));
         if (report) appendMediaFailureDetails(message, report);
+        if (!uncertain && !copy.cancelledByUser && !controller.signal.aborted) {
+          if (activeBrowserCopy === copy) activeBrowserCopy = null;
+          const failure = {code:error?.code || 'copy-failed', data:{status:error?.status}};
+          if (await tryAddressBarFallback(failure, panelMedia, copy.request, title, poster, duration)) return;
+        }
         renderShell(title, poster, duration, message);
       }
     } finally {
@@ -4070,6 +4113,7 @@
     appendRetry(message, () => loadFormats(true, false), result?.data?.retryAt, 'Back to sources');
     appendMediaFailureDetails(message, reportMediaFailure('source', result?.ok ? 'no-choices' : result?.code, lookup,
       { status: result?.data?.status, native: result?.data?.resolver }));
+    if (await tryAddressBarFallback(result, lookup, request, title, poster, seconds)) return;
     renderShell(title, poster, seconds, message);
   }
 

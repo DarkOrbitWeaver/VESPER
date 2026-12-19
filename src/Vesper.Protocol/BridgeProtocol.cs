@@ -27,7 +27,7 @@ public sealed record BridgeRequest(string Id, string Type, string Mode, string? 
     IReadOnlyList<BrowserDiagnostic>? Diagnostics = null, Guid? CaseId = null, Guid? AttemptId = null,
     double? ExpectedPlaybackDuration = null, IReadOnlyList<string>? PlaybackPayloadFingerprints = null,
     int? DiscoveryBudgetMs = null, bool ReviewCollection = false, bool FirstVerifiedFormat = false, bool SpeculativeMedia = false, Guid? DiscoveryOperation = null,
-    Guid? RefreshSession = null);
+    Guid? RefreshSession = null, bool UrlOnly = false);
 
 public sealed record BrowserDiagnostic(Guid Id, DateTimeOffset Utc, string Build, string Kind, string Code,
     string? Page, string? Resource, JsonElement Facts);
@@ -470,13 +470,23 @@ public static class BridgeProtocol
             bool confirmTransfer = browserSubmit || type == "submit" && items.Count == 1
                 && root.TryGetProperty("confirmTransfer", out JsonElement confirm) && confirm.ValueKind == JsonValueKind.True;
             string? pageTitle = mediaLookup && Str(root, "pageTitle") is { Length: <= 300 } title ? title : null;
+            bool urlOnly = false;
+            if (root.TryGetProperty("urlOnly", out var urlOnlyValue))
+            {
+                // The address-bar fallback is the ordinary desktop URL lookup, without browser hints.
+                if (type != "media-options" || urlOnlyValue.ValueKind != JsonValueKind.True
+                    || pageTitle is not null || hints.Count != 0 || mediaAuth is not null || hostCredentials.Count != 0
+                    || playbackFingerprints is not null || firstVerifiedFormat || speculativeMedia)
+                { error = "Invalid URL-only media lookup."; return false; }
+                urlOnly = true;
+            }
             request = new BridgeRequest(id, type, mode, probeUrl, items, hints, pageTitle,
                 confirmTransfer, mediaSession, formatChoice, browserProof, transferId, operation, activity, clip, mediaAuth,
                 audioTrack, subtitleLanguages, autoSubtitles, embedSubtitles, completedFile, browserBody, playbackFingerprints,
                 hostCredentials.Count > 0 ? hostCredentials : null, CaseId: caseId, AttemptId: attemptId,
                 ExpectedPlaybackDuration: expectedPlaybackDuration, PlaybackPayloadFingerprints: playbackPayloadFingerprints,
                 DiscoveryBudgetMs: discoveryBudgetMs, ReviewCollection: reviewCollection, FirstVerifiedFormat: firstVerifiedFormat, SpeculativeMedia: speculativeMedia,
-                RefreshSession: refreshSession);
+                RefreshSession: refreshSession, UrlOnly: urlOnly);
             return true;
         }
         catch (Exception ex) when (ex is JsonException or InvalidOperationException or FormatException)

@@ -552,6 +552,12 @@ async function formatEvidence(selection, selectedEvidence) {
 
 async function matchesFormatEvidence(guard, message, sender) {
   if (!guard || typeof guard.kind !== 'string') return false;
+  if (guard.kind === 'address-bar') {
+    const address = await currentAddressBarUrl(sender);
+    return !!address && await evidenceDigest(address) === guard.digest
+      && await captureCanBegin() && await refreshNeverCaptureHosts()
+      && !matchesNeverCaptureHost({url:address,referrer:sender.url});
+  }
   if (guard.payloadWitnesses?.length) {
     const current=playbackWitnesses(message.playerPayloadFingerprints,16);
     if (!guard.payloadWitnesses.every(value=>current.includes(value))) return false;
@@ -3907,7 +3913,9 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         };
         activeDiscoverySubscribers.add(subscriber);
         try {
-          const reply=await playerOptions(message, sender, controller.signal);
+          const reply = message.addressBarFallback === true
+            ? await addressBarOptions(message, sender, controller.signal)
+            : await playerOptions(message, sender, controller.signal);
           if (controller.signal.aborted) return discoveryCancelled();
           if(generationRevoked(message,sender))return expiredFormats();
           await preserveSourceLeases(reply,message,sender);
@@ -4060,6 +4068,33 @@ function linkedMediaPage(value) {
   if (['/playlist', '/watch'].includes(page.pathname)
       && /^[\w-]{2,64}$/.test(page.searchParams.get('list') || '')) return page.href;
   return null;
+}
+
+// Read the actual top-level address, not a guessed player/post URL or a message-supplied URL.
+async function currentAddressBarUrl(sender) {
+  const address = sender.tab?.url;
+  if (sender.tab?.incognito || !Number.isSafeInteger(sender.tab?.id)
+      || !VesperPlayerSource.http(address) || address.length > 4096) return null;
+  try {
+    const tab = await chrome.tabs.get(sender.tab.id);
+    return !tab.incognito && tab.url === address ? address : null;
+  } catch { return null; }
+}
+
+async function addressBarOptions(message, sender, signal) {
+  if (message.prefetch === true || !await formatScope(message, sender) || signal?.aborted)
+    return discoveryCancelled();
+  const address = await currentAddressBarUrl(sender);
+  if (!address) return expiredFormats();
+  if (!await captureCanBegin() || !await refreshNeverCaptureHosts()
+      || matchesNeverCaptureHost({url:address,referrer:sender.url}))
+    return {ok:false,code:'blocked',message:'This page is not available for capture.'};
+  const reply = explainMediaProtocol(await cancellableDiscoveryRequest(envelope('media-options', {
+    url:address, urlOnly:true, ...acquisitionCorrelation(message)
+  }), 60000, signal));
+  if (signal?.aborted || await currentAddressBarUrl(sender) !== address) return expiredFormats();
+  if (!reply?.ok || !reply.data?.choices?.length) return reply;
+  return withFormatEvidence(reply, {kind:'address-bar', digest:await evidenceDigest(address)});
 }
 
 async function openNativeMediaReview(fields, correlation = {}) {

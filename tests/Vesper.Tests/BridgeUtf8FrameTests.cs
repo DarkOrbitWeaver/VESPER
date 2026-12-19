@@ -31,6 +31,29 @@ public sealed class BridgeUtf8FrameTests
         if (valid) Assert.True(request!.SpeculativeMedia);
     }
 
+    [Theory]
+    [InlineData("media-options", "true", "", true)]
+    [InlineData("media-options", "\"true\"", "", false)]
+    [InlineData("media-picker", "true", "", false)]
+    [InlineData("media-options", "true", ",\"pageTitle\":\"player\"", false)]
+    [InlineData("media-options", "true", ",\"firstVerifiedFormat\":true", false)]
+    [InlineData("media-options", "true", ",\"speculativeMedia\":true", false)]
+    [InlineData("media-options", "true", ",\"candidates\":[{\"url\":\"https://cdn.example.test/file.mp4\",\"kind\":\"direct\"}]", false)]
+    public void UrlOnlyLookupUsesTheUnmodifiedAddressWithoutBrowserHints(string type, string value, string extra, bool valid)
+    {
+        const string address = "https://example.test/watch?episode=7&lang=en#part";
+        string json = "{\"v\":" + BridgeProtocol.Version + ",\"id\":\"url-only\",\"type\":\"" + type
+            + "\",\"url\":\"" + address + "\",\"urlOnly\":" + value + extra + "}";
+        Assert.Equal(valid, BridgeProtocol.TryParse(json, out var request, out _));
+        if (valid)
+        {
+            Assert.True(request!.UrlOnly);
+            Assert.Equal(address, request.Url);
+            Assert.Empty(request.Candidates!);
+            Assert.Null(request.MediaAuth);
+        }
+    }
+
     [Fact]
     public void PromotionRequiresExactNonemptySessionTokenAndCannotSubmit()
     {

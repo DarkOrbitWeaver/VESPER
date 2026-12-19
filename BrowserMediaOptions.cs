@@ -158,7 +158,7 @@ internal sealed partial class BrowserBridgeHandler
         using var discovery = CancellationTokenSource.CreateLinkedTokenSource(ct);
         discovery.CancelAfter(TimeSpan.FromMilliseconds(request.DiscoveryBudgetMs ?? 42_000));
         var resolver = SharedResolver;
-        var hints = MediaHints(request, page);
+        var hints = request.UrlOnly ? null : MediaHints(request, page);
         bool first = request.FirstVerifiedFormat && request.Type == "media-options"
             && request.MediaAuth is null && request.HostCredentials is not { Count: > 0 }
             && request.PlaybackFingerprints is not { Count: > 0 } && request.PlaybackPayloadFingerprints is not { Count: > 0 }

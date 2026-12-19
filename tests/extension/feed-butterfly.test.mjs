@@ -928,9 +928,13 @@ test('a transient discovery failure is refreshed once without a second click or 
     const pending=h.context.testLoad();
     if(mode==='closed'){await h.tick(30);h.context.testClose();}
     await pending;
-    assert.equal(requests().length, ['recovered','exhausted'].includes(mode)?2:1,mode);
+    const primary = requests().filter(message=>!message.addressBarFallback);
+    const fallbacks = requests().filter(message=>message.addressBarFallback);
+    assert.equal(primary.length, ['recovered','exhausted'].includes(mode)?2:1,mode);
+    // A refused observed source is not replayed; only the independent page address is tried.
+    assert.equal(fallbacks.length,mode==='refused'?1:0,mode);
     if(mode==='recovered'){
-      assert.equal(requests()[1].refresh,true);
+      assert.equal(primary[1].refresh,true);
       assert.match(pickerText(h.context.testPanel()),/Recovered fixture/);
       assert.doesNotMatch(pickerText(h.context.testPanel()),/Try again/);
     }
@@ -938,6 +942,23 @@ test('a transient discovery failure is refreshed once without a second click or 
     assert.equal(h.sentMessages.filter(m=>m.type==='media-select').length,0,mode);
     h.context.testClose();
   }
+});
+
+test('address-bar formats render in the existing picker after a terminal miss',async()=>{
+  const {h,requests}=await recoveryFixture(message=>message.addressBarFallback
+    ? {ok:true,data:{title:'Page result',duration:15,mediaSession:'a'.repeat(32),
+      choices:[{index:0,label:'Best quality',detail:'720p',container:'mp4'}]}}
+    : {ok:false,code:'source-unavailable',data:{status:403}});
+  await h.context.testLoad();
+  assert.equal(requests().length,2);
+  assert.equal(requests()[0].addressBarFallback,undefined);
+  assert.equal(requests()[1].addressBarFallback,true);
+  const text=pickerText(h.context.testPanel());
+  assert.match(text,/Page result/);
+  assert.match(text,/Best quality/);
+  assert.match(text,/Confirm the intended format/);
+  assert.equal(h.sentMessages.filter(m=>m.type==='media-select').length,0);
+  h.context.testClose();
 });
 
 test('a same-post source reload refreshes discovery but a recycled post invalidates it',async()=>{

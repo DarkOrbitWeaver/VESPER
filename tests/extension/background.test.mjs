@@ -10,7 +10,7 @@ const isBrowserSubmission = message => ['browser-capture', 'browser-submit'].inc
 function load(nativeReplies = {}, { download, downloadHistory = [], signInPermission = false, prefs = {}, activity = false, sessionData = {},
   failDownloadSearch = false, failDownloadCancel = false, failDownloadResume = false, deferDownloadCancel = false,
   localData = {}, syncData = { ...prefs }, cookies = [{ name: 'session', value: 'test-value', path: '/' }],
-  preflightReady = false, preflightDelay = 0, playerPicker = false, currentProbe, helperProofs, earlyFetch, diagnosticBuild, uuidSeed = 0, filenameGate = false } = {}) {
+  preflightReady = false, preflightDelay = 0, playerPicker = false, currentProbe, helperProofs, earlyFetch, diagnosticBuild, uuidSeed = 0, filenameGate = false, currentTab } = {}) {
   const listeners = [];
   const event = { addListener: (fn) => listeners.push(fn) };
   const storage = (data = {}) => {
@@ -120,6 +120,7 @@ function load(nativeReplies = {}, { download, downloadHistory = [], signInPermis
     },
     tabs: {
       onUpdated: event, onRemoved: event, query: async () => [],
+      get: async id => currentTab?.(id),
       sendMessage: async (tabId, message, options) => {
         tabMessages.push({ tabId, message, options });
         if (message.type === 'vesper-probe-current' && currentProbe) return {ok:currentProbe(message,options)};
@@ -1165,6 +1166,53 @@ test('YouTube playlist changes use the live watch URL and omit the previous play
   assert.equal(app.sent[0].url, current);
   assert.equal(app.sent[0].candidates, undefined);
   assert.equal(app.sent[0].pageTitle, undefined);
+});
+
+test('address-bar fallback sends only the real top-level URL and returns an ordinary scoped format session', async () => {
+  const address = 'https://page.example/watch?episode=7&lang=en#part';
+  const frame = 'https://player.example/embed/8';
+  const token = 'a'.repeat(32);
+  let current = address;
+  const app = load({
+    'media-options': {ok:true,data:{mediaSession:token, title:'Page result', choices:[{index:0,label:'Best'}]}},
+    'media-select': {ok:true,results:[{status:'queued'}]}
+  }, {currentTab:id=>({id,url:current})});
+  const sender = {url:frame,tab:{id:5,url:address},frameId:1,documentId:'fallback'};
+  const scope = {pageUrl:frame,playerUrl:'blob:https://player.example/abc',playerKey:'player-1',generation:1};
+  try {
+    const result = await app.message({type:'media-options',addressBarFallback:true,...scope,
+      title:'Wrong player title',resourceUrls:['https://wrong.example/old.mp4']},sender);
+    assert.equal(result.ok,true);
+    assert.equal(result.data.mediaSession,token);
+    const request = app.sent.find(message=>message.type==='media-options');
+    assert.equal(request.url,address);
+    assert.equal(request.urlOnly,true);
+    for (const key of ['mediaAuth','hostCredentials','candidates','pageTitle','playbackFingerprints','firstVerifiedFormat'])
+      assert.equal(request[key],undefined);
+    assert.equal(app.sent.some(message=>message.type==='media-select'),false);
+    const select = {type:'media-select',...scope,mediaSession:token,formatChoice:0,mode:'queue',serviceWorkerPlayback:true};
+    current = 'https://page.example/watch?episode=9';
+    assert.equal((await app.message(select,sender)).code,'expired-selection');
+    assert.equal(app.sent.some(message=>message.type==='media-select'),false);
+    current = address;
+    assert.equal((await app.message(select,sender)).ok,true);
+    assert.equal(app.sent.filter(message=>message.type==='media-select').length,1);
+  } finally {app.stopWorker();}
+});
+
+test('address-bar fallback refuses prefetch, private windows, changed addresses and blocked hosts', async () => {
+  const address = 'https://page.example/watch?episode=7';
+  for (const mode of ['prefetch','private','changed','blocked']) {
+    const app = load(mode==='blocked' ? {hello:{ok:true,data:{siteRules:{neverCaptureHosts:['page.example']}}}} : {},
+      {currentTab:id=>({id,url:mode==='changed'?'https://page.example/other':address})});
+    try {
+      const sender = {url:address,tab:{id:5,url:address,incognito:mode==='private'},frameId:0,documentId:'fallback'};
+      const reply = await app.message({type:'media-options',addressBarFallback:true,prefetch:mode==='prefetch',
+        pageUrl:address,playerUrl:'',playerKey:'player-1',generation:1},sender);
+      assert.equal(reply.ok,false,mode);
+      assert.equal(app.sent.some(message=>message.type==='media-options'),false,mode);
+    } finally {app.stopWorker();}
+  }
 });
 
 test('native collection picker uses the supplied same-frame URL and rejects another origin', async () => {
